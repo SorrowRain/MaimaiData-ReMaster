@@ -49,6 +49,8 @@
 
 ## 3. 多区服算分与牌子规则
 
+谱面类型角标随当前曲库区服切换：国服使用 `ic_deluxe_cn` 和 `ic_standard_cn`；日服和国际服保留 `ic_deluxe` 和 `ic_standard`。
+
 1. **B15 与 AP 加分**：
    - 国服（`cn`）：`isNew == true`（现行大版本），无 AP 额外加分。
    - 日服（`jp`）：`MAGiCAL` + `CiRCLE PLUS` 两代半版本计入 B15，`AP / AP+` 单曲 Rating 额外 `+1`。

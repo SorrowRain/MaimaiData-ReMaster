@@ -10,6 +10,7 @@ struct MaimaiDataApp: App {
             MainTabView()
                 .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                 .environment(store)
+                .environment(\.catalogRegion, store.serverRegion)
                 .task {
                     // Unit tests load the app as TEST_HOST; do not hit the network or
                     // replace fixtures while the test runner is attached.

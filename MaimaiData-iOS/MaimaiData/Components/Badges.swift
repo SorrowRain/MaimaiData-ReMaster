@@ -354,12 +354,24 @@ struct RecordStatusBadges: View {
     }
 }
 
+private struct CatalogRegionKey: EnvironmentKey {
+    static let defaultValue: MaimaiConstants.ServerRegion = .cn
+}
+
+extension EnvironmentValues {
+    var catalogRegion: MaimaiConstants.ServerRegion {
+        get { self[CatalogRegionKey.self] }
+        set { self[CatalogRegionKey.self] = newValue }
+    }
+}
+
 struct ChartTypeBadge: View {
+    @Environment(\.catalogRegion) private var catalogRegion
     let isDX: Bool
     var compact: Bool = false
 
     var body: some View {
-        Image(isDX ? "ic_deluxe" : "ic_standard")
+        Image(MaimaiConstants.chartTypeAsset(isDX: isDX, region: catalogRegion))
             .resizable()
             .scaledToFit()
             .frame(height: compact ? 13 : 15)

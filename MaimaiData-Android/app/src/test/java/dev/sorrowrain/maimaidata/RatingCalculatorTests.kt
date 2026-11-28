@@ -2,6 +2,7 @@ package dev.sorrowrain.maimaidata
 
 import dev.sorrowrain.maimaidata.models.AppReleaseInfo
 import dev.sorrowrain.maimaidata.models.DifficultyType
+import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.RatingCalculator
 import dev.sorrowrain.maimaidata.models.ResolvedChart
@@ -236,6 +237,17 @@ class RatingCalculatorTests {
         val info = AppReleaseInfo.fromAtom(feed.toByteArray())
         assertEquals("$text…", info.notes)
         assertEquals("", AppReleaseInfo.fromAtom(feed.replace(content, "").toByteArray()).notes)
+    }
+
+    @Test
+    fun testChartTypeAssetUsesSelectedCatalogRegion() {
+        val cn = MaimaiConstants.ServerRegion.CN
+        assertEquals(R.drawable.ic_deluxe_cn, MaimaiConstants.chartTypeAsset(isDX = true, region = cn))
+        assertEquals(R.drawable.ic_standard_cn, MaimaiConstants.chartTypeAsset(isDX = false, region = cn))
+        for (region in listOf(MaimaiConstants.ServerRegion.JP, MaimaiConstants.ServerRegion.INTL)) {
+            assertEquals(R.drawable.ic_deluxe, MaimaiConstants.chartTypeAsset(isDX = true, region = region))
+            assertEquals(R.drawable.ic_standard, MaimaiConstants.chartTypeAsset(isDX = false, region = region))
+        }
     }
 
     @Test

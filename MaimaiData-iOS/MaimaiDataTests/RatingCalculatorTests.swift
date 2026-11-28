@@ -211,6 +211,16 @@ final class RatingCalculatorTests: XCTestCase {
         XCTAssertEqual(try AppReleaseInfo.fromAtom(Data(withoutNotes.utf8)).notes, "")
     }
 
+    func testChartTypeAssetUsesSelectedCatalogRegion() {
+        let cn = MaimaiConstants.ServerRegion.cn
+        XCTAssertEqual(MaimaiConstants.chartTypeAsset(isDX: true, region: cn), "ic_deluxe_cn")
+        XCTAssertEqual(MaimaiConstants.chartTypeAsset(isDX: false, region: cn), "ic_standard_cn")
+        for region in [MaimaiConstants.ServerRegion.jp, .intl] {
+            XCTAssertEqual(MaimaiConstants.chartTypeAsset(isDX: true, region: region), "ic_deluxe")
+            XCTAssertEqual(MaimaiConstants.chartTypeAsset(isDX: false, region: region), "ic_standard")
+        }
+    }
+
     func testRecordAccessibilityLabelsAndChartToleranceMetrics() throws {
         let apJson = """
         {"achievements":101.0,"ds":14.8,"fc":"ap","fs":"fsd","level":"14+","level_index":3,"ra":333,"rate":"sssp","song_id":10001,"title":"T","type":"DX"}

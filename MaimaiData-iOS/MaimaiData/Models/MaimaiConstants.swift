@@ -286,6 +286,11 @@ enum MaimaiConstants {
         genre == "niconico & VOCALOID" ? "VOCALOID" : genre
     }
 
+    static func chartTypeAsset(isDX: Bool, region: ServerRegion) -> String {
+        let name = isDX ? "ic_deluxe" : "ic_standard"
+        return region == .cn ? name + "_cn" : name
+    }
+
     enum RankIconTheme: String {
         case prism
         case circle

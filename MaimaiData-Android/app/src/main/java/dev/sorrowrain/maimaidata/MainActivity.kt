@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.CompositionLocalProvider
+import dev.sorrowrain.maimaidata.components.LocalCatalogRegion
 import dev.sorrowrain.maimaidata.services.DataStore
 import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.theme.MaimaiDataTheme
@@ -24,7 +25,10 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MaimaiDataTheme {
-                CompositionLocalProvider(LocalDataStore provides dataStore) {
+                CompositionLocalProvider(
+                    LocalDataStore provides dataStore,
+                    LocalCatalogRegion provides dataStore.serverRegion
+                ) {
                     MainTabView()
                 }
             }

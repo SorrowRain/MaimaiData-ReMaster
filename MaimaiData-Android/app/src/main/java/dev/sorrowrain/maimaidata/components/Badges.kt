@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +46,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.ProberRecord
@@ -495,9 +495,8 @@ fun GenreCapsuleTag(
     }
 }
 
-/**
- * Renders `ic_deluxe` or `ic_standard` chart type sprite.
- */
+val LocalCatalogRegion = compositionLocalOf { MaimaiConstants.ServerRegion.CN }
+
 @Composable
 fun ChartTypeBadge(
     isDX: Boolean,
@@ -505,7 +504,7 @@ fun ChartTypeBadge(
     modifier: Modifier = Modifier
 ) {
     Image(
-        painter = painterResource(if (isDX) R.drawable.ic_deluxe else R.drawable.ic_standard),
+        painter = painterResource(MaimaiConstants.chartTypeAsset(isDX, LocalCatalogRegion.current)),
         contentDescription = if (isDX) "DX 谱面" else "标准谱面",
         contentScale = ContentScale.Fit,
         modifier = modifier.height(if (compact) 13.dp else 15.dp)

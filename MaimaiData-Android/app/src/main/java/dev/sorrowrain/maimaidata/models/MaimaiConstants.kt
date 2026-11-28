@@ -303,6 +303,11 @@ object MaimaiConstants {
         }
     }
 
+    fun chartTypeAsset(isDX: Boolean, region: ServerRegion): Int = when (region) {
+        ServerRegion.CN -> if (isDX) R.drawable.ic_deluxe_cn else R.drawable.ic_standard_cn
+        ServerRegion.JP, ServerRegion.INTL -> if (isDX) R.drawable.ic_deluxe else R.drawable.ic_standard
+    }
+
     enum class RankIconTheme(val rawValue: String) {
         PRISM("prism"),
         CIRCLE("circle")
