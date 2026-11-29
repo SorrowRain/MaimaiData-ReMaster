@@ -584,18 +584,13 @@ fun SongCoverBadgeView(
         )
 
         if (showCornerTypeBadge && song != null) {
-            Box(
+            ChartTypeBadge(
+                isDX = song.isDX,
+                compact = sizeDp < 90.dp,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(AppTheme.Space.xs)
-                    .background(Color.Black.copy(alpha = 0.58f), CircleShape)
-                    .padding(horizontal = AppTheme.Space.xs, vertical = 2.dp)
-            ) {
-                ChartTypeBadge(
-                    isDX = song.isDX,
-                    compact = sizeDp < 90.dp
-                )
-            }
+                    .padding(if (sizeDp >= 90.dp) 6.dp else AppTheme.Space.xs)
+            )
         }
     }
 }

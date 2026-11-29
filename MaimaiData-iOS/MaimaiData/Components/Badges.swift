@@ -426,10 +426,7 @@ struct SongCoverBadgeView: View {
 
             if showCornerTypeBadge, let song {
                 ChartTypeBadge(isDX: song.isDX, compact: size != .hero)
-                    .padding(.horizontal, AppTheme.Space.xs)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.55), in: Capsule())
-                    .padding(AppTheme.Space.xs)
+                    .padding(size == .hero ? 6 : AppTheme.Space.xs)
             }
         }
     }
