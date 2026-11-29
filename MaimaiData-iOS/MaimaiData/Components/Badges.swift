@@ -432,6 +432,19 @@ struct SongCoverBadgeView: View {
     }
 }
 
+private struct InstantChipButtonStyle: PrimitiveButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onTapGesture {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    configuration.trigger()
+                }
+            }
+    }
+}
+
 struct FilterCapsuleChip: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
@@ -440,30 +453,33 @@ struct FilterCapsuleChip: View {
     let action: () -> Void
 
     var body: some View {
-        let unselectedFill: Color = colorScheme == .dark
-            ? Color.white.opacity(0.07)
-            : AppTheme.Palette.hairline.opacity(0.055)
+        let isDark = colorScheme == .dark
+        let fillColor: Color = isSelected
+            ? selectedColor
+            : (isDark ? Color.white.opacity(0.08) : AppTheme.Palette.hairline.opacity(0.055))
         let strokeColor: Color = isSelected
-            ? Color.white.opacity(0.28)
-            : (colorScheme == .dark
-                ? Color.white.opacity(0.14)
-                : AppTheme.Palette.hairline.opacity(0.08))
+            ? Color.clear
+            : (isDark ? Color.white.opacity(0.14) : AppTheme.Palette.hairline.opacity(0.08))
+        let textColor: Color = isSelected ? .white : .primary
 
         Button(action: action) {
             Text(title)
                 .font(AppTheme.Typography.tag)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
                 .padding(.horizontal, AppTheme.Space.m)
                 .padding(.vertical, 7)
-                .background(
-                    isSelected ? AnyShapeStyle(selectedColor.gradient) : AnyShapeStyle(unselectedFill),
-                    in: Capsule()
-                )
-                .overlay(Capsule().strokeBorder(strokeColor, lineWidth: 1))
-                .foregroundStyle(isSelected ? .white : .primary)
+                .background(fillColor, in: Capsule())
+                .overlay {
+                    Capsule().strokeBorder(strokeColor, lineWidth: 1)
+                }
                 .contentShape(Capsule())
+                .transaction { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
         }
-        .buttonStyle(ScalePressButtonStyle())
+        .buttonStyle(InstantChipButtonStyle())
         .accessibilityValue(isSelected ? "已选中" : "未选中")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }

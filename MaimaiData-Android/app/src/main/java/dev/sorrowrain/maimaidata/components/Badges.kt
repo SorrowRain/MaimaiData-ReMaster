@@ -33,7 +33,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
@@ -607,8 +606,9 @@ fun FilterCapsuleChip(
     onClick: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
+    val fillColor = if (isSelected) tint else MaterialTheme.colorScheme.surfaceVariant
     val borderColor = if (isSelected) {
-        Color.White.copy(alpha = 0.28f)
+        Color.Transparent
     } else if (isDark) {
         MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
     } else {
@@ -619,24 +619,7 @@ fun FilterCapsuleChip(
     Box(
         modifier = modifier
             .clip(CircleShape)
-            .then(
-                if (isSelected) {
-                    Modifier.background(
-                        brush = Brush.linearGradient(
-                            colors = listOf(
-                                tint,
-                                tint.brightened(minimumBrightness = 0.85f, maxSaturation = 0.90f)
-                            )
-                        ),
-                        shape = CircleShape
-                    )
-                } else {
-                    Modifier.background(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = CircleShape
-                    )
-                }
-            )
+            .background(color = fillColor, shape = CircleShape)
             .border(1.dp, borderColor, CircleShape)
             .toggleable(
                 value = isSelected,
