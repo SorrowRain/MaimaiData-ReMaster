@@ -1288,7 +1288,8 @@ final class DataStore {
             }
 
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
-            if identities.first(where: { $0.id == targetId })?.selfHosted != nil {
+            let resolvedIdentity = identities.first { $0.id == targetId }
+            if resolvedIdentity?.selfHosted != nil {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
@@ -1296,7 +1297,11 @@ final class DataStore {
                 return
             }
             do {
-                try await performPullDivingFish(for: targetId, mergeExisting: targetIdentityId != nil, makeActive: makeActive)
+                let mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(
+                    targetIdentityId: targetIdentityId,
+                    resolvedIdentity: resolvedIdentity
+                )
+                try await performPullDivingFish(for: targetId, mergeExisting: mergeExisting, makeActive: makeActive)
             } catch {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
@@ -1353,7 +1358,8 @@ final class DataStore {
             }
 
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
-            if identities.first(where: { $0.id == targetId })?.selfHosted != nil {
+            let resolvedIdentity = identities.first { $0.id == targetId }
+            if resolvedIdentity?.selfHosted != nil {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
@@ -1362,7 +1368,10 @@ final class DataStore {
             }
             let fetched = resp.records ?? []
             let finalRecords: [ProberRecord]
-            if targetIdentityId != nil {
+            if ScoreSyncEngine.shouldMergeBindingRecords(
+                targetIdentityId: targetIdentityId,
+                resolvedIdentity: resolvedIdentity
+            ) {
                 let existing = await loadRecordsSnapshot(for: targetId)
                 if !existing.isEmpty, let listIdx = identities.firstIndex(where: { $0.id == targetId }) {
                     var list = identities
@@ -1452,7 +1461,8 @@ final class DataStore {
             }
 
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
-            if identities.first(where: { $0.id == targetId })?.selfHosted != nil {
+            let resolvedIdentity = identities.first { $0.id == targetId }
+            if resolvedIdentity?.selfHosted != nil {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
@@ -1460,7 +1470,11 @@ final class DataStore {
                 return
             }
             do {
-                try await performPullLXNS(for: targetId, mergeExisting: targetIdentityId != nil, makeActive: makeActive)
+                let mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(
+                    targetIdentityId: targetIdentityId,
+                    resolvedIdentity: resolvedIdentity
+                )
+                try await performPullLXNS(for: targetId, mergeExisting: mergeExisting, makeActive: makeActive)
             } catch {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
@@ -1518,7 +1532,8 @@ final class DataStore {
             }
 
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
-            if identities.first(where: { $0.id == targetId })?.selfHosted != nil {
+            let resolvedIdentity = identities.first { $0.id == targetId }
+            if resolvedIdentity?.selfHosted != nil {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
@@ -1531,7 +1546,10 @@ final class DataStore {
                 LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
             }.value
             let finalRecords: [ProberRecord]
-            if targetIdentityId != nil {
+            if ScoreSyncEngine.shouldMergeBindingRecords(
+                targetIdentityId: targetIdentityId,
+                resolvedIdentity: resolvedIdentity
+            ) {
                 let existing = await loadRecordsSnapshot(for: targetId)
                 if !existing.isEmpty, let listIdx = identities.firstIndex(where: { $0.id == targetId }) {
                     var list = identities

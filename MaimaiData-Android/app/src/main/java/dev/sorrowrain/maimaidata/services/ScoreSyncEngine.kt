@@ -139,6 +139,9 @@ object ScoreSyncEngine {
         return bestByKey.values.toList()
     }
 
+    fun shouldMergeBindingRecords(targetIdentityId: String?, resolvedIdentity: PlayerIdentity?): Boolean =
+        targetIdentityId != null || resolvedIdentity?.hasMixedScoreSources == true
+
     fun mergeQuickSync(
         existing: List<ProberRecord>,
         incoming: List<ProberRecord>

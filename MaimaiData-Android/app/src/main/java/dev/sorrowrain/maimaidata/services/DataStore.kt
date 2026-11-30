@@ -1784,7 +1784,7 @@ class DataStore(context: Context) {
             try {
                 performPullLXNS(
                     identityId = targetId,
-                    mergeExisting = session.targetIdentityId != null,
+                    mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(session.targetIdentityId, resolvedIdentity),
                     makeActive = makeActive
                 )
             } catch (ce: CancellationException) {
@@ -1867,7 +1867,7 @@ class DataStore(context: Context) {
         val converted = withContext(Dispatchers.Default) {
             LXNSCatalogConverter.convertScores(playerAndScores.scores, lookup)
         }
-        val finalRecords = if (targetIdentityId != null) {
+        val finalRecords = if (ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity)) {
             val existing = loadRecordsSnapshot(targetId)
             if (existing.isEmpty()) {
                 ScoreSyncEngine.applyFullSync(converted)
@@ -1938,7 +1938,7 @@ class DataStore(context: Context) {
         try {
             performPullDivingFish(
                 identityId = targetId,
-                mergeExisting = targetIdentityId != null,
+                mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity),
                 makeActive = makeActive
             )
         } catch (ce: CancellationException) {
@@ -2016,7 +2016,7 @@ class DataStore(context: Context) {
         }
 
         val fetched = resp.records.orEmpty()
-        val finalRecords = if (targetIdentityId != null) {
+        val finalRecords = if (ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity)) {
             val existing = loadRecordsSnapshot(targetId)
             if (existing.isEmpty()) {
                 ScoreSyncEngine.applyFullSync(fetched)

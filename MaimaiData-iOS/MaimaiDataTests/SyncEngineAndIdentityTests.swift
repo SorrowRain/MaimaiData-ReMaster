@@ -71,6 +71,16 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         return try JSONDecoder().decode(SyncVectorBundle.self, from: data)
     }
 
+    func testBindingPullMergesOnlyExplicitTargetOrMixedScores() {
+        let mixed = PlayerIdentity(id: "mixed", hasMixedScoreSources: true)
+        let single = PlayerIdentity(id: "single")
+
+        XCTAssertTrue(ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: nil, resolvedIdentity: mixed))
+        XCTAssertTrue(ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: single.id, resolvedIdentity: single))
+        XCTAssertFalse(ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: nil, resolvedIdentity: single))
+        XCTAssertFalse(ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: nil, resolvedIdentity: nil))
+    }
+
     func testSharedVectorsQuickAndFullSync() throws {
         let bundle = try loadVectors()
         let songsById = Dictionary(uniqueKeysWithValues: bundle.songs.map { ($0.numericId, $0) })

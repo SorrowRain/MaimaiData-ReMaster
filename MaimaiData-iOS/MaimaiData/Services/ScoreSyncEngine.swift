@@ -113,6 +113,10 @@ enum ScoreSyncEngine {
         return Array(bestByKey.values)
     }
 
+    static func shouldMergeBindingRecords(targetIdentityId: String?, resolvedIdentity: PlayerIdentity?) -> Bool {
+        targetIdentityId != nil || resolvedIdentity?.hasMixedScoreSources == true
+    }
+
     /// Quick Sync: merges public rival scores with existing local state so FC/FS badges are preserved
     /// while achievement >= 101.0000% promotes FC to AP+.
     static func mergeQuickSync(

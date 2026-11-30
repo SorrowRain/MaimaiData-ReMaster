@@ -123,6 +123,17 @@ class SyncEngineAndIdentityTests {
         MaimaiAPI.json.decodeFromString(resolveVectorFile().readText(Charsets.UTF_8))
 
     @Test
+    fun testBindingPullMergesOnlyExplicitTargetOrMixedScores() {
+        val mixed = PlayerIdentity(id = "mixed", hasMixedScoreSources = true)
+        val single = PlayerIdentity(id = "single")
+
+        assertTrue(ScoreSyncEngine.shouldMergeBindingRecords(null, mixed))
+        assertTrue(ScoreSyncEngine.shouldMergeBindingRecords(single.id, single))
+        assertFalse(ScoreSyncEngine.shouldMergeBindingRecords(null, single))
+        assertFalse(ScoreSyncEngine.shouldMergeBindingRecords(null, null))
+    }
+
+    @Test
     fun testSharedVectorsQuickAndFullSync() {
         val bundle = loadVectors()
         val songsById = bundle.songs.associateBy { it.numericId }
