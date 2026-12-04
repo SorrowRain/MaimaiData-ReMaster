@@ -33,6 +33,11 @@ extension Collection {
 /// Compares dotted version strings component-wise so digit-count changes
 /// (e.g. "2026113" vs "20261113") cannot invert the ordering.
 enum VersionString {
+    static func compare(_ lhs: String, _ rhs: String) -> Int {
+        if isNewer(lhs, than: rhs) { return 1 }
+        return isNewer(rhs, than: lhs) ? -1 : 0
+    }
+
     static func isNewer(_ candidate: String, than current: String) -> Bool {
         let lhs = candidate.split(separator: ".").map(String.init)
         let rhs = current.split(separator: ".").map(String.init)

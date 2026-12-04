@@ -121,6 +121,12 @@ data object RouteAbout
 @Serializable
 data object RouteAcknowledgments
 
+@Serializable
+data object RouteFeedbackCommunity
+
+@Serializable
+data object RoutePrivacyPolicy
+
 private data class RootTabSpec<T : Any>(
     val route: T,
     val title: String,
@@ -276,7 +282,8 @@ fun MainTabView() {
                     onNavigatePreferences = { navController.navigate(RoutePreferencesSettings) },
                     onNavigateDataStorage = { navController.navigate(RouteDataStorageSettings) },
                     onNavigateAbout = { navController.navigate(RouteAbout) },
-                    onNavigateAcknowledgments = { navController.navigate(RouteAcknowledgments) }
+                    onNavigateFeedbackCommunity = { navController.navigate(RouteFeedbackCommunity) },
+                    onNavigatePrivacyPolicy = { navController.navigate(RoutePrivacyPolicy) }
                 )
             }
 
@@ -346,11 +353,22 @@ fun MainTabView() {
             }
 
             composable<RouteAbout> {
-                AboutScreen(onBack = navigateBack)
+                AboutScreen(
+                    onBack = navigateBack,
+                    onNavigateAcknowledgments = { navController.navigate(RouteAcknowledgments) }
+                )
+            }
+
+            composable<RouteFeedbackCommunity> {
+                FeedbackCommunityScreen(onBack = navigateBack)
             }
 
             composable<RouteAcknowledgments> {
                 AcknowledgmentsScreen(onBack = navigateBack)
+            }
+
+            composable<RoutePrivacyPolicy> {
+                PrivacyPolicyScreen(onBack = navigateBack)
             }
         }
     }

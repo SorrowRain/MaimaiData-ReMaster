@@ -174,3 +174,46 @@ struct AppLoadingState: View {
             .padding(.top, topPadding)
     }
 }
+
+struct AppNoticeBanner: View {
+    let announcement: AppAnnouncement
+    let onDismiss: () -> Void
+    @Environment(\.openURL) private var openURL
+
+    private var tint: Color {
+        switch announcement.level {
+        case "critical": AppTheme.destructive
+        case "warning": AppTheme.warning
+        default: AppTheme.accentText
+        }
+    }
+
+    var body: some View {
+        AppCard(padding: AppTheme.compactCardPadding) {
+            VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                HStack(alignment: .top, spacing: AppTheme.itemSpacing) {
+                    Image(systemName: announcement.level == "info" ? "info.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(tint)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                        Text(announcement.title).font(AppTheme.Typography.captionBold)
+                        Text(announcement.body)
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if announcement.actionUrl != nil || announcement.dismissible {
+                    HStack(spacing: AppTheme.itemSpacing) {
+                        if let action = announcement.actionUrl, let url = URL(string: action) {
+                            AppInlineButton(title: "查看详情") { openURL(url) }
+                        }
+                        if announcement.dismissible {
+                            AppInlineButton(title: "关闭", tint: .secondary, action: onDismiss)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

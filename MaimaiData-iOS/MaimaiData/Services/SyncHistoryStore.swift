@@ -55,7 +55,7 @@ final class SyncHistoryStore {
             line.append(0x0A) // '\n'
 
             if fm.fileExists(atPath: fileURL.path) {
-                let handle = try FileHandle(forWritingTo: fileURL)
+                let handle = try FileHandle(forUpdating: fileURL)
                 defer { try? handle.close() }
                 let fileSize = try handle.seekToEnd()
                 if fileSize > 0 {

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "configVersion": 1,
+  "minAppVersion": "1.0.0",
+  "issuedAt": "2026-12-04T00:00:00Z",
+  "audience": "config",
+  "payload": {
+    "aimeDBUrl": "https://example.invalid/qr-lookup",
+    "aimeDBCommonKey": "REPLACE_WITH_AIMEDB_COMMON_KEY",
+    "titleApiEndpoint": "https://example.invalid/title/",
+    "titleAesKey": "REPLACE_WITH_32_BYTE_TITLE_KEY__",
+    "titleAesIv": "REPLACE_TITLE_IV",
+    "titleObfuscateParam": "REPLACE_WITH_TITLE_OBFUSCATE_PARAM",
+    "titleMaiEncoding": "REPLACE_WITH_TITLE_MAI_ENCODING",
+    "titleInsecureSkipVerify": false,
+    "titleCaCertPem": null,
+    "requestTimeoutSec": 25,
+    "qrClockSkewSec": 60,
+    "keychips": [{ "clientId": "REPLACE_WITH_CLIENT_ID", "regionId": 0, "placeId": 0 }]
+  }
+}

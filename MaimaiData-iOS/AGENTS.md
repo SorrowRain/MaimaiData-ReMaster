@@ -15,7 +15,7 @@ MaimaiData/
 │   ├── Badges.swift                 # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
 │   ├── Buttons.swift                # 主按钮、次级玻璃按钮、行内胶囊按钮、菜单触发胶囊、圆形玻璃图标按钮
 │   ├── Checklist.swift              # 进度表顶部完成度统计卡片与歌曲网格封面格
-│   ├── Containers.swift             # 流式布局 FlowLayout、标准卡片 AppCard / AppSectionCard、分组头、内嵌分组与行、图片预览脚手架
+│   ├── Containers.swift             # 标准卡片、内嵌分组与行、AppExternalLinkRow、图片预览脚手架
 │   ├── RatingTierTable.swift        # 分段达成率与单曲 Rating / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.swift               # 自适应玻璃封装 appGlass、底部状态 Toast、同步状态横幅、错误弹窗与键盘收起修饰符
 │   └── Forms.swift                  # 标准单行输入框 AppTextField、密码框 AppSecureField、带粘贴图标按钮 AppPasteField、键盘收起工具 KeyboardDismiss
@@ -32,8 +32,13 @@ MaimaiData/
 │   └── Extensions.swift             # Color(hex:) / 自适应与提亮扩展、安全下标 Collection[safe:]、版本号按段数值比较 VersionString
 ├── Services/
 │   ├── DataStore.swift              # @MainActor @Observable 全局状态中心（本地缓存、双查分器并发最优合并、已删除国服曲目解析层、多区服切换、多渠道身份与单飞同步、B50 拆表）
-│   ├── SyncDiagnostics.swift        # 脱敏同步/上传内存与磁盘诊断日志（设置页支持一键复制导出）
-│   ├── SyncServiceConfig.swift      # 编译期注入的闭源后端配置解析（Info.plist <- Base/Local.xcconfig，不落盘、无 UI 入口）
+│   ├── SyncDiagnostics.swift        # 脱敏同步/上传诊断日志
+│   ├── BootstrapService.swift       # 已签名引导配置、公告与功能停用开关
+│   ├── DirectSyncConfigService.swift # 已签名国服直连配置与版本缓存
+│   ├── SignedEnvelopeVerifier.swift # P-256 信封验签
+│   ├── FeedbackService.swift        # 主动反馈提交与附件脱敏
+│   ├── CrashReportStore.swift       # 本机崩溃摘要
+│   ├── SyncServiceConfig.swift      # 编译期注入的可选自定义同步服务配置解析（Info.plist <- Base/Local.xcconfig，不落盘、无 UI 入口）
 │   ├── MaimaiAPI.swift              # 无状态网络层（国服直连后端、落雪公共/OAuth/上传、水鱼读写/拟合定数、Zetaraku & DXRating）
 │   ├── ScoreSyncEngine.swift        # 纯函数成绩合并引擎（快速/完整/双端合并、水鱼/落雪纯净国服增量写回、CN Rating 快照、v2->v3 升级）
 │   ├── SyncHistoryStore.swift       # 追加写 JSONL (`history_identity_<uuid>.jsonl`) 趋势快照存储
@@ -56,7 +61,7 @@ MaimaiData/
     ├── VersionCheckView.swift       # 国服 / 国际服 / 日服统一牌子进度表（支持旧框舞/覇者与各代全曲牌子）
     ├── LevelCheckView.swift         # 按 1～15 级定数分组的全难度完成度进度表
     ├── FinaleToDxView.swift         # 旧框 (FiNALE) 音符判定换算 DX 达成率工具（保留实现，待后续重构挂载）
-    ├── SettingsView.swift           # 极简两级目录式设置页（含区服选择、检索偏好、数据存储含诊断日志复制与致谢二级页）
+    ├── SettingsView.swift           # 3 组 7 行目录式设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于二级页）
     ├── AccountManagementView.swift  # L1 成绩档案列表（单行名称/当前标识/绑定摘要 + 添加档案与切换激活档案）
     ├── IdentityDetailView.swift     # L2 成绩档案详情页（ID、B50 玩家图片名称开关、上次同步时间、SyncPlan 动态同步区、上传查分器与渠道管理）
     └── LoginSheet.swift             # L3 弹窗集合（AddIdentitySheet 新增档案、主/次分层 ChannelBindSheet 渠道绑定、FullSyncSheet 完整同步）
@@ -240,3 +245,5 @@ MaimaiData/
 - [ ] **液态玻璃合规**：是否仅通过 `.appGlass(...)` 使用玻璃材质，且未在长滚动列表行卡片上滥用实时模糊？
 - [ ] **无障碍支持**：所有纯图标按钮（如 `AppCircleIconButton`、Toolbar 图标）与状态贴图是否均提供了准确的中文 `accessibilityLabel`？
 - [ ] **工程与测试**：新增文件是否同时加入 `project.yml` 与 `MaimaiData.xcodeproj`？核心计算/筛选逻辑是否补充了 `MaimaiDataTests` 单元测试且 `xcodebuild build-for-testing` 零警告通过？
+
+设置页当前由三组七行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `Services/DirectSyncConfigService.swift`、`Services/BootstrapService.swift`、`Services/FeedbackService.swift` 与 `Services/CrashReportStore.swift` 维护。

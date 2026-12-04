@@ -2,6 +2,75 @@ import XCTest
 @testable import MaimaiData
 
 final class SyncEngineAndIdentityTests: XCTestCase {
+    func testBootstrapFilteringReleaseMergeAndActiveFlags() throws {
+        XCTAssertFalse(EdgeServiceConfig.resolve(baseURL: "http://example.com", publicKeyK1: "key", publicKeyK2: "").isConfigured)
+        XCTAssertFalse(EdgeServiceConfig.resolve(baseURL: "https://example.com", publicKeyK1: "", publicKeyK2: "").isConfigured)
+        XCTAssertTrue(EdgeServiceConfig.resolve(baseURL: "http://localhost:8787", publicKeyK1: "key", publicKeyK2: "").isConfigured)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2027-01-01T00:00:00Z"))
+        let notice = AppAnnouncement(id: "a", revision: 2, priority: 10, level: "info",
+            placement: "global", channel: "all", platform: "all", minAppVersion: "1.0.0",
+            maxAppVersion: "2.0.0", startsAt: "2026-12-20T00:00:00Z", expiresAt: "2027-02-20T00:00:00Z",
+            dismissible: true, title: "公告", body: String(repeating: "文", count: 600),
+            actionUrl: "https://github.com/example/app/releases/tag/v2.0.0")
+        func select(_ notices: [AppAnnouncement], dismissed: Set<String> = [],
+                    channel: String = "sideload", at: Date? = nil) -> AppAnnouncement? {
+            BootstrapService.selectActiveAnnouncement(notices, placement: "global", platform: "ios",
+                channel: channel, appVersion: "1.2.0", dismissed: dismissed, now: at ?? now)
+        }
+        var other = notice
+        other.id = "b"
+        XCTAssertEqual(select([other, notice])?.id, "a")
+        other.priority = 11
+        XCTAssertEqual(select([notice, other])?.id, "b")
+        XCTAssertEqual(select([notice])?.body.count, 500)
+        XCTAssertNil(select([notice], channel: "appStore")?.actionUrl)
+        XCTAssertNotNil(select([notice], dismissed: ["a:1"]))
+        XCTAssertNil(select([notice], dismissed: ["a:2"]))
+        XCTAssertEqual(BootstrapService.pruneDismissedKeys(["a:1", "a:2", "old:1"], against: [notice]), ["a:2"])
+        for mutate in [
+            { (a: inout AppAnnouncement) in a.platform = "android" },
+            { (a: inout AppAnnouncement) in a.channel = "testFlight" },
+            { (a: inout AppAnnouncement) in a.placement = "sync" },
+            { (a: inout AppAnnouncement) in a.minAppVersion = "1.3.0" },
+            { (a: inout AppAnnouncement) in a.maxAppVersion = "1.1.0" },
+            { (a: inout AppAnnouncement) in a.startsAt = "2027-01-02T00:00:00Z" },
+            { (a: inout AppAnnouncement) in a.expiresAt = "invalid" },
+            { (a: inout AppAnnouncement) in a.expiresAt = "2027-01-01T00:00:00Z" }
+        ] {
+            var invalid = notice
+            mutate(&invalid)
+            XCTAssertNil(select([invalid]))
+        }
+        XCTAssertNil(select([notice], at: now.addingTimeInterval(18 * 86400)))
+        var issuedNotice = notice
+        issuedNotice.startsAt = nil
+        XCTAssertNil(BootstrapService.selectActiveAnnouncement([issuedNotice], placement: "global", platform: "ios",
+            channel: "sideload", appVersion: "1.2.0", dismissed: [], issuedAt: "2026-12-01T00:00:00Z", now: now))
+        other.actionUrl = "http://example.com"
+        XCTAssertNil(select([other])?.actionUrl)
+        var edge = EdgeReleaseInfo(version: "2.0.0", notes: "edge", androidDownloadUrl: "https://edge.example/app.apk",
+            iosTestFlightUrl: "https://testflight.apple.com/join/test", githubReleaseUrl: "https://github.com/example/app/releases")
+        let github = AppReleaseInfo(version: "2.0.0", notes: "github", htmlURL: "https://github.com/example/app/releases")
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload")?.htmlURL, edge.androidDownloadUrl)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "ios", iosChannel: "testFlight")?.htmlURL, edge.iosTestFlightUrl)
+        edge.androidDownloadUrl = "http://edge.example/app.apk"
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: nil, platform: "android", iosChannel: "sideload")?.htmlURL, edge.githubReleaseUrl)
+        edge.version = "1.0.0"
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload"), github)
+        edge.version = "3.0.0"
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload")?.notes, "edge")
+        XCTAssertNil(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "ios", iosChannel: "appStore"))
+        let flags = BootstrapService.computeActiveFlags(lastUtcDay: nil, lastUtcWeek: nil, lastUtcMonth: nil, now: now)
+        XCTAssertEqual(flags.headerValue, "d,w,m")
+        XCTAssertEqual(flags.day, "2027-01-01")
+        XCTAssertEqual(flags.week, "2026-W53")
+        XCTAssertEqual(flags.month, "2027-01")
+        XCTAssertEqual(BootstrapService.computeActiveFlags(lastUtcDay: flags.day, lastUtcWeek: flags.week,
+            lastUtcMonth: flags.month, now: now).headerValue, "")
+        XCTAssertEqual(BootstrapService.computeActiveFlags(lastUtcDay: "2026-12-31", lastUtcWeek: flags.week,
+            lastUtcMonth: "2026-12", now: now).headerValue, "d,m")
+    }
+
     private struct ExpectedRecordSummary: Decodable {
         let songId: Int
         let levelIndex: Int
@@ -58,7 +127,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         let cnRatingSnapshot: CNRatingSnapshotCase
     }
 
-    private func loadVectors() throws -> SyncVectorBundle {
+    private func loadVectorData(_ filename: String) throws -> Data {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = testFileURL
             .deletingLastPathComponent() // MaimaiDataTests
@@ -66,9 +135,126 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             .deletingLastPathComponent() // MaimaiData
         let vectorURL = repoRoot
             .appendingPathComponent("shared_test_vectors", isDirectory: true)
-            .appendingPathComponent("sync_engine_vectors.json")
-        let data = try Data(contentsOf: vectorURL)
-        return try JSONDecoder().decode(SyncVectorBundle.self, from: data)
+            .appendingPathComponent(filename)
+        return try Data(contentsOf: vectorURL)
+    }
+
+    private func loadVectors() throws -> SyncVectorBundle {
+        try JSONDecoder().decode(SyncVectorBundle.self, from: loadVectorData("sync_engine_vectors.json"))
+    }
+
+    private struct InfraSecurityVectors: Decodable {
+        struct EnvelopeCase: Decodable {
+            let name: String
+            let expectedAudience: String
+            let envelope: [String: String]
+            let expectedConfigVersion: Int64?
+        }
+
+        struct RedactionCase: Decodable {
+            let input: String
+            let expected: String
+        }
+
+        let publicKeysById: [String: String]
+        let envelopeCases: [EnvelopeCase]
+        let redactionCases: [RedactionCase]
+    }
+
+    private func loadInfraSecurityVectors() throws -> InfraSecurityVectors {
+        try JSONDecoder().decode(InfraSecurityVectors.self, from: loadVectorData("infra_security_vectors.json"))
+    }
+
+    func testCNDirectCryptoQRAndConfigVectors() throws {
+        struct Vectors: Decodable {
+            struct QR: Decodable { let input: String; let normalized, hash, error: String? }
+            let api, apiHash, aesKey, aesIv, obfuscateParam, plaintext, goCiphertext, nativeCiphertext, rawPlaintext, rawCiphertext, now: String
+            let qr: [QR]
+            let levels: [[Int]]
+            let combo, sync: [String]
+            let achievements: [[Double]]
+            let configPublicKey: String
+            let configEnvelope: [String: String]
+        }
+        struct Document: Decodable { let payload: DirectSyncRemoteConfig }
+        let v = try JSONDecoder().decode(Vectors.self, from: loadVectorData("direct_sync_vectors.json"))
+        let engine = CNDirectSyncEngine.self
+        func bytes(_ hex: String) -> Data {
+            let digits = Array(hex)
+            return Data(stride(from: 0, to: digits.count, by: 2).map { UInt8(String(digits[$0...$0 + 1]), radix: 16)! })
+        }
+        let plain = Data(v.plaintext.utf8)
+        XCTAssertEqual(engine.apiHash(v.api, v.obfuscateParam), v.apiHash)
+        XCTAssertEqual(try engine.decrypt(bytes(v.goCiphertext), v.aesKey, v.aesIv), plain)
+        XCTAssertEqual(try engine.decrypt(bytes(v.rawCiphertext), v.aesKey, v.aesIv), Data(v.rawPlaintext.utf8))
+        let native = try engine.encrypt(plain, v.aesKey, v.aesIv)
+        XCTAssertEqual(native, bytes(v.nativeCiphertext))
+        XCTAssertEqual(try engine.decrypt(native, v.aesKey, v.aesIv), plain)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: v.now))
+        for qr in v.qr {
+            if let code = qr.error {
+                XCTAssertThrowsError(try engine.parseQRCode(qr.input, now: now)) { error in
+                    guard case MaimaiAPIError.backendError(400, let actual, _, _) = error else { return XCTFail("Unexpected QR error") }
+                    XCTAssertEqual(actual, code)
+                }
+            } else {
+                let parsed = try engine.parseQRCode(qr.input, now: now)
+                XCTAssertEqual(parsed.normalizedSGWC, qr.normalized)
+                XCTAssertEqual(parsed.qrHash, qr.hash)
+            }
+        }
+        for row in v.levels { XCTAssertEqual(engine.canonicalizeLevelIndex(row[0], row[1]), row[2]) }
+        XCTAssertEqual(v.combo.indices.map(engine.mapComboStatus), v.combo)
+        XCTAssertEqual(v.sync.indices.map(engine.mapSyncStatus), v.sync)
+        for row in v.achievements { XCTAssertEqual(engine.scaleAchievement(Int(row[0])), row[1]) }
+        let envelope = try XCTUnwrap(SignedEnvelopeVerifier.verify(JSONEncoder().encode(v.configEnvelope),
+            publicKeysById: ["k1": v.configPublicKey], expectedAudience: "config"))
+        let config = try JSONDecoder().decode(Document.self, from: envelope.rawSignedData).payload
+        XCTAssertEqual(envelope.header.configVersion, 7)
+        XCTAssertEqual(config.titleApiEndpoint, "https://example.invalid/title/")
+        XCTAssertEqual(config.requestTimeoutSec, 25)
+        XCTAssertEqual(config.qrClockSkewSec, 60)
+        XCTAssertNil(config.titleInsecureSkipVerify)
+    }
+
+    func testSignedEnvelopeVerificationVectors() throws {
+        let vectors = try loadInfraSecurityVectors()
+        for vector in vectors.envelopeCases {
+            let verified = SignedEnvelopeVerifier.verify(
+                try JSONEncoder().encode(vector.envelope),
+                publicKeysById: vectors.publicKeysById,
+                expectedAudience: vector.expectedAudience
+            )
+            XCTAssertEqual(verified?.header.configVersion, vector.expectedConfigVersion, vector.name)
+            if let verified {
+                XCTAssertEqual(verified.keyId, vector.envelope["keyId"], vector.name)
+                XCTAssertEqual(verified.rawSignedData.base64EncodedString(), vector.envelope["signed"], vector.name)
+            }
+        }
+    }
+
+    func testSyncDiagnosticsRedactionVectors() throws {
+        let diagnostics = SyncDiagnostics.shared
+        for vector in try loadInfraSecurityVectors().redactionCases {
+            XCTAssertEqual(diagnostics.sanitize(vector.input), vector.expected, vector.input)
+        }
+        diagnostics.record(operation: "pull_lxns", statusCode: 500, errorCode: "NETWORK_TIMEOUT", message: "err=abc123")
+        XCTAssertTrue(diagnostics.exportText().contains(#"op=pull_lxns http=500 err=NETWORK_TIMEOUT msg="err=abc123""#))
+        let exportedLine = diagnostics.exportText().split(separator: "\n").last { $0.contains("op=pull_lxns ") } ?? ""
+        let resanitizedLine = FeedbackService.sanitizeDiagnosticsForUpload(String(exportedLine))
+        XCTAssertTrue(resanitizedLine.contains("err=NETWORK_TIMEOUT"))
+        XCTAssertTrue(resanitizedLine.contains("err=abc123"))
+    }
+
+    func testSyncDiagnosticsTimedFailureUsesOnlyAllowlistedFields() {
+        let diagnostics = SyncDiagnostics.shared
+        let fields = SyncDiagnostics.failureFields(MaimaiAPIError.backendError(
+            statusCode: 503, code: "untrusted_upstream_code", message: "untrusted_upstream_message", retryAfterSec: nil))
+        diagnostics.record(operation: "timed_test", statusCode: fields.status, errorCode: fields.code,
+                           message: "同步失败", durationMs: 37)
+        let line = diagnostics.exportText().split(separator: "\n").last { $0.contains("op=timed_test ") }
+        XCTAssertTrue(line?.contains(#"http=503 err=backend ms=37 msg="同步失败""#) == true)
+        XCTAssertFalse(line?.contains("untrusted_upstream") == true)
     }
 
     func testBindingPullMergesOnlyExplicitTargetOrMixedScores() {
@@ -840,4 +1026,48 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertFalse(sanitized.contains("sid999"))
         XCTAssertFalse(sanitized.contains("0123456789abcdef0123456789abcdef"))
     }
+    func testFeedbackValidationCooldownAndCrashSummary() throws {
+        let raw = "Bearer secret-token\npassword=super-secret https://example.com/path"
+        let sanitized = FeedbackService.sanitizeDiagnosticsForUpload(raw)
+        XCTAssertFalse(sanitized.contains("secret-token"))
+        XCTAssertFalse(sanitized.contains("super-secret"))
+        XCTAssertEqual(FeedbackService.sanitizeDiagnosticsForUpload(sanitized), sanitized)
+        XCTAssertLessThanOrEqual(FeedbackService.sanitizeDiagnosticsForUpload(String(repeating: "文", count: 70000)).utf16.count, 65536)
+        let crash = "jwt_token=secret-token"
+        let preview = FeedbackService.buildAttachmentPreview(diagnostics: raw, crashSummary: crash)
+        XCTAssertFalse(preview.contains("secret-token"))
+        XCTAssertTrue(preview.contains("崩溃摘要"))
+        XCTAssertEqual(FeedbackService.buildAttachmentPreview(diagnostics: nil, crashSummary: ""), "")
+        let body = try FeedbackService.buildRequestBody(category: .sync, message: "  同步失败  ", contact: "  ",
+            appVersion: "1.2.1", osMajor: "17", diagnostics: raw, crashSummary: crash)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["message"] as? String, "同步失败")
+        XCTAssertEqual(object["category"] as? String, "sync")
+        XCTAssertNil(object["contact"])
+        XCTAssertEqual(object["diagnosticsText"] as? String, sanitized)
+        XCTAssertEqual(preview, "【同步日志】\n\(sanitized)\n\n【崩溃摘要】\n\(object["crashSummary"] as? String ?? "")")
+        for message in [" ", String(repeating: "a", count: 4001), String(repeating: "🎵", count: 2001)] {
+            XCTAssertThrowsError(try FeedbackService.buildRequestBody(category: .bug, message: message, contact: nil,
+                appVersion: "1", osMajor: "17", diagnostics: nil, crashSummary: nil))
+        }
+        XCTAssertThrowsError(try FeedbackService.buildRequestBody(category: .bug, message: "反馈", contact: String(repeating: "a", count: 201),
+            appVersion: "1", osMajor: "17", diagnostics: nil, crashSummary: nil))
+        XCTAssertNoThrow(try FeedbackService.buildRequestBody(category: .bug, message: String(repeating: "a", count: 4000),
+            contact: String(repeating: "a", count: 200), appVersion: "1", osMajor: "17", diagnostics: nil, crashSummary: nil))
+        XCTAssertThrowsError(try FeedbackService.buildRequestBody(category: .bug, message: "反馈", contact: nil,
+            appVersion: "1", osMajor: "17", diagnostics: String(repeating: "文", count: 65536), crashSummary: nil))
+        XCTAssertTrue(FeedbackService.isCooldownActive(lastSubmittedAt: 100, now: 100))
+        XCTAssertTrue(FeedbackService.isCooldownActive(lastSubmittedAt: 100, now: 159))
+        XCTAssertFalse(FeedbackService.isCooldownActive(lastSubmittedAt: 100, now: 99))
+        XCTAssertFalse(FeedbackService.isCooldownActive(lastSubmittedAt: 100, now: 160))
+        XCTAssertFalse(FeedbackService.isCooldownActive(lastSubmittedAt: nil, now: 100))
+        let summary = CrashReportStore.formatSummary(timestamp: "2026-12-02T00:00:00Z", appVersion: "1.2.1", osVersion: "iOS",
+            signal: "9", exceptionType: "fatal", terminationReason: "password=secret",
+            callStack: "Bearer secret-token " + String(repeating: "🎵", count: 20000))
+        XCTAssertLessThanOrEqual(summary.utf8.count, 16 * 1024)
+        XCTAssertFalse(summary.contains("secret-token"))
+        XCTAssertFalse(summary.contains("password=secret"))
+        XCTAssertTrue(summary.contains("timestamp=2026-12-02T00:00:00Z"))
+    }
+
 }

@@ -73,6 +73,25 @@ struct AppTextField: View {
     }
 }
 
+/// Standard multi-line text input box for feedback and other long-form fields.
+struct AppTextArea: View {
+    var title: String? = nil
+    let placeholder: String
+    @Binding var text: String
+
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        AppInputFieldBox(title: title, isFocused: isFocused, onTap: { isFocused = true }) {
+            TextField(placeholder, text: $text, axis: .vertical)
+                .lineLimit(4...8)
+                .font(AppTheme.Typography.input)
+                .focused($isFocused)
+                .padding(.vertical, AppTheme.Space.s)
+        }
+    }
+}
+
 /// Standard password input box with show/hide toggle.
 struct AppSecureField: View {
     var title: String? = nil

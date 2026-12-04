@@ -22,15 +22,27 @@ import dev.sorrowrain.maimaidata.models.SyncMode
 import dev.sorrowrain.maimaidata.models.SyncPlan
 import dev.sorrowrain.maimaidata.models.WritebackChannelStatus
 import dev.sorrowrain.maimaidata.models.WritebackSummary
+import dev.sorrowrain.maimaidata.services.AppAnnouncement
+import dev.sorrowrain.maimaidata.services.BootstrapService
+import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
+import dev.sorrowrain.maimaidata.services.DirectSyncRemoteConfig
+import dev.sorrowrain.maimaidata.services.EdgeServiceConfig
+import dev.sorrowrain.maimaidata.services.EdgeReleaseInfo
+import dev.sorrowrain.maimaidata.services.FeedbackService
+import dev.sorrowrain.maimaidata.services.FeedbackCategory
+import dev.sorrowrain.maimaidata.services.CrashReportStore
+import dev.sorrowrain.maimaidata.models.AppReleaseInfo
 import dev.sorrowrain.maimaidata.services.AccountCredentialStore
 import dev.sorrowrain.maimaidata.services.MaimaiAPI
 import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.services.ScoreSyncEngine
+import dev.sorrowrain.maimaidata.services.SignedEnvelopeVerifier
 import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.services.SyncDiagnostics
 import dev.sorrowrain.maimaidata.services.SyncHistoryStore
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -38,11 +50,60 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.time.Instant
+import java.util.Base64
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
 
 class SyncEngineAndIdentityTests {
+    @Test
+    fun testBootstrapFilteringReleaseMergeAndActiveFlags() {
+        assertFalse(EdgeServiceConfig.resolve("http://example.com", "key", "").isConfigured)
+        assertFalse(EdgeServiceConfig.resolve("https://example.com", "", "").isConfigured)
+        assertTrue(EdgeServiceConfig.resolve("http://localhost:8787", "key", "").isConfigured)
+        val now = java.time.Instant.parse("2027-01-01T00:00:00Z").toEpochMilli()
+        val notice = AppAnnouncement("a", 2, 10, "info", "global", "all", "all",
+            minAppVersion = "1.0.0", maxAppVersion = "2.0.0", startsAt = "2026-12-20T00:00:00Z",
+            expiresAt = "2027-02-20T00:00:00Z", dismissible = true, title = "公告", body = "文".repeat(600),
+            actionUrl = "https://github.com/example/app/releases/tag/v2.0.0")
+        fun select(notices: List<AppAnnouncement>, dismissed: Set<String> = emptySet(),
+            channel: String = "sideload", at: Long = now) = BootstrapService.selectActiveAnnouncement(
+                notices, "global", "ios", channel, "1.2.0", dismissed, now = at)
+        assertEquals("a", select(listOf(notice.copy(id = "b"), notice))?.id)
+        assertEquals("b", select(listOf(notice, notice.copy(id = "b", priority = 11)))?.id)
+        assertEquals(500, select(listOf(notice))?.body?.length)
+        assertNull(select(listOf(notice), channel = "appStore")?.actionUrl)
+        assertTrue(select(listOf(notice), dismissed = setOf("a:1")) != null)
+        assertNull(select(listOf(notice), dismissed = setOf("a:2")))
+        assertEquals(setOf("a:2"), BootstrapService.pruneDismissedKeys(setOf("a:1", "a:2", "old:1"), listOf(notice)))
+        listOf(notice.copy(platform = "android"), notice.copy(channel = "testFlight"), notice.copy(placement = "sync"),
+            notice.copy(minAppVersion = "1.3.0"), notice.copy(maxAppVersion = "1.1.0"),
+            notice.copy(startsAt = "2027-01-02T00:00:00Z"), notice.copy(expiresAt = "invalid"),
+            notice.copy(expiresAt = "2027-01-01T00:00:00Z")).forEach { assertNull(select(listOf(it))) }
+        assertNull(select(listOf(notice), at = now + 18 * 86400_000L))
+        assertNull(BootstrapService.selectActiveAnnouncement(listOf(notice.copy(startsAt = null)), "global", "ios",
+            "sideload", "1.2.0", emptySet(), "2026-12-01T00:00:00Z", now))
+        assertNull(select(listOf(notice.copy(actionUrl = "http://example.com")))?.actionUrl)
+        val edge = EdgeReleaseInfo("2.0.0", "edge", androidDownloadUrl = "https://edge.example/app.apk",
+            iosTestFlightUrl = "https://testflight.apple.com/join/test", githubReleaseUrl = "https://github.com/example/app/releases")
+        val github = AppReleaseInfo("2.0.0", "github", "https://github.com/example/app/releases")
+        assertEquals(edge.androidDownloadUrl, BootstrapService.mergeLatestRelease(edge, github, "android", "sideload")?.htmlUrl)
+        assertEquals(edge.iosTestFlightUrl, BootstrapService.mergeLatestRelease(edge, github, "ios", "testFlight")?.htmlUrl)
+        assertEquals(edge.githubReleaseUrl, BootstrapService.mergeLatestRelease(
+            edge.copy(androidDownloadUrl = "http://edge.example/app.apk"), null, "android", "sideload")?.htmlUrl)
+        assertEquals(github, BootstrapService.mergeLatestRelease(edge.copy(version = "1.0.0"), github, "android", "sideload"))
+        assertEquals("edge", BootstrapService.mergeLatestRelease(edge.copy(version = "3.0.0"), github, "android", "sideload")?.notes)
+        assertNull(BootstrapService.mergeLatestRelease(edge, github, "ios", "appStore"))
+        val flags = BootstrapService.computeActiveFlags(null, null, null, now)
+        assertEquals("d,w,m", flags.headerValue)
+        assertEquals("2027-01-01", flags.day)
+        assertEquals("2026-W53", flags.week)
+        assertEquals("2027-01", flags.month)
+        assertEquals("", BootstrapService.computeActiveFlags(flags.day, flags.week, flags.month, now).headerValue)
+        assertEquals("d,m", BootstrapService.computeActiveFlags("2026-12-31", flags.week, "2026-12", now).headerValue)
+    }
+
 
     @Serializable
     private data class ExpectedRecordSummary(
@@ -108,19 +169,130 @@ class SyncEngineAndIdentityTests {
         val cnRatingSnapshot: CNRatingSnapshotCase
     )
 
-    private fun resolveVectorFile(): File {
+    private fun resolveVectorFile(filename: String = "sync_engine_vectors.json"): File {
         val candidates = listOf(
-            File("shared_test_vectors/sync_engine_vectors.json"),
-            File("../shared_test_vectors/sync_engine_vectors.json"),
-            File("../../shared_test_vectors/sync_engine_vectors.json"),
-            File("../../../shared_test_vectors/sync_engine_vectors.json")
+            File("shared_test_vectors/$filename"),
+            File("../shared_test_vectors/$filename"),
+            File("../../shared_test_vectors/$filename"),
+            File("../../../shared_test_vectors/$filename")
         )
         return candidates.firstOrNull { it.exists() }
-            ?: error("Unable to locate shared_test_vectors/sync_engine_vectors.json from ${File(".").absolutePath}")
+            ?: error("Unable to locate shared_test_vectors/$filename from ${File(".").absolutePath}")
     }
 
     private fun loadVectors(): SyncVectorBundle =
         MaimaiAPI.json.decodeFromString(resolveVectorFile().readText(Charsets.UTF_8))
+
+    @Serializable
+    private data class InfraSecurityVectors(
+        val publicKeysById: Map<String, String>,
+        val envelopeCases: List<EnvelopeCase>,
+        val redactionCases: List<RedactionCase>
+    ) {
+        @Serializable
+        data class EnvelopeCase(
+            val name: String,
+            val expectedAudience: String,
+            val envelope: Map<String, String>,
+            val expectedConfigVersion: Long?
+        )
+
+        @Serializable
+        data class RedactionCase(val input: String, val expected: String)
+    }
+
+    private fun loadInfraSecurityVectors(): InfraSecurityVectors =
+        MaimaiAPI.json.decodeFromString(resolveVectorFile("infra_security_vectors.json").readText(Charsets.UTF_8))
+
+    @Serializable
+    private data class DirectSyncVectors(
+        val api: String, val apiHash: String, val aesKey: String, val aesIv: String, val obfuscateParam: String,
+        val plaintext: String, val goCiphertext: String, val nativeCiphertext: String, val rawPlaintext: String, val rawCiphertext: String, val now: String,
+        val qr: List<QR>, val levels: List<List<Int>>, val combo: List<String>, val sync: List<String>,
+        val achievements: List<List<Double>>, val configPublicKey: String, val configEnvelope: Map<String, String>
+    ) {
+        @Serializable data class QR(val input: String, val normalized: String? = null, val hash: String? = null, val error: String? = null)
+        @Serializable data class Document(val payload: DirectSyncRemoteConfig)
+    }
+
+    @Test
+    fun testCNDirectCryptoQRAndConfigVectors() {
+        val v = MaimaiAPI.json.decodeFromString<DirectSyncVectors>(resolveVectorFile("direct_sync_vectors.json").readText())
+        val engine = CNDirectSyncEngine
+        fun bytes(hex: String) = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        fun decrypt(ciphertext: ByteArray) = engine.decrypt(ciphertext, v.aesKey, v.aesIv).decodeToString()
+        assertEquals(v.apiHash, engine.apiHash(v.api, v.obfuscateParam))
+        assertEquals(v.plaintext, decrypt(bytes(v.goCiphertext)))
+        assertEquals(v.rawPlaintext, decrypt(bytes(v.rawCiphertext)))
+        val native = engine.encrypt(v.plaintext.encodeToByteArray(), v.aesKey, v.aesIv)
+        assertTrue(native.contentEquals(bytes(v.nativeCiphertext)))
+        assertEquals(v.plaintext, decrypt(native))
+        val now = Instant.parse(v.now)
+        for (qr in v.qr) {
+            if (qr.error != null) {
+                val error = runCatching { engine.parseQRCode(qr.input, now) }.exceptionOrNull() as MaimaiAPIException.BackendError
+                assertEquals(400, error.statusCode)
+                assertEquals(qr.error, error.errorCode)
+            } else {
+                val parsed = engine.parseQRCode(qr.input, now)
+                assertEquals(qr.normalized, parsed.normalizedSGWC)
+                assertEquals(qr.hash, parsed.qrHash)
+            }
+        }
+        for ((id, level, expected) in v.levels) assertEquals(expected, engine.canonicalizeLevelIndex(id, level))
+        assertEquals(v.combo, v.combo.indices.map(engine::mapComboStatus))
+        assertEquals(v.sync, v.sync.indices.map(engine::mapSyncStatus))
+        for ((raw, expected) in v.achievements) assertEquals(expected, engine.scaleAchievement(raw.toInt()), 0.0)
+        val envelope = checkNotNull(SignedEnvelopeVerifier.verify(MaimaiAPI.json.encodeToString(v.configEnvelope).encodeToByteArray(),
+            mapOf("k1" to v.configPublicKey), "config"))
+        val config = MaimaiAPI.json.decodeFromString<DirectSyncVectors.Document>(envelope.rawSignedData.decodeToString()).payload.validated()
+        assertEquals(7L, envelope.header.configVersion)
+        assertEquals("https://example.invalid/title/", config.titleApiEndpoint)
+        assertEquals(25, config.requestTimeoutSec)
+        assertEquals(60, config.qrClockSkewSec)
+        assertNull(config.titleInsecureSkipVerify)
+    }
+
+    @Test
+    fun testSignedEnvelopeVerificationVectors() {
+        val vectors = loadInfraSecurityVectors()
+        for (vector in vectors.envelopeCases) {
+            val verified = SignedEnvelopeVerifier.verify(
+                MaimaiAPI.json.encodeToString(vector.envelope).encodeToByteArray(),
+                vectors.publicKeysById,
+                vector.expectedAudience
+            )
+            assertEquals(vector.name, vector.expectedConfigVersion, verified?.header?.configVersion)
+            if (verified != null) {
+                assertEquals(vector.name, vector.envelope["keyId"], verified.keyId)
+                assertEquals(vector.name, vector.envelope["signed"], Base64.getEncoder().encodeToString(verified.rawSignedData))
+            }
+        }
+    }
+
+    @Test
+    fun testSyncDiagnosticsRedactionVectors() {
+        for (vector in loadInfraSecurityVectors().redactionCases) {
+            assertEquals(vector.input, vector.expected, SyncDiagnostics.sanitize(vector.input))
+        }
+        SyncDiagnostics.record(operation = "pull_lxns", statusCode = 500, errorCode = "NETWORK_TIMEOUT", message = "err=abc123")
+        assertTrue(SyncDiagnostics.exportText().contains("op=pull_lxns http=500 err=NETWORK_TIMEOUT msg=\"err=abc123\""))
+        val exportedLine = SyncDiagnostics.exportText().lineSequence().last { it.contains("op=pull_lxns ") }
+        val resanitizedLine = FeedbackService.sanitizeDiagnosticsForUpload(exportedLine)
+        assertTrue(resanitizedLine.contains("err=NETWORK_TIMEOUT"))
+        assertTrue(resanitizedLine.contains("err=abc123"))
+    }
+
+    @Test
+    fun testSyncDiagnosticsTimedFailureUsesOnlyAllowlistedFields() {
+        val (status, code) = SyncDiagnostics.failureFields(MaimaiAPIException.BackendError(
+            503, "untrusted_upstream_code", "untrusted_upstream_message"))
+        SyncDiagnostics.record(operation = "timed_test", statusCode = status, errorCode = code,
+            message = "同步失败", durationMs = 37)
+        val line = SyncDiagnostics.exportText().lineSequence().last { it.contains("op=timed_test ") }
+        assertTrue(line.contains("http=503 err=backend ms=37 msg=\"同步失败\""))
+        assertFalse(line.contains("untrusted_upstream"))
+    }
 
     @Test
     fun testBindingPullMergesOnlyExplicitTargetOrMixedScores() {
@@ -856,4 +1028,44 @@ class SyncEngineAndIdentityTests {
         assertFalse(sanitized.contains("sid999"))
         assertFalse(sanitized.contains("0123456789abcdef0123456789abcdef"))
     }
+    @Test
+    fun testFeedbackValidationCooldownAndCrashSummary() {
+        val raw = "Bearer secret-token\npassword=super-secret https://example.com/path"
+        val sanitized = FeedbackService.sanitizeDiagnosticsForUpload(raw)
+        assertFalse(sanitized.contains("secret-token"))
+        assertFalse(sanitized.contains("super-secret"))
+        assertEquals(sanitized, FeedbackService.sanitizeDiagnosticsForUpload(sanitized))
+        assertTrue(FeedbackService.sanitizeDiagnosticsForUpload("文".repeat(70000)).length <= 65536)
+        val crash = "jwt_token=secret-token"
+        val preview = FeedbackService.buildAttachmentPreview(raw, crash)
+        assertFalse(preview.contains("secret-token"))
+        assertTrue(preview.contains("崩溃摘要"))
+        assertEquals("", FeedbackService.buildAttachmentPreview(null, ""))
+        val body = FeedbackService.buildRequestBody(FeedbackCategory.SYNC, "  同步失败  ", "  ", "1.2.1", "17", raw, crash)
+        val request = MaimaiAPI.json.parseToJsonElement(body.decodeToString()) as kotlinx.serialization.json.JsonObject
+        assertEquals("同步失败", (request["message"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("sync", (request["category"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertFalse(request.containsKey("contact"))
+        assertEquals(sanitized, (request["diagnosticsText"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("【同步日志】\n$sanitized\n\n【崩溃摘要】\n${(request["crashSummary"] as kotlinx.serialization.json.JsonPrimitive).content}", preview)
+        for (message in listOf(" ", "a".repeat(4001), "🎵".repeat(2001))) {
+            assertTrue(runCatching { FeedbackService.buildRequestBody(FeedbackCategory.BUG, message, null, "1", "17", null, null) }.isFailure)
+        }
+        assertTrue(runCatching { FeedbackService.buildRequestBody(FeedbackCategory.BUG, "反馈", "a".repeat(201), "1", "17", null, null) }.isFailure)
+        assertTrue(runCatching { FeedbackService.buildRequestBody(FeedbackCategory.BUG, "a".repeat(4000), "a".repeat(200), "1", "17", null, null) }.isSuccess)
+        assertTrue(runCatching { FeedbackService.buildRequestBody(FeedbackCategory.BUG, "反馈", null, "1", "17", "文".repeat(65536), null) }.isFailure)
+        assertTrue(FeedbackService.isCooldownActive(100_000L, 100_000L))
+        assertTrue(FeedbackService.isCooldownActive(100_000L, 159_000L))
+        assertFalse(FeedbackService.isCooldownActive(100_000L, 99_000L))
+        assertFalse(FeedbackService.isCooldownActive(100_000L, 160_000L))
+        assertFalse(FeedbackService.isCooldownActive(null, 100_000L))
+        val summary = CrashReportStore.formatCrashSummary("java.lang.IllegalStateException", "password=secret",
+            List(30) { "Bearer secret-token " + "文".repeat(500) }, "1.2.1", "2026-12-02T00:00:00Z")
+        assertTrue(summary.toByteArray(Charsets.UTF_8).size <= 16 * 1024)
+        assertFalse(summary.contains("password=secret"))
+        assertFalse(summary.contains("secret-token"))
+        assertTrue(summary.contains("timestamp=2026-12-02T00:00:00Z"))
+        assertFalse(summary.contains("stack[25]"))
+    }
+
 }

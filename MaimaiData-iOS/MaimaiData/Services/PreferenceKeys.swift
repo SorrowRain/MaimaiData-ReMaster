@@ -26,6 +26,21 @@ enum PreferenceKeys {
     static let appUpdateCheck = "app_update_check_ts"
     static let ignoredAppUpdateVersion = "ignored_app_update_version"
 
+    static let directConfigHighestVersion = "directConfigHighestVersion"
+    static let directConfigLastCheck = "directConfigLastCheck"
+    static let directConfigLastForcedRefresh = "directConfigLastForcedRefresh"
+    static let directConfigEtag = "directConfigEtag"
+
+    static let bootstrapLastCheck = "bootstrapLastCheck"
+    static let bootstrapEtag = "bootstrapEtag"
+    static let bootstrapHighestConfigVersion = "bootstrapHighestConfigVersion"
+    static let bootstrapDismissedKeys = "bootstrapDismissedKeys"
+    static let enableAnonymousTelemetry = "enableAnonymousTelemetry"
+    static let activeMetricUtcDay = "activeMetricUtcDay"
+    static let activeMetricUtcWeek = "activeMetricUtcWeek"
+    static let activeMetricUtcMonth = "activeMetricUtcMonth"
+    static let feedbackLastSubmittedAt = "feedbackLastSubmittedAt"
+
     // Legacy single-provider keys retained strictly for one-time migration
     static let savedAccounts = "saved_accounts"
     static let username = "df_username"
@@ -38,6 +53,7 @@ extension PreferenceKeys {
     /// Default values for boolean settings (registered once at launch).
     static func registerDefaults(in defaults: UserDefaults) {
         defaults.register(defaults: [
+            enableAnonymousTelemetry: true,
             showAlias: true,
             aliasSearch: true,
             charterSearch: false,

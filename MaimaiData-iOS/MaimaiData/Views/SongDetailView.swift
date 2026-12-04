@@ -244,7 +244,6 @@ struct SongDetailView: View {
         HStack(spacing: AppTheme.Space.s) {
             ForEach(Array(chartsDesc.enumerated()), id: \.element.id) { idx, chart in
                 let isSelected = idx == min(selectedChartIndex, chartsDesc.count - 1)
-                let isRemaster = chart.difficulty == .remaster
                 let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.chip, style: .continuous)
                 Button {
                     withAnimation(.snappy(duration: 0.25)) {

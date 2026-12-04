@@ -34,6 +34,10 @@ fun escapeBuildConfigLiteral(value: String): String =
 val syncServiceHost = resolveBuildProperty("syncService.host", "SYNC_SERVICE_HOST")
 val syncServiceAccessKey = resolveBuildProperty("syncService.accessKey", "SYNC_SERVICE_ACCESS_KEY")
 
+val edgeServiceBaseUrl = resolveBuildProperty("edgeService.baseUrl", "EDGE_SERVICE_BASE_URL")
+val edgePublicKeyK1 = resolveBuildProperty("edgeService.publicKeyK1", "EDGE_PUBLIC_KEY_K1")
+val edgePublicKeyK2 = resolveBuildProperty("edgeService.publicKeyK2", "EDGE_PUBLIC_KEY_K2")
+
 android {
     namespace = "dev.sorrowrain.maimaidata"
     compileSdk = 35
@@ -42,11 +46,15 @@ android {
         applicationId = "dev.sorrowrain.maimaidata"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.2.1"
+        versionCode = 8
+        versionName = "1.2.2"
 
         buildConfigField("String", "SYNC_SERVICE_HOST", "\"${escapeBuildConfigLiteral(syncServiceHost)}\"")
         buildConfigField("String", "SYNC_SERVICE_ACCESS_KEY", "\"${escapeBuildConfigLiteral(syncServiceAccessKey)}\"")
+
+        buildConfigField("String", "EDGE_SERVICE_BASE_URL", "\"${escapeBuildConfigLiteral(edgeServiceBaseUrl)}\"")
+        buildConfigField("String", "EDGE_PUBLIC_KEY_K1", "\"${escapeBuildConfigLiteral(edgePublicKeyK1)}\"")
+        buildConfigField("String", "EDGE_PUBLIC_KEY_K2", "\"${escapeBuildConfigLiteral(edgePublicKeyK2)}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

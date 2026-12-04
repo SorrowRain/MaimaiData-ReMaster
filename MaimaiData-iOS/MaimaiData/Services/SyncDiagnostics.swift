@@ -9,7 +9,7 @@ final class SyncDiagnostics {
     private var fileURL: URL?
     private var entries: [String] = []
 
-    private let maxEntries = 200
+    private let maxEntries = 400
     private let maxFileBytes = 64 * 1024
     private let trimmedFileBytes = 48 * 1024
 
@@ -42,7 +42,8 @@ final class SyncDiagnostics {
         message: String,
         uploadedCount: Int? = nil,
         skippedCount: Int? = nil,
-        sampleSkippedIds: [Int] = []
+        sampleSkippedIds: [Int] = [],
+        durationMs: Int? = nil
     ) {
         let timestamp = Self.formatter.string(from: Date())
         var parts = ["[\(timestamp)]", "op=\(sanitize(operation, limit: 40))"]
@@ -53,8 +54,9 @@ final class SyncDiagnostics {
             parts.append("http=\(statusCode)")
         }
         if let errorCode, !errorCode.isEmpty {
-            parts.append("code=\(sanitize(errorCode, limit: 60))")
+            parts.append("err=\(sanitize(errorCode, limit: 60))")
         }
+        if let durationMs { parts.append("ms=\(durationMs)") }
         if let uploadedCount {
             parts.append("up=\(uploadedCount)")
         }
@@ -82,6 +84,42 @@ final class SyncDiagnostics {
             self.appendLineToFileLocked(line)
         }
     }
+
+    static func elapsedMs(since start: UInt64) -> Int {
+        Int(clamping: (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+    }
+
+    // Never pass exception descriptions or arbitrary upstream error codes to the log.
+    static func failureFields(_ error: Error) -> (status: Int?, code: String) {
+        func http(_ value: Int?) -> Int? { value.flatMap { (100...599).contains($0) ? $0 : nil } }
+        if let direct = error as? CNDirectSyncError { return (http(direct.status), direct.category.rawValue) }
+        if let api = error as? MaimaiAPIError {
+            switch api {
+            case .httpError(let status, _): return (http(status), "http")
+            case .backendError(let status, let code, _, _):
+                return (http(status), backendCodes.contains(code) ? code : "backend")
+            case .invalidURL: return (nil, "invalid_url")
+            case .missingCookie: return (nil, "missing_cookie")
+            case .unauthorized: return (nil, "unauthorized")
+            case .oauthStateMismatch: return (nil, "oauth_state_mismatch")
+            case .oauthDenied: return (nil, "oauth_denied")
+            case .syncInProgress: return (nil, "sync_in_progress")
+            case .recordSyncFailedAfterLogin: return (nil, "record_sync_failed_after_login")
+            }
+        }
+        if error is CancellationError { return (nil, "cancelled") }
+        if let url = error as? URLError {
+            return (nil, url.code == .cancelled ? "cancelled" : "transport")
+        }
+        if error is DecodingError { return (nil, "bad_payload") }
+        return (nil, "unexpected")
+    }
+
+    private static let backendCodes: Set<String> = [
+        "INVALID_ACCESS_KEY", "INVALID_SYNC_TOKEN", "MISSING_SYNC_TOKEN", "IP_BANNED", "IP_BLOCKED", "USER_NOT_ALLOWED",
+        "USER_ID_MISMATCH", "INVALID_QR", "QR_EXPIRED", "AIMEDB_REJECTED", "TITLE_LOGIN_REJECTED", "RATE_LIMITED",
+        "SYNC_IN_PROGRESS", "CLIENT_UPGRADE_REQUIRED", "UPSTREAM_CIRCUIT_OPEN", "UPSTREAM_ERROR", "NETWORK_TIMEOUT"
+    ]
 
     func exportText() -> String {
         queue.sync {
@@ -125,11 +163,10 @@ final class SyncDiagnostics {
     }
 
     func sanitize(_ raw: String, limit: Int = 280) -> String {
-        var singleLine = raw
+        let singleLine = Self.redactSensitiveTokens(in: raw)
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\"", with: "'")
-        singleLine = Self.redactSensitiveTokens(in: singleLine)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if singleLine.count <= limit { return singleLine }
         return String(singleLine.prefix(limit)) + "…"
@@ -137,11 +174,14 @@ final class SyncDiagnostics {
 
     private static let redactionRegexes: [(regex: NSRegularExpression, template: String)] = {
         let specs: [(String, String)] = [
-            ("SGWCMAID[A-Za-z0-9+/=_-]*", "[REDACTED]"),
-            ("(?i)Bearer\\s+\\S+", "Bearer [REDACTED]"),
-            ("(?i)jwt_token=[^;\\s]+", "jwt_token=[REDACTED]"),
-            ("(?i)\\b(token|secret|password|cookie)\\s*[:=]\\s*\\S+", "$1=[REDACTED]"),
-            ("\\b[A-Fa-f0-9]{32,}\\b", "[REDACTED]")
+            (#"(?i)Bearer\s+\S+"#, "Bearer [REDACTED]"),
+            (#"SGWCMAID[A-Za-z0-9+/=_-]*"#, "[REDACTED]"),
+            (#"(?i)jwt_token=[^;\s]+"#, "jwt_token=[REDACTED]"),
+            (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#, "[REDACTED]"),
+            (#"https?://[^\s'"<>]+"#, "[URL_REDACTED]"),
+            (#"(?i)(host\s+['"]?)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(['"]?)"#, "$1[HOST_REDACTED]$2"),
+            (#"(?i)([A-Za-z0-9_-]*(?:token|secret|password|cookie|key)|(?<![A-Za-z0-9_-])code)['"]?\s*[:=]\s*['"]?[^\s,;'"&}]+['"]?"#, "$1=[REDACTED]"),
+            (#"\b[A-Fa-f0-9]{32,}\b"#, "[REDACTED]")
         ]
         return specs.compactMap { pattern, template in
             guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }

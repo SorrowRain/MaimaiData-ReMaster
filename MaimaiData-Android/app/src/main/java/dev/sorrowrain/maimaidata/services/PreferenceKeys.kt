@@ -33,6 +33,21 @@ object PreferenceKeys {
     const val appUpdateCheck = "app_update_check_ts"
     const val ignoredAppUpdateVersion = "ignored_app_update_version"
 
+    const val directConfigHighestVersion = "directConfigHighestVersion"
+    const val directConfigLastCheck = "directConfigLastCheck"
+    const val directConfigLastForcedRefresh = "directConfigLastForcedRefresh"
+    const val directConfigEtag = "directConfigEtag"
+
+    const val bootstrapLastCheck = "bootstrapLastCheck"
+    const val bootstrapEtag = "bootstrapEtag"
+    const val bootstrapHighestConfigVersion = "bootstrapHighestConfigVersion"
+    const val bootstrapDismissedKeys = "bootstrapDismissedKeys"
+    const val enableAnonymousTelemetry = "enableAnonymousTelemetry"
+    const val activeMetricUtcDay = "activeMetricUtcDay"
+    const val activeMetricUtcWeek = "activeMetricUtcWeek"
+    const val activeMetricUtcMonth = "activeMetricUtcMonth"
+    const val feedbackLastSubmittedAt = "feedbackLastSubmittedAt"
+
     // Legacy single-provider keys retained strictly for one-time migration & test parity
     const val savedAccounts = "saved_accounts"
     const val username = "df_username"
@@ -43,6 +58,10 @@ object PreferenceKeys {
     fun ensureDefaultBooleans(prefs: SharedPreferences) {
         val editor = prefs.edit()
         var changed = false
+        if (!prefs.contains(enableAnonymousTelemetry)) {
+            editor.putBoolean(enableAnonymousTelemetry, true)
+            changed = true
+        }
         if (!prefs.contains(showAlias)) {
             editor.putBoolean(showAlias, true)
             changed = true

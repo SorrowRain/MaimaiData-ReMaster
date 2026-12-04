@@ -64,6 +64,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppInlineButton
@@ -273,6 +274,11 @@ fun SongListScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
                     ) {
+                        store.globalAnnouncement?.let { announcement ->
+                            item(key = "global_announcement") {
+                                AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
+                            }
+                        }
                         if (store.isLoadingLocalData || store.isSyncingSongs || store.syncNotice != null) {
                             item(key = "sync_status_banner") {
                                 val notice = store.syncNotice

@@ -46,10 +46,20 @@ final class DataStore {
     var appUpdateMessage: String?
     var appUpdateToast: String?
     var syncNotice: DataSyncNotice?
+    private(set) var globalAnnouncement: AppAnnouncement?
+    private(set) var syncAnnouncement: AppAnnouncement?
+    private(set) var disabledEdgeFeatures: Set<String> = []
+    var enableAnonymousTelemetry: Bool = UserDefaults.standard.object(forKey: PreferenceKeys.enableAnonymousTelemetry) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(enableAnonymousTelemetry, forKey: PreferenceKeys.enableAnonymousTelemetry) }
+    }
+    @ObservationIgnored private let bootstrapService: BootstrapService
+    @ObservationIgnored private lazy var directSyncConfigService = DirectSyncConfigService(directoryURL: appSupportDir)
+    private let edgeDirectConfigured = EdgeServiceConfig.builtIn().isConfigured
     var availableAppUpdate: AppReleaseInfo?
     private var pendingAppUpdate: AppReleaseInfo?
     private var appUpdateBlockerCount: Int = 0
     private(set) var isCheckingAppUpdate = false
+    @ObservationIgnored private var lastAppStoreBootstrapAttempt: Date?
 
     // Single-flight guard for rotating LXNS OAuth refresh tokens
     private var inFlightTokenRefreshTasks: [String: Task<String, Error>] = [:]
@@ -57,7 +67,7 @@ final class DataStore {
     private var isApplyingIdentityBatch = false
     private(set) var credentialStoreLoadFailed = false
     private(set) var selfHostedConfig = SelfHostedEndpointConfig()
-    var isCNDirectAvailable: Bool { selfHostedConfig.isConfigured }
+    var isCNDirectAvailable: Bool { edgeDirectConfigured || selfHostedConfig.isConfigured }
 
     func isSyncing(identityId: String, operation: SyncOperationKind) -> Bool {
         activeSyncTask?.identityId == identityId.lowercased() && activeSyncTask?.operation == operation
@@ -299,7 +309,9 @@ final class DataStore {
         PreferenceKeys.registerDefaults(in: ud)
         let supportDir = Self.resolveAppSupportDir()
         SyncDiagnostics.shared.configure(directoryURL: supportDir)
+        CrashReportStore.shared.configure(directoryURL: supportDir)
 
+        self.bootstrapService = BootstrapService(directoryURL: supportDir)
         self.syncHistoryStore = SyncHistoryStore(directoryURL: supportDir)
         self.favoriteIds = Set(ud.stringArray(forKey: Keys.favorites) ?? [])
         self.searchHistory = ud.stringArray(forKey: Keys.searchHistory) ?? []
@@ -364,6 +376,13 @@ final class DataStore {
         self.lastVersionCheckIntlScopeId = ud.string(forKey: Keys.lastVersionCheckIntlScopeId)
         self.lastVersionCheckJpScopeId = ud.string(forKey: Keys.lastVersionCheckJpScopeId)
         self.lastLevelCheckIndex = ud.integer(forKey: Keys.lastLevelCheck)
+        applyBootstrapState()
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let os = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let edge = EdgeServiceConfig.builtIn().isConfigured ? "on" : "off"
+        let telemetry = ud.bool(forKey: PreferenceKeys.enableAnonymousTelemetry) ? "on" : "off"
+        SyncDiagnostics.shared.record(operation: "app_launch", message:
+            "启动应用（v\(version) / iOS\(os) / 区服:\(serverRegion.rawValue) / 档案:\(identities.count) / 当前渠道:\(channelsSummary(activeIdentity)) / Edge:\(edge) / 统计:\(telemetry)）")
     }
 
     // MARK: - Bootstrap & Local Caching
@@ -460,10 +479,27 @@ final class DataStore {
         // Defer low-frequency periodic checks so app launch never bursts upstream APIs.
         let needsReleaseDateBackfill = !cnSongs.isEmpty && cnSongs.allSatisfy { $0.releaseDate == nil }
         try? await Task.sleep(for: .seconds(SyncPolicy.bootstrapDelaySeconds))
+        async let edgeBootstrapCheck: Void = refreshBootstrapIfNeeded()
         async let periodicCatalogCheck: Void = syncAllCatalogsAndRules(force: needsReleaseDateBackfill)
         async let periodicStatsCheck: Void = refreshChartStatsIfStale(force: false)
         async let periodicAppUpdateCheck: Void = checkAppUpdateIfNeeded(manual: false, ignoreInterval: true)
-        _ = await (periodicCatalogCheck, periodicStatsCheck, periodicAppUpdateCheck)
+        _ = await (periodicCatalogCheck, periodicStatsCheck, periodicAppUpdateCheck, edgeBootstrapCheck)
+    }
+
+    func refreshBootstrapIfNeeded(force: Bool = false) async {
+        _ = await bootstrapService.refreshIfNeeded(force: force)
+        applyBootstrapState()
+    }
+
+    func dismissAnnouncement(_ announcement: AppAnnouncement) {
+        bootstrapService.dismiss(announcement)
+        applyBootstrapState()
+    }
+
+    private func applyBootstrapState() {
+        globalAnnouncement = bootstrapService.announcement(placement: "global")
+        syncAnnouncement = bootstrapService.announcement(placement: "sync")
+        disabledEdgeFeatures = bootstrapService.disabledFeatures
     }
 
     // MARK: - App Version Update Check (Cold Launch + 2h Foreground Throttled for TestFlight & Sideload + Manual Check in About)
@@ -471,27 +507,49 @@ final class DataStore {
     func checkAppUpdateIfNeeded(manual: Bool, ignoreInterval: Bool = false) async {
         guard !isCheckingAppUpdate else { return }
         let channel = IOSInstallChannel.current
+        if channel == .appStore {
+            if manual { appUpdateToast = "请前往 App Store 检查更新" }
+            let now = Date()
+            if let lastAppStoreBootstrapAttempt {
+                let elapsed = now.timeIntervalSince(lastAppStoreBootstrapAttempt)
+                if elapsed >= 0 && elapsed < 60 { return }
+            }
+            lastAppStoreBootstrapAttempt = now
+            await refreshBootstrapIfNeeded()
+            return
+        }
         if !manual {
-            // App Store builds update via the App Store; auto-check TestFlight and sideload/dev builds.
-            guard channel != .appStore else { return }
             if !ignoreInterval {
                 let ud = UserDefaults.standard
-                if let lastTs = ud.object(forKey: Keys.appUpdateCheck) as? TimeInterval,
-                   Date().timeIntervalSince1970 - lastTs < SyncPolicy.appUpdateCheckInterval {
-                    return
+                if let lastTs = ud.object(forKey: Keys.appUpdateCheck) as? TimeInterval {
+                    let elapsed = Date().timeIntervalSince1970 - lastTs
+                    if elapsed >= 0 && elapsed < SyncPolicy.appUpdateCheckInterval {
+                        return
+                    }
                 }
             }
         }
 
+        let start = startDiagnostic("update_check", "开始检查更新（\(manual ? "手动" : "自动")）")
         isCheckingAppUpdate = true
         defer { isCheckingAppUpdate = false }
 
         do {
-            let latest = try await MaimaiAPI.fetchLatestGitHubRelease(timeout: manual ? 12 : 6)
+            let latest: AppReleaseInfo
+            let source: String
+            if EdgeServiceConfig.builtIn().isConfigured {
+                (latest, source) = try await bootstrapService.latestRelease(manual: manual)
+                applyBootstrapState()
+            } else {
+                latest = try await MaimaiAPI.fetchLatestGitHubRelease(timeout: manual ? 12 : 6)
+                source = "github"
+            }
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.appUpdateCheck)
             let currentShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
 
-            if latest.isNewer(than: currentShort) {
+            let isNewer = latest.isNewer(than: currentShort)
+            finishDiagnostic("update_check", isNewer ? "发现新版本（来源：\(source)）" : "当前已是最新版本", since: start)
+            if isNewer {
                 let ignored = UserDefaults.standard.string(forKey: Keys.ignoredAppUpdateVersion)
                 if manual || ignored != latest.version {
                     if !manual && appUpdateBlockerCount > 0 {
@@ -505,6 +563,7 @@ final class DataStore {
                 appUpdateToast = "当前已是最新版本（v\(currentShort)）"
             }
         } catch {
+            recordDiagnosticFailure(operation: "update_check", error: error, since: start, message: "检查更新失败")
             if manual {
                 appUpdateMessage = "检查更新失败，请检查网络连接后重试"
             }
@@ -652,6 +711,7 @@ final class DataStore {
 
     func switchServerRegion(_ newRegion: MaimaiConstants.ServerRegion) async {
         guard newRegion != serverRegion else { return }
+        SyncDiagnostics.shared.record(operation: "action", message: "切换游戏区服：\(serverRegion.rawValue) -> \(newRegion.rawValue)")
         regionEpoch += 1
         let epoch = regionEpoch
         serverRegion = newRegion
@@ -731,6 +791,7 @@ final class DataStore {
             }
         }
 
+        let start = startDiagnostic("catalog_sync", "开始曲库同步（\(force ? "手动" : "自动")，区服：\(serverRegion.rawValue)）")
         async let cnOutcome: (songs: [SongData]?, error: Error?) = performLXNSCatalogSync()
         async let zOutcome: Error? = performZetarakuSync()
         let (cnResult, zErr) = await (cnOutcome, zOutcome)
@@ -752,6 +813,12 @@ final class DataStore {
             } else {
                 rebuildPlateScopeCache()
             }
+        }
+
+        if let cnErr { recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: cnErr, since: start, message: "曲库同步失败") }
+        if let zErr { recordDiagnosticFailure(operation: "catalog_sync", error: zErr, since: start, message: "外服曲库同步失败") }
+        if cnErr == nil && zErr == nil {
+            finishDiagnostic("catalog_sync", "曲库同步完成（曲目=\(songs.count)）", since: start)
         }
 
         if force {
@@ -779,9 +846,15 @@ final class DataStore {
     }
 
     private func syncZetarakuCatalog() async {
+        let start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：\(serverRegion.rawValue)）")
         let err = await performZetarakuSync()
         if let catalog = zetarakuCatalog, serverRegion != .cn {
             await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
+        }
+        if let err {
+            recordDiagnosticFailure(operation: "catalog_sync", error: err, since: start, message: "外服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "外服曲库同步完成（曲目=\(songs.count)）", since: start)
         }
         if let err, serverRegion != .cn {
             syncNotice = DataSyncNotice(
@@ -803,7 +876,7 @@ final class DataStore {
                 return .failure(error)
             }
         }()
-        async let dxIdTask: DXDataIdMap? = try? await MaimaiAPI.fetchDXDataIdMap()
+        async let dxIdTask = fetchCatalogSupplement("曲目 ID 映射") { try await MaimaiAPI.fetchDXDataIdMap() }
 
         let (zResult, fetchedIdMap) = await (zetarakuTask, dxIdTask)
 
@@ -833,8 +906,8 @@ final class DataStore {
         do {
             // Sequential requests stay well under LXNS's 5 req/s rate limit and avoid Cloudflare burst throttling.
             let songResp = try await MaimaiAPI.fetchLXNSSongCatalog()
-            let aliasResp = try? await MaimaiAPI.fetchLXNSAliases()
-            let plateResp = try? await MaimaiAPI.fetchLXNSPlates()
+            let aliasResp = await fetchCatalogSupplement("曲目别名", channel: "lxns") { try await MaimaiAPI.fetchLXNSAliases() }
+            let plateResp = await fetchCatalogSupplement("牌子规则", channel: "lxns") { try await MaimaiAPI.fetchLXNSPlates() }
 
             let baselineSnapshot = cnSongs
             let (convertedSongs, convertedPlates) = await Task.detached(priority: .userInitiated) { () -> ([SongData], CNPlateCatalog?) in
@@ -861,6 +934,17 @@ final class DataStore {
         }
     }
 
+    private func fetchCatalogSupplement<T>(_ label: String, channel: String? = nil,
+                                           _ work: () async throws -> T) async -> T? {
+        let start = DispatchTime.now().uptimeNanoseconds
+        do { return try await work() }
+        catch {
+            recordDiagnosticFailure(operation: "catalog_sync", channel: channel, error: error,
+                                    since: start, message: "\(label)同步失败")
+            return nil
+        }
+    }
+
     func refreshChartStatsIfStale(force: Bool = false) async {
         guard !isSyncingStats else { return }
         if force {
@@ -873,6 +957,7 @@ final class DataStore {
                 return
             }
         }
+        let start = startDiagnostic("stats_sync", "开始拟合定数同步（\(force ? "手动" : "自动")，区服：\(serverRegion.rawValue)）")
         isSyncingStats = true
         defer { isSyncingStats = false }
         do {
@@ -880,11 +965,13 @@ final class DataStore {
             try raw.write(to: cachedStatsURL, options: .atomic)
             lastChartStatsSync = Date()
             applyChartStats(decoded)
+            finishDiagnostic("stats_sync", "拟合定数同步完成（条目=\(chartStats.values.reduce(0) { $0 + $1.count })）", since: start)
             if force {
                 catalogSyncToast = "拟合定数已刷新"
                 syncNotice = nil
             }
         } catch {
+            recordDiagnosticFailure(operation: "stats_sync", error: error, since: start, message: "拟合定数同步失败")
             catalogSyncMessage = force ? "拟合定数获取失败：\(error.localizedDescription)" : nil
             syncNotice = DataSyncNotice(
                 kind: .stats,
@@ -898,20 +985,30 @@ final class DataStore {
     private func runRecordSync<T>(
         identityId: String?,
         operation: SyncOperationKind,
+        channel: String? = nil,
         _ work: () async throws -> T
     ) async throws -> T {
-        try ensureCredentialStoreWritable()
-        guard activeSyncTask == nil else { throw MaimaiAPIError.syncInProgress }
-        activeSyncTask = ActiveSyncTask(identityId: identityId?.lowercased(), operation: operation)
-        defer { activeSyncTask = nil }
+        let (name, label, defaultChannel): (String, String, String?) = switch operation {
+        case .bind: ("bind", "绑定同步渠道", nil)
+        case .quickSync: ("quick_sync", "快速同步", "selfHosted")
+        case .fullSync: ("full_sync", "完整同步", "selfHosted")
+        case .pullLXNS: ("pull_lxns", "同步落雪成绩", "lxns")
+        case .pullDivingFish: ("pull_df", "同步水鱼成绩", "divingFish")
+        case .pullMerged: ("pull_merged", "双查分器合并同步", nil)
+        case .writeback: ("writeback", "上传成绩", nil)
+        }
+        let channel = channel ?? defaultChannel
+        let start = startDiagnostic(name, "开始\(label)", channel: channel)
         do {
-            return try await work()
-        } catch is CancellationError {
-            throw CancellationError()
+            try ensureCredentialStoreWritable()
+            guard activeSyncTask == nil else { throw MaimaiAPIError.syncInProgress }
+            activeSyncTask = ActiveSyncTask(identityId: identityId?.lowercased(), operation: operation)
+            defer { activeSyncTask = nil }
+            let result = try await work()
+            finishDiagnostic(name, "\(label)结束", since: start, channel: channel)
+            return result
         } catch {
-            if operation != .pullMerged && operation != .writeback {
-                recordDiagnosticFailure(operation: String(describing: operation), error: error)
-            }
+            recordDiagnosticFailure(operation: name, channel: channel, error: error, since: start, message: "\(label)失败")
             throw error
         }
     }
@@ -924,6 +1021,13 @@ final class DataStore {
         let lower = identityId.lowercased()
         guard identities.contains(where: { $0.id == lower }), activeIdentityId != lower else { return }
         activeIdentityId = lower
+        SyncDiagnostics.shared.record(operation: "action", message: "切换成绩档案（渠道：\(channelsSummary(activeIdentity))）")
+    }
+
+    private func channelsSummary(_ identity: PlayerIdentity?) -> String {
+        let channels = [identity?.selfHosted != nil ? "cn" : nil, identity?.lxns != nil ? "lxns" : nil,
+                        identity?.divingFish != nil ? "df" : nil].compactMap { $0 }
+        return channels.isEmpty ? "none" : channels.joined(separator: "+")
     }
 
     func updateCustomNickname(_ raw: String, for identityId: String) {
@@ -946,12 +1050,15 @@ final class DataStore {
     func removeIdentity(id identityId: String) {
         guard !credentialStoreLoadFailed else { return }
         let lower = identityId.lowercased()
+        if identities.contains(where: { $0.id == lower }) {
+            SyncDiagnostics.shared.record(operation: "action", message: "移除成绩档案")
+        }
         let wasActive = (activeIdentityId == lower)
         inFlightTokenRefreshTasks.removeValue(forKey: lower)?.cancel()
 
         let shSecret = AccountCredentialStore.loadSelfHostedSecret(for: lower)
         let endpointCfg = selfHostedConfig
-        if !shSecret.syncToken.isEmpty && endpointCfg.isConfigured {
+        if !shSecret.syncToken.isEmpty && !shSecret.syncToken.hasPrefix("direct:") && endpointCfg.isConfigured {
             Task.detached(priority: .utility) {
                 try? await MaimaiAPI.syncBackendUnbind(config: endpointCfg, syncToken: shSecret.syncToken)
             }
@@ -1001,7 +1108,7 @@ final class DataStore {
         case .selfHosted:
             let shSecret = AccountCredentialStore.loadSelfHostedSecret(for: lower)
             let endpointCfg = selfHostedConfig
-            if !shSecret.syncToken.isEmpty && endpointCfg.isConfigured {
+            if !shSecret.syncToken.isEmpty && !shSecret.syncToken.hasPrefix("direct:") && endpointCfg.isConfigured {
                 Task.detached(priority: .utility) {
                     try? await MaimaiAPI.syncBackendUnbind(config: endpointCfg, syncToken: shSecret.syncToken)
                 }
@@ -1021,6 +1128,30 @@ final class DataStore {
 
         updated[idx].hasMixedScoreSources = true
         identities = updated
+        SyncDiagnostics.shared.record(operation: "action", channel: channel.rawValue, message: "解绑同步渠道")
+    }
+
+    private func loadDirectSyncConfig() async throws -> LoadedDirectSyncConfig {
+        _ = await bootstrapService.refreshIfNeeded(maxCacheAgeSec: 900)
+        applyBootstrapState()
+        guard !disabledEdgeFeatures.contains("cn_direct") else {
+            throw MaimaiAPIError.unauthorized("国服直连正在维护中，请稍后再试")
+        }
+        return try await directSyncConfigService.loadConfig()
+    }
+
+    private func performDirectQRSync(loaded: LoadedDirectSyncConfig,
+        operation: (CNDirectSyncEngine) async throws -> SyncBackendResponse) async throws -> SyncBackendResponse {
+        do {
+            return try await operation(CNDirectSyncEngine(config: loaded.config))
+        } catch let error as CNDirectSyncError where error.isConfigRefreshable {
+            SyncDiagnostics.shared.record(operation: "direct_config",
+                message: "直连请求异常，尝试刷新远端配置（当前版本 \(loaded.version)）")
+            if let refreshed = try? await directSyncConfigService.forceRefreshIfAllowed(), refreshed.version > loaded.version {
+                throw MaimaiAPIError.unauthorized("直连协议已更新，请重新获取二维码后再试")
+            }
+            throw error
+        }
     }
 
     /// 0A. CN Direct Bind (paste QR text/URL -> initial quick or full sync)
@@ -1030,15 +1161,26 @@ final class DataStore {
         initialFullSync: Bool,
         targetIdentityId: String? = nil
     ) async throws -> (identity: PlayerIdentity, recordCount: Int) {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind) {
-            guard selfHostedConfig.isConfigured else {
-                throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
-            }
-
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "selfHosted") {
             let endpoint = selfHostedConfig
-            let resp = try await Task {
-                try await MaimaiAPI.syncBackendBind(config: endpoint, qrContent: qrContent, fullSync: initialFullSync)
-            }.value
+            let resp: SyncBackendResponse
+            let usedVersion: Int64?
+            if edgeDirectConfigured {
+                let loaded = try await loadDirectSyncConfig()
+                usedVersion = loaded.version
+                let uid = identities.first { $0.id == targetIdentityId?.lowercased() }?.selfHosted?.externalUserId
+                resp = try await performDirectQRSync(loaded: loaded) { engine in
+                    try await engine.bind(qrContent: qrContent, fullSync: initialFullSync, expectedUserID: uid)
+                }
+            } else {
+                usedVersion = nil
+                guard endpoint.isConfigured else {
+                    throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
+                }
+                resp = try await Task {
+                    try await MaimaiAPI.syncBackendBind(config: endpoint, qrContent: qrContent, fullSync: initialFullSync)
+                }.value
+            }
             guard let syncToken = resp.syncToken, !syncToken.isEmpty else {
                 throw MaimaiAPIError.httpError(-1, "服务端未返回同步令牌")
             }
@@ -1048,8 +1190,10 @@ final class DataStore {
                let target = identities.first(where: { $0.id == explicitLower }),
                let existingUID = target.selfHosted?.externalUserId,
                existingUID != resp.profile.userId {
-                Task.detached(priority: .utility) {
-                    try? await MaimaiAPI.syncBackendUnbind(config: endpoint, syncToken: syncToken)
+                if endpoint.isConfigured && !syncToken.hasPrefix("direct:") {
+                    Task.detached(priority: .utility) {
+                        try? await MaimaiAPI.syncBackendUnbind(config: endpoint, syncToken: syncToken)
+                    }
                 }
                 throw MaimaiAPIError.backendError(
                     statusCode: 403,
@@ -1074,7 +1218,7 @@ final class DataStore {
             guard AccountCredentialStore.saveSelfHostedSecret(SelfHostedSecret(syncToken: syncToken), for: resolvedId) else {
                 throw MaimaiAPIError.httpError(-1, "保存国服直连凭据失败")
             }
-            if !previousToken.isEmpty && previousToken != syncToken {
+            if endpoint.isConfigured && !previousToken.isEmpty && !previousToken.hasPrefix("direct:") && previousToken != syncToken {
                 Task.detached(priority: .utility) {
                     try? await MaimaiAPI.syncBackendUnbind(config: endpoint, syncToken: previousToken)
                 }
@@ -1128,34 +1272,56 @@ final class DataStore {
             let shouldMakeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == resolvedId)
             try await installFetchedRecords(merged, for: resolvedId, syncMode: mode, makeActive: shouldMakeActive)
             await refreshCNCatalogIfUnknownSongsFound(in: merged, for: resolvedId)
-            SyncDiagnostics.shared.record(operation: "bind_cn", message: "绑定国服直连成功（共 \(merged.count) 条）")
+            let completionMessage = usedVersion.map { "绑定国服直连成功（客户端直连，配置版本 \($0)，共 \(merged.count) 条）" }
+                ?? "绑定国服直连成功（共 \(merged.count) 条）"
+            SyncDiagnostics.shared.record(operation: "bind_cn", message: completionMessage)
 
             let updatedIdentity = identities.first(where: { $0.id == resolvedId }) ?? list.last!
             return (updatedIdentity, merged.count)
         }
     }
 
-    /// 0B. CN Direct Quick Sync (uses saved syncToken, preserves local FC/FS badges)
+    /// 0B. CN Direct Quick Sync (preserves local FC/FS badges)
     @discardableResult
     func quickSyncSelfHosted(identityId: String? = nil, writeback: Bool = false) async throws -> WritebackSummary? {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              let identity = identities.first(where: { $0.id == targetId }),
-              identity.selfHosted != nil else {
-            throw MaimaiAPIError.unauthorized("当前档案未绑定国服直连")
-        }
-        return try await runRecordSync(identityId: targetId, operation: .quickSync) {
-            guard selfHostedConfig.isConfigured else {
-                throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .quickSync) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  let identity = identities.first(where: { $0.id == targetId }),
+                  let binding = identity.selfHosted else {
+                throw MaimaiAPIError.unauthorized("当前档案未绑定国服直连")
             }
-            let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
-            guard !secret.syncToken.isEmpty else {
-                throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
-            }
+            let resp: SyncBackendResponse
+            let usedVersion: Int64?
+            if edgeDirectConfigured {
+                let loaded = try await loadDirectSyncConfig()
+                do {
+                    let initial = try await CNDirectSyncEngine(config: loaded.config).quickSync(userID: binding.externalUserId)
+                    resp = initial
+                    usedVersion = loaded.version
+                } catch let error as CNDirectSyncError where error.isConfigRefreshable {
+                    SyncDiagnostics.shared.record(operation: "direct_config",
+                                                  message: "直连请求异常，尝试刷新远端配置（当前版本 \(loaded.version)）")
+                    guard let refreshed = try await directSyncConfigService.forceRefreshIfAllowed(), refreshed.version > loaded.version else {
+                        throw error
+                    }
+                    resp = try await CNDirectSyncEngine(config: refreshed.config).quickSync(userID: binding.externalUserId)
+                    usedVersion = refreshed.version
+                }
+            } else {
+                usedVersion = nil
+                guard selfHostedConfig.isConfigured else {
+                    throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
+                }
+                let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
+                guard !secret.syncToken.isEmpty else {
+                    throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
+                }
 
-            let endpoint = selfHostedConfig
-            let resp = try await Task {
-                try await MaimaiAPI.syncBackendQuick(config: endpoint, syncToken: secret.syncToken)
-            }.value
+                let endpoint = selfHostedConfig
+                resp = try await Task {
+                    try await MaimaiAPI.syncBackendQuick(config: endpoint, syncToken: secret.syncToken)
+                }.value
+            }
 
             let nowMs = resp.syncedAtUnixMs > 0
                 ? resp.syncedAtUnixMs
@@ -1182,7 +1348,9 @@ final class DataStore {
 
             try await installFetchedRecords(merged, for: targetId, syncMode: .quick, makeActive: false)
             await refreshCNCatalogIfUnknownSongsFound(in: merged, for: targetId)
-            SyncDiagnostics.shared.record(operation: "quick_sync", message: "快速同步完成（共 \(merged.count) 条）")
+            let completionMessage = usedVersion.map { "快速同步完成（客户端直连，配置版本 \($0)，共 \(merged.count) 条）" }
+                ?? "快速同步完成（共 \(merged.count) 条）"
+            SyncDiagnostics.shared.record(operation: "quick_sync", message: completionMessage)
 
             if writeback {
                 return try await performWriteback(for: targetId, localRecords: merged)
@@ -1198,24 +1366,35 @@ final class DataStore {
         qrContent: String,
         writeback: Bool = false
     ) async throws -> WritebackSummary? {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              let identity = identities.first(where: { $0.id == targetId }),
-              identity.selfHosted != nil else {
-            throw MaimaiAPIError.unauthorized("当前档案未绑定国服直连")
-        }
-        return try await runRecordSync(identityId: targetId, operation: .fullSync) {
-            guard selfHostedConfig.isConfigured else {
-                throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .fullSync) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  let identity = identities.first(where: { $0.id == targetId }),
+                  let binding = identity.selfHosted else {
+                throw MaimaiAPIError.unauthorized("当前档案未绑定国服直连")
             }
-            let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
-            guard !secret.syncToken.isEmpty else {
-                throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
-            }
+            let resp: SyncBackendResponse
+            let usedVersion: Int64?
+            if edgeDirectConfigured {
+                let loaded = try await loadDirectSyncConfig()
+                usedVersion = loaded.version
+                resp = try await performDirectQRSync(loaded: loaded) { engine in
+                    try await engine.fullSync(expectedUserID: binding.externalUserId, qrContent: qrContent)
+                }
+            } else {
+                usedVersion = nil
+                guard selfHostedConfig.isConfigured else {
+                    throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
+                }
+                let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
+                guard !secret.syncToken.isEmpty else {
+                    throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
+                }
 
-            let endpoint = selfHostedConfig
-            let resp = try await Task {
-                try await MaimaiAPI.syncBackendFull(config: endpoint, syncToken: secret.syncToken, qrContent: qrContent)
-            }.value
+                let endpoint = selfHostedConfig
+                resp = try await Task {
+                    try await MaimaiAPI.syncBackendFull(config: endpoint, syncToken: secret.syncToken, qrContent: qrContent)
+                }.value
+            }
 
             let nowMs = resp.syncedAtUnixMs > 0
                 ? resp.syncedAtUnixMs
@@ -1243,7 +1422,9 @@ final class DataStore {
 
             try await installFetchedRecords(replaced, for: targetId, syncMode: .full, makeActive: false)
             await refreshCNCatalogIfUnknownSongsFound(in: replaced, for: targetId)
-            SyncDiagnostics.shared.record(operation: "full_sync", message: "完整同步完成（共 \(replaced.count) 条）")
+            let completionMessage = usedVersion.map { "完整同步完成（客户端直连，配置版本 \($0)，共 \(replaced.count) 条）" }
+                ?? "完整同步完成（共 \(replaced.count) 条）"
+            SyncDiagnostics.shared.record(operation: "full_sync", message: completionMessage)
 
             if writeback {
                 return try await performWriteback(for: targetId, localRecords: replaced)
@@ -1258,7 +1439,7 @@ final class DataStore {
         password: String,
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind) {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") {
             let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
             let cookie = try await MaimaiAPI.login(username: trimmedUser, password: password)
 
@@ -1317,7 +1498,7 @@ final class DataStore {
         remarkName: String = "",
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind) {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") {
             let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
             let resp = try await Task {
                 try await MaimaiAPI.fetchPlayerRecords(importToken: token)
@@ -1393,28 +1574,36 @@ final class DataStore {
         using webAuthRunner: WebAuthSessionRunner,
         targetIdentityId: String? = nil
     ) async throws {
-        try ensureCredentialStoreWritable()
-        guard !isSyncingRecords else { throw MaimaiAPIError.syncInProgress }
+        let start = DispatchTime.now().uptimeNanoseconds
+        let code: String
+        let verifier: String
+        do {
+            try ensureCredentialStoreWritable()
+            guard !isSyncingRecords else { throw MaimaiAPIError.syncInProgress }
 
-        let verifier = PKCEHelper.generateCodeVerifier()
-        let challenge = PKCEHelper.codeChallengeS256(for: verifier)
-        let state = PKCEHelper.randomURLSafeString(byteCount: 16)
-        let nonce = PKCEHelper.randomURLSafeString(byteCount: 16)
-        guard let authorizeURL = MaimaiAPI.buildLXNSAuthorizeURL(
-            state: state,
-            nonce: nonce,
-            codeChallenge: challenge
-        ) else {
-            throw MaimaiAPIError.invalidURL
+            verifier = PKCEHelper.generateCodeVerifier()
+            let challenge = PKCEHelper.codeChallengeS256(for: verifier)
+            let state = PKCEHelper.randomURLSafeString(byteCount: 16)
+            let nonce = PKCEHelper.randomURLSafeString(byteCount: 16)
+            guard let authorizeURL = MaimaiAPI.buildLXNSAuthorizeURL(
+                state: state,
+                nonce: nonce,
+                codeChallenge: challenge
+            ) else {
+                throw MaimaiAPIError.invalidURL
+            }
+
+            let callbackURL = try await webAuthRunner.authenticate(
+                url: authorizeURL,
+                callbackScheme: LXNSConfiguration.callbackScheme
+            )
+            code = try MaimaiAPI.parseOAuthCallback(url: callbackURL, expectedState: state)
+        } catch {
+            recordDiagnosticFailure(operation: "bind", channel: "lxns", error: error, since: start, message: "落雪授权失败")
+            throw error
         }
 
-        let callbackURL = try await webAuthRunner.authenticate(
-            url: authorizeURL,
-            callbackScheme: LXNSConfiguration.callbackScheme
-        )
-        let code = try MaimaiAPI.parseOAuthCallback(url: callbackURL, expectedState: state)
-
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind) {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") {
             let tokenResp = try await MaimaiAPI.exchangeLXNSCode(code: code, codeVerifier: verifier)
             let expiresAt = Int64((Date().timeIntervalSince1970 + Double(tokenResp.expiresIn)).rounded())
             let userInfo = try? await MaimaiAPI.fetchLXNSUserInfo(accessToken: tokenResp.accessToken)
@@ -1490,7 +1679,7 @@ final class DataStore {
         remarkName: String = "",
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind) {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") {
             let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
             let (player, lxScores) = try await Task {
                 try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token)
@@ -1567,51 +1756,52 @@ final class DataStore {
     }
 
     func pullFromLXNS(identityId: String? = nil) async throws {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              let identity = identities.first(where: { $0.id == targetId }),
-              identity.lxns != nil else {
-            throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
-        }
-        if identity.selfHosted != nil {
-            throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-        }
-        let mergeExisting = identity.hasMixedScoreSources ||
-            (identity.boundChannelCount > 1) ||
-            (identity.lastSyncMode != nil && identity.lastSyncMode != .lxns)
-        try await runRecordSync(identityId: targetId, operation: .pullLXNS) {
+        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullLXNS) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  let identity = identities.first(where: { $0.id == targetId }),
+                  identity.lxns != nil else {
+                throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
+            }
+            if identity.selfHosted != nil {
+                throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+            }
+            let mergeExisting = identity.hasMixedScoreSources ||
+                (identity.boundChannelCount > 1) ||
+                (identity.lastSyncMode != nil && identity.lastSyncMode != .lxns)
             try await performPullLXNS(for: targetId, mergeExisting: mergeExisting, makeActive: false)
         }
     }
 
     func pullFromDivingFish(identityId: String? = nil) async throws {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              let identity = identities.first(where: { $0.id == targetId }),
-              identity.divingFish != nil else {
-            throw MaimaiAPIError.unauthorized("当前档案未绑定水鱼查分器")
-        }
-        if identity.selfHosted != nil {
-            throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-        }
-        let mergeExisting = identity.hasMixedScoreSources ||
-            (identity.boundChannelCount > 1) ||
-            (identity.lastSyncMode != nil && identity.lastSyncMode != .divingFish)
-        try await runRecordSync(identityId: targetId, operation: .pullDivingFish) {
+        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullDivingFish) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  let identity = identities.first(where: { $0.id == targetId }),
+                  identity.divingFish != nil else {
+                throw MaimaiAPIError.unauthorized("当前档案未绑定水鱼查分器")
+            }
+            if identity.selfHosted != nil {
+                throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+            }
+            let mergeExisting = identity.hasMixedScoreSources ||
+                (identity.boundChannelCount > 1) ||
+                (identity.lastSyncMode != nil && identity.lastSyncMode != .divingFish)
             try await performPullDivingFish(for: targetId, mergeExisting: mergeExisting, makeActive: false)
         }
     }
 
     @discardableResult
     func pullMergedProbers(identityId: String? = nil) async throws -> SyncOutcome {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              let identity = identities.first(where: { $0.id == targetId }),
-              identity.lxns != nil,
-              identity.divingFish != nil else {
-            throw MaimaiAPIError.unauthorized("当前档案未同时绑定落雪咖啡屋和水鱼查分器")
-        }
-        if identity.selfHosted != nil {
-            throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-        }
-        return try await runRecordSync(identityId: targetId, operation: .pullMerged) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullMerged) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  let identity = identities.first(where: { $0.id == targetId }),
+                  identity.lxns != nil,
+                  identity.divingFish != nil else {
+                throw MaimaiAPIError.unauthorized("当前档案未同时绑定落雪咖啡屋和水鱼查分器")
+            }
+            if identity.selfHosted != nil {
+                throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+            }
+            let start = DispatchTime.now().uptimeNanoseconds
             async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, records: [ProberRecord]), Error> = {
                 do {
                     return .success(try await withTransientRetry { try await self.fetchLXNSRecordsRaw(for: targetId) })
@@ -1672,7 +1862,7 @@ final class DataStore {
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: lx.records)
                 try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false)
                 await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
-                recordDiagnosticFailure(operation: "pull_merged", channel: "divingFish", error: dfErr)
+                recordDiagnosticFailure(operation: "pull_merged", channel: "divingFish", error: dfErr, since: start, message: "双查分器合并同步失败")
                 return SyncOutcome(warningMessage: "水鱼同步失败（已合并落雪与本地最佳成绩）：\(dfErr.localizedDescription)")
 
             case let (.failure(lxErr), .success(df)):
@@ -1690,12 +1880,12 @@ final class DataStore {
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: df.records)
                 try await installFetchedRecords(finalRecords, for: targetId, syncMode: .divingFish, makeActive: false)
                 await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
-                recordDiagnosticFailure(operation: "pull_merged", channel: "lxns", error: lxErr)
+                recordDiagnosticFailure(operation: "pull_merged", channel: "lxns", error: lxErr, since: start, message: "双查分器合并同步失败")
                 return SyncOutcome(warningMessage: "落雪同步失败（已合并水鱼与本地最佳成绩）：\(lxErr.localizedDescription)")
 
             case let (.failure(lxErr), .failure(dfErr)):
-                recordDiagnosticFailure(operation: "pull_merged", channel: "lxns", error: lxErr)
-                recordDiagnosticFailure(operation: "pull_merged", channel: "divingFish", error: dfErr)
+                recordDiagnosticFailure(operation: "pull_merged", channel: "lxns", error: lxErr, since: start, message: "双查分器合并同步失败")
+                recordDiagnosticFailure(operation: "pull_merged", channel: "divingFish", error: dfErr, since: start, message: "双查分器合并同步失败")
                 throw MaimaiAPIError.httpError(
                     -1,
                     "落雪与水鱼均同步失败：落雪（\(lxErr.localizedDescription)）；水鱼（\(dfErr.localizedDescription)）"
@@ -1705,11 +1895,11 @@ final class DataStore {
     }
 
     func writebackToBoundProbers(identityId: String? = nil) async throws -> WritebackSummary {
-        guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
-              identities.contains(where: { $0.id == targetId }) else {
-            throw MaimaiAPIError.unauthorized("请先选择要上传的成绩档案")
-        }
-        return try await runRecordSync(identityId: targetId, operation: .writeback) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .writeback) {
+            guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
+                  identities.contains(where: { $0.id == targetId }) else {
+                throw MaimaiAPIError.unauthorized("请先选择要上传的成绩档案")
+            }
             let localRecords = await loadRecordsSnapshot(for: targetId)
             return try await performWriteback(for: targetId, localRecords: localRecords)
         }
@@ -1821,25 +2011,22 @@ final class DataStore {
         }
     }
 
-    private func recordDiagnosticFailure(operation: String, channel: String? = nil, error: Error) {
-        if error is CancellationError { return }
-        var statusCode: Int?
-        var errorCode: String?
-        if case let MaimaiAPIError.httpError(code, _) = error {
-            statusCode = code
-        } else if case let MaimaiAPIError.backendError(code, errCode, _, _) = error {
-            statusCode = code
-            errorCode = errCode
-        } else if let urlError = error as? URLError {
-            errorCode = "URLError(\(urlError.code.rawValue))"
-        }
-        SyncDiagnostics.shared.record(
-            operation: operation,
-            channel: channel,
-            statusCode: statusCode,
-            errorCode: errorCode,
-            message: error.localizedDescription
-        )
+    private func startDiagnostic(_ operation: String, _ message: String, channel: String? = nil) -> UInt64 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        SyncDiagnostics.shared.record(operation: operation, channel: channel, message: message)
+        return start
+    }
+
+    private func finishDiagnostic(_ operation: String, _ message: String, since start: UInt64, channel: String? = nil) {
+        SyncDiagnostics.shared.record(operation: operation, channel: channel, message: message,
+            durationMs: SyncDiagnostics.elapsedMs(since: start))
+    }
+
+    private func recordDiagnosticFailure(operation: String, channel: String? = nil, error: Error,
+                                         since start: UInt64? = nil, message: String = "成绩同步失败") {
+        let fields = SyncDiagnostics.failureFields(error)
+        SyncDiagnostics.shared.record(operation: operation, channel: channel, statusCode: fields.status,
+            errorCode: fields.code, message: message, durationMs: start.map { SyncDiagnostics.elapsedMs(since: $0) })
     }
 
     private func fetchDivingFishRecordsRaw(
@@ -2030,6 +2217,7 @@ final class DataStore {
             switch channel {
             case .divingFish:
                 guard let df = identity.divingFish else { continue }
+                let start = startDiagnostic("writeback", "开始上传水鱼成绩", channel: "divingFish")
                 do {
                     let outcome = try await withTransientRetry {
                         try await writebackToDivingFish(
@@ -2052,10 +2240,11 @@ final class DataStore {
                         message: outcome.uploadedCount == 0 ? "水鱼无需更新" : "水鱼上传成功",
                         uploadedCount: outcome.uploadedCount,
                         skippedCount: outcome.skippedCount,
-                        sampleSkippedIds: outcome.sampleSkippedIds
+                        durationMs: SyncDiagnostics.elapsedMs(since: start)
                     )
                 } catch {
-                    recordDiagnosticFailure(operation: "writeback", channel: "divingFish", error: error)
+                    recordDiagnosticFailure(operation: "writeback", channel: "divingFish", error: error, since: start, message: "上传水鱼成绩失败")
+                    if error is CancellationError { throw error }
                     results.append(WritebackChannelStatus(
                         channel: .divingFish,
                         uploadedCount: 0,
@@ -2066,6 +2255,7 @@ final class DataStore {
 
             case .lxns:
                 guard let lxns = identity.lxns else { continue }
+                let start = startDiagnostic("writeback", "开始上传落雪成绩", channel: "lxns")
                 do {
                     let outcome = try await withTransientRetry {
                         try await writebackToLXNS(
@@ -2088,10 +2278,11 @@ final class DataStore {
                         message: outcome.uploadedCount == 0 ? "落雪无需更新" : "落雪上传成功",
                         uploadedCount: outcome.uploadedCount,
                         skippedCount: outcome.skippedCount,
-                        sampleSkippedIds: outcome.sampleSkippedIds
+                        durationMs: SyncDiagnostics.elapsedMs(since: start)
                     )
                 } catch {
-                    recordDiagnosticFailure(operation: "writeback", channel: "lxns", error: error)
+                    recordDiagnosticFailure(operation: "writeback", channel: "lxns", error: error, since: start, message: "上传落雪成绩失败")
+                    if error is CancellationError { throw error }
                     results.append(WritebackChannelStatus(
                         channel: .lxns,
                         uploadedCount: 0,
@@ -2448,7 +2639,13 @@ final class DataStore {
             return
         }
 
+        let start = startDiagnostic("catalog_sync", "开始国服曲库同步（自动，区服：cn）", channel: "lxns")
         let result = await performLXNSCatalogSync()
+        if let error = result.error {
+            recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: error, since: start, message: "国服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "国服曲库同步完成（曲目=\(result.songs?.count ?? 0)）", since: start, channel: "lxns")
+        }
         guard let fetchedSongs = result.songs, !fetchedSongs.isEmpty else { return }
         lastUnknownSongCatalogRefreshDate = Date()
 

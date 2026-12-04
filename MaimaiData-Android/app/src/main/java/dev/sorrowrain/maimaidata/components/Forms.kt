@@ -133,6 +133,45 @@ fun AppTextField(
     }
 }
 
+/** Multi-line text input box for feedback and other long-form fields. */
+@Composable
+fun AppTextArea(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    label: String? = null
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (!label.isNullOrEmpty()) {
+            Text(
+                text = label,
+                style = AppTheme.AppTypography.tag,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            textStyle = AppTheme.AppTypography.input,
+            placeholder = {
+                Text(placeholder, style = AppTheme.AppTypography.body)
+            },
+            singleLine = false,
+            minLines = 4,
+            maxLines = 8,
+            shape = RoundedCornerShape(AppTheme.Radius.input),
+            colors = appTextFieldColors()
+        )
+    }
+}
+
 /**
  * Password / token input field with visibility toggle (`Icons.Rounded.Visibility` / `VisibilityOff`).
  */

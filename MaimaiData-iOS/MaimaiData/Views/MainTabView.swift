@@ -78,6 +78,7 @@ private struct AppUpdateSheet: View {
     let onIgnore: () -> Void
     let onDismiss: () -> Void
 
+    @Environment(\.openURL) private var openURL
     @State private var measuredNotesHeight: CGFloat = 0
 
     private var screenHeight: CGFloat {
@@ -164,16 +165,22 @@ private struct AppUpdateSheet: View {
                 }
             }
 
-            Text("请前往 TestFlight 更新至最新版本")
-                .font(AppTheme.Typography.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
+            if !EdgeServiceConfig.builtIn().isConfigured {
+                Text("请前往 TestFlight 更新至最新版本")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
 
             VStack(spacing: AppTheme.Space.xs) {
-                AppPrimaryButton(
-                    title: "知道了",
-                    action: onDismiss
-                )
+                if EdgeServiceConfig.builtIn().isConfigured, let url = URL(string: release.htmlURL) {
+                    AppPrimaryButton(title: "前往更新") {
+                        onDismiss()
+                        openURL(url)
+                    }
+                } else {
+                    AppPrimaryButton(title: "知道了", action: onDismiss)
+                }
 
                 Button(action: onIgnore) {
                     Text("忽略此版本")

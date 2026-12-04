@@ -1,0 +1,17 @@
+name = "remaidata-edge"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+# routes = [{ pattern = "edge.example.com", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "EDGE_BUCKET"
+bucket_name = "remaidata-edge"
+
+[[analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "remaidata_metrics"
+
+[vars]
+FEEDBACK_DAILY_LIMIT = "200"
+FEEDBACK_IP_LIMIT_PER_HOUR = "3"
+# Set the optional webhook with: wrangler secret put FEEDBACK_WEBHOOK_URL

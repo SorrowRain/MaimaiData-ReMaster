@@ -1,0 +1,130 @@
+{
+  "achievements": [
+    [
+      0,
+      0
+    ],
+    [
+      998765,
+      99.8765
+    ],
+    [
+      1010000,
+      101
+    ]
+  ],
+  "aesIv": "fedcba9876543210",
+  "aesKey": "0123456789abcdef0123456789abcdef",
+  "api": "GetUserRivalMusicApi",
+  "apiHash": "d26def661e7a6487084b352dbef1ec8e",
+  "combo": [
+    "",
+    "fc",
+    "fcp",
+    "ap",
+    "app",
+    ""
+  ],
+  "goCiphertext": "dd5941be02beb3bf406ecbc9ccb51aef46e41d6b1a6c384a256dfcc37ef7bab1848693171d85f8737742de12def47fc1",
+  "levels": [
+    [
+      1000,
+      1,
+      1
+    ],
+    [
+      100000,
+      1,
+      11
+    ],
+    [
+      101234,
+      11,
+      11
+    ],
+    [
+      100000,
+      4,
+      10
+    ],
+    [
+      100000,
+      10,
+      10
+    ]
+  ],
+  "now": "2026-12-04T02:35:00Z",
+  "obfuscateParam": "TEST_PARAM",
+  "plaintext": "{\"nextIndex\":0,\"userId\":12345}",
+  "qr": [
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": " SGWCMAID2612041030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+      "normalized": "SGWCMAID2612041030000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "MAID2612041030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "normalized": "SGWCMAID2612041030000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "https://example.invalid/q/MAID2612041030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.html?x=1",
+      "normalized": "SGWCMAID2612041030000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "http://example.invalid/q/sgwcMAID2612041030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png",
+      "normalized": "SGWCMAID2612041030000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "normalized": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "error": "INVALID_QR",
+      "input": "https://example.invalid/q/MAID2612041030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.jpeg"
+    },
+    {
+      "error": "QR_EXPIRED",
+      "input": "MAID2612041010000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "error": "QR_EXPIRED",
+      "input": "MAID2612041036010123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "error": "INVALID_QR",
+      "input": "MAID2612321030000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "MAID2612041025000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "normalized": "SGWCMAID2612041025000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    },
+    {
+      "hash": "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "input": "MAID2612041036000123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "normalized": "SGWCMAID2612041036000123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    }
+  ],
+  "rawCiphertext": "1ba907578ed8165e75188c61f0884a821bd40e2cc9cf4a59fbe6f1c65bf18ca9",
+  "rawPlaintext": "{\"returnCode\":1}",
+  "sync": [
+    "",
+    "fs",
+    "fsp",
+    "fsd",
+    "fsdp",
+    "sync",
+    ""
+  ],
+  "configPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEzVJzvBmoyxJjkhkgo+NRfhVlszZFSxol+vsU7sWsBuKBlB68yWJB6CDUzNrdD/3XCs/a3/3RciiU7L01ktdL3Q==",
+  "configEnvelope": {
+    "keyId": "k1",
+    "signed": "eyJzY2hlbWFWZXJzaW9uIjoxLCJjb25maWdWZXJzaW9uIjo3LCJtaW5BcHBWZXJzaW9uIjoiMS4wLjAiLCJhdWRpZW5jZSI6ImNvbmZpZyIsInBheWxvYWQiOnsiYWltZURCQ29tbW9uS2V5IjoiUkVQTEFDRV9XSVRIX1RFU1RfS0VZIiwiYWltZURCVXJsIjoiaHR0cHM6Ly9leGFtcGxlLmludmFsaWQvbG9va3VwIiwia2V5Y2hpcHMiOlt7ImNsaWVudElkIjoiUkVQTEFDRV9XSVRIX1RFU1RfQ0hJUCIsInBsYWNlSWQiOjAsInJlZ2lvbklkIjowfV0sInRpdGxlQWVzSXYiOiJmZWRjYmE5ODc2NTQzMjEwIiwidGl0bGVBZXNLZXkiOiIwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIsInRpdGxlQXBpRW5kcG9pbnQiOiJodHRwczovL2V4YW1wbGUuaW52YWxpZC90aXRsZSIsInRpdGxlTWFpRW5jb2RpbmciOiJSRVBMQUNFX1dJVEhfVEVTVF9FTkNPRElORyIsInRpdGxlT2JmdXNjYXRlUGFyYW0iOiJURVNUX1BBUkFNIn19",
+    "signature": "MEQCIBwz0yjsjIiK5UrQgq/W7NOH2J0ubYypqtlJKY1W1OB8AiAHoYKQUCpZt193HXrlhZTjuozwqLh2z4aQ9ntsZx5jqA=="
+  },
+  "nativeCiphertext": "5e3eb1a890b802f45c46ac6fa5d3986a52cc8b039c2125d701a15099048bca5c83524f822133601234efd1a2fcc45837"
+}

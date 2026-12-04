@@ -36,6 +36,7 @@ import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
 import dev.sorrowrain.maimaidata.models.ActiveSyncTask
 import dev.sorrowrain.maimaidata.models.SyncChannelKind
+import dev.sorrowrain.maimaidata.models.SyncBackendResponse
 import dev.sorrowrain.maimaidata.models.SyncHistoryEntry
 import dev.sorrowrain.maimaidata.models.SyncMode
 import dev.sorrowrain.maimaidata.models.SyncOperationKind
@@ -59,7 +60,6 @@ import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.io.FileOutputStream
@@ -196,6 +196,23 @@ class DataStore(context: Context) {
     var appUpdateMessage: String? by mutableStateOf(null)
     var appUpdateToast: String? by mutableStateOf(null)
     var syncNotice: DataSyncNotice? by mutableStateOf(null)
+    private val bootstrapService = BootstrapService(appFilesDir, prefs)
+    private val directSyncConfigService by lazy { DirectSyncConfigService(appFilesDir, prefs) }
+    private val edgeDirectConfigured = EdgeServiceConfig.builtIn().isConfigured
+    var globalAnnouncement: AppAnnouncement? by mutableStateOf(bootstrapService.announcement("global"))
+        private set
+    var syncAnnouncement: AppAnnouncement? by mutableStateOf(bootstrapService.announcement("sync"))
+        private set
+    var disabledEdgeFeatures: Set<String> by mutableStateOf(bootstrapService.disabledFeatures)
+        private set
+    var enableAnonymousTelemetry: Boolean by mutableStateOf(prefs.getBoolean(PreferenceKeys.enableAnonymousTelemetry, true))
+        private set
+
+    fun setAnonymousTelemetryEnabled(enabled: Boolean) {
+        enableAnonymousTelemetry = enabled
+        prefs.edit().putBoolean(PreferenceKeys.enableAnonymousTelemetry, enabled).apply()
+    }
+
     var availableAppUpdate: AppReleaseInfo? by mutableStateOf(null)
     private var pendingAppUpdate: AppReleaseInfo? = null
     private var appUpdateBlockerCount: Int = 0
@@ -267,7 +284,7 @@ class DataStore(context: Context) {
         private set
 
     val isCNDirectAvailable: Boolean
-        get() = selfHostedConfig.isConfigured
+        get() = edgeDirectConfigured || selfHostedConfig.isConfigured
 
     private var _favoriteIds: Set<String> by mutableStateOf(emptySet())
     var favoriteIds: Set<String>
@@ -613,6 +630,11 @@ class DataStore(context: Context) {
         _lastVersionCheckIntlScopeId = prefs.getString(PreferenceKeys.lastVersionCheckIntlScopeId, null)
         _lastVersionCheckJpScopeId = prefs.getString(PreferenceKeys.lastVersionCheckJpScopeId, null)
         _lastLevelCheckIndex = prefs.getInt(PreferenceKeys.lastLevelCheck, 0)
+        val os = android.os.Build.VERSION.RELEASE.substringBefore('.').toIntOrNull() ?: 0
+        val edge = if (EdgeServiceConfig.builtIn().isConfigured) "on" else "off"
+        val telemetry = if (prefs.getBoolean(PreferenceKeys.enableAnonymousTelemetry, true)) "on" else "off"
+        SyncDiagnostics.record(operation = "app_launch", message =
+            "启动应用（v${BuildConfig.VERSION_NAME} / Android$os / 区服:${serverRegion.rawValue} / 档案:${identities.size} / 当前渠道:${channelsSummary(activeIdentity)} / Edge:$edge / 统计:$telemetry）")
     }
 
     // Bootstrap & Local Caching
@@ -635,13 +657,31 @@ class DataStore(context: Context) {
         val needsReleaseDateBackfill = cnSongs.isNotEmpty() && cnSongs.all { it.releaseDate == null }
         delay(SyncPolicy.BOOTSTRAP_DELAY_MS)
         coroutineScope {
+            val bootstrapJob = async { refreshBootstrapIfNeeded() }
             val catalogJob = async { syncAllCatalogsAndRules(force = needsReleaseDateBackfill) }
             val statsJob = async { refreshChartStatsIfStale(force = false) }
             val updateJob = async { checkAppUpdateIfNeeded(manual = false, ignoreInterval = true) }
             catalogJob.await()
             statsJob.await()
             updateJob.await()
+            bootstrapJob.await()
         }
+    }
+
+    suspend fun refreshBootstrapIfNeeded(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
+        bootstrapService.refreshIfNeeded(force)
+        applyBootstrapState()
+    }
+
+    fun dismissAnnouncement(announcement: AppAnnouncement) {
+        bootstrapService.dismiss(announcement)
+        applyBootstrapState()
+    }
+
+    private fun applyBootstrapState() {
+        globalAnnouncement = bootstrapService.announcement("global")
+        syncAnnouncement = bootstrapService.announcement("sync")
+        disabledEdgeFeatures = bootstrapService.disabledFeatures
     }
 
     fun checkAppUpdateOnForeground() {
@@ -656,18 +696,26 @@ class DataStore(context: Context) {
         val nowMs = System.currentTimeMillis()
         if (!manual && !ignoreInterval) {
             val lastMs = prefs.getLong(PreferenceKeys.appUpdateCheck, 0L)
-            if (lastMs > 0L && nowMs - lastMs < SyncPolicy.APP_UPDATE_CHECK_INTERVAL_MS) {
+            val elapsed = nowMs - lastMs
+            if (lastMs > 0L && elapsed in 0L until SyncPolicy.APP_UPDATE_CHECK_INTERVAL_MS) {
                 return@withContext
             }
         }
 
+        val start = startDiagnostic("update_check", "开始检查更新（${if (manual) "手动" else "自动"}）")
         isCheckingAppUpdate = true
         try {
-            val latest = MaimaiAPI.fetchLatestGitHubRelease(manual = manual)
+            val (latest, source) = if (EdgeServiceConfig.builtIn().isConfigured) {
+                bootstrapService.latestRelease(manual).also { applyBootstrapState() }
+            } else {
+                MaimaiAPI.fetchLatestGitHubRelease(manual = manual) to "github"
+            }
             prefs.edit().putLong(PreferenceKeys.appUpdateCheck, System.currentTimeMillis()).apply()
             val currentShort = BuildConfig.VERSION_NAME
 
-            if (latest.isNewerThan(currentShort)) {
+            val isNewer = latest.isNewerThan(currentShort)
+            finishDiagnostic("update_check", if (isNewer) "发现新版本（来源：$source）" else "当前已是最新版本", start)
+            if (isNewer) {
                 val ignored = prefs.getString(PreferenceKeys.ignoredAppUpdateVersion, null)
                 if (manual || ignored != latest.version) {
                     if (!manual && appUpdateBlockerCount > 0) {
@@ -680,9 +728,9 @@ class DataStore(context: Context) {
             } else if (manual) {
                 appUpdateToast = "当前已是最新版本（v$currentShort）"
             }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "update_check", error = error, start = start, message = "检查更新失败")
+            if (error is CancellationException) throw error
             if (manual) {
                 appUpdateMessage = "检查更新失败，请检查网络连接后重试"
             }
@@ -937,6 +985,7 @@ class DataStore(context: Context) {
     suspend fun switchServerRegion(newRegion: MaimaiConstants.ServerRegion) {
         val (epoch, cachedCatalog) = withContext(Dispatchers.Main.immediate) {
             if (newRegion == serverRegion) return@withContext null
+            SyncDiagnostics.record(operation = "action", message = "切换游戏区服：${serverRegion.rawValue} -> ${newRegion.rawValue}")
             regionEpoch += 1
             val ep = regionEpoch
             serverRegion = newRegion
@@ -1039,10 +1088,16 @@ class DataStore(context: Context) {
             }
         }
 
-        val (cnResult, zErr) = coroutineScope {
-            val cnDeferred = async { performLXNSCatalogSync() }
-            val zDeferred = async { performZetarakuSync() }
-            cnDeferred.await() to zDeferred.await()
+        val start = startDiagnostic("catalog_sync", "开始曲库同步（${if (force) "手动" else "自动"}，区服：${serverRegion.rawValue}）")
+        val (cnResult, zErr) = try {
+            coroutineScope {
+                val cnDeferred = async { performLXNSCatalogSync() }
+                val zDeferred = async { performZetarakuSync() }
+                cnDeferred.await() to zDeferred.await()
+            }
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = error, start = start, message = "曲库同步失败")
+            throw error
         }
         val cnErr = cnResult.second
 
@@ -1064,6 +1119,12 @@ class DataStore(context: Context) {
                     rebuildPlateScopeCache()
                 }
             }
+        }
+
+        cnErr?.let { recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = it, start = start, message = "曲库同步失败") }
+        zErr?.let { recordDiagnosticFailure(operation = "catalog_sync", error = it, start = start, message = "外服曲库同步失败") }
+        if (cnErr == null && zErr == null) {
+            finishDiagnostic("catalog_sync", "曲库同步完成（曲目=${songs.size}）", start)
         }
 
         if (force) {
@@ -1095,10 +1156,19 @@ class DataStore(context: Context) {
     }
 
     private suspend fun syncZetarakuCatalog() = withContext(Dispatchers.Main.immediate) {
-        val err = performZetarakuSync()
+        val start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：${serverRegion.rawValue}）")
+        val err = try { performZetarakuSync() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = error, start = start, message = "外服曲库同步失败")
+            throw error
+        }
         val catalog = zetarakuCatalog
         if (catalog != null && serverRegion != MaimaiConstants.ServerRegion.CN) {
             applyZetarakuCatalog(catalog, region = serverRegion, epoch = regionEpoch)
+        }
+        if (err != null) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = err, start = start, message = "外服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "外服曲库同步完成（曲目=${songs.size}）", start)
         }
         if (err != null && serverRegion != MaimaiConstants.ServerRegion.CN) {
             val detail = err.message ?: "网络请求异常"
@@ -1115,7 +1185,7 @@ class DataStore(context: Context) {
         try {
             val (zResult, fetchedIdMap) = coroutineScope {
                 val zTask = async { runCatchingCancellable { MaimaiAPI.fetchZetarakuCatalog() } }
-                val idTask = async { runCatchingCancellable { MaimaiAPI.fetchDXDataIdMap() }.getOrNull() }
+                val idTask = async { fetchCatalogSupplement("曲目 ID 映射") { MaimaiAPI.fetchDXDataIdMap() } }
                 zTask.await() to idTask.await()
             }
 
@@ -1155,8 +1225,8 @@ class DataStore(context: Context) {
         isFetchingCNSongs = true
         try {
             val songResp = MaimaiAPI.fetchLXNSSongCatalog()
-            val aliasResp = runCatchingCancellable { MaimaiAPI.fetchLXNSAliases() }.getOrNull()
-            val plateResp = runCatchingCancellable { MaimaiAPI.fetchLXNSPlates() }.getOrNull()
+            val aliasResp = fetchCatalogSupplement("曲目别名", channel = "lxns") { MaimaiAPI.fetchLXNSAliases() }
+            val plateResp = fetchCatalogSupplement("牌子规则", channel = "lxns") { MaimaiAPI.fetchLXNSPlates() }
 
             val baselineSnapshot = cnSongs
             val (convertedSongs, convertedPlates) = withContext(Dispatchers.Default) {
@@ -1192,6 +1262,16 @@ class DataStore(context: Context) {
         }
     }
 
+    private suspend fun <T> fetchCatalogSupplement(label: String, channel: String? = null, work: suspend () -> T): T? {
+        val start = System.nanoTime()
+        return try { work() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = channel, error = error,
+                start = start, message = "${label}同步失败")
+            if (error is CancellationException) throw error
+            null
+        }
+    }
+
     suspend fun refreshChartStatsIfStale(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
         if (isSyncingStats) return@withContext
         val now = System.currentTimeMillis()
@@ -1208,6 +1288,7 @@ class DataStore(context: Context) {
             }
         }
 
+        val start = startDiagnostic("stats_sync", "开始拟合定数同步（${if (force) "手动" else "自动"}，区服：${serverRegion.rawValue}）")
         isSyncingStats = true
         try {
             val (rawBytes, decoded) = MaimaiAPI.fetchChartStats()
@@ -1216,13 +1297,14 @@ class DataStore(context: Context) {
             }
             lastChartStatsSyncEpochMs = System.currentTimeMillis()
             applyChartStats(decoded)
+            finishDiagnostic("stats_sync", "拟合定数同步完成（条目=${chartStats.values.sumOf { it.size }}）", start)
             if (force) {
                 catalogSyncToast = "拟合定数已刷新"
                 syncNotice = null
             }
-        } catch (ce: CancellationException) {
-            throw ce
         } catch (err: Throwable) {
+            recordDiagnosticFailure(operation = "stats_sync", error = err, start = start, message = "拟合定数同步失败")
+            if (err is CancellationException) throw err
             val detail = err.message ?: "网络请求异常"
             catalogSyncMessage = if (force) "拟合定数获取失败：$detail" else null
             syncNotice = DataSyncNotice(
@@ -1243,11 +1325,18 @@ class DataStore(context: Context) {
         val lower = identityId.lowercase(Locale.ROOT)
         if (identities.none { it.id == lower } || activeIdentityId == lower) return
         setActiveIdentityInternal(lower, restoreFromCache = true)
+        SyncDiagnostics.record(operation = "action", message = "切换成绩档案（渠道：${channelsSummary(activeIdentity)}）")
     }
+
+    private fun channelsSummary(identity: PlayerIdentity?): String = listOfNotNull(
+        "cn".takeIf { identity?.selfHosted != null }, "lxns".takeIf { identity?.lxns != null },
+        "df".takeIf { identity?.divingFish != null }
+    ).joinToString("+").ifEmpty { "none" }
 
     fun removeIdentity(identityId: String) {
         if (credentialStoreLoadFailed) return
         val lower = identityId.lowercase(Locale.ROOT)
+        if (identities.any { it.id == lower }) SyncDiagnostics.record(operation = "action", message = "移除成绩档案")
         val wasActive = activeIdentityId == lower
         val updated = identities.filterNot { it.id == lower }
         identities = updated
@@ -1260,7 +1349,7 @@ class DataStore(context: Context) {
             persistIdentities(updated)
             withContext(NonCancellable + Dispatchers.IO) {
                 val shSecret = AccountCredentialStore.loadSelfHostedSecret(appContext, lower)
-                if (shSecret.syncToken.isNotEmpty() && endpointCfg.isConfigured) {
+                if (endpointCfg.isConfigured && shSecret.syncToken.isNotEmpty() && !shSecret.syncToken.startsWith("direct:")) {
                     launch {
                         runCatchingCancellable {
                             MaimaiAPI.syncBackendUnbind(endpointCfg, shSecret.syncToken)
@@ -1315,7 +1404,7 @@ class DataStore(context: Context) {
                 val shSecret = withContext(Dispatchers.IO) {
                     AccountCredentialStore.loadSelfHostedSecret(appContext, lower)
                 }
-                if (shSecret.syncToken.isNotEmpty() && endpointCfg.isConfigured) {
+                if (endpointCfg.isConfigured && shSecret.syncToken.isNotEmpty() && !shSecret.syncToken.startsWith("direct:")) {
                     storeScope.launch(Dispatchers.IO) {
                         runCatchingCancellable {
                             MaimaiAPI.syncBackendUnbind(endpointCfg, shSecret.syncToken)
@@ -1354,6 +1443,12 @@ class DataStore(context: Context) {
         }
         identities = list
         persistIdentities(list)
+        val channelName = when (channel) {
+            SyncChannelKind.SELF_HOSTED -> "selfHosted"
+            SyncChannelKind.LXNS -> "lxns"
+            SyncChannelKind.DIVING_FISH -> "divingFish"
+        }
+        SyncDiagnostics.record(operation = "action", channel = channelName, message = "解绑同步渠道")
     }
 
     fun onOAuthCallbackIntent(uriString: String) {
@@ -1429,24 +1524,37 @@ class DataStore(context: Context) {
     private suspend fun <T> runDetachedRecordSync(
         identityId: String? = null,
         operation: SyncOperationKind,
+        channel: String? = null,
         block: suspend () -> T
     ): T =
         withContext(Dispatchers.Main.immediate) {
-            if (isSyncingRecords) throw MaimaiAPIException.SyncInProgress()
+            val (name, label, defaultChannel) = when (operation) {
+                SyncOperationKind.BIND -> Triple("bind", "绑定同步渠道", null)
+                SyncOperationKind.QUICK_SYNC -> Triple("quick_sync", "快速同步", "selfHosted")
+                SyncOperationKind.FULL_SYNC -> Triple("full_sync", "完整同步", "selfHosted")
+                SyncOperationKind.PULL_LXNS -> Triple("pull_lxns", "同步落雪成绩", "lxns")
+                SyncOperationKind.PULL_DIVING_FISH -> Triple("pull_df", "同步水鱼成绩", "divingFish")
+                SyncOperationKind.PULL_MERGED -> Triple("pull_merged", "双查分器合并同步", null)
+                SyncOperationKind.WRITEBACK -> Triple("writeback", "上传成绩", null)
+            }
+            val diagnosticChannel = channel ?: defaultChannel
+            val start = startDiagnostic(name, "开始$label", diagnosticChannel)
+            if (isSyncingRecords) {
+                val error = MaimaiAPIException.SyncInProgress()
+                recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
+                throw error
+            }
             activeSyncTask = ActiveSyncTask(
                 identityId = identityId?.lowercase(Locale.ROOT),
                 operation = operation
             )
             storeScope.async {
                 try {
-                    block()
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (err: Throwable) {
-                    if (operation != SyncOperationKind.PULL_MERGED && operation != SyncOperationKind.WRITEBACK) {
-                        recordDiagnosticFailure(operation = operation.name.lowercase(Locale.ROOT), error = err)
-                    }
-                    throw err
+                    ensureCredentialStoreWritable()
+                    block().also { finishDiagnostic(name, "${label}结束", start, diagnosticChannel) }
+                } catch (error: Throwable) {
+                    recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
+                    throw error
                 } finally {
                     withContext(NonCancellable + Dispatchers.Main.immediate) {
                         activeSyncTask = null
@@ -1455,6 +1563,31 @@ class DataStore(context: Context) {
             }.await()
         }
 
+    private suspend fun loadDirectSyncConfig(): LoadedDirectSyncConfig {
+        bootstrapService.refreshIfNeeded(maxCacheAgeSec = 900)
+        applyBootstrapState()
+        if ("cn_direct" in disabledEdgeFeatures) {
+            throw MaimaiAPIException.Unauthorized("国服直连正在维护中，请稍后再试")
+        }
+        return directSyncConfigService.loadConfig()
+    }
+
+    private suspend fun performDirectQRSync(
+        loaded: LoadedDirectSyncConfig,
+        operation: suspend (CNDirectSyncEngine) -> SyncBackendResponse
+    ): SyncBackendResponse = try {
+        operation(CNDirectSyncEngine(loaded.config))
+    } catch (error: CNDirectSyncError) {
+        if (!error.isConfigRefreshable) throw error
+        SyncDiagnostics.record(operation = "direct_config",
+            message = "直连请求异常，尝试刷新远端配置（当前版本 ${loaded.version}）")
+        val refreshed = runCatchingCancellable { directSyncConfigService.forceRefreshIfAllowed() }.getOrNull()
+        if (refreshed != null && refreshed.version > loaded.version) {
+            throw MaimaiAPIException.Unauthorized("直连协议已更新，请重新获取二维码后再试")
+        }
+        throw error
+    }
+
     /** 0A. Self-Hosted Bind (paste QR text/URL -> initial quick or full sync) */
     suspend fun bindSelfHosted(
         qrContent: String,
@@ -1462,25 +1595,29 @@ class DataStore(context: Context) {
         targetIdentityId: String? = null
     ): Pair<PlayerIdentity, Int> = runDetachedRecordSync(
         identityId = targetIdentityId,
-        operation = SyncOperationKind.BIND
+        operation = SyncOperationKind.BIND,
+        channel = "selfHosted"
     ) {
         ensureCredentialStoreWritable()
         val endpoint = selfHostedConfig
-        if (!endpoint.isConfigured) {
-            throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+        val explicitLower = targetIdentityId?.lowercase(Locale.ROOT)
+        val (resp, usedVersion) = if (edgeDirectConfigured) {
+            val loaded = loadDirectSyncConfig()
+            val uid = identities.firstOrNull { it.id == explicitLower }?.selfHosted?.externalUserId
+            performDirectQRSync(loaded) { it.bind(qrContent, initialFullSync, uid) } to loaded.version
+        } else {
+            if (!endpoint.isConfigured) throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+            MaimaiAPI.syncBackendBind(endpoint, qrContent = qrContent, fullSync = initialFullSync) to null
         }
-
-        val resp = MaimaiAPI.syncBackendBind(endpoint, qrContent = qrContent, fullSync = initialFullSync)
         val syncToken = resp.syncToken?.takeIf { it.isNotEmpty() }
             ?: throw MaimaiAPIException.HttpError(-1, "服务端未返回同步令牌")
 
-        val explicitLower = targetIdentityId?.lowercase(Locale.ROOT)
         val explicitTarget = explicitLower?.let { target -> identities.firstOrNull { it.id == target } }
         val existingUID = explicitTarget?.selfHosted?.externalUserId
         if (existingUID != null && existingUID != resp.profile.userId) {
-            storeScope.launch(Dispatchers.IO) {
-                runCatchingCancellable {
-                    MaimaiAPI.syncBackendUnbind(endpoint, syncToken)
+            if (endpoint.isConfigured && !syncToken.startsWith("direct:")) {
+                storeScope.launch(Dispatchers.IO) {
+                    runCatchingCancellable { MaimaiAPI.syncBackendUnbind(endpoint, syncToken) }
                 }
             }
             throw MaimaiAPIException.BackendError(
@@ -1505,7 +1642,7 @@ class DataStore(context: Context) {
         if (!savedSecret) {
             throw MaimaiAPIException.HttpError(-1, "保存国服直连凭据失败")
         }
-        if (previousToken.isNotEmpty() && previousToken != syncToken) {
+        if (endpoint.isConfigured && previousToken.isNotEmpty() && !previousToken.startsWith("direct:") && previousToken != syncToken) {
             storeScope.launch(Dispatchers.IO) {
                 runCatchingCancellable {
                     MaimaiAPI.syncBackendUnbind(endpoint, previousToken)
@@ -1565,39 +1702,54 @@ class DataStore(context: Context) {
         val shouldMakeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == resolvedId)
         installFetchedRecords(merged, resolvedId, mode, makeActive = shouldMakeActive)
         refreshCNCatalogIfUnknownSongsFound(merged, resolvedId)
-        SyncDiagnostics.record(operation = "bind_cn", message = "绑定国服直连成功（共 ${merged.size} 条）")
+        val completionMessage = usedVersion?.let { "绑定国服直连成功（客户端直连，配置版本 $it，共 ${merged.size} 条）" }
+            ?: "绑定国服直连成功（共 ${merged.size} 条）"
+        SyncDiagnostics.record(operation = "bind_cn", message = completionMessage)
 
         val updatedIdentity = identities.firstOrNull { it.id == resolvedId } ?: list.last()
         updatedIdentity to merged.size
     }
 
-    /** 0B. Self-Hosted Quick Sync (uses saved syncToken, preserves local FC/FS badges) */
+    /** 0B. Self-Hosted Quick Sync (preserves local FC/FS badges) */
     suspend fun quickSyncSelfHosted(
         identityId: String? = null,
         writeback: Boolean = false
     ): WritebackSummary? {
-        val (targetId, endpoint) = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
-            if (resolvedId == null || identity == null || identity.selfHosted == null) {
-                throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.QUICK_SYNC) {
+            val (targetId, endpoint, uid) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.selfHosted == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+                }
+                val cfg = selfHostedConfig
+                if (!edgeDirectConfigured && !cfg.isConfigured) {
+                    throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+                }
+                Triple(resolvedId, cfg, identity.selfHosted.externalUserId)
             }
-            val cfg = selfHostedConfig
-            if (!cfg.isConfigured) {
-                throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
-            }
-            resolvedId to cfg
-        }
-        return runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.QUICK_SYNC) {
-            val secret = withContext(Dispatchers.IO) {
-                AccountCredentialStore.loadSelfHostedSecret(appContext, targetId)
-            }
-            if (secret.syncToken.isEmpty()) {
-                throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
-            }
+            val (resp, usedVersion) = if (edgeDirectConfigured) {
+                val loaded = loadDirectSyncConfig()
+                try {
+                    CNDirectSyncEngine(loaded.config).quickSync(uid) to loaded.version
+                } catch (error: CNDirectSyncError) {
+                    if (!error.isConfigRefreshable) throw error
+                    SyncDiagnostics.record(operation = "direct_config",
+                        message = "直连请求异常，尝试刷新远端配置（当前版本 ${loaded.version}）")
+                    val refreshed = directSyncConfigService.forceRefreshIfAllowed()
+                    if (refreshed == null || refreshed.version <= loaded.version) throw error
+                    CNDirectSyncEngine(refreshed.config).quickSync(uid) to refreshed.version
+                }
+            } else {
+                val secret = withContext(Dispatchers.IO) {
+                    AccountCredentialStore.loadSelfHostedSecret(appContext, targetId)
+                }
+                if (secret.syncToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
+                }
 
-            val resp = MaimaiAPI.syncBackendQuick(endpoint, syncToken = secret.syncToken)
+                MaimaiAPI.syncBackendQuick(endpoint, syncToken = secret.syncToken) to null
+            }
             val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
             val list = identities.toMutableList()
             val idx = list.indexOfFirst { it.id == targetId }
@@ -1630,7 +1782,9 @@ class DataStore(context: Context) {
 
             installFetchedRecords(merged, targetId, SyncMode.QUICK, makeActive = false)
             refreshCNCatalogIfUnknownSongsFound(merged, targetId)
-            SyncDiagnostics.record(operation = "quick_sync", message = "快速同步完成（共 ${merged.size} 条）")
+            val completionMessage = usedVersion?.let { "快速同步完成（客户端直连，配置版本 $it，共 ${merged.size} 条）" }
+                ?: "快速同步完成（共 ${merged.size} 条）"
+            SyncDiagnostics.record(operation = "quick_sync", message = completionMessage)
 
             if (writeback) {
                 performWriteback(targetId, merged)
@@ -1646,28 +1800,32 @@ class DataStore(context: Context) {
         qrContent: String,
         writeback: Boolean = false
     ): WritebackSummary? {
-        val (targetId, endpoint) = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
-            if (resolvedId == null || identity == null || identity.selfHosted == null) {
-                throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.FULL_SYNC) {
+            val (targetId, endpoint, uid) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.selfHosted == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+                }
+                val cfg = selfHostedConfig
+                if (!edgeDirectConfigured && !cfg.isConfigured) {
+                    throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+                }
+                Triple(resolvedId, cfg, identity.selfHosted.externalUserId)
             }
-            val cfg = selfHostedConfig
-            if (!cfg.isConfigured) {
-                throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
-            }
-            resolvedId to cfg
-        }
-        return runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.FULL_SYNC) {
-            val secret = withContext(Dispatchers.IO) {
-                AccountCredentialStore.loadSelfHostedSecret(appContext, targetId)
-            }
-            if (secret.syncToken.isEmpty()) {
-                throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
-            }
+            val (resp, usedVersion) = if (edgeDirectConfigured) {
+                val loaded = loadDirectSyncConfig()
+                performDirectQRSync(loaded) { it.fullSync(uid, qrContent) } to loaded.version
+            } else {
+                val secret = withContext(Dispatchers.IO) {
+                    AccountCredentialStore.loadSelfHostedSecret(appContext, targetId)
+                }
+                if (secret.syncToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
+                }
 
-            val resp = MaimaiAPI.syncBackendFull(endpoint, syncToken = secret.syncToken, qrContent = qrContent)
+                MaimaiAPI.syncBackendFull(endpoint, syncToken = secret.syncToken, qrContent = qrContent) to null
+            }
             val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
             val list = identities.toMutableList()
             val idx = list.indexOfFirst { it.id == targetId }
@@ -1701,7 +1859,9 @@ class DataStore(context: Context) {
 
             installFetchedRecords(replaced, targetId, SyncMode.FULL, makeActive = false)
             refreshCNCatalogIfUnknownSongsFound(replaced, targetId)
-            SyncDiagnostics.record(operation = "full_sync", message = "完整同步完成（共 ${replaced.size} 条）")
+            val completionMessage = usedVersion?.let { "完整同步完成（客户端直连，配置版本 $it，共 ${replaced.size} 条）" }
+                ?: "完整同步完成（共 ${replaced.size} 条）"
+            SyncDiagnostics.record(operation = "full_sync", message = completionMessage)
 
             if (writeback) {
                 performWriteback(targetId, replaced)
@@ -1713,18 +1873,25 @@ class DataStore(context: Context) {
 
     /** 1. LXNS OAuth 2.0 + PKCE Bind */
     suspend fun completeLXNSOAuth(callbackUriString: String): PlayerIdentity = withContext(Dispatchers.Main.immediate) {
-        val session = loadActivePendingOAuthSession() ?: throw MaimaiAPIException.OAuthStateMismatch()
-        val code = try {
-            MaimaiAPI.parseOAuthCallback(callbackUriString, expectedState = session.state)
-        } catch (err: MaimaiAPIException.OAuthStateMismatch) {
-            throw err
-        } catch (err: Throwable) {
+        val start = System.nanoTime()
+        val (session, code) = try {
+            val pending = loadActivePendingOAuthSession() ?: throw MaimaiAPIException.OAuthStateMismatch()
+            val code = try {
+                MaimaiAPI.parseOAuthCallback(callbackUriString, expectedState = pending.state)
+            } catch (err: MaimaiAPIException.OAuthStateMismatch) {
+                throw err
+            } catch (err: Throwable) {
+                withContext(Dispatchers.IO) { clearPendingLXNSOAuthSessionSync() }
+                throw err
+            }
             withContext(Dispatchers.IO) { clearPendingLXNSOAuthSessionSync() }
-            throw err
+            pending to code
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "bind", channel = "lxns", error = error, start = start, message = "落雪授权失败")
+            throw error
         }
-        withContext(Dispatchers.IO) { clearPendingLXNSOAuthSessionSync() }
 
-        runDetachedRecordSync(identityId = session.targetIdentityId, operation = SyncOperationKind.BIND) {
+        runDetachedRecordSync(identityId = session.targetIdentityId, operation = SyncOperationKind.BIND, channel = "lxns") {
             ensureCredentialStoreWritable()
             val tokenResp = MaimaiAPI.exchangeLXNSCode(code = code, codeVerifier = session.codeVerifier)
             val expiresAtSec = System.currentTimeMillis() / 1000L + tokenResp.expiresIn
@@ -1805,7 +1972,7 @@ class DataStore(context: Context) {
         rawToken: String,
         remarkName: String = "",
         targetIdentityId: String? = null
-    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND) {
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "lxns") {
         ensureCredentialStoreWritable()
         val token = rawToken.trim()
         val playerAndScores = MaimaiAPI.fetchLXNSPersonalTokenPlayerAndScores(token)
@@ -1894,7 +2061,7 @@ class DataStore(context: Context) {
         username: String,
         password: String,
         targetIdentityId: String? = null
-    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND) {
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "divingFish") {
         ensureCredentialStoreWritable()
         val trimmedUser = username.trim()
         val cookie = MaimaiAPI.loginDivingFish(trimmedUser, password)
@@ -1958,7 +2125,7 @@ class DataStore(context: Context) {
         rawToken: String,
         remarkName: String = "",
         targetIdentityId: String? = null
-    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND) {
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "divingFish") {
         ensureCredentialStoreWritable()
         val token = rawToken.trim()
         val resp = MaimaiAPI.fetchDivingFishRecordsByImportToken(token)
@@ -2039,61 +2206,59 @@ class DataStore(context: Context) {
     }
 
     suspend fun pullFromLXNS(identityId: String? = null) {
-        val (targetId, mergeExisting) = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
-            if (resolvedId == null || identity == null || identity.lxns == null) {
-                throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
+        runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_LXNS) {
+            val (targetId, mergeExisting) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.lxns == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                val merge = identity.hasMixedScoreSources ||
+                    (identity.boundChannelCount > 1) ||
+                    (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.LXNS)
+                resolvedId to merge
             }
-            if (identity.selfHosted != null) {
-                throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-            }
-            val merge = identity.hasMixedScoreSources ||
-                (identity.boundChannelCount > 1) ||
-                (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.LXNS)
-            resolvedId to merge
-        }
-        runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.PULL_LXNS) {
             performPullLXNS(identityId = targetId, mergeExisting = mergeExisting, makeActive = false)
         }
     }
 
     suspend fun pullFromDivingFish(identityId: String? = null) {
-        val (targetId, mergeExisting) = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
-            if (resolvedId == null || identity == null || identity.divingFish == null) {
-                throw MaimaiAPIException.Unauthorized("当前档案未绑定水鱼查分器")
+        runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_DIVING_FISH) {
+            val (targetId, mergeExisting) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.divingFish == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定水鱼查分器")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                val merge = identity.hasMixedScoreSources ||
+                    (identity.boundChannelCount > 1) ||
+                    (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.DIVING_FISH)
+                resolvedId to merge
             }
-            if (identity.selfHosted != null) {
-                throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-            }
-            val merge = identity.hasMixedScoreSources ||
-                (identity.boundChannelCount > 1) ||
-                (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.DIVING_FISH)
-            resolvedId to merge
-        }
-        runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.PULL_DIVING_FISH) {
             performPullDivingFish(identityId = targetId, mergeExisting = mergeExisting, makeActive = false)
         }
     }
 
     suspend fun pullMergedProbers(identityId: String? = null): SyncOutcome {
-        val targetId = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
-            if (resolvedId == null || identity == null || identity.lxns == null || identity.divingFish == null) {
-                throw MaimaiAPIException.Unauthorized("当前档案未同时绑定落雪咖啡屋和水鱼查分器")
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_MERGED) {
+            val targetId = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.lxns == null || identity.divingFish == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未同时绑定落雪咖啡屋和水鱼查分器")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                resolvedId
             }
-            if (identity.selfHosted != null) {
-                throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
-            }
-            resolvedId
-        }
-        return runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.PULL_MERGED) {
+            val start = System.nanoTime()
             val (lxRes, dfRes) = supervisorScope {
                 val lxDeferred = async {
                     runCatchingCancellable {
@@ -2175,7 +2340,7 @@ class DataStore(context: Context) {
                     }
                     installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = false)
                     refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
-                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr)
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr, start = start, message = "双查分器合并同步失败")
                     val msg = (dfErr as? MaimaiAPIException)?.recoveryMessage ?: (dfErr.message ?: "请求失败")
                     SyncOutcome(warningMessage = "水鱼同步失败（已合并落雪与本地最佳成绩）：$msg")
                 }
@@ -2206,7 +2371,7 @@ class DataStore(context: Context) {
                     }
                     installFetchedRecords(finalRecords, targetId, SyncMode.DIVING_FISH, makeActive = false)
                     refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
-                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr)
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr, start = start, message = "双查分器合并同步失败")
                     val msg = (lxErr as? MaimaiAPIException)?.recoveryMessage ?: (lxErr.message ?: "请求失败")
                     SyncOutcome(warningMessage = "落雪同步失败（已合并水鱼与本地最佳成绩）：$msg")
                 }
@@ -2214,8 +2379,8 @@ class DataStore(context: Context) {
                 else -> {
                     val lxErr = lxRes.exceptionOrNull()!!
                     val dfErr = dfRes.exceptionOrNull()!!
-                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr)
-                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr)
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr, start = start, message = "双查分器合并同步失败")
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr, start = start, message = "双查分器合并同步失败")
                     val lxMsg = (lxErr as? MaimaiAPIException)?.recoveryMessage ?: (lxErr.message ?: "请求失败")
                     val dfMsg = (dfErr as? MaimaiAPIException)?.recoveryMessage ?: (dfErr.message ?: "请求失败")
                     throw MaimaiAPIException.HttpError(-1, "落雪与水鱼均同步失败：落雪（$lxMsg）；水鱼（$dfMsg）")
@@ -2225,15 +2390,14 @@ class DataStore(context: Context) {
     }
 
     suspend fun writebackToBoundProbers(identityId: String? = null): WritebackSummary {
-        val targetId = withContext(Dispatchers.Main.immediate) {
-            ensureCredentialStoreWritable()
-            val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
-            if (resolvedId == null || identities.none { it.id == resolvedId }) {
-                throw MaimaiAPIException.Unauthorized("请先选择要上传的成绩档案")
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.WRITEBACK) {
+            val targetId = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                if (resolvedId == null || identities.none { it.id == resolvedId }) {
+                    throw MaimaiAPIException.Unauthorized("请先选择要上传的成绩档案")
+                }
+                resolvedId
             }
-            resolvedId
-        }
-        return runDetachedRecordSync(identityId = targetId, operation = SyncOperationKind.WRITEBACK) {
             val localRecords = loadRecordsSnapshot(targetId)
             performWriteback(targetId, localRecords)
         }
@@ -2285,30 +2449,22 @@ class DataStore(context: Context) {
         }
     }
 
-    private fun recordDiagnosticFailure(operation: String, channel: String? = null, error: Throwable) {
-        if (error is CancellationException) return
-        var statusCode: Int? = null
-        var errorCode: String? = null
-        when (error) {
-            is MaimaiAPIException.HttpError -> statusCode = error.code
-            is MaimaiAPIException.BackendError -> {
-                statusCode = error.statusCode
-                errorCode = error.errorCode
-            }
-            else -> errorCode = error.javaClass.simpleName
-        }
-        val msg = when (error) {
-            is MaimaiAPIException -> error.recoveryMessage
-            is SerializationException -> "服务器响应格式异常"
-            else -> error.message ?: error.javaClass.simpleName
-        }
-        SyncDiagnostics.record(
-            operation = operation,
-            channel = channel,
-            statusCode = statusCode,
-            errorCode = errorCode,
-            message = msg
-        )
+    private fun startDiagnostic(operation: String, message: String, channel: String? = null): Long {
+        val start = System.nanoTime()
+        SyncDiagnostics.record(operation = operation, channel = channel, message = message)
+        return start
+    }
+
+    private fun finishDiagnostic(operation: String, message: String, start: Long, channel: String? = null) {
+        SyncDiagnostics.record(operation = operation, channel = channel, message = message,
+            durationMs = SyncDiagnostics.elapsedMs(start))
+    }
+
+    private fun recordDiagnosticFailure(operation: String, channel: String? = null, error: Throwable,
+                                        start: Long? = null, message: String = "成绩同步失败") {
+        val (status, code) = SyncDiagnostics.failureFields(error)
+        SyncDiagnostics.record(operation = operation, channel = channel, statusCode = status,
+            errorCode = code, message = message, durationMs = start?.let(SyncDiagnostics::elapsedMs))
     }
 
     private data class DivingFishRawResult(
@@ -2587,7 +2743,8 @@ class DataStore(context: Context) {
             when (channel) {
                 SyncChannelKind.DIVING_FISH -> {
                     val df = identity.divingFish ?: continue
-                    val outcome = runCatchingCancellable {
+                    val start = startDiagnostic("writeback", "开始上传水鱼成绩", channel = "divingFish")
+                    val outcome = runCatching {
                         withTransientRetry {
                             writebackToDivingFish(
                                 identityId = identityId,
@@ -2606,7 +2763,7 @@ class DataStore(context: Context) {
                                 message = if (res.uploadedCount == 0) "水鱼无需更新" else "水鱼上传成功",
                                 uploadedCount = res.uploadedCount,
                                 skippedCount = res.skippedCount,
-                                sampleSkippedIds = res.sampleSkippedIds
+                                durationMs = SyncDiagnostics.elapsedMs(start)
                             )
                             WritebackChannelStatus(
                                 channel = SyncChannelKind.DIVING_FISH,
@@ -2615,7 +2772,8 @@ class DataStore(context: Context) {
                             )
                         },
                         onFailure = { err ->
-                            recordDiagnosticFailure(operation = "writeback", channel = "divingFish", error = err)
+                            recordDiagnosticFailure(operation = "writeback", channel = "divingFish", error = err, start = start, message = "上传水鱼成绩失败")
+                            if (err is CancellationException) throw err
                             WritebackChannelStatus(
                                 channel = SyncChannelKind.DIVING_FISH,
                                 uploadedCount = 0,
@@ -2628,7 +2786,8 @@ class DataStore(context: Context) {
 
                 SyncChannelKind.LXNS -> {
                     val lxns = identity.lxns ?: continue
-                    val outcome = runCatchingCancellable {
+                    val start = startDiagnostic("writeback", "开始上传落雪成绩", channel = "lxns")
+                    val outcome = runCatching {
                         withTransientRetry {
                             writebackToLXNS(
                                 identityId = identityId,
@@ -2647,7 +2806,7 @@ class DataStore(context: Context) {
                                 message = if (res.uploadedCount == 0) "落雪无需更新" else "落雪上传成功",
                                 uploadedCount = res.uploadedCount,
                                 skippedCount = res.skippedCount,
-                                sampleSkippedIds = res.sampleSkippedIds
+                                durationMs = SyncDiagnostics.elapsedMs(start)
                             )
                             WritebackChannelStatus(
                                 channel = SyncChannelKind.LXNS,
@@ -2656,7 +2815,8 @@ class DataStore(context: Context) {
                             )
                         },
                         onFailure = { err ->
-                            recordDiagnosticFailure(operation = "writeback", channel = "lxns", error = err)
+                            recordDiagnosticFailure(operation = "writeback", channel = "lxns", error = err, start = start, message = "上传落雪成绩失败")
+                            if (err is CancellationException) throw err
                             WritebackChannelStatus(
                                 channel = SyncChannelKind.LXNS,
                                 uploadedCount = 0,
@@ -3009,7 +3169,16 @@ class DataStore(context: Context) {
         val last = lastUnknownSongCatalogRefreshMs
         if (last != null && now - last < SyncPolicy.UNKNOWN_SONG_CATALOG_COOLDOWN_MS) return
 
-        val (fetchedSongs, _) = performLXNSCatalogSync()
+        val start = startDiagnostic("catalog_sync", "开始国服曲库同步（自动，区服：cn）", channel = "lxns")
+        val (fetchedSongs, error) = try { performLXNSCatalogSync() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = error, start = start, message = "国服曲库同步失败")
+            throw error
+        }
+        if (error != null) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = error, start = start, message = "国服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "国服曲库同步完成（曲目=${fetchedSongs?.size ?: 0}）", start, channel = "lxns")
+        }
         if (fetchedSongs.isNullOrEmpty()) return
         lastUnknownSongCatalogRefreshMs = now
 

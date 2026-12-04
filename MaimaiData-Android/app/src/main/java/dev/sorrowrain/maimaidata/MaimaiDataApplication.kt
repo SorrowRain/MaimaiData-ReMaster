@@ -2,6 +2,7 @@ package dev.sorrowrain.maimaidata
 
 import android.app.Application
 import dev.sorrowrain.maimaidata.services.CoverImageManager
+import dev.sorrowrain.maimaidata.services.CrashReportStore
 import dev.sorrowrain.maimaidata.services.DataStore
 
 class MaimaiDataApplication : Application() {
@@ -10,6 +11,7 @@ class MaimaiDataApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashReportStore.install(this)
         CoverImageManager.imageLoader(this)
         dataStore = DataStore(this)
         dataStore.launchBootstrap()

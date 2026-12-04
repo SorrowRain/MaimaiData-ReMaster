@@ -9,7 +9,7 @@
 
 ## 防偏移铁律（任何新需求或 Bug 修复必读）
 
-由于双端采用 **SwiftUI + Jetpack Compose 1:1 镜像同构架构**（不共享编译期二进制，但 39 个源码文件按目录、命名与职责一一对应），后续任何迭代**必须严格执行以下流程，严禁凭记忆单边脑补**：
+由于双端采用 **SwiftUI + Jetpack Compose 1:1 镜像同构架构**（不共享编译期二进制，但双端对应源码与边缘服务按目录、命名与职责一一对应），后续任何迭代**必须严格执行以下流程，严禁凭记忆单边脑补**：
 
 1. **改前双端对照阅读**：
    - 修改任意页面或服务前，**必须同时读取** `MaimaiData-iOS` 与 `MaimaiData-Android` 中对应的同名源码文件（例如改详情页时必须同时读取 `SongDetailView.swift` 与 `SongDetailView.kt`），确认当前卡片层级、分段栏文案、字段顺序完全一致后再动手。
@@ -21,3 +21,7 @@
      - iOS：`xcodebuild test` 零警告通过
      - Android：`./gradlew testDebugUnitTest assembleDebug` 零警告通过
    - 若涉及数据源、节流阈值、算分公式或牌子规则变更，同步更新 `./SHARED_SPEC.md` 与双端对等的单元测试用例。
+
+## 当前双端同步边界
+
+设置页采用「账号与区服」「偏好与数据」「支持与关于」三组七行结构，二级页对应「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」和「关于 Re:MaiData」。直连、引导配置、隐私清单、反馈、崩溃摘要与边缘服务代码分别维护在两端对应的 `Services` / `services`、`PrivacyInfo.xcprivacy` 与 `cloudflare-edge` 中。

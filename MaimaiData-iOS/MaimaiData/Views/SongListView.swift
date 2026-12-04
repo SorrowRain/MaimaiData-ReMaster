@@ -51,6 +51,9 @@ struct SongListView: View {
                             .id("song_list_top")
 
                         LazyVStack(spacing: AppTheme.itemSpacing) {
+                            if let announcement = store.globalAnnouncement {
+                                AppNoticeBanner(announcement: announcement) { store.dismissAnnouncement(announcement) }
+                            }
                             SyncStatusBanner(store: store)
 
                             if criteria.isActive {

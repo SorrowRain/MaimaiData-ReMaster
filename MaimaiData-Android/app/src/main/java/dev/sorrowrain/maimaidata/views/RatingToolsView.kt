@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInlineButton
@@ -96,6 +97,9 @@ fun RatingToolsScreen(
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
+                    store.syncAnnouncement?.let { announcement ->
+                        AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
+                    }
                     // 1. Player & Rating Summary Card
                     AppCard(
                         padding = AppTheme.cardPadding

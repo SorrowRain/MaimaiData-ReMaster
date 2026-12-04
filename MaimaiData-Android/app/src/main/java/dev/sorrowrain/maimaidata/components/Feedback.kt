@@ -21,6 +21,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -41,6 +42,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import dev.sorrowrain.maimaidata.bridges.ExternalLinkLauncher
+import dev.sorrowrain.maimaidata.services.AppAnnouncement
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -491,5 +495,41 @@ fun AppSheetHeader(
             overflow = TextOverflow.Ellipsis
         )
         Box(modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+fun AppNoticeBanner(announcement: AppAnnouncement, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val tint = when (announcement.level) {
+        "critical" -> AppTheme.destructiveText
+        "warning" -> AppTheme.warningText
+        else -> AppTheme.accentText
+    }
+    AppCard(padding = AppTheme.compactCardPadding) {
+        Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
+                Icon(
+                    imageVector = if (announcement.level == "info") Icons.Rounded.Info else Icons.Rounded.Warning,
+                    contentDescription = null,
+                    tint = tint
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+                    Text(announcement.title, style = AppTheme.AppTypography.captionBold)
+                    Text(announcement.body, style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (announcement.actionUrl != null || announcement.dismissible) {
+                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
+                    announcement.actionUrl?.let { url ->
+                        AppInlineButton(title = "查看详情", onClick = { ExternalLinkLauncher.open(context, url) })
+                    }
+                    if (announcement.dismissible) {
+                        AppInlineButton(title = "关闭", isNeutral = true, onClick = onDismiss)
+                    }
+                }
+            }
+        }
     }
 }

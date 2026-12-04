@@ -16,7 +16,7 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   ├── Badges.kt                    # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
 │   ├── Buttons.kt                   # 主/次操作按钮、行内胶囊按钮 AppInlineButton、菜单触发胶囊 AppMenuCapsule、圆形图标按钮、统一分段选择器 AppSegmentedControl
 │   ├── Checklist.kt                 # 进度表顶部完成度统计头 ChecklistStatsHeader、自适应网格 ChecklistSongGrid 与曲绘网格单元 ChecklistSongTile
-│   ├── Containers.kt                # AppCard / AppSectionCard、内嵌分组 AppInsetGroup（通栏分割线 AppInsetDivider + 开关行 AppInsetToggleRow + 矩形行高亮）
+│   ├── Containers.kt                # AppCard / AppSectionCard、内嵌分组与行、AppExternalLinkRow
 │   ├── RatingTierTable.kt           # 分段达成率与单曲分 / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.kt                    # 底部弹窗标题头 AppSheetHeader、底部轻提示 ToastState / StatusToastHost、同步横幅、弹窗 AppErrorDialog / AppConfirmDialog、加载与空状态
 │   └── Forms.kt                       # 标准输入框 AppTextField / AppSecureField、带粘贴图标按钮输入框 AppPasteField、无刻度极简离散滑条 AppSlider、带标签滑条行 AppLabeledSliderRow
@@ -33,8 +33,13 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   └── Extensions.kt                # 颜色提亮扩展、版本号按段数值比较 VersionString
 ├── services/
 │   ├── DataStore.kt                 # 全局状态中心（单飞同步任务追踪、双查分器并发最优合并、已删除国服曲目解析层、三级防刷、多区服与多渠道身份管理、B50 拆表）
-│   ├── SyncDiagnostics.kt           # 脱敏同步/上传内存与磁盘诊断日志（设置页支持一键复制导出）
-│   ├── SyncServiceConfig.kt         # 编译期注入的闭源后端配置解析（BuildConfig <- local.properties，不落盘、无 UI 入口）
+│   ├── SyncDiagnostics.kt           # 脱敏同步/上传异步磁盘诊断日志
+│   ├── BootstrapService.kt          # 已签名引导配置、公告与功能停用开关
+│   ├── DirectSyncConfigService.kt   # 已签名国服直连配置与版本缓存
+│   ├── SignedEnvelopeVerifier.kt    # P-256 信封验签
+│   ├── FeedbackService.kt           # 主动反馈提交与附件脱敏
+│   ├── CrashReportStore.kt          # 本机崩溃摘要
+│   ├── SyncServiceConfig.kt         # 编译期注入的可选自定义同步服务配置解析（BuildConfig <- local.properties，不落盘、无 UI 入口）
 │   ├── MaimaiAPI.kt                 # 无状态 OkHttp 网络层（国服直连后端、落雪公共/OAuth/上传、水鱼读写/拟合定数、Zetaraku & DXRating）
 │   ├── ScoreSyncEngine.kt           # 纯函数成绩合并引擎（快速/完整/双端合并、水鱼/落雪纯净国服增量写回、CN Rating 快照、v2->v3 升级）
 │   ├── SyncHistoryStore.kt          # 追加写 JSONL (`history_identity_<uuid>.jsonl`) 趋势快照存储
@@ -57,7 +62,7 @@ app/src/main/java/dev/sorrowrain/maimaidata/
     ├── VersionCheckView.kt          # 国服 / 国际服 / 日服统一牌子进度表（右上切换牌子、完成度栏切换难度）
     ├── LevelCheckView.kt            # 1～15 级定数分组全难度进度表
     ├── FinaleToDxView.kt            # 旧框判定换算 DX 达成率工具（保留实现，待后续重构挂载）
-    ├── SettingsView.kt              # 两级极简设置页（游戏区服 ->「曲库区服」、检索偏好、数据同步与存储含诊断日志复制、致谢）
+    ├── SettingsView.kt              # 3 组 7 行设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于 Re:MaiData 二级页）
     ├── AccountManagementView.kt     # L1 成绩档案列表（单行名称/当前标识/绑定摘要 + 添加档案与切换激活档案）
     ├── IdentityDetailView.kt        # L2 成绩档案详情页（ID、B50 玩家图片名称开关、上次同步时间、SyncPlan 动态同步区、上传查分器与渠道管理）
     └── LoginSheet.kt                # L3 ModalBottomSheet 弹窗（AddIdentitySheet 新增档案、主/次分层 ChannelBindSheet 渠道绑定、FullSyncSheet 完整同步）
@@ -73,3 +78,5 @@ app/src/main/java/dev/sorrowrain/maimaidata/
    - `SongFilterCriteria.isActive` 严禁包含 `keyword.isNotEmpty()`，防止中文输入法上屏瞬间筛选摘要卡片闪动。
    - 落雪 OAuth `refresh_token` 严格使用按档案 UUID 隔离的 `Mutex` 单飞刷新并立即落盘。
    - 下拉刷新网络请求运行在独立的 `SupervisorJob` 作用域中，防止界面重绘取消请求；异步加载本地成绩缓存受 `recordsEpoch` 保护。
+
+设置页当前由三组七行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `services/DirectSyncConfigService.kt`、`services/BootstrapService.kt`、`services/FeedbackService.kt` 与 `services/CrashReportStore.kt` 维护。

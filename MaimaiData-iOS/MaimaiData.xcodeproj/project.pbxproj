@@ -7,6 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		ED6E00000000000000000001 /* BootstrapService.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED6E00000000000000000011 /* BootstrapService.swift */; };
+		ED3C00000000000000000001 /* DirectSyncConfigService.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED3C00000000000000000011 /* DirectSyncConfigService.swift */; };
+		ED3D00000000000000000001 /* CNDirectSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED3D00000000000000000011 /* CNDirectSyncEngine.swift */; };
+		ED6E00000000000000000000 /* EdgeServiceConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED6E00000000000000000010 /* EdgeServiceConfig.swift */; };
+		08EF0B3CCBE77F2B9EE01644 /* SignedEnvelopeVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = 987B4F5C2166E8B5C66486B3 /* SignedEnvelopeVerifier.swift */; };
+		7D64A60E5977A0EB2FE09A20 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 8D6738C25501CFEB62648CA9 /* PrivacyInfo.xcprivacy */; };
 		016CAF780C289FA7255656FF /* LevelCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C93B227E70AE382A245FE5E6 /* LevelCheckView.swift */; };
 		047664CBCB45A9D7737FB820 /* Forms.swift in Sources */ = {isa = PBXBuildFile; fileRef = 433AEC193A7374D120E9917B /* Forms.swift */; };
 		069F8FB45D9526EC99099EAB /* plate_rules_seed.json in Resources */ = {isa = PBXBuildFile; fileRef = 0B3BA4F6DA8EE7E7288626A4 /* plate_rules_seed.json */; };
@@ -36,6 +42,9 @@
 		A101B203C405D607E809F005 /* SyncHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101B203C405D607E809F006 /* SyncHistoryStore.swift */; };
 		A101B203C405D607E809F009 /* SyncServiceConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101B203C405D607E809F010 /* SyncServiceConfig.swift */; };
 		A101B203C405D607E809F015 /* SyncDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101B203C405D607E809F016 /* SyncDiagnostics.swift */; };
+		F10000000000000000000001 /* CrashReportStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* CrashReportStore.swift */; };
+		F10000000000000000000002 /* FeedbackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* FeedbackService.swift */; };
+		F10000000000000000000003 /* PrivacyPolicyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* PrivacyPolicyView.swift */; };
 		A101B203C405D607E809F011 /* IdentityDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101B203C405D607E809F012 /* IdentityDetailView.swift */; };
 		96561BC0ADBD4DEF2982F247 /* songdata_seed.json in Resources */ = {isa = PBXBuildFile; fileRef = 2164535E9E690A927B85FC5F /* songdata_seed.json */; };
 		9A8DD69A39024F7DB2C26C38 /* RatingToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CE1E37C350837527444B41F /* RatingToolsView.swift */; };
@@ -74,6 +83,12 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		ED6E00000000000000000011 /* BootstrapService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootstrapService.swift; sourceTree = "<group>"; };
+		ED3C00000000000000000011 /* DirectSyncConfigService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectSyncConfigService.swift; sourceTree = "<group>"; };
+		ED3D00000000000000000011 /* CNDirectSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CNDirectSyncEngine.swift; sourceTree = "<group>"; };
+		ED6E00000000000000000010 /* EdgeServiceConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeServiceConfig.swift; sourceTree = "<group>"; };
+		987B4F5C2166E8B5C66486B3 /* SignedEnvelopeVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignedEnvelopeVerifier.swift; sourceTree = "<group>"; };
+		8D6738C25501CFEB62648CA9 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		05B2002357F1D17D595CEC90 /* Buttons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Buttons.swift; sourceTree = "<group>"; };
 		0AB24DE975528707D5A75673 /* SongListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongListView.swift; sourceTree = "<group>"; };
 		0B3BA4F6DA8EE7E7288626A4 /* plate_rules_seed.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = plate_rules_seed.json; sourceTree = "<group>"; };
@@ -113,6 +128,9 @@
 		A101B203C405D607E809F006 /* SyncHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncHistoryStore.swift; sourceTree = "<group>"; };
 		A101B203C405D607E809F010 /* SyncServiceConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncServiceConfig.swift; sourceTree = "<group>"; };
 		A101B203C405D607E809F016 /* SyncDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDiagnostics.swift; sourceTree = "<group>"; };
+		F10000000000000000000011 /* CrashReportStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashReportStore.swift; sourceTree = "<group>"; };
+		F10000000000000000000012 /* FeedbackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackService.swift; sourceTree = "<group>"; };
+		F10000000000000000000013 /* PrivacyPolicyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyPolicyView.swift; sourceTree = "<group>"; };
 		A101B203C405D607E809F012 /* IdentityDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdentityDetailView.swift; sourceTree = "<group>"; };
 		A101B203C405D607E809F013 /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Base.xcconfig; path = Config/Base.xcconfig; sourceTree = "<group>"; };
 		8B746487EEEE2B1F0C7F6F93 /* RatingCalculatorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculatorView.swift; sourceTree = "<group>"; };
@@ -216,6 +234,7 @@
 			children = (
 				C766A31BC7173A64B0B7F9E3 /* Info.plist */,
 				167173D2473D31999EA6FA56 /* MaimaiDataApp.swift */,
+				8D6738C25501CFEB62648CA9 /* PrivacyInfo.xcprivacy */,
 				62E236B850C4C5B2A08A8ED5 /* Bridges */,
 				16D6F8FDB13DFBD5EA928129 /* Components */,
 				ACCA8410AF0F4A960437D7D0 /* Models */,
@@ -242,6 +261,7 @@
 				6CE1E37C350837527444B41F /* RatingToolsView.swift */,
 				536B797AF09027241D77F099 /* SearchFilterSheet.swift */,
 				6B59D3B984723A819C8BFBD3 /* SettingsView.swift */,
+				F10000000000000000000013 /* PrivacyPolicyView.swift */,
 				121595B1DF3114C6764E0B90 /* SongDetailView.swift */,
 				0AB24DE975528707D5A75673 /* SongListView.swift */,
 				D59B9DE91B34FD5A65D4CB48 /* VersionCheckView.swift */,
@@ -263,6 +283,13 @@
 				BC02C11CEC716B77962D93D2 /* SongFilter.swift */,
 				A101B203C405D607E809F006 /* SyncHistoryStore.swift */,
 				A101B203C405D607E809F016 /* SyncDiagnostics.swift */,
+				F10000000000000000000011 /* CrashReportStore.swift */,
+				F10000000000000000000012 /* FeedbackService.swift */,
+				ED6E00000000000000000010 /* EdgeServiceConfig.swift */,
+				ED6E00000000000000000011 /* BootstrapService.swift */,
+				ED3C00000000000000000011 /* DirectSyncConfigService.swift */,
+				ED3D00000000000000000011 /* CNDirectSyncEngine.swift */,
+				987B4F5C2166E8B5C66486B3 /* SignedEnvelopeVerifier.swift */,
 				A101B203C405D607E809F010 /* SyncServiceConfig.swift */,
 				1186A3E558759F92570B4825 /* ZetarakuCatalogConverter.swift */,
 			);
@@ -366,6 +393,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				7C22F9D4EB3D632F1540FD6A /* Assets.xcassets in Resources */,
+				7D64A60E5977A0EB2FE09A20 /* PrivacyInfo.xcprivacy in Resources */,
 				069F8FB45D9526EC99099EAB /* plate_rules_seed.json in Resources */,
 				96561BC0ADBD4DEF2982F247 /* songdata_seed.json in Resources */,
 			);
@@ -418,6 +446,14 @@
 				A101B203C405D607E809F003 /* ScoreSyncEngine.swift in Sources */,
 				A101B203C405D607E809F005 /* SyncHistoryStore.swift in Sources */,
 				A101B203C405D607E809F015 /* SyncDiagnostics.swift in Sources */,
+				F10000000000000000000001 /* CrashReportStore.swift in Sources */,
+				F10000000000000000000002 /* FeedbackService.swift in Sources */,
+				F10000000000000000000003 /* PrivacyPolicyView.swift in Sources */,
+				ED6E00000000000000000000 /* EdgeServiceConfig.swift in Sources */,
+				ED6E00000000000000000001 /* BootstrapService.swift in Sources */,
+				ED3C00000000000000000001 /* DirectSyncConfigService.swift in Sources */,
+				ED3D00000000000000000001 /* CNDirectSyncEngine.swift in Sources */,
+				08EF0B3CCBE77F2B9EE01644 /* SignedEnvelopeVerifier.swift in Sources */,
 				A101B203C405D607E809F009 /* SyncServiceConfig.swift in Sources */,
 				A101B203C405D607E809F011 /* IdentityDetailView.swift in Sources */,
 				A101B203C405D607E809F001 /* SyncModels.swift in Sources */,
@@ -508,7 +544,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = D5F492VR43;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -528,7 +564,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.2.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -610,7 +646,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = D5F492VR43;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -624,7 +660,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.2.1;
+				MARKETING_VERSION = 1.2.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

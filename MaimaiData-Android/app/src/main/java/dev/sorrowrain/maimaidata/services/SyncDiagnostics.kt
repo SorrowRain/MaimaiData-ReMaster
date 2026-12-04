@@ -6,19 +6,22 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 object SyncDiagnostics {
-    private const val MAX_ENTRIES = 200
+    private const val MAX_ENTRIES = 400
     private const val MAX_FILE_BYTES = 64 * 1024
     private const val TRIMMED_FILE_BYTES = 48 * 1024
 
-    private val lock = Any()
+    private val diskQueue = Executors.newSingleThreadExecutor { work ->
+        Thread(work, "SyncDiagnostics").apply { isDaemon = true }
+    }
     private var logFile: File? = null
     private val entries = ArrayDeque<String>()
 
     fun configure(directory: File) {
         val file = File(directory, "sync_diagnostics.log")
-        synchronized(lock) {
+        diskQueue.submit {
             logFile = file
             if (file.exists()) {
                 val loaded = runCatching { file.readLines(Charsets.UTF_8) }.getOrNull().orEmpty()
@@ -26,7 +29,7 @@ object SyncDiagnostics {
                 entries.clear()
                 loaded.takeLast(MAX_ENTRIES).forEach { entries.addLast(it) }
             }
-        }
+        }.get()
     }
 
     fun record(
@@ -37,7 +40,8 @@ object SyncDiagnostics {
         message: String,
         uploadedCount: Int? = null,
         skippedCount: Int? = null,
-        sampleSkippedIds: List<Int> = emptyList()
+        sampleSkippedIds: List<Int> = emptyList(),
+        durationMs: Int? = null
     ) {
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val parts = mutableListOf("[$timestamp]", "op=${sanitize(operation, 40)}")
@@ -48,8 +52,9 @@ object SyncDiagnostics {
             parts += "http=$statusCode"
         }
         if (!errorCode.isNullOrBlank()) {
-            parts += "code=${sanitize(errorCode, 60)}"
+            parts += "err=${sanitize(errorCode, 60)}"
         }
+        if (durationMs != null) parts += "ms=$durationMs"
         if (uploadedCount != null) {
             parts += "up=$uploadedCount"
         }
@@ -68,25 +73,50 @@ object SyncDiagnostics {
 
         runCatching { Log.i("MaimaiSync", line) }
 
-        synchronized(lock) {
+        diskQueue.execute {
             entries.addLast(line)
             while (entries.size > MAX_ENTRIES) {
                 entries.removeFirst()
             }
-            appendLineToFileLocked(line)
+            appendLineToFile(line)
         }
     }
 
-    fun exportText(): String = synchronized(lock) {
-        if (entries.isNotEmpty()) {
-            return entries.joinToString("\n")
+    internal fun elapsedMs(start: Long): Int =
+        ((System.nanoTime() - start) / 1_000_000).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+
+    // Never pass exception descriptions or arbitrary upstream error codes to the log.
+    internal fun failureFields(error: Throwable): Pair<Int?, String> {
+        fun http(value: Int?) = value?.takeIf { it in 100..599 }
+        return when (error) {
+            is CNDirectSyncError -> http(error.status) to error.category.name.lowercase(Locale.ROOT)
+            is MaimaiAPIException.HttpError -> http(error.code) to "http"
+            is MaimaiAPIException.BackendError -> http(error.statusCode) to
+                (error.errorCode.takeIf { it in backendCodes } ?: "backend")
+            is MaimaiAPIException.InvalidUrl -> null to "invalid_url"
+            is MaimaiAPIException.MissingCookie -> null to "missing_cookie"
+            is MaimaiAPIException.Unauthorized -> null to "unauthorized"
+            is MaimaiAPIException.OAuthStateMismatch -> null to "oauth_state_mismatch"
+            is MaimaiAPIException.OAuthDenied -> null to "oauth_denied"
+            is MaimaiAPIException.SyncInProgress -> null to "sync_in_progress"
+            is MaimaiAPIException.RecordSyncFailedAfterLogin -> null to "record_sync_failed_after_login"
+            is kotlinx.coroutines.CancellationException -> null to "cancelled"
+            is kotlinx.serialization.SerializationException -> null to "bad_payload"
+            is java.io.IOException -> null to "transport"
+            else -> null to "unexpected"
         }
-        val file = logFile ?: return ""
-        if (!file.exists()) return ""
-        return runCatching { file.readText(Charsets.UTF_8).trim() }.getOrDefault("")
     }
 
-    private fun appendLineToFileLocked(line: String) {
+    private val backendCodes = setOf(
+        "INVALID_ACCESS_KEY", "INVALID_SYNC_TOKEN", "MISSING_SYNC_TOKEN", "IP_BANNED", "IP_BLOCKED", "USER_NOT_ALLOWED",
+        "USER_ID_MISMATCH", "INVALID_QR", "QR_EXPIRED", "AIMEDB_REJECTED", "TITLE_LOGIN_REJECTED", "RATE_LIMITED",
+        "SYNC_IN_PROGRESS", "CLIENT_UPGRADE_REQUIRED", "UPSTREAM_CIRCUIT_OPEN", "UPSTREAM_ERROR", "NETWORK_TIMEOUT"
+    )
+
+    // Includes every record queued before export, including in unit tests.
+    fun exportText(): String = diskQueue.submit<String> { entries.joinToString("\n") }.get()
+
+    private fun appendLineToFile(line: String) {
         val file = logFile ?: return
         runCatching {
             file.parentFile?.mkdirs()
@@ -109,23 +139,20 @@ object SyncDiagnostics {
     }
 
     internal fun sanitize(raw: String, limit: Int = 280): String {
-        var singleLine = raw
-            .replace('\r', ' ')
-            .replace('\n', ' ')
-            .replace('"', '\'')
-        singleLine = SGWCMAID_REGEX.replace(singleLine, "[REDACTED]")
-        singleLine = BEARER_REGEX.replace(singleLine, "Bearer [REDACTED]")
-        singleLine = JWT_COOKIE_REGEX.replace(singleLine, "jwt_token=[REDACTED]")
-        singleLine = KEY_VALUE_SECRET_REGEX.replace(singleLine) { match ->
-            "${match.groupValues[1]}=[REDACTED]"
-        }
-        singleLine = LONG_HEX_REGEX.replace(singleLine, "[REDACTED]").trim()
+        val singleLine = redactionRegexes.fold(raw) { text, (regex, replacement) ->
+            regex.replace(text, replacement)
+        }.replace('\r', ' ').replace('\n', ' ').replace('"', '\'').trim()
         return if (singleLine.length <= limit) singleLine else singleLine.take(limit) + "…"
     }
 
-    private val SGWCMAID_REGEX = Regex("SGWCMAID[A-Za-z0-9+/=_-]*")
-    private val BEARER_REGEX = Regex("Bearer\\s+\\S+", RegexOption.IGNORE_CASE)
-    private val JWT_COOKIE_REGEX = Regex("jwt_token=[^;\\s]+", RegexOption.IGNORE_CASE)
-    private val KEY_VALUE_SECRET_REGEX = Regex("\\b(token|secret|password|cookie)\\s*[:=]\\s*\\S+", RegexOption.IGNORE_CASE)
-    private val LONG_HEX_REGEX = Regex("\\b[A-Fa-f0-9]{32,}\\b")
+    private val redactionRegexes = listOf(
+        Regex("""(?i)Bearer\s+\S+""") to "Bearer [REDACTED]",
+        Regex("""SGWCMAID[A-Za-z0-9+/=_-]*""") to "[REDACTED]",
+        Regex("""(?i)jwt_token=[^;\s]+""") to "jwt_token=[REDACTED]",
+        Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""") to "[REDACTED]",
+        Regex("""https?://[^\s'"<>]+""") to "[URL_REDACTED]",
+        Regex("""(?i)(host\s+['"]?)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(['"]?)""") to "$1[HOST_REDACTED]$2",
+        Regex("""(?i)([A-Za-z0-9_-]*(?:token|secret|password|cookie|key)|(?<![A-Za-z0-9_-])code)['"]?\s*[:=]\s*['"]?[^\s,;'"&}]+['"]?""") to "$1=[REDACTED]",
+        Regex("""\b[A-Fa-f0-9]{32,}\b""") to "[REDACTED]"
+    )
 }

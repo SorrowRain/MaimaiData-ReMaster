@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -386,7 +387,8 @@ fun AppInsetToggleRow(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     Row(
         modifier = modifier
@@ -394,6 +396,7 @@ fun AppInsetToggleRow(
             .defaultMinSize(minHeight = AppTheme.rowMinHeight)
             .toggleable(
                 value = checked,
+                enabled = enabled,
                 role = Role.Switch,
                 onValueChange = onCheckedChange
             )
@@ -409,6 +412,7 @@ fun AppInsetToggleRow(
         )
         Switch(
             checked = checked,
+            enabled = enabled,
             onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.White,
@@ -416,4 +420,23 @@ fun AppInsetToggleRow(
             )
         )
     }
+}
+
+
+@Composable
+fun AppExternalLinkRow(
+    title: String,
+    subtitle: String? = null,
+    value: String? = null,
+    monospacedSubtitle: Boolean = false,
+    onClick: () -> Unit
+) {
+    AppInsetRow(title = title, subtitle = subtitle, monospacedSubtitle = monospacedSubtitle,
+        onClick = onClick, trailing = {
+            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s), verticalAlignment = Alignment.CenterVertically) {
+                if (value != null) Text(value, style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null,
+                    tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
+            }
+        })
 }

@@ -22,6 +22,9 @@ struct RatingToolsView: View {
         NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
+                    if let announcement = store.syncAnnouncement {
+                        AppNoticeBanner(announcement: announcement) { store.dismissAnnouncement(announcement) }
+                    }
                     ratingSummaryCard
                     recordsAndProgressSection
                     calculatorsSection

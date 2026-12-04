@@ -8,6 +8,8 @@
 MaimaiData-ReMaster/
 ├── MaimaiData-iOS/        # iOS 客户端（SwiftUI，iOS 17.0+，支持 iOS 26+ Liquid Glass）
 ├── MaimaiData-Android/    # Android 客户端（Jetpack Compose + Material 3，Android 8.0+ / API 26+）
+├── cloudflare-edge/       # 可选 Cloudflare Workers 边缘服务（签名公告/配置分发、无标识活跃统计与问题反馈）
+├── shared_test_vectors/   # 双端共享验签、脱敏与协议兼容性测试向量
 ├── SHARED_SPEC.md         # 双端共享数据源、三级节流、多区服算分与牌子规则契约
 ├── AGENTS.md              # 双端防偏移协同开发规范
 └── LICENSE                # Apache License 2.0
@@ -33,7 +35,7 @@ MaimaiData-ReMaster/
 ### iOS (`MaimaiData-iOS/`)
 
 - **环境要求**：Xcode 26+；应用支持 iOS 17.0+
-- **单元测试**（27 项用例）：
+- **单元测试**（当前单元测试集）：
 
 ```bash
 cd MaimaiData-iOS
@@ -46,7 +48,7 @@ xcodebuild test \
 ### Android (`MaimaiData-Android/`)
 
 - **环境要求**：JDK 17 / 21，Android SDK Platform 35
-- **单元测试与构建**（27 项用例）：
+- **单元测试与构建**（当前单元测试集）：
 
 ```bash
 cd MaimaiData-Android

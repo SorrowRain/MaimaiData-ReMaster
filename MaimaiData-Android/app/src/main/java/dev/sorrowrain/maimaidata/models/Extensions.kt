@@ -56,6 +56,11 @@ fun Color.brightened(
 
 /** Compares dotted version strings component-wise so digit-count changes never invert ordering. */
 object VersionString {
+    fun compare(lhs: String, rhs: String): Int {
+        if (isNewer(lhs, rhs)) return 1
+        return if (isNewer(rhs, lhs)) -1 else 0
+    }
+
     fun isNewer(candidate: String, than: String): Boolean {
         val lhs = candidate.split(".")
         val rhs = than.split(".")

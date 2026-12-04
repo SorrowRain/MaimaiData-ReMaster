@@ -1,4 +1,4 @@
--keepattributes *Annotation*, InnerClasses
+-keepattributes *Annotation*, InnerClasses, SourceFile, LineNumberTable
 -dontnote kotlinx.serialization.AnnotationsKt
 
 -keepclassmembers class kotlinx.serialization.json.** {

@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "configVersion": 2026120201,
+  "issuedAt": "2026-12-02T00:00:00Z",
+  "audience": "bootstrap",
+  "payload": {
+    "minSupportedVersion": "1.0.0",
+    "disabledFeatures": [],
+    "latestRelease": {
+      "version": "1.3.0",
+      "notes": "修复同步问题并改进曲库体验。",
+      "androidDownloadUrl": "https://edge.example.com/releases/ReMaiData-v1.3.0.apk",
+      "androidSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "iosTestFlightUrl": "https://testflight.apple.com/join/example",
+      "githubReleaseUrl": "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.3.0"
+    },
+    "announcements": [{
+      "id": "welcome-2026", "revision": 1, "priority": 10, "level": "info",
+      "placement": "global", "channel": "all", "platform": "all",
+      "minAppVersion": "1.0.0", "maxAppVersion": "2.0.0",
+      "startsAt": "2026-12-02T00:00:00Z", "expiresAt": "2027-01-01T00:00:00Z",
+      "dismissible": true, "title": "欢迎使用", "body": "查看最新版本与公告。",
+      "actionUrl": "https://example.com/news"
+    }]
+  }
+}

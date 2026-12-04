@@ -312,6 +312,35 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
     }
 }
 
+/// Link row with an external destination instead of a navigation chevron.
+struct AppExternalLinkRow: View {
+    let title: String
+    var subtitle: String? = nil
+    var value: String? = nil
+    var monospacedSubtitle = false
+    let url: URL
+
+    var body: some View {
+        Link(destination: url) {
+            AppInsetRow(title: title, subtitle: subtitle, monospacedSubtitle: monospacedSubtitle) {
+                HStack(spacing: AppTheme.Space.s) {
+                    if let value {
+                        Text(value)
+                            .font(AppTheme.Typography.body)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "arrow.up.right.square")
+                        .font(AppTheme.Typography.captionBold)
+                        .foregroundStyle(AppTheme.accentText)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 /// Standard toggle switch row inside `AppInsetGroup`.
 struct AppInsetToggleRow: View {
     let title: String

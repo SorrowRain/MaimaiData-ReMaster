@@ -41,9 +41,16 @@ captures/
 *.jks
 *.keystore
 *.p12
+*.pem
 *.mobileprovision
 keystore.properties
 MaimaiData-iOS/Config/Local.xcconfig
+
+# Cloudflare Edge local config & deps
+cloudflare-edge/wrangler.toml
+cloudflare-edge/node_modules/
+cloudflare-edge/package-lock.json
+cloudflare-edge/.wrangler/
 
 # Local marketing assets
 marketing/
