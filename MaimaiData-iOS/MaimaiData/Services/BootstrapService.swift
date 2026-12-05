@@ -74,8 +74,8 @@ final class BootstrapService {
         self.defaults = defaults
         cacheURL = directoryURL.appendingPathComponent("bootstrap_envelope_v1.json")
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 5
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 8
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: configuration)
         cached = loadVerifiedDisk()

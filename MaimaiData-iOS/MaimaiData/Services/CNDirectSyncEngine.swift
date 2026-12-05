@@ -9,7 +9,7 @@ import UIKit
 
 struct CNDirectSyncError: LocalizedError {
     enum Category: String {
-        case transport, titleDecrypt = "title_decrypt", titleHTTP = "title_http", aimeHTTP = "aime_http", badPayload = "bad_payload"
+        case transport, tls, titleDecrypt = "title_decrypt", titleHTTP = "title_http", aimeHTTP = "aime_http", badPayload = "bad_payload"
     }
     let category: Category
     let status: Int?
@@ -20,7 +20,7 @@ struct CNDirectSyncError: LocalizedError {
     }
 
     var isConfigRefreshable: Bool {
-        category == .titleDecrypt || (category == .titleHTTP && (400...599).contains(status ?? 0))
+        category == .titleDecrypt || category == .tls || (category == .titleHTTP && (400...599).contains(status ?? 0))
     }
     var isAmbiguousLogin: Bool {
         [.transport, .titleDecrypt, .badPayload].contains(category) ||
@@ -37,7 +37,8 @@ final class CNDirectSyncEngine: Sendable {
     private let titleURL: URL
     private let aime: URLSession
     private let title: URLSession
-    private let titleTrust: TitleTrust
+    private let aimeTrust: PinnedTrust
+    private let titleTrust: PinnedTrust
 
     init(config: DirectSyncRemoteConfig) throws {
         self.config = config
@@ -46,8 +47,9 @@ final class CNDirectSyncEngine: Sendable {
         }
         self.aimeURL = aimeURL
         self.titleURL = titleURL
-        titleTrust = try TitleTrust(pem: config.titleCaCertPem)
-        aime = Self.makeSession(timeout: config.requestTimeoutSec)
+        aimeTrust = try PinnedTrust(pem: config.aimeCaCertPem)
+        titleTrust = try PinnedTrust(pem: config.titleCaCertPem)
+        aime = Self.makeSession(timeout: config.requestTimeoutSec, trust: aimeTrust)
         title = Self.makeSession(timeout: config.requestTimeoutSec, trust: titleTrust)
     }
 
@@ -56,7 +58,7 @@ final class CNDirectSyncEngine: Sendable {
         title.invalidateAndCancel()
     }
 
-    private static func makeSession(timeout: Int, trust: TitleTrust = TitleTrust()) -> URLSession {
+    private static func makeSession(timeout: Int, trust: PinnedTrust) -> URLSession {
         let options = URLSessionConfiguration.ephemeral
         options.connectionProxyDictionary = [:]
         options.httpShouldSetCookies = false
@@ -67,10 +69,8 @@ final class CNDirectSyncEngine: Sendable {
         return URLSession(configuration: options, delegate: trust, delegateQueue: nil)
     }
 
-    private class TitleTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private class PinnedTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         let anchors: [SecCertificate]
-
-        override convenience init() { self.init(anchors: []) }
 
         init(anchors: [SecCertificate]) {
             self.anchors = anchors
@@ -105,8 +105,23 @@ final class CNDirectSyncEngine: Sendable {
         }
     }
 
-    static func apiHash(_ targetApi: String, _ obfuscateParam: String) -> String {
-        hex(Insecure.MD5.hash(data: Data((targetApi + "MaimaiChn" + obfuscateParam).utf8)))
+    static func apiHash(_ targetApi: String, _ obfuscateParam: String, salt: String = "MaimaiChn") -> String {
+        hex(Insecure.MD5.hash(data: Data((targetApi + salt + obfuscateParam).utf8)))
+    }
+
+    static func titleRequestHeaders(hash: String, ua: String, maiEncoding: String, cookies: String = "") -> [String: String] {
+        // Session endpoints (UserLoginApi/UserLogoutApi) return HTTP 200 with an empty body for any
+        // non-empty Accept-Encoding; an explicit empty value suppresses CFNetwork's automatic gzip header.
+        var headers = [
+            "User-Agent": hash + "#" + ua,
+            "Content-Type": "application/json",
+            "Mai-Encoding": maiEncoding,
+            "charset": "UTF-8",
+            "Content-Encoding": "deflate",
+            "Accept-Encoding": ""
+        ]
+        if !cookies.isEmpty { headers["Cookie"] = cookies }
+        return headers
     }
 
     private static func hex(_ bytes: some Sequence<UInt8>) -> String {
@@ -257,11 +272,12 @@ final class CNDirectSyncEngine: Sendable {
         let userRivalData: Data?
     }
     private struct Login: Decodable { let returnCode: Int }
-    private struct MusicPage: Decodable {
+    private struct Logout: Decodable { let returnCode: Int? }
+    struct MusicPage: Decodable {
         let nextIndex: Int?
         let userMusicList, userRivalMusicList: [Song]?
         struct Song: Decodable {
-            let musicId: Int
+            let musicId: Int?
             let userMusicDetailList, userRivalMusicDetailList: [Detail]?
         }
         struct Detail: Decodable {
@@ -351,7 +367,7 @@ final class CNDirectSyncEngine: Sendable {
             }
             return rival.userRivalData?.rivalName ?? ""
         } catch let error as CNDirectSyncError {
-            if failOnTransport && error.category == .transport { throw error }
+            if failOnTransport && (error.category == .transport || error.category == .tls) { throw error }
             return ""
         }
     }
@@ -446,7 +462,7 @@ final class CNDirectSyncEngine: Sendable {
     #endif
 
     // One delegate-driven request: completion-handler tasks do not deliver response headers early.
-    private final class LoginTransfer: TitleTrust, URLSessionDataDelegate, @unchecked Sendable {
+    private final class LoginTransfer: PinnedTrust, URLSessionDataDelegate, @unchecked Sendable {
         private let lock = NSLock()
         private var task: URLSessionDataTask?
         private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
@@ -564,12 +580,12 @@ final class CNDirectSyncEngine: Sendable {
             defer { cleanup.invalidateAndCancel() }
             let start = DispatchTime.now().uptimeNanoseconds
             do {
-                let result: Login = try await self.callTitle("UserLogoutApi", payload.merging(["type": 4]) { _, new in new },
+                let result: Logout = try await self.callTitle("UserLogoutApi", payload.merging(["type": 4]) { _, new in new },
                     ua: client, cookies: cookies, via: cleanup, retryable: false)
-                if result.returnCode == 1 {
-                    self.breadcrumb("UserLogout 完成（returnCode=\(result.returnCode)）", since: start, status: 200)
+                if let code = result.returnCode, code != 1 {
+                    self.breadcrumb("UserLogout 失败（rejected，returnCode=\(code)）", since: start, status: 200, code: "rejected")
                 } else {
-                    self.breadcrumb("UserLogout 失败（rejected，returnCode=\(result.returnCode)）", since: start, status: 200, code: "rejected")
+                    self.breadcrumb("UserLogout 完成\(result.returnCode.map { "（returnCode=\($0)）" } ?? "")", since: start, status: 200)
                 }
             } catch {
                 let fields = SyncDiagnostics.failureFields(error)
@@ -607,7 +623,8 @@ final class CNDirectSyncEngine: Sendable {
                     for detail in (full ? song.userMusicDetailList : song.userRivalMusicDetailList) ?? [] {
                         if full, (detail.playCount ?? 0) <= 0 { continue }
                         let candidate = detail.musicId ?? 0
-                        let id = full && candidate > 0 ? candidate : song.musicId
+                        let id = full && candidate > 0 ? candidate : (song.musicId ?? 0)
+                        guard id > 0 else { continue }
                         let achievement = detail.achievement ?? 0
                         records.append(SyncBackendRecordDTO(songId: id, levelIndex: Self.canonicalizeLevelIndex(id, detail.level ?? 0),
                             achievements: Self.scaleAchievement(achievement), dxScore: detail.deluxscoreMax ?? 0,
@@ -638,16 +655,14 @@ final class CNDirectSyncEngine: Sendable {
     private func callTitle<T: Decodable>(_ api: String, _ payload: [String: any Sendable], ua: String,
         cookies: String = "", via session: URLSession? = nil, retryable: Bool = true,
         loginTransfer: LoginTransfer? = nil) async throws -> T {
-        let hash = Self.apiHash(api, config.titleObfuscateParam)
+        let resolvedApi = config.resolvedTitleApiName(api)
+        let hash = Self.apiHash(resolvedApi, config.titleObfuscateParam, salt: config.titleApiHashSalt)
         let url = titleURL.appendingPathComponent(hash)
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        for (key, value) in ["User-Agent": hash + "#" + ua, "Content-Type": "application/json",
-                             "Mai-Encoding": config.titleMaiEncoding, "charset": "UTF-8",
-                             "Content-Encoding": "deflate", "Accept-Encoding": "identity"] {
+        for (key, value) in Self.titleRequestHeaders(hash: hash, ua: ua, maiEncoding: config.titleMaiEncoding, cookies: cookies) {
             request.setValue(value, forHTTPHeaderField: key)
         }
-        if !cookies.isEmpty { request.setValue(cookies, forHTTPHeaderField: "Cookie") }
         request.httpBody = try Self.encrypt(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes]),
                                            config.titleAesKey, config.titleAesIv)
         return try await Self.retry(allowed: retryable, decrypt: true) {
@@ -677,8 +692,22 @@ final class CNDirectSyncEngine: Sendable {
         } catch let error as CNDirectSyncError { throw error }
         catch {
             try Task.checkCancellation()
-            throw CNDirectSyncError(.transport)
+            throw CNDirectSyncError(Self.isTLSError(error) ? .tls : .transport)
         }
+    }
+
+    static func isTLSError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else { return false }
+        return [
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorServerCertificateHasBadDate,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasUnknownRoot,
+            NSURLErrorServerCertificateNotYetValid,
+            NSURLErrorClientCertificateRejected,
+            NSURLErrorClientCertificateRequired
+        ].contains(nsError.code)
     }
 
     private static func retry<T>(allowed: Bool, decrypt: Bool, operation: () async throws -> T) async throws -> T {

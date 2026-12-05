@@ -78,7 +78,7 @@ class BootstrapService(
     private data class Cached(val envelope: VerifiedEnvelope, val payload: BootstrapPayload)
     private val cacheFile = AtomicFile(File(directory, "bootstrap_envelope_v1.json"))
     private val mutex = Mutex()
-    private val client = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build()
     @Volatile private var cached: Cached? = loadVerifiedDisk()
 
     val disabledFeatures: Set<String> get() = cached?.payload?.disabledFeatures.orEmpty().toSet()

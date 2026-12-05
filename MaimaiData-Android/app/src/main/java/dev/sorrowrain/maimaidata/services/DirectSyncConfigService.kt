@@ -37,10 +37,19 @@ internal data class DirectSyncRemoteConfig(
     val titleMaiEncoding: String,
     val titleInsecureSkipVerify: Boolean? = null, // Legacy envelope field; never used for TLS.
     val titleCaCertPem: String? = null,
+    val aimeCaCertPem: String? = null,
+    val titleApiHashSalt: String? = null,
+    val titleApiNames: Map<String, String>? = null,
     val requestTimeoutSec: Int = 25,
     val qrClockSkewSec: Int = 60,
     val keychips: List<DirectKeychipConfig>
 ) {
+    val resolvedTitleApiHashSalt: String get() = titleApiHashSalt?.trim()?.takeIf(String::isNotEmpty) ?: "MaimaiChn"
+    val resolvedTitleApiNames: Map<String, String> get() = titleApiNames.orEmpty().mapNotNull { (key, value) ->
+        key.trim().takeIf(String::isNotEmpty)?.let { it to value.trim() }
+    }.filter { it.second.isNotEmpty() }.toMap()
+    fun resolvedTitleApiName(api: String): String = resolvedTitleApiNames[api] ?: api
+
     fun validated(): DirectSyncRemoteConfig {
         fun isHttps(value: String, allowQuery: Boolean = false): Boolean = runCatching {
             val url = URI(value)
@@ -68,7 +77,12 @@ internal class DirectSyncConfigService(
     private val json = Json { ignoreUnknownKeys = true }
     private val diskFile = AtomicFile(File(directory, "direct_sync_config_envelope_v1.json"))
     private val mutex = Mutex()
-    private val client = OkHttpClient.Builder().callTimeout(5, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
 
     private class Flight(val forced: Boolean, val result: CompletableDeferred<LoadedDirectSyncConfig> = CompletableDeferred())
     private var inFlight: Flight? = null

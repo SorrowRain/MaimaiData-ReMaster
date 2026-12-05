@@ -49,6 +49,7 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
@@ -56,8 +57,8 @@ import kotlin.coroutines.resumeWithException
 
 internal class CNDirectSyncError(val category: Category, val status: Int? = null) :
     Exception("国服直连服务器暂时不可用，请稍后再试") {
-    enum class Category { TRANSPORT, TITLE_DECRYPT, TITLE_HTTP, AIME_HTTP, BAD_PAYLOAD }
-    val isConfigRefreshable: Boolean get() = category == Category.TITLE_DECRYPT ||
+    enum class Category { TRANSPORT, TLS, TITLE_DECRYPT, TITLE_HTTP, AIME_HTTP, BAD_PAYLOAD }
+    val isConfigRefreshable: Boolean get() = category == Category.TITLE_DECRYPT || category == Category.TLS ||
         (category == Category.TITLE_HTTP && status != null && status in 400..599)
     val isAmbiguousLogin: Boolean get() = category == Category.TRANSPORT ||
         category == Category.TITLE_DECRYPT || category == Category.BAD_PAYLOAD ||
@@ -65,20 +66,22 @@ internal class CNDirectSyncError(val category: Category, val status: Int? = null
 }
 
 internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
-    private val aime = clientBuilder(config.requestTimeoutSec).build()
-    private val title = clientBuilder(config.requestTimeoutSec).apply { configureTitleTrust() }.build()
+    private val aime = clientBuilder(config.requestTimeoutSec, config.aimeCaCertPem, "aime").build()
+    private val title = clientBuilder(config.requestTimeoutSec, config.titleCaCertPem, "title").build()
 
-    private fun clientBuilder(timeout: Int) = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
-        .followRedirects(false).retryOnConnectionFailure(false).callTimeout(timeout.toLong(), TimeUnit.SECONDS)
-        .connectTimeout(0, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).writeTimeout(0, TimeUnit.SECONDS)
+    private fun clientBuilder(timeout: Int, pemValue: String?, aliasPrefix: String): OkHttpClient.Builder =
+        OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
+            .followRedirects(false).retryOnConnectionFailure(false).callTimeout(timeout.toLong(), TimeUnit.SECONDS)
+            .connectTimeout(0, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).writeTimeout(0, TimeUnit.SECONDS)
+            .apply { configureCaTrust(pemValue, aliasPrefix) }
 
-    private fun OkHttpClient.Builder.configureTitleTrust() {
-        val pem = config.titleCaCertPem?.takeIf { it.isNotBlank() } ?: return
+    private fun OkHttpClient.Builder.configureCaTrust(pemValue: String?, aliasPrefix: String) {
+        val pem = pemValue?.takeIf { it.isNotBlank() } ?: return
         val extra = try {
             val certificates = CertificateFactory.getInstance("X.509").generateCertificates(pem.byteInputStream())
             require(certificates.isNotEmpty())
             val store = KeyStore.getInstance(KeyStore.getDefaultType()).apply { load(null, null) }
-            certificates.forEachIndexed { index, certificate -> store.setCertificateEntry("title-$index", certificate) }
+            certificates.forEachIndexed { index, certificate -> store.setCertificateEntry("$aliasPrefix-$index", certificate) }
             trustManager(store)
         } catch (_: Exception) { throw MaimaiAPIException.Unauthorized("国服直连证书配置无效") }
         val system = trustManager(null)
@@ -111,13 +114,14 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         @Serializable data class Data(val rivalName: String? = null)
     }
     @Serializable private data class Login(val returnCode: Int)
-    @Serializable private data class MusicPage(
-        val nextIndex: Int = 0, val userMusicList: List<Song>? = null, val userRivalMusicList: List<Song>? = null
+    @Serializable private data class Logout(val returnCode: Int? = null)
+    @Serializable internal data class MusicPage(
+        val nextIndex: Long = 0, val userMusicList: List<Song>? = null, val userRivalMusicList: List<Song>? = null
     ) {
-        @Serializable data class Song(
-            val musicId: Int, val userMusicDetailList: List<Detail>? = null, val userRivalMusicDetailList: List<Detail>? = null
+        @Serializable internal data class Song(
+            val musicId: Int = 0, val userMusicDetailList: List<Detail>? = null, val userRivalMusicDetailList: List<Detail>? = null
         )
-        @Serializable data class Detail(
+        @Serializable internal data class Detail(
             val musicId: Int = 0, val level: Int = 0, val playCount: Int = 0, val achievement: Int = 0,
             val comboStatus: Int = 0, val syncStatus: Int = 0, val deluxscoreMax: Int = 0
         )
@@ -198,7 +202,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         }
         rival.userRivalData?.rivalName.orEmpty()
     } catch (error: CNDirectSyncError) {
-        if (failOnTransport && error.category == CNDirectSyncError.Category.TRANSPORT) throw error
+        if (failOnTransport && (error.category == CNDirectSyncError.Category.TRANSPORT || error.category == CNDirectSyncError.Category.TLS)) throw error
         ""
     }
 
@@ -281,12 +285,12 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             val cleanup = title.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
             val start = System.nanoTime()
             try {
-                val result = callTitle<Login>("UserLogoutApi", session + ("type" to JsonPrimitive(4)), ua = clientId,
+                val result = callTitle<Logout>("UserLogoutApi", session + ("type" to JsonPrimitive(4)), ua = clientId,
                     cookies = cookies, client = cleanup, retryable = false)
-                if (result.returnCode == 1) {
-                    breadcrumb("UserLogout 完成（returnCode=${result.returnCode}）", start, status = 200)
-                } else {
+                if (result.returnCode != null && result.returnCode != 1) {
                     breadcrumb("UserLogout 失败（rejected，returnCode=${result.returnCode}）", start, status = 200, code = "rejected")
+                } else {
+                    breadcrumb("UserLogout 完成${result.returnCode?.let { "（returnCode=$it）" }.orEmpty()}", start, status = 200)
                 }
             } catch (error: Exception) {
                 val (status, code) = SyncDiagnostics.failureFields(error)
@@ -297,8 +301,8 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
 
     private suspend fun fetchMusic(uid: Long, cookies: String? = null): List<SyncBackendRecordDTO> {
         val full = cookies != null
-        var next = 0
-        val seen = mutableSetOf(0)
+        var next = 0L
+        val seen = mutableSetOf(0L)
         val records = mutableListOf<SyncBackendRecordDTO>()
         val start = System.nanoTime()
         val step = if (full) "UserMusic" else "UserRivalMusic"
@@ -323,6 +327,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
                     for (detail in (if (full) song.userMusicDetailList else song.userRivalMusicDetailList).orEmpty()) {
                         if (full && detail.playCount <= 0) continue
                         val id = if (full && detail.musicId > 0) detail.musicId else song.musicId
+                        if (id <= 0) continue
                         records += SyncBackendRecordDTO(id, canonicalizeLevelIndex(id, detail.level),
                             scaleAchievement(detail.achievement), detail.deluxscoreMax,
                             if (full) mapComboStatus(detail.comboStatus) else if (detail.achievement >= 1_010_000) "app" else "",
@@ -345,11 +350,10 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
     private suspend inline fun <reified T> callTitle(api: String, payload: Map<String, JsonElement>, ua: String,
         cookies: String = "", client: OkHttpClient = title, retryable: Boolean = true,
         noinline onCookies: ((String) -> Unit)? = null): T {
-        val hash = apiHash(api, config.titleObfuscateParam)
-        val request = Request.Builder().url(config.titleApiEndpoint + hash).header("User-Agent", "$hash#$ua")
-            .header("Content-Type", "application/json").header("Mai-Encoding", config.titleMaiEncoding)
-            .header("charset", "UTF-8").header("Content-Encoding", "deflate").header("Accept-Encoding", "identity")
-            .apply { if (cookies.isNotEmpty()) header("Cookie", cookies) }
+        val resolvedApi = config.resolvedTitleApiName(api)
+        val hash = apiHash(resolvedApi, config.titleObfuscateParam, config.resolvedTitleApiHashSalt)
+        val request = Request.Builder().url(config.titleApiEndpoint + hash)
+            .headers(titleRequestHeaders(hash, ua, config.titleMaiEncoding, cookies))
             .post(encrypt(JsonObject(payload.toSortedMap()).toString().encodeToByteArray(), config.titleAesKey,
                 config.titleAesIv).oneShotBody()).build()
         return retry(allowed = retryable, decrypt = true) {
@@ -366,7 +370,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWithException(CNDirectSyncError(CNDirectSyncError.Category.TRANSPORT))
+                    continuation.resumeWithException(CNDirectSyncError(if (e is SSLException) CNDirectSyncError.Category.TLS else CNDirectSyncError.Category.TRANSPORT))
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
@@ -399,7 +403,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
     companion object {
         private const val MAX_BODY = 16 * 1024 * 1024
         private const val MAX_PAGINATION_PAGES = 200
-        private val json = Json { ignoreUnknownKeys = true }
+        private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
         private val jsonMediaType = "application/json".toMediaType()
         private val random = SecureRandom()
         private val shanghai = ZoneId.of("Asia/Shanghai")
@@ -430,7 +434,20 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         private fun digest(kind: String, input: String): String = MessageDigest.getInstance(kind)
             .digest(input.encodeToByteArray()).joinToString("") { "%02x".format(Locale.ROOT, it) }
 
-        fun apiHash(targetApi: String, obfuscateParam: String) = digest("MD5", targetApi + "MaimaiChn" + obfuscateParam)
+        fun apiHash(targetApi: String, obfuscateParam: String, salt: String = "MaimaiChn") = digest("MD5", targetApi + salt + obfuscateParam)
+
+        fun titleRequestHeaders(hash: String, ua: String, maiEncoding: String, cookies: String = ""): okhttp3.Headers =
+            // Session endpoints (UserLoginApi/UserLogoutApi) return HTTP 200 with an empty body for any
+            // non-empty Accept-Encoding; an explicit empty value suppresses OkHttp's automatic gzip header.
+            okhttp3.Headers.Builder()
+                .add("User-Agent", "$hash#$ua")
+                .add("Content-Type", "application/json")
+                .add("Mai-Encoding", maiEncoding)
+                .add("charset", "UTF-8")
+                .add("Content-Encoding", "deflate")
+                .add("Accept-Encoding", "")
+                .apply { if (cookies.isNotEmpty()) add("Cookie", cookies) }
+                .build()
 
         private fun crypt(input: ByteArray, aesKey: String, aesIv: String, operation: Int): ByteArray {
             val key = aesKey.encodeToByteArray()

@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import MaimaiData
 
@@ -215,6 +216,126 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(config.requestTimeoutSec, 25)
         XCTAssertEqual(config.qrClockSkewSec, 60)
         XCTAssertNil(config.titleInsecureSkipVerify)
+    }
+
+    func testDirectSyncConfigOverridesAndTitleHeaders() throws {
+        let payload = #"{"aimeDBUrl":"https://example.invalid/qr","aimeDBCommonKey":"key","titleApiEndpoint":"https://example.invalid/title","titleAesKey":"0123456789abcdef0123456789abcdef","titleAesIv":"0123456789abcdef","titleObfuscateParam":"param","titleMaiEncoding":"encoding","keychips":[{"clientId":"12345678","regionId":0,"placeId":0}]}"#.data(using: .utf8)!
+        let legacy = try JSONDecoder().decode(DirectSyncRemoteConfig.self, from: payload)
+        XCTAssertNil(legacy.aimeCaCertPem)
+        XCTAssertEqual(legacy.titleApiHashSalt, "MaimaiChn")
+        XCTAssertEqual(legacy.titleApiNames, [:])
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        fields["aimeCaCertPem"] = "custom-ca"
+        fields["titleApiHashSalt"] = "  custom-salt  "
+        fields["titleApiNames"] = [" UserLoginApi ": " LoginV2 ", " ": "ignored", "empty": "  "]
+        let custom = try JSONDecoder().decode(DirectSyncRemoteConfig.self, from: JSONSerialization.data(withJSONObject: fields))
+        XCTAssertEqual(custom.aimeCaCertPem, "custom-ca")
+        XCTAssertEqual(custom.titleApiHashSalt, "custom-salt")
+        XCTAssertEqual(custom.resolvedTitleApiName("UserLoginApi"), "LoginV2")
+        XCTAssertEqual(custom.resolvedTitleApiName("UserLogoutApi"), "UserLogoutApi")
+        fields["titleApiHashSalt"] = "  "
+        let blank = try JSONDecoder().decode(DirectSyncRemoteConfig.self, from: JSONSerialization.data(withJSONObject: fields))
+        XCTAssertEqual(blank.titleApiHashSalt, "MaimaiChn")
+        XCTAssertEqual(CNDirectSyncEngine.apiHash("LoginV2", "param", salt: custom.titleApiHashSalt),
+                       CNDirectSyncEngine.apiHash("LoginV2", "param", salt: "custom-salt"))
+        let headers = CNDirectSyncEngine.titleRequestHeaders(hash: "hash", ua: "client", maiEncoding: "enc", cookies: "sid=1")
+        XCTAssertEqual(headers["Accept-Encoding"], "")
+        XCTAssertEqual(headers["Content-Type"], "application/json")
+        XCTAssertEqual(headers["User-Agent"], "hash#client")
+        XCTAssertEqual(headers["Mai-Encoding"], "enc")
+        XCTAssertEqual(headers["Content-Encoding"], "deflate")
+        XCTAssertEqual(headers["charset"], "UTF-8")
+        XCTAssertEqual(headers["Cookie"], "sid=1")
+    }
+
+    func testTitleAcceptEncodingRemainsEmptyOnWire() async throws {
+        let serverFD = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(serverFD, 0)
+        defer { close(serverFD) }
+        var reuse: Int32 = 1
+        setsockopt(serverFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(serverFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bound, 0)
+        XCTAssertEqual(listen(serverFD, 1), 0)
+        var boundAddr = sockaddr_in()
+        var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let gotName = withUnsafeMutablePointer(to: &boundAddr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(serverFD, $0, &addrLen)
+            }
+        }
+        XCTAssertEqual(gotName, 0)
+        let port = UInt16(bigEndian: boundAddr.sin_port)
+
+        let captured = Task.detached(priority: .utility) { () -> String in
+            let clientFD = accept(serverFD, nil, nil)
+            guard clientFD >= 0 else { return "" }
+            defer { close(clientFD) }
+            var raw = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while raw.range(of: Data("\r\n\r\n".utf8)) == nil {
+                let count = read(clientFD, &buffer, buffer.count)
+                if count <= 0 { break }
+                raw.append(contentsOf: buffer[0..<count])
+            }
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = response.withCString { write(clientFD, $0, strlen($0)) }
+            return String(decoding: raw, as: UTF8.self)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/title")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data()
+        for (key, value) in CNDirectSyncEngine.titleRequestHeaders(hash: "hash", ua: "client", maiEncoding: "enc") {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        _ = try await session.data(for: request)
+        let wire = await captured.value
+        let headerLines = wire.components(separatedBy: "\r\n\r\n").first?.components(separatedBy: "\r\n") ?? []
+        XCTAssertTrue(headerLines.contains { $0.lowercased() == "accept-encoding:" || $0.lowercased() == "accept-encoding: " }, wire)
+        XCTAssertFalse(wire.lowercased().contains("accept-encoding: gzip"), wire)
+        XCTAssertFalse(wire.lowercased().contains("accept-encoding: identity"), wire)
+    }
+
+    func testInvalidAimeCertificateFailsEngineInitialization() throws {
+        let payload = #"{"aimeDBUrl":"https://example.invalid/qr","aimeDBCommonKey":"key","titleApiEndpoint":"https://example.invalid/title","titleAesKey":"0123456789abcdef0123456789abcdef","titleAesIv":"0123456789abcdef","titleObfuscateParam":"param","titleMaiEncoding":"encoding","aimeCaCertPem":"not a certificate","keychips":[{"clientId":"12345678","regionId":0,"placeId":0}]}"#.data(using: .utf8)!
+        let config = try JSONDecoder().decode(DirectSyncRemoteConfig.self, from: payload)
+        XCTAssertThrowsError(try CNDirectSyncEngine(config: config)) { error in
+            guard case MaimaiAPIError.unauthorized(let message) = error else { return XCTFail("Unexpected error") }
+            XCTAssertEqual(message, "国服直连证书配置无效")
+        }
+    }
+
+    func testMusicPageDecodesFullSyncEntryWithoutOuterMusicId() throws {
+        let fullPayload = #"{"userId":12345,"length":1,"nextIndex":200,"userMusicList":[{"length":1,"userMusicDetailList":[{"musicId":834,"level":3,"playCount":2,"achievement":1005000,"comboStatus":3,"syncStatus":1,"deluxscoreMax":1234}]}]}"#.data(using: .utf8)!
+        let fullPage = try JSONDecoder().decode(CNDirectSyncEngine.MusicPage.self, from: fullPayload)
+        XCTAssertEqual(fullPage.nextIndex, 200)
+        XCTAssertNil(fullPage.userMusicList?.first?.musicId)
+        XCTAssertEqual(fullPage.userMusicList?.first?.userMusicDetailList?.first?.musicId, 834)
+
+        let rivalPayload = #"{"userId":12345,"nextIndex":0,"userRivalMusicList":[{"musicId":834,"userRivalMusicDetailList":[{"level":3,"achievement":1005000,"deluxscoreMax":1234}]}]}"#.data(using: .utf8)!
+        let rivalPage = try JSONDecoder().decode(CNDirectSyncEngine.MusicPage.self, from: rivalPayload)
+        XCTAssertEqual(rivalPage.userRivalMusicList?.first?.musicId, 834)
+        XCTAssertNil(rivalPage.userRivalMusicList?.first?.userRivalMusicDetailList?.first?.musicId)
+
+        let tlsError = CNDirectSyncError(.tls)
+        XCTAssertTrue(tlsError.isConfigRefreshable)
+        XCTAssertFalse(tlsError.isAmbiguousLogin)
+        XCTAssertTrue(CNDirectSyncEngine.isTLSError(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
+        XCTAssertFalse(CNDirectSyncEngine.isTLSError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
     }
 
     func testSignedEnvelopeVerificationVectors() throws {

@@ -16,6 +16,9 @@ struct DirectSyncRemoteConfig: Sendable {
     let titleMaiEncoding: String
     let titleInsecureSkipVerify: Bool? // Legacy signed-envelope field; never used for TLS.
     let titleCaCertPem: String?
+    let aimeCaCertPem: String?
+    let titleApiHashSalt: String
+    let titleApiNames: [String: String]
     let requestTimeoutSec: Int
     let qrClockSkewSec: Int
     let keychips: [DirectKeychipConfig]
@@ -25,6 +28,9 @@ struct DirectSyncRemoteConfig: Sendable {
         let titleObfuscateParam, titleMaiEncoding: String
         let titleInsecureSkipVerify: Bool?
         let titleCaCertPem: String?
+        let aimeCaCertPem: String?
+        let titleApiHashSalt: String?
+        let titleApiNames: [String: String]?
         let requestTimeoutSec, qrClockSkewSec: Int?
         let keychips: [DirectKeychipConfig]
     }
@@ -48,12 +54,24 @@ struct DirectSyncRemoteConfig: Sendable {
               !payload.keychips.isEmpty, payload.keychips.allSatisfy({
                   $0.clientId.trimmingCharacters(in: .whitespacesAndNewlines).count >= 8
               }) else { throw MaimaiAPIError.unauthorized("国服直连配置无效，请稍后再试") }
+        let trimmedSalt = payload.titleApiHashSalt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let salt = trimmedSalt.isEmpty ? "MaimaiChn" : trimmedSalt
+        let names = (payload.titleApiNames ?? [:]).reduce(into: [String: String]()) { result, entry in
+            let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty, !value.isEmpty { result[key] = value }
+        }
         return Self(aimeDBUrl: payload.aimeDBUrl, aimeDBCommonKey: payload.aimeDBCommonKey, titleApiEndpoint: titleWithSlash,
                     titleAesKey: payload.titleAesKey, titleAesIv: payload.titleAesIv,
                     titleObfuscateParam: payload.titleObfuscateParam, titleMaiEncoding: payload.titleMaiEncoding,
                     titleInsecureSkipVerify: payload.titleInsecureSkipVerify, titleCaCertPem: payload.titleCaCertPem,
+                    aimeCaCertPem: payload.aimeCaCertPem, titleApiHashSalt: salt, titleApiNames: names,
                     requestTimeoutSec: timeout, qrClockSkewSec: skew, keychips: payload.keychips)
     }
+}
+
+extension DirectSyncRemoteConfig {
+    func resolvedTitleApiName(_ api: String) -> String { titleApiNames[api] ?? api }
 }
 
 extension DirectSyncRemoteConfig: Decodable {
@@ -86,8 +104,8 @@ final class DirectSyncConfigService {
         self.defaults = defaults
         self.edge = edge
         let options = URLSessionConfiguration.ephemeral
-        options.timeoutIntervalForRequest = 5
-        options.timeoutIntervalForResource = 5
+        options.timeoutIntervalForRequest = 12
+        options.timeoutIntervalForResource = 12
         options.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: options)
     }

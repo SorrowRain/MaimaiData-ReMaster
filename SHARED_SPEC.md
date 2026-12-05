@@ -68,7 +68,7 @@
 ## 4. Edge Bootstrap、应用公告、零 ID 活跃统计与直连配置
 
 - 编译期注入 `EDGE_SERVICE_BASE_URL` 与 `EDGE_PUBLIC_KEY_K1/K2`，仅允许 HTTPS 或本机 HTTP，且至少配置一把公钥；未配置时 Edge 请求静默跳过。
-- `/v1/bootstrap` 总超时 5 秒，缓存有效期 6 小时（负时间差视为过期），原始签名信封原子落盘至 `bootstrap_envelope_v1.json`。每次读盘重新验证 `bootstrap` audience、P-256 签名及历史最高 `configVersion`，拒绝回退。仅在磁盘存在已验证缓存时携带 ETag，304 更新检查时间并复用该缓存，错误静默回退。
+- `/v1/bootstrap` 总超时 8 秒，缓存有效期 6 小时（负时间差视为过期），原始签名信封原子落盘至 `bootstrap_envelope_v1.json`。每次读盘重新验证 `bootstrap` audience、P-256 签名及历史最高 `configVersion`，拒绝回退。仅在磁盘存在已验证缓存时携带 ETag，304 更新检查时间并复用该缓存，错误静默回退。
 - 公告按 global / sync 位置、平台、安装渠道、版本范围和时间窗口筛选，强制可解析 `expiresAt`，有效期截断至 `(startsAt ?? issuedAt) + 30 天`（二者均缺失时忽略该公告）。按优先级降序、ID 升序每个位置展示一条，以 `id:revision` 记录关闭且剪除失效键。正文使用最多 500 字的纯文本，只接受 HTTPS 操作链接，App Store 渠道屏蔽 APK / GitHub Releases 下载链接。
 - 匿名统计默认开启，可通过持久化 `enableAnonymousTelemetry` 关闭。启用时仅发送 `X-App-Platform`、`X-App-Version`、`X-OS-Major` 和非空 `X-Active`，不创建用户或设备标识。按 UTC 日、ISO 周、月边界，仅将发生变化的 `d,w,m` 以逗号连接；成功处理 HTTP 200 / 304 后才保存各边界标记。
 
@@ -81,6 +81,6 @@
 
 ### Stage 3：国服直连协议热更新
 
-- 仅在绑定、快速或完整同步时从 `GET /v1/config/s1.json` 加载，不在冷启动读取或请求。使用 `config` audience 验证 P-256 签名和最高已接受 `configVersion`，并检查 `minAppVersion`。原始签名信封原子保存至 `direct_sync_config_envelope_v1.json`，每次读盘重新验证。
+- 仅在绑定、快速或完整同步时从 `GET /v1/config/s1.json` 加载（总超时 12 秒），不在冷启动读取或请求。使用 `config` audience 验证 P-256 签名和最高已接受 `configVersion`，并检查 `minAppVersion`。原始签名信封原子保存至 `direct_sync_config_envelope_v1.json`，每次读盘重新验证。
 - 正常检查周期为 24 小时（负时差视为过期）；仅随已验证的磁盘信封携带 ETag，304 更新时间。拉取失败可复用已验证且兼容的配置。快速同步遇到游戏端解密失败或 HTTP 4xx/5xx 时，单飞强制刷新（持久化 10 分钟冷却，负时差视为过期），仅在获得更高版本时重试一次。绑定与完整同步遇到可刷新配置错误时刷新配置，若版本严格更新则提示重新获取二维码。国服直连前使用 15 分钟短 TTL 检查引导配置与即时停用开关。
-- 直连请求使用系统网络安全校验与可选的自定义 CA 信任链。共享协议测试向量使用测试密钥与占位地址，签名确保完整性与真实性，不提供保密性；配置不包含玩家信息，不将玩家数据、二维码、凭据或成绩发送到 Edge。
+- 直连请求使用系统网络安全校验与可选的自定义 CA 信任链，并支持通过已签名配置按需覆盖可选协议参数。共享协议测试向量使用测试密钥与占位地址，签名确保完整性与真实性，不提供保密性；配置不包含玩家信息，不将玩家数据、二维码、凭据或成绩发送到 Edge。

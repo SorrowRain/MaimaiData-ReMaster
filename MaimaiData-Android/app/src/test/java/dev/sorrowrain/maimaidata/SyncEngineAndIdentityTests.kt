@@ -25,6 +25,7 @@ import dev.sorrowrain.maimaidata.models.WritebackSummary
 import dev.sorrowrain.maimaidata.services.AppAnnouncement
 import dev.sorrowrain.maimaidata.services.BootstrapService
 import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
+import dev.sorrowrain.maimaidata.services.CNDirectSyncError
 import dev.sorrowrain.maimaidata.services.DirectSyncRemoteConfig
 import dev.sorrowrain.maimaidata.services.EdgeServiceConfig
 import dev.sorrowrain.maimaidata.services.EdgeReleaseInfo
@@ -43,18 +44,28 @@ import dev.sorrowrain.maimaidata.services.SyncHistoryStore
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.net.Proxy
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.time.Instant
 import java.util.Base64
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 class SyncEngineAndIdentityTests {
     @Test
@@ -251,6 +262,86 @@ class SyncEngineAndIdentityTests {
         assertEquals(25, config.requestTimeoutSec)
         assertEquals(60, config.qrClockSkewSec)
         assertNull(config.titleInsecureSkipVerify)
+    }
+
+    @Test
+    fun testDirectSyncConfigOverridesAndTitleHeaders() {
+        val payload = """{"aimeDBUrl":"https://example.invalid/qr","aimeDBCommonKey":"key","titleApiEndpoint":"https://example.invalid/title","titleAesKey":"0123456789abcdef0123456789abcdef","titleAesIv":"0123456789abcdef","titleObfuscateParam":"param","titleMaiEncoding":"encoding","keychips":[{"clientId":"12345678","regionId":0,"placeId":0}]}"""
+        val legacy = Json.decodeFromString<DirectSyncRemoteConfig>(payload)
+        assertNull(legacy.aimeCaCertPem)
+        assertEquals("MaimaiChn", legacy.resolvedTitleApiHashSalt)
+        assertTrue(legacy.resolvedTitleApiNames.isEmpty())
+        val custom = Json.decodeFromString<DirectSyncRemoteConfig>(payload.dropLast(1) + ",\"aimeCaCertPem\":\"custom-ca\",\"titleApiHashSalt\":\"  custom-salt  \",\"titleApiNames\":{\" UserLoginApi \":\" LoginV2 \",\" \":\"ignored\",\"empty\":\"  \"}}")
+        assertEquals("custom-ca", custom.aimeCaCertPem)
+        assertEquals("custom-salt", custom.resolvedTitleApiHashSalt)
+        assertEquals("LoginV2", custom.resolvedTitleApiName("UserLoginApi"))
+        assertEquals("UserLogoutApi", custom.resolvedTitleApiName("UserLogoutApi"))
+        val blank = Json.decodeFromString<DirectSyncRemoteConfig>(payload.dropLast(1) + ",\"titleApiHashSalt\":\"  \"}")
+        assertEquals("MaimaiChn", blank.resolvedTitleApiHashSalt)
+        assertEquals(CNDirectSyncEngine.apiHash("LoginV2", "param", "custom-salt"),
+            CNDirectSyncEngine.apiHash("LoginV2", "param", custom.resolvedTitleApiHashSalt))
+        val headers = CNDirectSyncEngine.titleRequestHeaders("hash", "client", "enc", "sid=1")
+        assertEquals("", headers["Accept-Encoding"])
+        assertEquals("application/json", headers["Content-Type"])
+        assertEquals("hash#client", headers["User-Agent"])
+        assertEquals("enc", headers["Mai-Encoding"])
+        assertEquals("deflate", headers["Content-Encoding"])
+        assertEquals("UTF-8", headers["charset"])
+        assertEquals("sid=1", headers["Cookie"])
+    }
+
+    @Test
+    fun testTitleAcceptEncodingRemainsEmptyOnWire() {
+        ServerSocket(0).use { server ->
+            val requestHeaders = CompletableFuture<String>()
+            Thread {
+                server.accept().use { socket ->
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))
+                    val lines = mutableListOf<String>()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        lines += line
+                    }
+                    requestHeaders.complete(lines.joinToString("\n"))
+                    socket.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+            }.apply { isDaemon = true; start() }
+            val request = Request.Builder().url("http://127.0.0.1:${server.localPort}/title")
+                .headers(CNDirectSyncEngine.titleRequestHeaders("hash", "client", "enc")).get().build()
+            OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build().newCall(request).execute().close()
+            val wire = requestHeaders.get(5, TimeUnit.SECONDS)
+            assertTrue(wire.split("\n").any { it.equals("Accept-Encoding: ", ignoreCase = true) || it.equals("Accept-Encoding:", ignoreCase = true) })
+            assertFalse(wire.lowercase(Locale.ROOT).contains("accept-encoding: gzip"))
+            assertFalse(wire.lowercase(Locale.ROOT).contains("accept-encoding: identity"))
+        }
+    }
+
+    @Test
+    fun testInvalidAimeCertificateFailsEngineInitialization() {
+        val payload = """{"aimeDBUrl":"https://example.invalid/qr","aimeDBCommonKey":"key","titleApiEndpoint":"https://example.invalid/title","titleAesKey":"0123456789abcdef0123456789abcdef","titleAesIv":"0123456789abcdef","titleObfuscateParam":"param","titleMaiEncoding":"encoding","aimeCaCertPem":"not a certificate","keychips":[{"clientId":"12345678","regionId":0,"placeId":0}]}"""
+        val error = runCatching { CNDirectSyncEngine(Json.decodeFromString<DirectSyncRemoteConfig>(payload).validated()) }.exceptionOrNull()
+        assertTrue(error is MaimaiAPIException.Unauthorized)
+        assertEquals("国服直连证书配置无效", error?.message)
+    }
+
+    @Test
+    fun testMusicPageDecodesFullSyncEntryWithoutOuterMusicId() {
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val fullPayload = """{"userId":12345,"length":1,"nextIndex":200,"userMusicList":[{"length":1,"userMusicDetailList":[{"musicId":834,"level":3,"playCount":2,"achievement":1005000,"comboStatus":3,"syncStatus":1,"deluxscoreMax":1234}]}]}"""
+        val fullPage = json.decodeFromString<CNDirectSyncEngine.MusicPage>(fullPayload)
+        assertEquals(200L, fullPage.nextIndex)
+        assertEquals(0, fullPage.userMusicList?.first()?.musicId)
+        assertEquals(834, fullPage.userMusicList?.first()?.userMusicDetailList?.first()?.musicId)
+
+        val rivalPayload = """{"userId":12345,"nextIndex":0,"userRivalMusicList":[{"musicId":834,"userRivalMusicDetailList":[{"level":3,"achievement":1005000,"deluxscoreMax":1234}]}]}"""
+        val rivalPage = json.decodeFromString<CNDirectSyncEngine.MusicPage>(rivalPayload)
+        assertEquals(834, rivalPage.userRivalMusicList?.first()?.musicId)
+        assertEquals(0, rivalPage.userRivalMusicList?.first()?.userRivalMusicDetailList?.first()?.musicId)
+
+        val tlsError = CNDirectSyncError(CNDirectSyncError.Category.TLS)
+        assertTrue(tlsError.isConfigRefreshable)
+        assertFalse(tlsError.isAmbiguousLogin)
     }
 
     @Test
