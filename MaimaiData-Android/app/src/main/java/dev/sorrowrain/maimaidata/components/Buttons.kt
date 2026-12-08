@@ -16,9 +16,6 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.pager.PagerState
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,18 +40,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
+import kotlin.math.abs
 
 /**
  * Clean Material 3 filled primary button (`48.dp` standard height, `52.dp` input companion height).
@@ -387,51 +381,6 @@ fun AppCircleIconButton(
     }
 }
 
-@Composable
-fun AppPagerTabs(options: List<String>, pagerState: PagerState, onSelect: (Int) -> Unit) {
-    val indicatorColor = AppTheme.accentText
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .selectableGroup()
-            .drawBehind {
-                val tabWidth = size.width / options.size
-                val page = pagerState.currentPage + pagerState.currentPageOffsetFraction
-                val center = (page + 0.5f) * tabWidth
-                val centerX = if (layoutDirection == LayoutDirection.Rtl) size.width - center else center
-                val width = 24.dp.toPx()
-                val height = 3.dp.toPx()
-                drawRoundRect(
-                    color = indicatorColor,
-                    topLeft = Offset(centerX - width / 2, size.height - height),
-                    size = Size(width, height),
-                    cornerRadius = CornerRadius(height / 2)
-                )
-            }
-    ) {
-        options.forEachIndexed { index, label ->
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .selectable(
-                        selected = pagerState.settledPage == index,
-                        role = Role.Tab,
-                        onClick = { onSelect(index) }
-                    )
-                    .defaultMinSize(minHeight = 48.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = label,
-                    style = AppTheme.AppTypography.inlineAction,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1
-                )
-            }
-        }
-    }
-}
-
 /**
  * Unified single-choice segmented control with consistent brand container, adaptive border,
  * and `inlineAction` typography across all screens and bottom sheets.
@@ -443,26 +392,28 @@ fun AppSegmentedControl(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    selectionPosition: Float = selectedIndex.toFloat()
 ) {
+    val scheme = MaterialTheme.colorScheme
     val activeBorder = AppTheme.accentText.copy(alpha = 0.55f)
-    val colors = SegmentedButtonDefaults.colors(
-        activeContainerColor = MaterialTheme.colorScheme.primaryContainer,
-        activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        activeBorderColor = activeBorder,
-        inactiveContainerColor = MaterialTheme.colorScheme.surface,
-        inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        inactiveBorderColor = MaterialTheme.colorScheme.outlineVariant
-    )
 
     SingleChoiceSegmentedButtonRow(modifier = modifier.fillMaxWidth()) {
         options.forEachIndexed { index, label ->
+            val weight = (1f - abs(selectionPosition - index)).coerceIn(0f, 1f)
+            val fill = lerp(scheme.surface, scheme.primaryContainer, weight)
+            val content = lerp(scheme.onSurfaceVariant, scheme.onPrimaryContainer, weight)
+            val border = lerp(scheme.outlineVariant, activeBorder, weight)
             SegmentedButton(
                 selected = selectedIndex == index,
                 onClick = { onSelect(index) },
                 enabled = enabled,
                 shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
-                colors = colors,
+                colors = SegmentedButtonDefaults.colors(
+                    activeContainerColor = fill, inactiveContainerColor = fill,
+                    activeContentColor = content, inactiveContentColor = content,
+                    activeBorderColor = border, inactiveBorderColor = border
+                ),
                 icon = {}
             ) {
                 Text(

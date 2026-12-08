@@ -26,7 +26,9 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
 
             VStack(spacing: AppTheme.cardSpacing) {
                 HStack(spacing: 0) {
-                    ForEach(pages, id: \.self) { page in
+                    ForEach(pages.indices, id: \.self) { index in
+                        let page = pages[index]
+                        let weight = max(0, 1 - abs(pagePosition - CGFloat(index)))
                         Button {
                             withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
                                 selectedPage = page
@@ -36,25 +38,20 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                                 .font(AppTheme.Typography.inlineAction)
                                 .lineLimit(1)
                                 .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(AppTheme.accentText.opacity(0.16 * weight))
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(page == currentPage ? .isSelected : [])
+                        if index < pages.count - 1 {
+                            Divider()
+                        }
                     }
                 }
-                .overlay(alignment: .bottom) {
-                    GeometryReader { geometry in
-                        let width = geometry.size.width / count
-                        let center = (pagePosition + 0.5) * width
-                        Capsule()
-                            .fill(AppTheme.accentText)
-                            .frame(width: 24)
-                            .position(x: isRTL ? geometry.size.width - center : center, y: geometry.size.height / 2)
-                    }
-                    .frame(height: 3)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                }
+                .fixedSize(horizontal: false, vertical: true)
+                .background(Color(.secondarySystemGroupedBackground))
+                .clipShape(Capsule())
+                .overlay { Capsule().strokeBorder(Color(.separator), lineWidth: 0.5).allowsHitTesting(false) }
 
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 0) {

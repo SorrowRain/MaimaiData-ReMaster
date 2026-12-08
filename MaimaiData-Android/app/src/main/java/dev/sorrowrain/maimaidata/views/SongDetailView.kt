@@ -84,7 +84,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppMetricTile
 import dev.sorrowrain.maimaidata.components.AppSectionCard
-import dev.sorrowrain.maimaidata.components.AppPagerTabs
+import dev.sorrowrain.maimaidata.components.AppSegmentedControl
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.GenreCapsuleTag
@@ -285,9 +285,10 @@ fun SongDetailScreen(
                         } else {
                             // 3. 3-Way Segmented Picker: 谱面概览 | Rating与推分 | 容错参考
                             item(key = "detail_segmented_tabs") {
-                                AppPagerTabs(
+                                AppSegmentedControl(
                                     options = DetailTab.entries.map { it.title },
-                                    pagerState = pagerState,
+                                    selectedIndex = pagerState.settledPage,
+                                    selectionPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
                                     onSelect = { page -> scope.launch { pagerState.animateScrollToPage(page) } }
                                 )
                             }
