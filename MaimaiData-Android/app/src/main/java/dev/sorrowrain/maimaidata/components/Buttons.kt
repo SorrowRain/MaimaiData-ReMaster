@@ -16,6 +16,9 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,9 +43,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
@@ -373,6 +381,51 @@ fun AppCircleIconButton(
                     imageVector = icon,
                     contentDescription = contentDescription,
                     modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun AppPagerTabs(options: List<String>, pagerState: PagerState, onSelect: (Int) -> Unit) {
+    val indicatorColor = AppTheme.accentText
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectableGroup()
+            .drawBehind {
+                val tabWidth = size.width / options.size
+                val page = pagerState.currentPage + pagerState.currentPageOffsetFraction
+                val center = (page + 0.5f) * tabWidth
+                val centerX = if (layoutDirection == LayoutDirection.Rtl) size.width - center else center
+                val width = 24.dp.toPx()
+                val height = 3.dp.toPx()
+                drawRoundRect(
+                    color = indicatorColor,
+                    topLeft = Offset(centerX - width / 2, size.height - height),
+                    size = Size(width, height),
+                    cornerRadius = CornerRadius(height / 2)
+                )
+            }
+    ) {
+        options.forEachIndexed { index, label ->
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .selectable(
+                        selected = pagerState.settledPage == index,
+                        role = Role.Tab,
+                        onClick = { onSelect(index) }
+                    )
+                    .defaultMinSize(minHeight = 48.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    style = AppTheme.AppTypography.inlineAction,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
                 )
             }
         }

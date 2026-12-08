@@ -20,8 +20,6 @@ struct SongDetailView: View {
 
     @State private var currentSong: SongData
     @State private var selectedChartIndex: Int
-    @State private var selectedTab: DetailTab = .overview
-    @State private var pageHeights: [DetailTab: CGFloat] = [:]
     @State private var showCoverZoom = false
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
@@ -58,27 +56,9 @@ struct SongDetailView: View {
                     if currentSong.isUtage {
                         overviewSection(chart: chart)
                     } else {
-                        Picker("详情分区", selection: $selectedTab.animation(.snappy(duration: 0.22))) {
-                            ForEach(DetailTab.allCases, id: \.self) { tab in
-                                Text(tab.title).tag(tab)
-                            }
+                        AppSegmentedPager(pages: DetailTab.allCases, title: \.title) { tab in
+                            tabContent(tab, chart: chart)
                         }
-                        .pickerStyle(.segmented)
-
-                        TabView(selection: $selectedTab) {
-                            ForEach(DetailTab.allCases, id: \.self) { tab in
-                                tabContent(tab, chart: chart)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                        pageHeights[tab] = height
-                                    }
-                                    .frame(maxHeight: .infinity, alignment: .top)
-                                    .tag(tab)
-                            }
-                        }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
-                        // A page-style TabView needs a height inside the vertical ScrollView.
-                        .frame(height: pageHeights[selectedTab] ?? pageHeights[.overview] ?? 1)
                     }
                 }
             }
@@ -102,7 +82,6 @@ struct SongDetailView: View {
             }
         }
         .sensoryFeedback(.selection, trigger: selectedChartIndex)
-        .sensoryFeedback(.selection, trigger: selectedTab)
         .sensoryFeedback(.selection, trigger: currentSong.id)
         .sensoryFeedback(.success, trigger: copyTrigger)
         .statusToast(toast)

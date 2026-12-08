@@ -1,5 +1,94 @@
 import SwiftUI
 
+struct AppSegmentedPager<Page: Hashable, Content: View>: View {
+    let pages: [Page]
+    let title: (Page) -> String
+    let content: (Page) -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var selectedPage: Page?
+    @State private var pagePosition: CGFloat = 0
+    @State private var heights: [Page: CGFloat] = [:]
+
+    init(pages: [Page], title: @escaping (Page) -> String, @ViewBuilder content: @escaping (Page) -> Content) {
+        self.pages = pages
+        self.title = title
+        self.content = content
+        _selectedPage = State(initialValue: pages.first)
+    }
+
+    var body: some View {
+        if let firstPage = pages.first {
+            let currentPage = selectedPage ?? firstPage
+            let count = CGFloat(pages.count)
+            let isRTL = layoutDirection == .rightToLeft
+
+            VStack(spacing: AppTheme.cardSpacing) {
+                HStack(spacing: 0) {
+                    ForEach(pages, id: \.self) { page in
+                        Button {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                                selectedPage = page
+                            }
+                        } label: {
+                            Text(title(page))
+                                .font(AppTheme.Typography.inlineAction)
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(page == currentPage ? .isSelected : [])
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    GeometryReader { geometry in
+                        let width = geometry.size.width / count
+                        let center = (pagePosition + 0.5) * width
+                        Capsule()
+                            .fill(AppTheme.accentText)
+                            .frame(width: 24)
+                            .position(x: isRTL ? geometry.size.width - center : center, y: geometry.size.height / 2)
+                    }
+                    .frame(height: 3)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+
+                ScrollView(.horizontal) {
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(pages, id: \.self) { page in
+                            content(page)
+                                .containerRelativeFrame(.horizontal)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                    heights[page] = height
+                                }
+                                .id(page)
+                        }
+                    }
+                    .scrollTargetLayout()
+                    .onGeometryChange(for: CGFloat.self) { geometry in
+                        let frame = geometry.frame(in: .scrollView(axis: .horizontal))
+                        let width = frame.width / count
+                        guard width > 0 else { return 0 }
+                        let offset = isRTL ? frame.maxX - width : -frame.minX
+                        return min(max(offset / width, 0), count - 1)
+                    } action: { position in
+                        pagePosition = position
+                    }
+                }
+                .scrollIndicators(.hidden)
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $selectedPage, anchor: .center)
+                .frame(height: heights[currentPage] ?? heights[firstPage], alignment: .top)
+            }
+            .sensoryFeedback(.selection, trigger: currentPage)
+        }
+    }
+}
+
 /// Primary action button with semantic layout presets.
 struct AppPrimaryButton: View {
     enum Style {
