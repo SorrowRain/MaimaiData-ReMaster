@@ -1,6 +1,7 @@
 package dev.sorrowrain.maimaidata
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,6 +40,15 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         dispatchOAuthCallbackIfPresent(intent)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (Build.MANUFACTURER.equals("HONOR", ignoreCase = true) && Build.VERSION.SDK_INT in 36..37) {
+            // MagicOS captures the edge touches that a full-screen activity would use for progress.
+            // Resubmit the layout after attachment so WM Shell sends progress to the back callback.
+            window.decorView.post { window.attributes = window.attributes }
+        }
     }
 
     override fun onResume() {

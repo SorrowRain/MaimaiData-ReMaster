@@ -43,6 +43,9 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
 import dev.sorrowrain.maimaidata.bridges.CustomTabOAuthLauncher
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
@@ -72,7 +75,7 @@ fun AddIdentitySheet(
     onWarningMessage: ((String) -> Unit)? = null
 ) {
     val store = LocalDataStore.current
-    var selectedChannel by rememberSaveable { mutableStateOf<SyncChannelKind?>(null) }
+    val navController = rememberNavController()
     var isSubmitting by remember { mutableStateOf(false) }
 
     val sheetState = rememberModalBottomSheetState(
@@ -111,54 +114,60 @@ fun AddIdentitySheet(
         tonalElevation = 0.dp
     ) {
         CompositionLocalProvider(LocalSurfaceLevel provides AppSurfaceLevel.Sheet) {
-            val activeChannel = selectedChannel
-            if (activeChannel == null) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
-                        .padding(bottom = AppTheme.Space.l),
-                    verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-                ) {
-                    AppSheetHeader(
-                        title = "添加档案",
-                        onClose = requestClose
-                    )
-
-                    AppSectionCard(
-                        title = "选择成绩来源",
-                        subtitle = "添加后还可以在档案详情里继续绑定其他账号"
+            NavHost(navController = navController, startDestination = "sources") {
+                composable("sources") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
+                            .padding(bottom = AppTheme.Space.l),
+                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                     ) {
-                        AppInsetGroup {
-                            availableChannels.forEachIndexed { idx, channel ->
-                                if (idx > 0) {
-                                    AppInsetDivider()
+                        AppSheetHeader(
+                            title = "添加档案",
+                            onClose = requestClose
+                        )
+
+                        AppSectionCard(
+                            title = "选择成绩来源",
+                            subtitle = "添加后还可以在档案详情里继续绑定其他账号"
+                        ) {
+                            AppInsetGroup {
+                                availableChannels.forEachIndexed { idx, channel ->
+                                    if (idx > 0) {
+                                        AppInsetDivider()
+                                    }
+                                    AppInsetRow(
+                                        title = channel.displayName,
+                                        subtitle = channel.sourceSubtitle(),
+                                        icon = channel.sourceIcon(),
+                                        iconTint = channel.sourceTint(),
+                                        showsChevron = true,
+                                        onClick = {
+                                            navController.navigate(channel.name) { launchSingleTop = true }
+                                        }
+                                    )
                                 }
-                                AppInsetRow(
-                                    title = channel.displayName,
-                                    subtitle = channel.sourceSubtitle(),
-                                    icon = channel.sourceIcon(),
-                                    iconTint = channel.sourceTint(),
-                                    showsChevron = true,
-                                    onClick = { selectedChannel = channel }
-                                )
                             }
                         }
                     }
                 }
-            } else {
-                ChannelBindFormContent(
-                    channel = activeChannel,
-                    targetIdentityId = null,
-                    onBack = { selectedChannel = null },
-                    onRequestClose = requestClose,
-                    onDismiss = forceClose,
-                    onSubmittingChange = { isSubmitting = it },
-                    onCompleted = onCompleted,
-                    onWarningMessage = onWarningMessage
-                )
+                SyncChannelKind.entries.forEach { channel ->
+                    composable(channel.name) {
+                        ChannelBindFormContent(
+                            channel = channel,
+                            targetIdentityId = null,
+                            onBack = { navController.popBackStack() },
+                            onRequestClose = requestClose,
+                            onDismiss = forceClose,
+                            onSubmittingChange = { isSubmitting = it },
+                            onCompleted = onCompleted,
+                            onWarningMessage = onWarningMessage
+                        )
+                    }
+                }
             }
         }
     }
@@ -236,8 +245,6 @@ private fun ChannelBindFormContent(
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
-    var secondaryStep by rememberSaveable(channel) { mutableStateOf(false) }
-
     var remarkName by rememberSaveable { mutableStateOf("") }
     var dfUsername by rememberSaveable { mutableStateOf("") }
 
@@ -252,10 +259,6 @@ private fun ChannelBindFormContent(
     var errorTitle by remember { mutableStateOf("授权或同步提示") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var shouldDismissAfterAlert by remember { mutableStateOf(false) }
-
-    BackHandler(enabled = secondaryStep && !isSubmitting) {
-        secondaryStep = false
-    }
 
     LaunchedEffect(isSubmitting) {
         onSubmittingChange(isSubmitting)
@@ -406,16 +409,7 @@ private fun ChannelBindFormContent(
         }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .navigationBarsPadding()
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
-            .padding(bottom = AppTheme.Space.l),
-        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-    ) {
+    ChannelBindFormPages(isSubmitting = isSubmitting, onBack = onBack) { secondaryStep, navigateBack, openTokenForm ->
         AppSheetHeader(
             title = when {
                 !secondaryStep -> "绑定${channel.displayName}"
@@ -423,7 +417,7 @@ private fun ChannelBindFormContent(
                 else -> "使用成绩导入密钥"
             },
             onClose = onRequestClose,
-            onBack = if (secondaryStep) ({ secondaryStep = false }) else onBack,
+            onBack = navigateBack,
             enabled = !isSubmitting
         )
 
@@ -498,7 +492,7 @@ private fun ChannelBindFormContent(
                                 AppInsetRow(
                                     title = "使用个人 API 密钥",
                                     showsChevron = true,
-                                    onClick = { if (!isSubmitting) secondaryStep = true }
+                                    onClick = openTokenForm
                                 )
                             }
                         }
@@ -587,7 +581,7 @@ private fun ChannelBindFormContent(
                                 AppInsetRow(
                                     title = "使用成绩导入密钥",
                                     showsChevron = true,
-                                    onClick = { if (!isSubmitting) secondaryStep = true }
+                                    onClick = openTokenForm
                                 )
                             }
                         }
@@ -642,6 +636,41 @@ private fun ChannelBindFormContent(
             }
         }
     )
+}
+
+@Composable
+private fun ChannelBindFormPages(
+    isSubmitting: Boolean,
+    onBack: (() -> Unit)?,
+    content: @Composable (secondaryStep: Boolean, navigateBack: (() -> Unit)?, openTokenForm: () -> Unit) -> Unit
+) {
+    val navController = rememberNavController()
+    val openTokenForm = {
+        if (!isSubmitting) navController.navigate("token") { launchSingleTop = true }
+    }
+    val backToChannel: () -> Unit = { navController.popBackStack() }
+    @Composable
+    fun FormPage(secondaryStep: Boolean, navigateBack: (() -> Unit)?) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
+                .padding(bottom = AppTheme.Space.l),
+            verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+        ) {
+            content(secondaryStep, navigateBack, openTokenForm)
+        }
+    }
+
+    NavHost(navController = navController, startDestination = "channel") {
+        composable("channel") { FormPage(secondaryStep = false, navigateBack = onBack) }
+        composable("token") { FormPage(secondaryStep = true, navigateBack = backToChannel) }
+    }
+    // A committed back gesture must not interrupt an in-flight binding.
+    BackHandler(enabled = isSubmitting) {}
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
