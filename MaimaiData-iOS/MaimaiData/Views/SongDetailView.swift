@@ -21,6 +21,7 @@ struct SongDetailView: View {
     @State private var currentSong: SongData
     @State private var selectedChartIndex: Int
     @State private var selectedTab: DetailTab = .overview
+    @State private var pageHeights: [DetailTab: CGFloat] = [:]
     @State private var showCoverZoom = false
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
@@ -64,7 +65,20 @@ struct SongDetailView: View {
                         }
                         .pickerStyle(.segmented)
 
-                        tabContent(chart: chart, genreColors: genreColors)
+                        TabView(selection: $selectedTab) {
+                            ForEach(DetailTab.allCases, id: \.self) { tab in
+                                tabContent(tab, chart: chart)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                        pageHeights[tab] = height
+                                    }
+                                    .frame(maxHeight: .infinity, alignment: .top)
+                                    .tag(tab)
+                            }
+                        }
+                        .tabViewStyle(.page(indexDisplayMode: .never))
+                        // A page-style TabView needs a height inside the vertical ScrollView.
+                        .frame(height: pageHeights[selectedTab] ?? pageHeights[.overview] ?? 1)
                     }
                 }
             }
@@ -314,8 +328,8 @@ struct SongDetailView: View {
     // MARK: - Segmented Tab Content
 
     @ViewBuilder
-    private func tabContent(chart: ResolvedChart, genreColors: (bg: Color, stroke: Color)) -> some View {
-        switch selectedTab {
+    private func tabContent(_ tab: DetailTab, chart: ResolvedChart) -> some View {
+        switch tab {
         case .overview:
             overviewSection(chart: chart)
         case .rating:

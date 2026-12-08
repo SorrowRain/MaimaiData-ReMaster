@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -103,6 +106,7 @@ import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 /**
  * Exact 3-tab layout matching iOS `SongDetailView.swift`:
@@ -152,8 +156,8 @@ fun SongDetailScreen(
         }
     }
 
-    var selectedTabOrdinal by rememberSaveable { mutableIntStateOf(0) }
-    val selectedTab = DetailTab.entries.getOrElse(selectedTabOrdinal) { DetailTab.OVERVIEW }
+    val pagerState = rememberPagerState { DetailTab.entries.size }
+    val scope = rememberCoroutineScope()
 
     var showCoverZoom by rememberSaveable { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -283,50 +287,42 @@ fun SongDetailScreen(
                             item(key = "detail_segmented_tabs") {
                                 AppSegmentedControl(
                                     options = DetailTab.entries.map { it.title },
-                                    selectedIndex = selectedTabOrdinal,
-                                    onSelect = { selectedTabOrdinal = it }
+                                    selectedIndex = pagerState.currentPage,
+                                    onSelect = { page -> scope.launch { pagerState.animateScrollToPage(page) } }
                                 )
                             }
 
-                            when (selectedTab) {
-                                DetailTab.OVERVIEW -> {
-                                    item(key = "tab_overview") {
-                                        OverviewSection(
+                            item(key = "detail_pages") {
+                                HorizontalPager(
+                                    state = pagerState,
+                                    verticalAlignment = Alignment.Top
+                                ) { page ->
+                                    when (DetailTab.entries[page]) {
+                                        DetailTab.OVERVIEW -> OverviewSection(
                                             song = song,
                                             chart = activeChart,
                                             onCopyText = copyToClipboard
                                         )
-                                    }
-                                }
-
-                                DetailTab.RATING -> {
-                                    item(key = "tab_rating") {
-                                        RatingSection(
-                                            song = song,
-                                            chart = activeChart
-                                        )
-                                    }
-                                }
-
-                                DetailTab.TOLERANCE -> {
-                                    item(key = "tab_tolerance") {
-                                        val metrics = activeChart.toleranceMetrics
-                                        if (metrics != null) {
-                                            ChartToleranceCard(
-                                                metrics = metrics,
-                                                finaleTheoreticalMax = activeChart.finaleTheoreticalMax(isDX = song.isDX),
-                                                tintColor = MaimaiConstants.genreTextColor(
-                                                    genre = song.basicInfo.genre,
-                                                    isDark = LocalIsDarkTheme.current
+                                        DetailTab.RATING -> RatingSection(song = song, chart = activeChart)
+                                        DetailTab.TOLERANCE -> {
+                                            val metrics = activeChart.toleranceMetrics
+                                            if (metrics != null) {
+                                                ChartToleranceCard(
+                                                    metrics = metrics,
+                                                    finaleTheoreticalMax = activeChart.finaleTheoreticalMax(isDX = song.isDX),
+                                                    tintColor = MaimaiConstants.genreTextColor(
+                                                        genre = song.basicInfo.genre,
+                                                        isDark = LocalIsDarkTheme.current
+                                                    )
                                                 )
-                                            )
-                                        } else {
-                                            AppSectionCard(title = "容错扣分参考") {
-                                                Text(
-                                                    text = "当前谱面暂无物量数据",
-                                                    style = AppTheme.AppTypography.body,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
+                                            } else {
+                                                AppSectionCard(title = "容错扣分参考") {
+                                                    Text(
+                                                        text = "当前谱面暂无物量数据",
+                                                        style = AppTheme.AppTypography.body,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
                                             }
                                         }
                                     }
