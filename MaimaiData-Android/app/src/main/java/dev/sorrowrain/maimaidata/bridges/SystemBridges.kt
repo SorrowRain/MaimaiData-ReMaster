@@ -16,7 +16,6 @@ import android.provider.MediaStore
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
-import androidx.activity.addCallback
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.browser.customtabs.CustomTabColorSchemeParams
@@ -799,11 +798,8 @@ private fun FullScreenBlackDialog(
                 )
             }
         }.apply {
-            setCancelable(false)
             setCanceledOnTouchOutside(false)
-            onBackPressedDispatcher.addCallback(this) {
-                currentOnDismiss()
-            }
+            setOnCancelListener { currentOnDismiss() }
         }
     }
 
