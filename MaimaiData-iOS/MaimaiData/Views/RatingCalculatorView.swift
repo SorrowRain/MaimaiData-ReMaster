@@ -125,8 +125,7 @@ struct RatingCalculatorView: View {
                                 ),
                                 range: 0...9,
                                 enabled: intPart < MaimaiConstants.maxLevelInteger,
-                                accessibilityLabel: "定数小数部分",
-                                accessibilityValue: ".\(decPart)"
+                                accessibilityLabel: "定数小数部分"
                             )
                         }
                     }

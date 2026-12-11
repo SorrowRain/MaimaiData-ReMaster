@@ -198,7 +198,6 @@ struct AppLabeledSliderRow: View {
     var isActive: Bool = true
     var enabled: Bool = true
     var accessibilityLabel: String? = nil
-    var accessibilityValue: String? = nil
 
     var body: some View {
         HStack(spacing: AppTheme.itemSpacing) {
@@ -214,7 +213,7 @@ struct AppLabeledSliderRow: View {
                 .disabled(!enabled)
                 .opacity(enabled ? 1 : 0.45)
                 .accessibilityLabel(accessibilityLabel ?? label)
-                .accessibilityValue(accessibilityValue ?? valueText)
+                .accessibilityValue(valueText)
         }
     }
 }

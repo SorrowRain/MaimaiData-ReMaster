@@ -186,8 +186,7 @@ fun RatingCalculatorScreen(
                                         },
                                         valueRange = 0..9,
                                         enabled = clampedIntPart < MaimaiConstants.MAX_LEVEL_INTEGER,
-                                        accessibilityLabel = "定数小数部分",
-                                        accessibilityValue = ".$effectiveDecPart"
+                                        accessibilityLabel = "定数小数部分"
                                     )
                                 }
                             }
