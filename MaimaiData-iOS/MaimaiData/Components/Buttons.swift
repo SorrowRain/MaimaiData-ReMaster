@@ -111,6 +111,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 ) { index in
                     selectionBinding.wrappedValue = pages[index]
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel(accessibilityTitle)
                 .padding(.horizontal, horizontalPadding)
 

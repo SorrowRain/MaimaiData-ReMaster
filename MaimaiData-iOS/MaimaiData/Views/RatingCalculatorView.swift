@@ -67,6 +67,7 @@ struct RatingCalculatorView: View {
                         mode = CalculatorMode.allCases[index]
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityLabel("计算模式")
 
                 switch mode {

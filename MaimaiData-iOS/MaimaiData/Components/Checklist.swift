@@ -97,7 +97,9 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                         segmentCount: CheckDisplayMode.standardModes.count,
                         selectedIndex: CheckDisplayMode.standardModes.firstIndex(of: displayMode) ?? 0
                     ) { index in
-                        displayMode = CheckDisplayMode.standardModes[index]
+                        withAnimation(.snappy(duration: 0.2)) {
+                            displayMode = CheckDisplayMode.standardModes[index]
+                        }
                     } content: { index, _ in
                         modeSegment(for: CheckDisplayMode.standardModes[index])
                     }
