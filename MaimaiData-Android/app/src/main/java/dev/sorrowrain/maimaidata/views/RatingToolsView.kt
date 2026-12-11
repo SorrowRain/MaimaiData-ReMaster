@@ -104,9 +104,7 @@ fun RatingToolsScreen(
     var isRenderingB50 by remember { mutableStateOf(false) }
     var b50PreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isPullRefreshing by remember { mutableStateOf(false) }
-    val summary = remember(store.records, store.songsById, store.serverRegion) {
-        store.best35AndBest15()
-    }
+    val summary = store.best50Summary
 
     suspend fun syncRecords(showToastOnSuccess: Boolean = true) {
         try {

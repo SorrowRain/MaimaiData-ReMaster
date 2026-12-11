@@ -55,6 +55,32 @@ struct AppSegmentedControl: View {
     }
 }
 
+/// Scroll-driven pager measurements. Held by reference so a scroll frame re-evaluates only
+/// `PagerHeight`, never the page content.
+@Observable
+private final class PagerMetrics<Page: Hashable> {
+    var position: CGFloat = 0
+    var heights: [Page: CGFloat] = [:]
+}
+
+private struct PagerHeight<Page: Hashable>: ViewModifier {
+    let pages: [Page]
+    let metrics: PagerMetrics<Page>
+
+    func body(content: Content) -> some View {
+        content.frame(height: height, alignment: .top)
+    }
+
+    private var height: CGFloat? {
+        let position = min(max(metrics.position, 0), CGFloat(pages.count - 1))
+        let lowerIndex = Int(position)
+        let upperIndex = min(lowerIndex + 1, pages.count - 1)
+        guard let lowerHeight = metrics.heights[pages[lowerIndex]] else { return nil }
+        let upperHeight = metrics.heights[pages[upperIndex]] ?? lowerHeight
+        return lowerHeight + (upperHeight - lowerHeight) * (position - CGFloat(lowerIndex))
+    }
+}
+
 struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     let pages: [Page]
     let accessibilityTitle: String
@@ -65,8 +91,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var selectedPage: Page?
-    @State private var pagePosition: CGFloat = 0
-    @State private var heights: [Page: CGFloat] = [:]
+    @State private var metrics = PagerMetrics<Page>()
 
     init(
         pages: [Page],
@@ -110,7 +135,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                                 .containerRelativeFrame(.horizontal)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                    heights[page] = height
+                                    metrics.heights[page] = height
                                 }
                                 .id(page)
                         }
@@ -123,30 +148,16 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                         let offset = isRTL ? frame.maxX - width : -frame.minX
                         return min(max(offset / width, 0), count - 1)
                     } action: { position in
-                        pagePosition = position
+                        metrics.position = position
                     }
                 }
                 .scrollIndicators(.hidden)
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $selectedPage, anchor: .center)
-                .frame(
-                    height: interpolatedHeight(defaultHeight: heights[currentPage] ?? heights[firstPage]),
-                    alignment: .top
-                )
+                .modifier(PagerHeight(pages: pages, metrics: metrics))
             }
             .sensoryFeedback(.selection, trigger: currentPage)
         }
-    }
-
-    private func interpolatedHeight(defaultHeight: CGFloat?) -> CGFloat? {
-        guard !pages.isEmpty else { return defaultHeight }
-        let clamped = min(max(pagePosition, 0), CGFloat(pages.count - 1))
-        let lowerIndex = Int(floor(clamped))
-        let upperIndex = min(lowerIndex + 1, pages.count - 1)
-        let fraction = clamped - CGFloat(lowerIndex)
-        guard let lowerHeight = heights[pages[lowerIndex]] ?? defaultHeight else { return defaultHeight }
-        let upperHeight = heights[pages[upperIndex]] ?? lowerHeight
-        return lowerHeight + (upperHeight - lowerHeight) * fraction
     }
 }
 

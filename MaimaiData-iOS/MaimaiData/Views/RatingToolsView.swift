@@ -24,7 +24,7 @@ struct RatingToolsView: View {
     }
 
     var body: some View {
-        let summary = store.best35AndBest15()
+        let summary = store.best50Summary
 
         NavigationStack(path: $path) {
             ScrollView {
@@ -310,7 +310,7 @@ struct RatingToolsView: View {
     private func generateBest50Image() async {
         isRenderingB50 = true
         defer { isRenderingB50 = false }
-        let summary = store.best35AndBest15()
+        let summary = store.best50Summary
         if let image = await Best50Renderer.render(
             playerName: store.activeB50PlayerName,
             songsById: store.songsById,

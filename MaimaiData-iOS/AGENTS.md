@@ -177,7 +177,7 @@ MaimaiData/
 | :--- | :--- | :--- |
 | `AppSegmentedTrack` | `Buttons.swift` | 等宽分段共用胶囊底槽与玻璃滑动选中块，选中项变化时带滑动动画 |
 | `AppSegmentedControl` | `Buttons.swift` | 基于 AppSegmentedTrack 的单行文字分段，最小高度 36pt |
-| `AppSegmentedPager` | `Buttons.swift` | 组合单行分段与横向分页，按分页位置插值页面高度 |
+| `AppSegmentedPager` | `Buttons.swift` | 组合单行分段与横向分页，按分页位置插值页面高度；滚动帧只更新高度，不重建页面内容 |
 | `AppPrimaryButton` | `Buttons.swift` | 主操作玻璃按钮：`.standard` 用于页面/表单底部通栏主按钮（46pt）；`.inputCompanion` 用于与 `AppTextField` 并排的操作按钮（50pt） |
 | `AppSecondaryButton` | `Buttons.swift` | 次级无底色玻璃按钮（46pt，如筛选弹窗底部的「重置选项」） |
 | `AppInlineButton` | `Buttons.swift` | 卡片标题栏右侧或行内的 12pt 紧凑胶囊操作按钮（支持图标、`isLoading` 与深色对比度提亮；凡卡片内「清空 / 重置 / 刷新 / 同步」一律使用它，禁止手写裸文字 `Button`） |
@@ -238,6 +238,9 @@ MaimaiData/
    - 增删源码/资源文件或修改构建配置时，必须同步维护 `project.yml` 与 `MaimaiData.xcodeproj/project.pbxproj`。
    - 当前工程固定为 **iPhone 竖屏应用**（`TARGETED_DEVICE_FAMILY = 1`），最低部署目标 `iOS 17.0`。
    - `MaimaiDataApp` 启动时通过 `XCTestConfigurationFilePath` 环境变量跳过 `store.bootstrap()`，确保单元测试宿主纯净、不发起真实网络请求。
+8. **渲染路径不重算全量派生数据 (`DataStore.best50Summary` & `AppSegmentedPager`)**：
+   - B35 / B15 拆表由 `DataStore.best50Summary` 缓存，仅在成绩、曲库或区服变化时重建；视图直接读取，严禁在 `body` 及其调用的函数里对全量成绩排序或遍历。
+   - 随滚动逐帧变化的量（如 `AppSegmentedPager` 的分页位置）放在只被小范围视图读取的引用对象里，不能作为承载页面内容的视图的 `@State`，否则每一帧都会重建全部页面内容。
 
 ---
 

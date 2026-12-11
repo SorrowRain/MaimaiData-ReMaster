@@ -6,7 +6,9 @@ import Observation
 final class DataStore {
     // MARK: - Domain Data
     private(set) var songs: [SongData] = []
-    private(set) var songsById: [Int: SongData] = [:]
+    private(set) var songsById: [Int: SongData] = [:] {
+        didSet { rebuildBest50Summary() }
+    }
     private(set) var levelCheckBuckets: [String: [LevelCheckDSBucket]] = [:]
     private(set) var catalogRevision = 0
     private var cnSongs: [SongData] = []
@@ -24,8 +26,12 @@ final class DataStore {
                 map["\(rec.songId)_\(rec.levelIndex)"] = rec
             }
             recordsByKey = map
+            rebuildBest50Summary()
         }
     }
+    /// B35 / B15 split of `records`. Rebuilt only when the records, the catalog or the region
+    /// change, so views can read it on every render.
+    private(set) var best50Summary = Best50Summary(b35: [], b15: [])
     private var recordsByKey: [String: ProberRecord] = [:]
     private var recordsOwnerIdentityId: String?
     /// Monotonic token distinguishing network-fetched records from a slower cache backfill.
@@ -134,7 +140,10 @@ final class DataStore {
     }
 
     var serverRegion: MaimaiConstants.ServerRegion {
-        didSet { UserDefaults.standard.set(serverRegion.rawValue, forKey: Keys.serverRegion) }
+        didSet {
+            UserDefaults.standard.set(serverRegion.rawValue, forKey: Keys.serverRegion)
+            rebuildBest50Summary()
+        }
     }
     var lastCNCatalogSync: Date? {
         didSet { UserDefaults.standard.set(lastCNCatalogSync?.timeIntervalSince1970, forKey: Keys.cnCatalogSync) }
@@ -2665,7 +2674,7 @@ final class DataStore {
     }
 
     private func prefetchBest50Covers() {
-        let split = best35AndBest15()
+        let split = best50Summary
         let b50Songs = (split.b35 + split.b15).compactMap { songsById[$0.songId] }
         guard !b50Songs.isEmpty else { return }
         Task(priority: .utility) {
@@ -2775,10 +2784,9 @@ final class DataStore {
 
     /// Baseline single-song rating a chart must exceed to increase total B50 rating.
     /// Returns `nil` when no score profile is logged in.
-    func b50BaselineRating(forSong song: SongData, difficultyIndex: Int, summary: Best50Summary? = nil) -> Int? {
+    func b50BaselineRating(forSong song: SongData, difficultyIndex: Int) -> Int? {
         guard isLoggedIn, !song.isUtage, song.isDisabled != true else { return nil }
-        let resolved = summary ?? best35AndBest15()
-        let bucket = song.basicInfo.isNew ? resolved.b15 : resolved.b35
+        let bucket = song.basicInfo.isNew ? best50Summary.b15 : best50Summary.b35
         let limit = song.basicInfo.isNew ? 15 : 35
         if song.numericId > 0,
            let existing = bucket.first(where: { $0.songId == song.numericId && $0.levelIndex == difficultyIndex }) {
@@ -2801,7 +2809,7 @@ final class DataStore {
         return nil
     }
 
-    func best35AndBest15() -> Best50Summary {
+    private func rebuildBest50Summary() {
         let region = serverRegion
         var oldList: [ProberRecord] = []
         var newList: [ProberRecord] = []
@@ -2822,9 +2830,7 @@ final class DataStore {
         }
         oldList.sort(by: Self.recordOrder)
         newList.sort(by: Self.recordOrder)
-        let b35 = Array(oldList.prefix(35))
-        let b15 = Array(newList.prefix(15))
-        return Best50Summary(b35: b35, b15: b15)
+        best50Summary = Best50Summary(b35: Array(oldList.prefix(35)), b15: Array(newList.prefix(15)))
     }
 
     private static func recordOrder(_ lhs: ProberRecord, _ rhs: ProberRecord) -> Bool {

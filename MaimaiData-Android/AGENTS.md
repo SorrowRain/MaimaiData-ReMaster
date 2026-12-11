@@ -77,6 +77,7 @@ app/src/main/java/dev/sorrowrain/maimaidata/
    - `SongFilterCriteria.isActive` 严禁包含 `keyword.isNotEmpty()`，防止中文输入法上屏瞬间筛选摘要卡片闪动。
    - 落雪 OAuth `refresh_token` 严格使用按档案 UUID 隔离的 `Mutex` 单飞刷新并立即落盘。
    - 下拉刷新网络请求运行在独立的 `SupervisorJob` 作用域中，防止界面重绘取消请求；异步加载本地成绩缓存受 `recordsEpoch` 保护。
+4. **组合过程不重算全量派生数据**：B35 / B15 拆表由 `DataStore.best50Summary`（`derivedStateOf`）缓存，仅在成绩、曲库或区服变化时重算；Composable 直接读取，禁止在组合过程中对全量成绩排序或遍历。
 
 设置页当前由顶部成绩档案卡、两组五行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `services/DirectSyncConfigService.kt`、`services/BootstrapService.kt`、`services/FeedbackService.kt` 与 `services/CrashReportStore.kt` 维护。
 

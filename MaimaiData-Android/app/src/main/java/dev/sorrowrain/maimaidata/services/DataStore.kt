@@ -2,6 +2,7 @@ package dev.sorrowrain.maimaidata.services
 
 import android.content.Context
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -158,6 +159,12 @@ class DataStore(context: Context) {
     private var recordsOwnerIdentityId: String? = null
     val records: List<ProberRecord>
         get() = _records
+
+    /**
+     * B35 / B15 split of [records]. Recomputed only when the records, the catalog or the region
+     * change, so composables can read it on every recomposition.
+     */
+    val best50Summary: Best50Summary by derivedStateOf { computeBest50Summary() }
 
     var catalogRevision: Int by mutableIntStateOf(0)
         private set
@@ -3236,7 +3243,7 @@ class DataStore(context: Context) {
     }
 
     private fun prefetchBest50Covers() {
-        val summary = best35AndBest15()
+        val summary = best50Summary
         val b50Songs = (summary.b35 + summary.b15).mapNotNull { songsById[it.songId] }
         if (b50Songs.isEmpty()) return
         storeScope.launch(Dispatchers.IO) {
@@ -3337,14 +3344,9 @@ class DataStore(context: Context) {
      * Baseline single-song rating a chart must exceed to increase total B50 rating.
      * Enabled across ALL 3 regions (`CN`, `INTL`, `JP`) whenever [isLoggedIn] is true.
      */
-    fun b50BaselineRating(
-        song: SongData,
-        difficultyIndex: Int,
-        summary: Best50Summary? = null
-    ): Int? {
+    fun b50BaselineRating(song: SongData, difficultyIndex: Int): Int? {
         if (!isLoggedIn || song.isUtage || song.isDisabled == true) return null
-        val resolved = summary ?: best35AndBest15()
-        val bucket = if (song.basicInfo.isNew) resolved.b15 else resolved.b35
+        val bucket = if (song.basicInfo.isNew) best50Summary.b15 else best50Summary.b35
         val limit = if (song.basicInfo.isNew) 15 else 35
         if (song.numericId > 0) {
             val existing = bucket.firstOrNull {
@@ -3360,7 +3362,7 @@ class DataStore(context: Context) {
         return 0
     }
 
-    fun best35AndBest15(): Best50Summary {
+    private fun computeBest50Summary(): Best50Summary {
         val region = serverRegion
         val oldList = ArrayList<ProberRecord>()
         val newList = ArrayList<ProberRecord>()
