@@ -47,6 +47,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import dev.sorrowrain.maimaidata.bridges.CustomTabOAuthLauncher
+import dev.sorrowrain.maimaidata.bridges.QRScannerDialog
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
@@ -424,8 +425,8 @@ private fun ChannelBindFormContent(
         when (channel) {
             SyncChannelKind.SELF_HOSTED -> {
                 AppSectionCard(
-                    title = "粘贴玩家二维码",
-                    subtitle = "获取玩家二维码，长按识别后复制文本"
+                    title = "玩家二维码",
+                    subtitle = "用相机扫描，或在微信里长按识别后粘贴文本"
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -694,9 +695,9 @@ fun FullSyncSheet(
     )
 
     val subtitle = if (store.identities.size > 1) {
-        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；获取玩家二维码，长按识别后复制文本"
+        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；用相机扫描，或在微信里长按识别后粘贴文本"
     } else {
-        "获取玩家二维码，长按识别后复制文本"
+        "用相机扫描，或在微信里长按识别后粘贴文本"
     }
 
     fun runFullSync() {
@@ -754,7 +755,7 @@ fun FullSyncSheet(
                 )
 
                 AppSectionCard(
-                    title = "粘贴玩家二维码",
+                    title = "玩家二维码",
                     subtitle = subtitle
                 ) {
                     Column(
@@ -793,6 +794,7 @@ private fun QRPasteInputRow(
     onValueChange: (String) -> Unit,
     onDone: () -> Unit
 ) {
+    var showScanner by remember { mutableStateOf(false) }
     AppPasteField(
         value = text,
         onValueChange = onValueChange,
@@ -801,8 +803,18 @@ private fun QRPasteInputRow(
             keyboardType = KeyboardType.Uri,
             imeAction = ImeAction.Done
         ),
-        keyboardActions = KeyboardActions(onDone = { onDone() })
+        keyboardActions = KeyboardActions(onDone = { onDone() }),
+        onScan = { showScanner = true }
     )
+    if (showScanner) {
+        QRScannerDialog(
+            onDismiss = { showScanner = false },
+            onScan = {
+                onValueChange(it.trim())
+                showScanner = false
+            }
+        )
+    }
 }
 
 private fun SyncChannelKind.sourceIcon(): ImageVector =

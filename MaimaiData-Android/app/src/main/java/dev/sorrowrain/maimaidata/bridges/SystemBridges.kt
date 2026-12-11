@@ -18,6 +18,11 @@ import android.view.WindowManager
 import androidx.activity.ComponentDialog
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.animation.core.animate
@@ -47,6 +52,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Share
@@ -56,6 +62,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -88,18 +95,29 @@ import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.findViewTreeViewModelStoreOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import dev.sorrowrain.maimaidata.R
+import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.theme.AppTheme
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.NotFoundException
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.HybridBinarizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -108,6 +126,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Saves PNG bitmaps into `Pictures/MaimaiData` via [MediaStore.Images.Media] on [Dispatchers.IO].
@@ -839,4 +859,117 @@ private fun ensureSoftwareBitmap(bitmap: Bitmap): Bitmap {
 private fun sanitizeFilePrefix(raw: String): String {
     val cleaned = raw.replace(Regex("[^A-Za-z0-9_\\-]"), "_").trim('_')
     return cleaned.ifEmpty { "MaimaiData" }
+}
+
+@Composable
+fun QRScannerDialog(onDismiss: () -> Unit, onScan: (String) -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val hasCamera = remember {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+    }
+    var permissionGranted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    var cameraUnavailable by remember { mutableStateOf(!hasCamera) }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permissionGranted = it
+        cameraUnavailable = !it
+    }
+    LaunchedEffect(Unit) {
+        if (hasCamera && !permissionGranted) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    FullScreenBlackDialog(onDismissRequest = onDismiss) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                topBar = {
+                    AppTopBar(title = "扫描玩家二维码", actions = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.Close, contentDescription = "关闭")
+                        }
+                    })
+                }
+            ) { padding ->
+                Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                    if (cameraUnavailable) {
+                        AppEmptyState(
+                            icon = Icons.Rounded.CameraAlt,
+                            title = "无法使用相机",
+                            description = "请在系统设置中允许 Re:MaiData 访问相机"
+                        )
+                    } else if (permissionGranted) {
+                        val previewView = remember { PreviewView(context) }
+                        val currentOnScan by rememberUpdatedState(onScan)
+                        DisposableEffect(lifecycleOwner, previewView) {
+                            val executor = Executors.newSingleThreadExecutor()
+                            val cameraFuture = ProcessCameraProvider.getInstance(context)
+                            val active = AtomicBoolean(true)
+                            val scanned = AtomicBoolean(false)
+                            var cameraProvider: ProcessCameraProvider? = null
+                            var analysis: ImageAnalysis? = null
+                            cameraFuture.addListener({
+                                if (active.get()) {
+                                    try {
+                                        val provider = cameraFuture.get()
+                                        cameraProvider = provider
+                                        val preview = Preview.Builder().build().also {
+                                            it.setSurfaceProvider(previewView.surfaceProvider)
+                                        }
+                                        val reader = MultiFormatReader().apply {
+                                            setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+                                        }
+                                        val imageAnalysis = ImageAnalysis.Builder()
+                                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                            .build()
+                                        analysis = imageAnalysis
+                                        imageAnalysis.setAnalyzer(executor) { image ->
+                                            try {
+                                                val plane = image.planes[0]
+                                                val buffer = plane.buffer
+                                                val bytes = ByteArray(image.width * image.height)
+                                                for (row in 0 until image.height) {
+                                                    for (column in 0 until image.width) {
+                                                        bytes[row * image.width + column] = buffer.get(row * plane.rowStride + column * plane.pixelStride)
+                                                    }
+                                                }
+                                                val source = PlanarYUVLuminanceSource(bytes, image.width, image.height, 0, 0, image.width, image.height, false)
+                                                val result = reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
+                                                if (scanned.compareAndSet(false, true)) {
+                                                    ContextCompat.getMainExecutor(context).execute {
+                                                        if (active.get()) currentOnScan(result.text)
+                                                    }
+                                                }
+                                            } catch (_: NotFoundException) {
+                                            } finally {
+                                                reader.reset()
+                                                image.close()
+                                            }
+                                        }
+                                        val selector = if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                                            CameraSelector.DEFAULT_BACK_CAMERA
+                                        } else {
+                                            CameraSelector.DEFAULT_FRONT_CAMERA
+                                        }
+                                        provider.bindToLifecycle(lifecycleOwner, selector, preview, imageAnalysis)
+                                    } catch (_: Exception) {
+                                        cameraUnavailable = true
+                                    }
+                                }
+                            }, ContextCompat.getMainExecutor(context))
+                            onDispose {
+                                active.set(false)
+                                analysis?.clearAnalyzer()
+                                cameraProvider?.unbindAll()
+                                executor.shutdown()
+                            }
+                        }
+                        AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize())
+                    }
+                }
+            }
+        }
+    }
 }

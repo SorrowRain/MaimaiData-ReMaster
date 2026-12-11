@@ -1,3 +1,5 @@
+import AVFoundation
+import VisionKit
 import SwiftUI
 import UIKit
 
@@ -126,9 +128,9 @@ struct FullSyncSheet: View {
 
     private var cardSubtitle: String {
         if store.identities.count > 1 {
-            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记；获取玩家二维码，长按识别后复制文本"
+            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记；用相机扫描，或在微信里长按识别后粘贴文本"
         }
-        return "获取玩家二维码，长按识别后复制文本"
+        return "用相机扫描，或在微信里长按识别后粘贴文本"
     }
 
     var body: some View {
@@ -136,7 +138,7 @@ struct FullSyncSheet: View {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
                     AppSectionCard(
-                        title: "粘贴玩家二维码",
+                        title: "玩家二维码",
                         subtitle: cardSubtitle
                     ) {
                         VStack(spacing: AppTheme.Space.m) {
@@ -271,8 +273,8 @@ private struct ChannelBindFormView: View {
 
     private var cnDirectSection: some View {
         AppSectionCard(
-            title: "粘贴玩家二维码",
-            subtitle: "获取玩家二维码，长按识别后复制文本"
+            title: "玩家二维码",
+            subtitle: "用相机扫描，或在微信里长按识别后粘贴文本"
         ) {
             VStack(spacing: AppTheme.Space.m) {
                 QRPasteInputRow(text: $qrContent) {
@@ -616,13 +618,51 @@ private struct ChannelSecondaryAuthView: View {
 private struct QRPasteInputRow: View {
     @Binding var text: String
     var onSubmit: (() -> Void)? = nil
+    @State private var showScanner = false
+    @State private var cameraAvailable: Bool?
 
     var body: some View {
         AppPasteField(
             placeholder: "粘贴链接或 SGWCMAID 开头的文本",
             text: $text,
-            onSubmit: onSubmit
+            onSubmit: onSubmit,
+            onScan: { showScanner = true }
         )
+        .sheet(isPresented: $showScanner) {
+            NavigationStack {
+                Group {
+                    if cameraAvailable == true {
+                        QRScannerView(onScan: { result in
+                            text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                            showScanner = false
+                        }, onUnavailable: { cameraAvailable = false })
+                    } else if cameraAvailable == false {
+                        ContentUnavailableView(
+                            "无法使用相机",
+                            systemImage: "camera",
+                            description: Text("请在系统设置中允许 Re:MaiData 访问相机")
+                        )
+                    }
+                }
+                .navigationTitle("扫描玩家二维码")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { showScanner = false }
+                    }
+                }
+                .task {
+                    guard DataScannerViewController.isSupported else {
+                        cameraAvailable = false
+                        return
+                    }
+                    let granted = await AVCaptureDevice.requestAccess(for: .video)
+                    guard !Task.isCancelled else { return }
+                    cameraAvailable = granted && DataScannerViewController.isAvailable
+                }
+                .onDisappear { cameraAvailable = nil }
+            }
+        }
     }
 }
 

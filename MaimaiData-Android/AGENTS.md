@@ -19,9 +19,9 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   ├── Containers.kt                # AppCard / AppSectionCard、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow
 │   ├── RatingTierTable.kt           # 分段达成率与单曲分 / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.kt                    # 底部弹窗标题头 AppSheetHeader、底部轻提示 ToastState / StatusToastHost、同步横幅、弹窗 AppErrorDialog / AppConfirmDialog、加载与空状态
-│   └── Forms.kt                       # 标准输入框 AppTextField / AppSecureField、带粘贴图标按钮输入框 AppPasteField、无刻度极简离散滑条 AppSlider、带标签滑条行 AppLabeledSliderRow
+│   └── Forms.kt                       # 标准输入框 AppTextField / AppSecureField、带可选扫码与粘贴图标按钮输入框 AppPasteField、无刻度极简离散滑条 AppSlider、带标签滑条行 AppLabeledSliderRow
 ├── bridges/
-│   └── SystemBridges.kt             # MediaStore 保存相册、FileProvider 系统分享、外部链接打开器 ExternalLinkLauncher、双指/双击缩放图片容器 ZoomableImageBox 与全屏预览弹窗 PhotoPreviewDialog
+│   └── SystemBridges.kt             # MediaStore 保存相册、FileProvider 系统分享、外部链接打开器 ExternalLinkLauncher、双指/双击缩放图片容器 ZoomableImageBox 与全屏预览弹窗 PhotoPreviewDialog 与二维码扫码弹窗 QRScannerDialog
 ├── models/
 │   ├── SongData.kt                  # 曲目与谱面模型、物量解析 ResolvedChart、多源封面候选地址与同曲别名融合
 │   ├── DifficultyType.kt            # 谱面难度枚举及浅色/深色对比度适配色

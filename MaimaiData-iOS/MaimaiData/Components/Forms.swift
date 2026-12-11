@@ -141,6 +141,7 @@ struct AppPasteField: View {
     @Binding var text: String
     var keyboardType: UIKeyboardType = .URL
     var onSubmit: (() -> Void)? = nil
+    var onScan: (() -> Void)? = nil
 
     @FocusState private var isFocused: Bool
 
@@ -157,6 +158,17 @@ struct AppPasteField: View {
                     .onSubmit {
                         onSubmit?()
                     }
+
+                if let onScan {
+                    Button(action: onScan) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(AppTheme.Typography.body)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("扫描二维码")
+                }
 
                 Button {
                     if let pasted = UIPasteboard.general.string {

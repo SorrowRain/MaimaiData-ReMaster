@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -264,7 +265,8 @@ fun AppPasteField(
         keyboardType = KeyboardType.Uri,
         imeAction = ImeAction.Done
     ),
-    keyboardActions: KeyboardActions = KeyboardActions.Default
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    onScan: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val shape = RoundedCornerShape(AppTheme.Radius.input)
@@ -287,26 +289,38 @@ fun AppPasteField(
                 )
             },
             trailingIcon = {
-                IconButton(
-                    onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = clipboard?.primaryClip
-                        val pasted = if (clip != null && clip.itemCount > 0) {
-                            clip.getItemAt(0).coerceToText(context)?.toString()?.trim()
-                        } else {
-                            null
-                        }
-                        if (!pasted.isNullOrEmpty()) {
-                            onValueChange(pasted)
+                Row {
+                    if (onScan != null) {
+                        IconButton(onClick = onScan) {
+                            Icon(
+                                imageVector = Icons.Rounded.QrCodeScanner,
+                                contentDescription = "扫描二维码",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
                     }
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ContentPaste,
-                        contentDescription = "粘贴剪贴板内容",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    IconButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = clipboard?.primaryClip
+                            val pasted = if (clip != null && clip.itemCount > 0) {
+                                clip.getItemAt(0).coerceToText(context)?.toString()?.trim()
+                            } else {
+                                null
+                            }
+                            if (!pasted.isNullOrEmpty()) {
+                                onValueChange(pasted)
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentPaste,
+                            contentDescription = "粘贴剪贴板内容",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             },
             singleLine = true,

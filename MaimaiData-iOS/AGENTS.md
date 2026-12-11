@@ -18,9 +18,9 @@ MaimaiData/
 │   ├── Containers.swift             # 标准卡片、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow、图片预览脚手架
 │   ├── RatingTierTable.swift        # 分段达成率与单曲 Rating / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.swift               # 自适应玻璃封装 appGlass、底部状态 Toast、同步状态横幅、错误弹窗与键盘收起修饰符
-│   └── Forms.swift                  # 标准单行输入框 AppTextField、密码框 AppSecureField、带粘贴图标按钮 AppPasteField、键盘收起工具 KeyboardDismiss
+│   └── Forms.swift                  # 标准单行输入框 AppTextField、密码框 AppSecureField、带可选扫码与粘贴图标按钮 AppPasteField、键盘收起工具 KeyboardDismiss
 ├── Bridges/
-│   └── UIKitBridges.swift           # UIKit 桥接封装（相册保存 PhotoLibrarySaver、系统分享 ShareSheet、可缩放图片容器 ZoomableImageScrollView）
+│   └── UIKitBridges.swift           # UIKit 桥接封装（相册保存 PhotoLibrarySaver、系统分享 ShareSheet、可缩放图片容器 ZoomableImageScrollView、二维码扫码桥接 QRScannerView）
 ├── Models/
 │   ├── SongData.swift               # 曲目与谱面模型、物量解析 ResolvedChart、国内 CDN 曲绘候选地址生成
 │   ├── DifficultyType.swift         # 谱面难度枚举及浅色/深色模式对比度适配色彩
