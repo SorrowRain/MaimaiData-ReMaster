@@ -3,19 +3,16 @@ import SwiftUI
 struct AppSegmentedTrack<Content: View>: View {
     let segmentCount: Int
     let selectedIndex: Int
-    var selectionPosition: CGFloat? = nil
     let onSelect: (Int) -> Void
-    @ViewBuilder let content: (Int, CGFloat) -> Content
+    @ViewBuilder let content: (Int) -> Content
 
     var body: some View {
-        let position = selectionPosition ?? CGFloat(selectedIndex)
-
         HStack(spacing: 0) {
             ForEach(0..<segmentCount, id: \.self) { index in
                 Button {
                     onSelect(index)
                 } label: {
-                    content(index, position)
+                    content(index)
                         .frame(maxWidth: .infinity)
                         .contentShape(Rectangle())
                 }
@@ -29,8 +26,8 @@ struct AppSegmentedTrack<Content: View>: View {
                 Color.clear
                     .appGlass(in: Capsule(), interactive: false)
                     .frame(width: segmentWidth)
-                    .offset(x: segmentWidth * position)
-                    .animation(selectionPosition == nil ? .snappy(duration: 0.2) : nil, value: selectedIndex)
+                    .offset(x: segmentWidth * CGFloat(selectedIndex))
+                    .animation(.snappy(duration: 0.2), value: selectedIndex)
             }
         }
         .padding(2)
@@ -41,19 +38,17 @@ struct AppSegmentedTrack<Content: View>: View {
 struct AppSegmentedControl: View {
     let options: [String]
     let selectedIndex: Int
-    var selectionPosition: CGFloat? = nil
     let onSelect: (Int) -> Void
 
     var body: some View {
         AppSegmentedTrack(
             segmentCount: options.count,
             selectedIndex: selectedIndex,
-            selectionPosition: selectionPosition,
             onSelect: onSelect
-        ) { index, position in
+        ) { index in
             Text(options[index])
                 .font(AppTheme.Typography.inlineAction)
-                .foregroundStyle(index == Int(position.rounded()) ? .primary : .secondary)
+                .foregroundStyle(index == selectedIndex ? .primary : .secondary)
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, minHeight: 36)
         }
@@ -94,22 +89,14 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
             let count = CGFloat(pages.count)
             let isRTL = layoutDirection == .rightToLeft
 
-            let selectionBinding = Binding<Page>(
-                get: { selectedPage ?? firstPage },
-                set: { newValue in
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                        selectedPage = newValue
-                    }
-                }
-            )
-
             VStack(spacing: AppTheme.cardSpacing) {
                 AppSegmentedControl(
                     options: pages.map(title),
-                    selectedIndex: pages.firstIndex(of: currentPage) ?? 0,
-                    selectionPosition: pagePosition
+                    selectedIndex: pages.firstIndex(of: currentPage) ?? 0
                 ) { index in
-                    selectionBinding.wrappedValue = pages[index]
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                        selectedPage = pages[index]
+                    }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel(accessibilityTitle)

@@ -114,8 +114,6 @@ fun ChecklistStatsHeader(
                     title = "CLEAR (≥80%)",
                     value = "${stats.clearCount}/${stats.totalCount}",
                     tint = AppTheme.accent,
-                    fillTint = AppTheme.accent,
-                    isSelected = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .semantics {

@@ -168,8 +168,6 @@ object AppTheme {
         val statAP = Color(0xFFC85A00)
         val statFSD = Color(0xFF0A6BA1)
 
-        val progressAccent = noteHold
-
         // Neutral dark & light surfaces
         val pageLight = Color(0xFFF2F2F7)
         val pageDark = Color(0xFF0F0F10)

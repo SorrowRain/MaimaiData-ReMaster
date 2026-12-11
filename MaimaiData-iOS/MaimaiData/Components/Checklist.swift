@@ -87,9 +87,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                     AppStatTile(
                         title: "CLEAR (≥80%)",
                         value: "\(stats.clearCount)/\(stats.totalCount)",
-                        tint: AppTheme.accent,
-                        fillTint: AppTheme.accent,
-                        isSelected: true
+                        tint: AppTheme.accent
                     )
                     .accessibilityLabel("CLEAR 进度 \(stats.clearCount) / \(stats.totalCount)")
                 } else {
@@ -100,7 +98,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                         withAnimation(.snappy(duration: 0.2)) {
                             displayMode = CheckDisplayMode.standardModes[index]
                         }
-                    } content: { index, _ in
+                    } content: { index in
                         modeSegment(for: CheckDisplayMode.standardModes[index])
                     }
                     .appDenseDynamicType()

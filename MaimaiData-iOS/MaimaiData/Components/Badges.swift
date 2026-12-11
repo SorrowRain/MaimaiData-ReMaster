@@ -194,32 +194,22 @@ struct AppValueBadge: View {
     }
 }
 
-/// Statistic tile: caption title above value, tinted background (solid active fill, translucent unselected fill).
+/// Solid tinted statistic tile: caption title above value.
 struct AppStatTile: View {
-    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let value: String
     let tint: Color
-    var fillTint: Color? = nil
-    var isSelected: Bool = false
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
-        let activeFill = fillTint ?? tint
-        let unselectedTitleColor = isDark
-            ? tint.brightened(toAtLeast: 0.95, maxSaturation: 0.6)
-            : tint
-
         VStack(spacing: 3) {
             Text(title)
                 .font(AppTheme.Typography.caption2Bold)
-                .foregroundStyle(isSelected ? Color.white : unselectedTitleColor)
+                .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Text(value)
                 .font(AppTheme.Typography.captionMeta)
-                .foregroundStyle(isSelected ? Color.white.opacity(0.95) : .primary)
+                .foregroundStyle(.white.opacity(0.95))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
                 .contentTransition(.numericText())
@@ -227,11 +217,7 @@ struct AppStatTile: View {
         .frame(maxWidth: .infinity, minHeight: 44)
         .padding(.vertical, AppTheme.Space.s)
         .padding(.horizontal, AppTheme.Space.xs)
-        .background(
-            isSelected ? activeFill : tint.opacity(isDark ? 0.14 : 0.10),
-            in: shape
-        )
-        .contentShape(shape)
+        .background(tint, in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous))
         .appDenseDynamicType()
     }
 }

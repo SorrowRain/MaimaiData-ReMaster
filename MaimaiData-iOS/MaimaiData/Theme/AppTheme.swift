@@ -99,9 +99,6 @@ enum AppTheme {
         static let statAP = Color(hex: 0xC85A00)
         static let statFSD = Color(hex: 0x0A6BA1)
 
-        // Level progress header tint
-        static let progressAccent = noteHold
-
         // Neutral dark & light surfaces
         static let pageDark = Color(hex: 0x0F0F10)
         static let surfaceDark = Color(hex: 0x1A1A1C)

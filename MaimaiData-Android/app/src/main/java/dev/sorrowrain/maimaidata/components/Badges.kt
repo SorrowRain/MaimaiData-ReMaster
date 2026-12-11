@@ -38,7 +38,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
@@ -343,53 +342,22 @@ fun AppAutoShrinkText(
 }
 
 /**
- * Tinted statistic tile with caption [title] above [value] (solid fill when selected, no border).
+ * Solid tinted statistic tile with caption [title] above [value].
  */
 @Composable
 fun AppStatTile(
     title: String,
     value: String,
     tint: Color,
-    fillTint: Color? = null,
-    isSelected: Boolean = false,
-    modifier: Modifier = Modifier,
-    onClick: (() -> Unit)? = null
+    modifier: Modifier = Modifier
 ) {
-    val isDark = LocalIsDarkTheme.current
     val shape = RoundedCornerShape(AppTheme.Radius.tile)
-    val bgColor = if (isSelected) {
-        fillTint ?: tint
-    } else {
-        tint.copy(alpha = if (isDark) 0.14f else 0.10f)
-    }
-    val titleColor = if (isSelected) {
-        Color.White
-    } else if (isDark) {
-        tint.brightened(minimumBrightness = 0.95f, maxSaturation = 0.60f)
-    } else {
-        tint
-    }
-    val valueColor = if (isSelected) {
-        Color.White.copy(alpha = 0.95f)
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
 
     AppDenseFontScale {
         Column(
             modifier = modifier
                 .defaultMinSize(minHeight = 48.dp)
-                .clip(shape)
-                .background(bgColor, shape)
-                .then(
-                    if (onClick != null) {
-                        Modifier
-                            .semantics { selected = isSelected }
-                            .clickable(role = Role.Tab, onClick = onClick)
-                    } else {
-                        Modifier
-                    }
-                )
+                .background(tint, shape)
                 .padding(vertical = AppTheme.Space.s, horizontal = AppTheme.Space.xs),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
@@ -397,13 +365,13 @@ fun AppStatTile(
             AppAutoShrinkText(
                 text = title,
                 style = AppTheme.AppTypography.caption2Bold,
-                color = titleColor,
+                color = Color.White,
                 minScale = 0.75f
             )
             AppAutoShrinkText(
                 text = value,
                 style = AppTheme.AppTypography.captionMeta,
-                color = valueColor,
+                color = Color.White.copy(alpha = 0.95f),
                 minScale = 0.75f
             )
         }
