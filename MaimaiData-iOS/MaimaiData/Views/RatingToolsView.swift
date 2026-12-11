@@ -37,7 +37,7 @@ struct RatingToolsView: View {
                     } else {
                         addProfileCard
                     }
-                    toolsGrid
+                    toolsCard
                     if store.activeIdentity != nil {
                         if summary.b35.isEmpty && summary.b15.isEmpty {
                             ContentUnavailableView(
@@ -224,39 +224,43 @@ struct RatingToolsView: View {
 
     // MARK: - Tools & Best Records
 
-    private var toolsGrid: some View {
-        HStack(spacing: AppTheme.itemSpacing) {
-            Button {
-                Task { await generateBest50Image() }
-            } label: {
-                RatingToolTile(title: "生成 B50", icon: "photo.on.rectangle.angled", tint: AppTheme.accent, isLoading: isRenderingB50)
-            }
-            .disabled(isRenderingB50)
+    private var toolsCard: some View {
+        AppCard {
+            Grid(horizontalSpacing: AppTheme.Space.m, verticalSpacing: AppTheme.Space.l) {
+                GridRow {
+                    Button {
+                        Task { await generateBest50Image() }
+                    } label: {
+                        RatingToolTile(title: "生成 B50", icon: "photo.on.rectangle.angled", tint: AppTheme.accent, isLoading: isRenderingB50)
+                    }
+                    .disabled(isRenderingB50)
 
-            NavigationLink(value: ToolRoute.versionCheck) {
-                RatingToolTile(title: "牌子进度", icon: "square.grid.3x3.fill", tint: AppTheme.Palette.ratingPurple)
+                    NavigationLink(value: ToolRoute.versionCheck) {
+                        RatingToolTile(title: "牌子进度", icon: "square.grid.3x3.fill", tint: AppTheme.Palette.ratingPurple)
+                    }
+                }
+                GridRow {
+                    NavigationLink(value: ToolRoute.levelCheck) {
+                        RatingToolTile(title: "等级进度", icon: "slider.horizontal.3", tint: AppTheme.Palette.ratingOrange)
+                    }
+                    NavigationLink(value: ToolRoute.calculator) {
+                        RatingToolTile(title: "Ra 计算器", icon: "function", tint: AppTheme.Palette.ratingBlue)
+                    }
+                }
             }
-            NavigationLink(value: ToolRoute.levelCheck) {
-                RatingToolTile(title: "等级进度", icon: "slider.horizontal.3", tint: AppTheme.Palette.ratingOrange)
-            }
-            NavigationLink(value: ToolRoute.calculator) {
-                RatingToolTile(title: "Ra 计算器", icon: "function", tint: AppTheme.Palette.ratingBlue)
-            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 
     @ViewBuilder
     private func bestSection(title: String, records: [ProberRecord]) -> some View {
         if let statistics = bestRatingStatistics(records) {
-            VStack(spacing: AppTheme.Space.s) {
-                AppSectionHeader(
-                    title: title,
-                    subtitle: String(format: "最低 %d · 平均 %.1f", statistics.minimum, statistics.average)
-                ) {
-                    EmptyView()
-                }
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: AppTheme.Space.s), GridItem(.flexible())], spacing: AppTheme.Space.s) {
+            AppSectionCard(
+                title: title,
+                subtitle: String(format: "最低 %d · 平均 %.1f", statistics.minimum, statistics.average),
+                padding: AppTheme.compactCardPadding
+            ) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: AppTheme.Space.l), GridItem(.flexible())], spacing: AppTheme.Space.xl) {
                     ForEach(records) { record in
                         let song = store.songsById[record.songId]
                         if let song {
@@ -328,23 +332,20 @@ private struct RatingToolTile: View {
     var isLoading = false
 
     var body: some View {
-        AppCard(padding: AppTheme.Space.s) {
-            VStack(spacing: AppTheme.Space.s) {
-                if isLoading {
-                    ProgressView()
-                        .frame(width: 36, height: 36)
-                } else {
-                    AppIconTile(icon: icon, tint: tint, size: 36)
-                }
-                Text(title)
-                    .font(AppTheme.Typography.inlineAction)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+        HStack(spacing: AppTheme.Space.m) {
+            if isLoading {
+                ProgressView()
+                    .frame(width: 36, height: 36)
+            } else {
+                AppIconTile(icon: icon, tint: tint, size: 36)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, AppTheme.Space.xs)
+            Text(title)
+                .font(AppTheme.Typography.rowTitle)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -353,34 +354,33 @@ private struct BestRecordCell: View {
     let song: SongData?
 
     var body: some View {
-        AppCard(padding: AppTheme.Space.s) {
-            HStack(spacing: AppTheme.Space.s) {
-                SongCoverBadgeView(song: song, size: .compact, borderColor: record.difficulty.boardDarkColor)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(record.title)
-                        .font(AppTheme.Typography.cellTitle)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    // Optical spacing agreed for the compact three-line record cell.
-                    Text(String(format: "%.4f%%", record.achievements))
-                        .font(AppTheme.Typography.cellMetric)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .padding(.top, 3)
-                    HStack(spacing: AppTheme.Space.xs) {
-                        DifficultyLevelBadge(difficulty: record.difficulty, text: String(format: "%.1f", record.ds))
-                        Image(systemName: "arrow.right")
-                            .font(AppTheme.Typography.caption2Bold)
-                            .foregroundStyle(.tertiary)
-                        Text("\(record.computedRating)")
-                            .font(AppTheme.Typography.captionMetaBold)
-                            .foregroundStyle(AppTheme.accentText)
-                    }
-                    .padding(.top, 5)
+        HStack(spacing: AppTheme.Space.s) {
+            SongCoverBadgeView(song: song, size: .compact, borderColor: record.difficulty.boardDarkColor)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(record.title)
+                    .font(AppTheme.Typography.cellTitle)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                // Optical spacing agreed for the compact three-line record cell.
+                Text(String(format: "%.4f%%", record.achievements))
+                    .font(AppTheme.Typography.cellMetric)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .padding(.top, 3)
+                HStack(spacing: AppTheme.Space.xs) {
+                    DifficultyLevelBadge(difficulty: record.difficulty, text: String(format: "%.1f", record.ds))
+                    Image(systemName: "arrow.right")
+                        .font(AppTheme.Typography.caption2Bold)
+                        .foregroundStyle(.tertiary)
+                    Text("\(record.computedRating)")
+                        .font(AppTheme.Typography.captionMetaBold)
+                        .foregroundStyle(AppTheme.accentText)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.top, 5)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(record.title)，\(record.difficulty.shortName)，定数 \(String(format: "%.1f", record.ds))，达成率 \(String(format: "%.4f%%", record.achievements))，Rating \(record.computedRating)")
     }

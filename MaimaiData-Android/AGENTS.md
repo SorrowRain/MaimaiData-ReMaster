@@ -56,7 +56,7 @@ app/src/main/java/dev/sorrowrain/maimaidata/
     ├── SearchFilterSheet.kt         # ModalBottomSheet 多维筛选弹窗
     ├── SongDetailView.kt            # 曲目详情、难度切换、拟合定数、物量条、宴谱说明与三列分段算分表
     ├── CoverZoomView.kt             # 高清封面全屏缩放预览、保存相册与系统分享弹窗
-    ├── RatingToolsView.kt           # Rating 与查分主页（档案卡、四宫格、B35 / B15 双列小卡、下拉同步与 B50 图片生成预览）
+    ├── RatingToolsView.kt           # Rating 与查分主页（档案卡、2×2 功能卡、B35 / B15 分区卡内双列成绩、下拉同步与 B50 图片生成预览）
     ├── RatingCalculatorView.kt      # 定数双滑块分段算分 + 目标总分反推二级页
     ├── VersionCheckView.kt          # 国服 / 国际服 / 日服统一牌子进度表（右上切换牌子、完成度栏切换难度）
     ├── LevelCheckView.kt            # 1～15 级定数分组全难度进度表
@@ -90,12 +90,12 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 | `heroTitle` / `metricDisplay` | 20sp Bold | 核心标题与指标 |
 | `cardTitle` / `sectionMetric` | 17sp SemiBold / Bold | 档案与分区标题、统计 |
 | `songTitle` / `rowTitle` / `rowMetric` | 15sp SemiBold / Medium / Bold | 常规列表与行内数值 |
-| `cellTitle` | 13sp SemiBold | B35 / B15 小卡曲名 |
-| `cellMetric` | 13sp Medium，等宽数字 | B35 / B15 小卡达成率 |
-| `caption` / `inlineAction` / `captionMetaBold` | 12sp Normal / SemiBold / Bold | 辅助说明、四宫格文字与单曲 Rating |
+| `cellTitle` | 13sp SemiBold | B35 / B15 成绩格曲名 |
+| `cellMetric` | 13sp Medium，等宽数字 | B35 / B15 成绩格达成率 |
+| `caption` / `inlineAction` / `captionMetaBold` | 12sp Normal / SemiBold / Bold | 辅助说明与单曲 Rating |
 | `badge` / `caption2Bold` | 11sp Bold | 紧凑徽章 |
 
-- `AppIconTile` 在 `Containers.kt` 中统一工具行与四宫格的图标底块，四宫格尺寸为 36dp。
-- `AppSectionHeader` 直接展示 B35 / B15 分区标题及最低 / 平均副标题。小卡双列间距与行间距均为 8dp，内边距 8dp，封面 56dp。三行文字的 3dp 与 5dp 间距为已确认的光学间距例外。
+- `AppIconTile` 在 `Containers.kt` 中统一工具行与首页功能卡的图标底块，功能卡尺寸为 36dp。
+- `AppSectionCard` 承载 B35 / B15 分区标题及最低 / 平均副标题。卡内双列成绩格列间距 16dp、行间距 24dp，封面 56dp。三行文字的 3dp 与 5dp 间距为已确认的光学间距例外。
 - `AppTopBar` 的可选 `titleMenu` 为曲库标题提供下拉箭头与原生 DropdownMenu，菜单仅含三个区服选项并勾选当前项。
 - Rating 首页使用 PullToRefreshBox、AppEmptyState、PhotoPreviewDialog 与既有同步 / 图片渲染入口。设置页档案卡整卡进入成绩档案管理。

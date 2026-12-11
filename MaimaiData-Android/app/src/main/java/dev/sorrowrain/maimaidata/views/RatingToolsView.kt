@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -41,9 +42,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextAlign
@@ -58,7 +61,7 @@ import dev.sorrowrain.maimaidata.components.AppIconTile
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionHeader
+import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
@@ -202,63 +205,69 @@ fun RatingToolsScreen(
                             }
                         }
                         item(key = "tools") {
-                            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
-                                RatingToolTile(
-                                    title = "生成 B50",
-                                    icon = Icons.Rounded.Photo,
-                                    tint = AppTheme.accent,
-                                    modifier = Modifier.weight(1f),
-                                    isLoading = isRenderingB50,
-                                    onClick = {
-                                        isRenderingB50 = true
-                                        scope.launch {
-                                            try {
-                                                val rendered = Best50Renderer.render(
-                                                    context = context,
-                                                    playerName = store.activeB50PlayerName,
-                                                    songsById = store.songsById,
-                                                    b35 = summary.b35,
-                                                    b15 = summary.b15,
-                                                    region = store.serverRegion
-                                                )
-                                                if (rendered != null) {
-                                                    b50PreviewBitmap = rendered
-                                                } else {
-                                                    syncAlertTitle = "提示"
-                                                    syncErrorMessage = "无法生成 Best50 图片，请先拉取成绩"
+                            AppCard {
+                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+                                        RatingToolTile(
+                                            title = "生成 B50",
+                                            icon = Icons.Rounded.Photo,
+                                            tint = AppTheme.accent,
+                                            modifier = Modifier.weight(1f),
+                                            isLoading = isRenderingB50,
+                                            onClick = {
+                                                isRenderingB50 = true
+                                                scope.launch {
+                                                    try {
+                                                        val rendered = Best50Renderer.render(
+                                                            context = context,
+                                                            playerName = store.activeB50PlayerName,
+                                                            songsById = store.songsById,
+                                                            b35 = summary.b35,
+                                                            b15 = summary.b15,
+                                                            region = store.serverRegion
+                                                        )
+                                                        if (rendered != null) {
+                                                            b50PreviewBitmap = rendered
+                                                        } else {
+                                                            syncAlertTitle = "提示"
+                                                            syncErrorMessage = "无法生成 Best50 图片，请先拉取成绩"
+                                                        }
+                                                    } catch (error: CancellationException) {
+                                                        throw error
+                                                    } catch (error: Throwable) {
+                                                        syncAlertTitle = "提示"
+                                                        syncErrorMessage = "生成 Best50 图片失败：${error.message ?: "未知错误"}"
+                                                    } finally {
+                                                        isRenderingB50 = false
+                                                    }
                                                 }
-                                            } catch (error: CancellationException) {
-                                                throw error
-                                            } catch (error: Throwable) {
-                                                syncAlertTitle = "提示"
-                                                syncErrorMessage = "生成 Best50 图片失败：${error.message ?: "未知错误"}"
-                                            } finally {
-                                                isRenderingB50 = false
                                             }
-                                        }
+                                        )
+                                        RatingToolTile(
+                                            title = "牌子进度",
+                                            icon = Icons.Rounded.GridView,
+                                            tint = AppTheme.Palette.ratingPurple,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = onNavigateVersionCheck
+                                        )
                                     }
-                                )
-                                RatingToolTile(
-                                    title = "牌子进度",
-                                    icon = Icons.Rounded.GridView,
-                                    tint = AppTheme.Palette.ratingPurple,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = onNavigateVersionCheck
-                                )
-                                RatingToolTile(
-                                    title = "等级进度",
-                                    icon = Icons.Rounded.Tune,
-                                    tint = AppTheme.Palette.ratingOrange,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = onNavigateLevelCheck
-                                )
-                                RatingToolTile(
-                                    title = "Ra 计算器",
-                                    icon = Icons.Rounded.Calculate,
-                                    tint = AppTheme.Palette.ratingBlue,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = onNavigateCalculator
-                                )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+                                        RatingToolTile(
+                                            title = "等级进度",
+                                            icon = Icons.Rounded.Tune,
+                                            tint = AppTheme.Palette.ratingOrange,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = onNavigateLevelCheck
+                                        )
+                                        RatingToolTile(
+                                            title = "Ra 计算器",
+                                            icon = Icons.Rounded.Calculate,
+                                            tint = AppTheme.Palette.ratingBlue,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = onNavigateCalculator
+                                        )
+                                    }
+                                }
                             }
                         }
                         if (store.activeIdentity != null) {
@@ -475,36 +484,30 @@ private fun RatingToolTile(
     isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
-    AppCard(
-        modifier = modifier,
-        padding = AppTheme.Space.s,
-        onClick = if (isLoading) null else onClick
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(AppTheme.Radius.tile))
+            .clickable(enabled = !isLoading, role = Role.Button, onClick = onClick),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = AppTheme.Space.xs),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-        ) {
-            if (isLoading) {
-                Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        color = AppTheme.accentText,
-                        strokeWidth = 2.dp
-                    )
-                }
-            } else {
-                AppIconTile(icon = icon, tint = tint, size = 36.dp)
+        if (isLoading) {
+            Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = AppTheme.accentText,
+                    strokeWidth = 2.dp
+                )
             }
-            Text(
-                text = title,
-                style = AppTheme.AppTypography.inlineAction,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
+        } else {
+            AppIconTile(icon = icon, tint = tint, size = 36.dp)
         }
+        Text(
+            text = title,
+            style = AppTheme.AppTypography.rowTitle,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1
+        )
     }
 }
 
@@ -516,15 +519,15 @@ private fun LazyListScope.bestSection(
 ) {
     val statistics = bestRatingStatistics(records) ?: return
     item(key = title) {
-        Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
-            AppSectionHeader(
-                title = title,
-                subtitle = String.format(Locale.US, "最低 %d · 平均 %.1f", statistics.first, statistics.second)
-            )
+        AppSectionCard(
+            title = title,
+            subtitle = String.format(Locale.US, "最低 %d · 平均 %.1f", statistics.first, statistics.second),
+            padding = AppTheme.compactCardPadding
+        ) {
             AppDenseFontScale {
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xl)) {
                     records.chunked(2).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
                             row.forEach { record ->
                                 val song = songsById[record.songId]
                                 BestRecordCell(
@@ -558,58 +561,55 @@ private fun BestRecordCell(
 ) {
     val achievementText = String.format(Locale.US, "%.4f%%", record.achievements)
     val constantText = String.format(Locale.US, "%.1f", record.ds)
-    AppCard(
-        modifier = modifier,
-        padding = AppTheme.Space.s,
-        onClick = onClick
-    ) {
-        Row(
-            modifier = Modifier.clearAndSetSemantics {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(AppTheme.Radius.tile))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .clearAndSetSemantics {
                 contentDescription = "${record.title}，${record.difficulty.shortName}，定数 $constantText，达成率 $achievementText，Rating ${record.computedRating}"
             },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-        ) {
-            SongCoverBadgeView(
-                song = song,
-                sizeDp = 56.dp,
-                cornerRadius = AppTheme.Radius.tile,
-                borderColor = record.difficulty.boardDarkColor
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+    ) {
+        SongCoverBadgeView(
+            song = song,
+            sizeDp = 56.dp,
+            cornerRadius = AppTheme.Radius.tile,
+            borderColor = record.difficulty.boardDarkColor
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = record.title,
+                style = AppTheme.AppTypography.cellTitle,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = record.title,
-                    style = AppTheme.AppTypography.cellTitle,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+            // Optical spacing agreed for the compact three-line record cell.
+            Text(
+                text = achievementText,
+                style = AppTheme.AppTypography.cellMetric,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                modifier = Modifier.padding(top = 3.dp)
+            )
+            Row(
+                modifier = Modifier.padding(top = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            ) {
+                DifficultyLevelBadge(difficulty = record.difficulty, text = constantText)
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.size(12.dp)
                 )
-                // Optical spacing agreed for the compact three-line record cell.
                 Text(
-                    text = achievementText,
-                    style = AppTheme.AppTypography.cellMetric,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    modifier = Modifier.padding(top = 3.dp)
+                    text = record.computedRating.toString(),
+                    style = AppTheme.AppTypography.captionMetaBold,
+                    color = AppTheme.accentText
                 )
-                Row(
-                    modifier = Modifier.padding(top = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                ) {
-                    DifficultyLevelBadge(difficulty = record.difficulty, text = constantText)
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = record.computedRating.toString(),
-                        style = AppTheme.AppTypography.captionMetaBold,
-                        color = AppTheme.accentText
-                    )
-                }
             }
         }
     }

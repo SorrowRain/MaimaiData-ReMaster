@@ -55,7 +55,7 @@ MaimaiData/
     ├── SearchFilterSheet.swift      # 等级/定数双滑块、分类、收录版本与难度排序筛选弹窗
     ├── SongDetailView.swift         # 曲目详情、难度切换、拟合定数、物量分布条与容错扣分参考
     ├── CoverZoomView.swift          # 曲目高清封面全屏缩放预览页
-    ├── RatingToolsView.swift        # Rating 与查分主页（档案卡、四宫格、B35 / B15 双列小卡、下拉同步与 B50 图片生成预览）
+    ├── RatingToolsView.swift        # Rating 与查分主页（档案卡、2×2 功能卡、B35 / B15 分区卡内双列成绩、下拉同步与 B50 图片生成预览）
     ├── RatingCalculatorView.swift   # Rating 计算器二级页（双滑块定数分段算分 + 目标总分反推）
     ├── VersionCheckView.swift       # 国服 / 国际服 / 日服统一牌子进度表（支持旧框舞/覇者与各代全曲牌子）
     ├── LevelCheckView.swift         # 按 1～15 级定数分组的全难度完成度进度表
@@ -94,7 +94,7 @@ MaimaiData/
   - `AppTheme.rowMinHeight` (`50pt`)：标准表单输入框与设置行最小触控高度
 - **通用间距阶梯 (`AppTheme.Space`)**：
   - `xs = 4` · `s = 8` · `m = 12` · `l = 16` · `xl = 24`
-  - 编写新视图时应优先选用上述阶梯令牌，避免随意引入 `5 / 7 / 9 / 11 / 14` 等非标魔数。B35 / B15 三行小卡的 3pt 与 5pt 为已确认的光学间距例外。
+  - 编写新视图时应优先选用上述阶梯令牌，避免随意引入 `5 / 7 / 9 / 11 / 14` 等非标魔数。B35 / B15 三行成绩格的 3pt 与 5pt 为已确认的光学间距例外。
 
 ### 2.3 圆角令牌 (`AppTheme.Radius`)
 所有 `RoundedRectangle` **必须统一指定 `style: .continuous`**，并使用以下语义圆角：
@@ -125,8 +125,8 @@ MaimaiData/
 | | `input` | `subheadline.medium.monospacedDigit` (15pt) | `AppTextField` / `AppSecureField` 输入文本 |
 | | `rowMetric` | `subheadline.bold.monospacedDigit` (15pt) | 行内达成率等醒目数字指标 |
 | | `body` | `subheadline` (15pt) | 常规正文、搜索框输入、设置项副文本 |
-| **L2 紧凑成绩卡** | `cellTitle` | `footnote.semibold` (13pt) | B35 / B15 小卡曲名 |
-| | `cellMetric` | `footnote.medium.monospacedDigit` (13pt) | B35 / B15 小卡达成率 |
+| **L2 紧凑成绩卡** | `cellTitle` | `footnote.semibold` (13pt) | B35 / B15 成绩格曲名 |
+| | `cellMetric` | `footnote.medium.monospacedDigit` (13pt) | B35 / B15 成绩格达成率 |
 | **L3 辅助说明与行内操作** | `inlineAction` | `caption.semibold` (12pt) | `AppInlineButton` / `AppMenuCapsule` / `StatusToast` 文案、表格左侧字段名 |
 | | `captionBold` | `caption.bold` (12pt) | 难度切换简称、表格表头、右侧导航箭头 |
 | | `tag` | `caption.medium` (12pt) | `FilterCapsuleChip`、输入框上方标签、同步状态提示 |
@@ -164,7 +164,7 @@ MaimaiData/
 | `AppSectionHeader` | `Containers.swift` | 带左侧蓝色渐变竖条的标准分组标题栏（含可选 `subtitle` 与右侧 `trailing` 槽位） |
 | `AppSectionCard` | `Containers.swift` | 组合 `AppCard` + `AppSectionHeader` 的页面主力业务卡片，凡带标题的卡片一律使用它 |
 | `AppInsetGroup` | `Containers.swift` | 卡片内部的浅底圆角内嵌容器（内置 `clipShape` 自动裁切首尾行外侧圆角，内部统一用通栏 `AppInsetDivider()` 分割），用于承载设置组、工具入口列表、数据表格或指标块 |
-| `AppIconTile` | `Containers.swift` | 工具行与首页四宫格共用的着色图标底块，四宫格使用 36pt |
+| `AppIconTile` | `Containers.swift` | 工具行与首页功能卡共用的着色图标底块，功能卡使用 36pt |
 | `AppInsetRow` / `AppInsetToggleRow` / `.appInsetRowHighlight` | `Containers.swift` | `AppInsetGroup` 内的标准行、开关设置行及显式 `Rectangle()` 通栏高亮修饰符（严禁对表格行裸调 `.background(color)` 以免继承外层圆角） |
 | `FlowLayout` | `Containers.swift` | 自适应折行流式布局，用于筛选条件 Chip、歌曲别名胶囊等多标签排布 |
 | `PhotoPreviewScaffold` | `Containers.swift` | 全屏纯黑底图片缩放预览、系统分享与保存相册通用脚手架（`CoverZoomView` 与 Rating 首页 B50 预览共用） |
