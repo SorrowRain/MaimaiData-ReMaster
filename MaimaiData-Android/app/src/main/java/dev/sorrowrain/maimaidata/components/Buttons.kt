@@ -432,6 +432,8 @@ fun AppSegmentedTrack(
                             .clip(shape)
                             .selectable(
                                 selected = selectedIndex == index,
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
                                 role = Role.Tab,
                                 onClick = { onSelect(index) }
                             ),
