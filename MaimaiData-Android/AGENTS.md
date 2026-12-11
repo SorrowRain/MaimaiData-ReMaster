@@ -16,7 +16,7 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   ├── Badges.kt                    # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
 │   ├── Buttons.kt                   # 主/次操作按钮、行内胶囊按钮 AppInlineButton、菜单触发胶囊 AppMenuCapsule、圆形图标按钮、统一分段选择器 AppSegmentedControl
 │   ├── Checklist.kt                 # 进度表顶部完成度统计头 ChecklistStatsHeader、自适应网格 ChecklistSongGrid 与曲绘网格单元 ChecklistSongTile
-│   ├── Containers.kt                # AppCard / AppSectionCard、内嵌分组与行、AppExternalLinkRow
+│   ├── Containers.kt                # AppCard / AppSectionCard、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow
 │   ├── RatingTierTable.kt           # 分段达成率与单曲分 / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.kt                    # 底部弹窗标题头 AppSheetHeader、底部轻提示 ToastState / StatusToastHost、同步横幅、弹窗 AppErrorDialog / AppConfirmDialog、加载与空状态
 │   └── Forms.kt                       # 标准输入框 AppTextField / AppSecureField、带粘贴图标按钮输入框 AppPasteField、无刻度极简离散滑条 AppSlider、带标签滑条行 AppLabeledSliderRow
@@ -52,17 +52,16 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   └── PreferenceKeys.kt            # SharedPreferences 键名常量
 └── views/                           # 业务页面（仅负责页面级状态连接与标准组件组装）
     ├── MainTabView.kt               # Material 3 NavigationBar 底部三栏与全局 NavigationHost
-    ├── SongListView.kt              # 曲目列表（隐藏行内 BPM、标注国服已删除曲）、胶囊搜索栏、最近搜索与已筛选摘要
+    ├── SongListView.kt              # 曲库区服标题菜单、曲目列表（隐藏行内 BPM、标注国服已删除曲）、胶囊搜索栏、最近搜索与已筛选摘要
     ├── SearchFilterSheet.kt         # ModalBottomSheet 多维筛选弹窗
     ├── SongDetailView.kt            # 曲目详情、难度切换、拟合定数、物量条、宴谱说明与三列分段算分表
     ├── CoverZoomView.kt             # 高清封面全屏缩放预览、保存相册与系统分享弹窗
-    ├── RatingToolsView.kt           # Rating 与查分主页（玩家总览卡、同步成绩入口、成绩牌子入口、算分工具入口；已移除首页旧框换算入口）
+    ├── RatingToolsView.kt           # Rating 与查分主页（档案卡、四宫格、B35 / B15 双列小卡、下拉同步与 B50 图片生成预览）
     ├── RatingCalculatorView.kt      # 定数双滑块分段算分 + 目标总分反推二级页
-    ├── ProberView.kt                # B35 / B15 列表、PullToRefreshBox 下拉刷新与 B50 图片生成预览
     ├── VersionCheckView.kt          # 国服 / 国际服 / 日服统一牌子进度表（右上切换牌子、完成度栏切换难度）
     ├── LevelCheckView.kt            # 1～15 级定数分组全难度进度表
     ├── FinaleToDxView.kt            # 旧框判定换算 DX 达成率工具（保留实现，待后续重构挂载）
-    ├── SettingsView.kt              # 3 组 7 行设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于 Re:MaiData 二级页）
+    ├── SettingsView.kt              # 顶部成绩档案卡 + 2 组 5 行设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于 Re:MaiData 二级页）
     ├── AccountManagementView.kt     # L1 成绩档案列表（单行名称/当前标识/绑定摘要 + 添加档案与切换激活档案）
     ├── IdentityDetailView.kt        # L2 成绩档案详情页（ID、B50 玩家图片名称开关、上次同步时间、SyncPlan 动态同步区、上传查分器与渠道管理）
     └── LoginSheet.kt                # L3 ModalBottomSheet 弹窗（AddIdentitySheet 新增档案、主/次分层 ChannelBindSheet 渠道绑定、FullSyncSheet 完整同步）
@@ -79,4 +78,24 @@ app/src/main/java/dev/sorrowrain/maimaidata/
    - 落雪 OAuth `refresh_token` 严格使用按档案 UUID 隔离的 `Mutex` 单飞刷新并立即落盘。
    - 下拉刷新网络请求运行在独立的 `SupervisorJob` 作用域中，防止界面重绘取消请求；异步加载本地成绩缓存受 `recordsEpoch` 保护。
 
-设置页当前由三组七行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `services/DirectSyncConfigService.kt`、`services/BootstrapService.kt`、`services/FeedbackService.kt` 与 `services/CrashReportStore.kt` 维护。
+设置页当前由顶部成绩档案卡、两组五行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `services/DirectSyncConfigService.kt`、`services/BootstrapService.kt`、`services/FeedbackService.kt` 与 `services/CrashReportStore.kt` 维护。
+
+## 3. 语义字阶与页面组件约定
+
+字阶遵循 **34sp Rating > 20sp Hero > 17sp Card Title > 15sp Row / Input > 13sp Cell > 12sp Caption / Inline Action > 11sp Badge**，所有业务视图使用 `AppTheme.AppTypography`。
+
+| 令牌 | 定义 | 用途 |
+| :--- | :--- | :--- |
+| `ratingDisplay` | 34sp Bold，等宽数字 | Rating 首页总分 |
+| `heroTitle` / `metricDisplay` | 20sp Bold | 核心标题与指标 |
+| `cardTitle` / `sectionMetric` | 17sp SemiBold / Bold | 档案与分区标题、统计 |
+| `songTitle` / `rowTitle` / `rowMetric` | 15sp SemiBold / Medium / Bold | 常规列表与行内数值 |
+| `cellTitle` | 13sp SemiBold | B35 / B15 小卡曲名 |
+| `cellMetric` | 13sp Medium，等宽数字 | B35 / B15 小卡达成率 |
+| `caption` / `inlineAction` / `captionMetaBold` | 12sp Normal / SemiBold / Bold | 辅助说明、四宫格文字与单曲 Rating |
+| `badge` / `caption2Bold` | 11sp Bold | 紧凑徽章 |
+
+- `AppIconTile` 在 `Containers.kt` 中统一工具行与四宫格的图标底块，四宫格尺寸为 36dp。
+- `AppSectionHeader` 直接展示 B35 / B15 分区标题及最低 / 平均副标题。小卡双列间距与行间距均为 8dp，内边距 8dp，封面 56dp。三行文字的 3dp 与 5dp 间距为已确认的光学间距例外。
+- `AppTopBar` 的可选 `titleMenu` 为曲库标题提供下拉箭头与原生 DropdownMenu，菜单仅含三个区服选项并勾选当前项。
+- Rating 首页使用 PullToRefreshBox、AppEmptyState、PhotoPreviewDialog 与既有同步 / 图片渲染入口。设置页档案卡整卡进入成绩档案管理。

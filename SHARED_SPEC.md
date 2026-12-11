@@ -65,6 +65,15 @@
 3. **三区服曲库默认排序**：国服（LXNS 谱面级 `release_date` 回退歌曲 `release_date`）与日服/国际服（Zetaraku `releaseDate`，跨版本新增 DX 谱或国际服版本覆盖回退对应版本首日）统一按 **上线日期 (`YYYY-MM-DD`) 倒序** 排列，同日按 `defaultSortKey` / `numericId` 倒序稳定兜底；老版本本地国服缓存缺失 `release_date` 时启动自动触发一次增量同步回填。
 
 
+### Rating 首页与曲库区服入口
+
+- Rating 首页按公告、档案卡、四宫格、旧版本 B35、现行版本 B15 排列。仅展示 `best35AndBest15()` 返回的 Best 成绩，分区副标题通过双端同名纯函数 `bestRatingStatistics` 按 `computedRating` 计算最低值与一位小数平均值。
+- 档案卡展示名称、上次同步时间、总 Rating 及 B35/B15 合计。两分区都没有成绩时三项数字显示「—」，外服在总分上方展示「按日服规则换算」或「按国际服规则换算」。
+- 四宫格依次为「生成 B50」「牌子进度」「等级进度」「Ra 计算器」。生成动作使用既有 Best50Renderer 与全屏预览流程，无成绩时仍可点击并展示既有失败提示。
+- 同步按钮、下拉刷新及已绑定档案无本地成绩时的自动刷新共用首页同步函数，取消与同步进行中静默处理。无档案展示添加引导卡，无成绩展示「暂无成绩数据」「下拉刷新获取最新成绩」。
+- 设置页档案卡始终进入成绩档案管理，未添加时显示添加提示。曲库导航标题为 `shortName + 曲库`，标题菜单仅含三个 `displayName` 区服选项及当前项勾选，通过 `switchServerRegion` 切换。
+
+
 ## 4. Edge Bootstrap、应用公告、零 ID 活跃统计与直连配置
 
 - 编译期注入 `EDGE_SERVICE_BASE_URL` 与 `EDGE_PUBLIC_KEY_K1/K2`，仅允许 HTTPS 或本机 HTTP，且至少配置一把公钥；未配置时 Edge 请求静默跳过。
@@ -74,7 +83,7 @@
 
 ### Stage 2：隐私、反馈与轻量崩溃摘要
 
-- 设置页采用「账号与区服」「偏好与数据」「支持与关于」三组七行结构，二级页包含「隐私与统计」「反馈与交流」「数据与缓存」和「关于 Re:MaiData」。匿名统计可在「隐私与统计」中通过 `enableAnonymousTelemetry` 持久化开关关闭。
+- 设置页顶部采用成绩档案卡，下面为「偏好与数据」「支持与关于」两组五行结构，二级页包含「隐私与统计」「反馈与交流」「数据与缓存」和「关于 Re:MaiData」。匿名统计可在「隐私与统计」中通过 `enableAnonymousTelemetry` 持久化开关关闭。
 - 反馈请求使用 `POST /v1/feedback`，类别为 `sync` / `bug` / `suggestion` / `other`，消息必填且不超过 4000 字，联系方式不超过 200 字，序列化 UTF-8 请求体不超过 131072 字节。可选日志与崩溃摘要逐行脱敏，上传日志最多 65536 字符。
 - 反馈客户端使用 12 秒超时和本地 60 秒提交冷却。负时钟偏移视为冷却已过期，仅在 HTTP 201 成功后写入 `feedbackLastSubmittedAt`，成功响应保存 `receiptId`。
 - iOS 通过 MetricKit 接收崩溃诊断并写入 `last_crash_summary.txt`。Android 同步写入未捕获异常摘要，并在 API 30 及以上合并最近异常进程退出原因。两端摘要均限制为 16 KB，并在上传前再次脱敏。

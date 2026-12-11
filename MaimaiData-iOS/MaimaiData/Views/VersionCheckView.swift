@@ -272,7 +272,7 @@ struct VersionCheckView: View {
                     ContentUnavailableView(
                         "暂无\(store.serverRegion.shortName)曲库数据",
                         systemImage: "arrow.triangle.2.circlepath",
-                        description: Text("请前往「设置与数据 → 数据同步与存储」点击检查更新")
+                        description: Text("请前往「设置与数据 → 数据与缓存」点击检查更新")
                     )
                     .padding(.top, AppTheme.Space.xl)
                 } else if visibleGroups.isEmpty && !activeGroups.isEmpty {

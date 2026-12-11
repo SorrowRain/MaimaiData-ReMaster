@@ -364,7 +364,7 @@ fun LevelCheckScreen(
                                 AppEmptyState(
                                     icon = Icons.Rounded.Sync,
                                     title = "暂无${store.serverRegion.shortName}曲库数据",
-                                    description = "请前往「设置与数据 → 数据同步与存储」点击检查更新"
+                                    description = "请前往「设置与数据 → 数据与缓存」点击检查更新"
                                 )
                             }
                         }

@@ -15,7 +15,7 @@ MaimaiData/
 │   ├── Badges.swift                 # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
 │   ├── Buttons.swift                # 主按钮、次级玻璃按钮、行内胶囊按钮、菜单触发胶囊、圆形玻璃图标按钮
 │   ├── Checklist.swift              # 进度表顶部完成度统计卡片与歌曲网格封面格
-│   ├── Containers.swift             # 标准卡片、内嵌分组与行、AppExternalLinkRow、图片预览脚手架
+│   ├── Containers.swift             # 标准卡片、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow、图片预览脚手架
 │   ├── RatingTierTable.swift        # 分段达成率与单曲 Rating / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.swift               # 自适应玻璃封装 appGlass、底部状态 Toast、同步状态横幅、错误弹窗与键盘收起修饰符
 │   └── Forms.swift                  # 标准单行输入框 AppTextField、密码框 AppSecureField、带粘贴图标按钮 AppPasteField、键盘收起工具 KeyboardDismiss
@@ -51,17 +51,16 @@ MaimaiData/
 │   └── PreferenceKeys.swift         # UserDefaults / Keychain 键名常量与默认布尔偏好注册
 └── Views/                           # 业务页面视图（仅包含页面级布局组装与页面内私有子视图）
     ├── MainTabView.swift            # 底部三栏 Tab 导航（曲库 / Rating与查分 / 设置与数据）
-    ├── SongListView.swift           # 曲目列表、标注国服已删除曲、液态玻璃搜索栏、搜索历史卡片与已筛选条件摘要
+    ├── SongListView.swift           # 曲库区服标题菜单、标注国服已删除曲、液态玻璃搜索栏、搜索历史卡片与已筛选条件摘要
     ├── SearchFilterSheet.swift      # 等级/定数双滑块、分类、收录版本与难度排序筛选弹窗
     ├── SongDetailView.swift         # 曲目详情、难度切换、拟合定数、物量分布条与容错扣分参考
     ├── CoverZoomView.swift          # 曲目高清封面全屏缩放预览页
-    ├── RatingToolsView.swift        # Rating 与查分主页（玩家总览、同步成绩、成绩牌子入口、算分工具入口；已移除首页旧框换算入口）
+    ├── RatingToolsView.swift        # Rating 与查分主页（档案卡、四宫格、B35 / B15 双列小卡、下拉同步与 B50 图片生成预览）
     ├── RatingCalculatorView.swift   # Rating 计算器二级页（双滑块定数分段算分 + 目标总分反推）
-    ├── ProberView.swift             # B35 / B15 成绩列表与 Best 50 成绩图生成预览
     ├── VersionCheckView.swift       # 国服 / 国际服 / 日服统一牌子进度表（支持旧框舞/覇者与各代全曲牌子）
     ├── LevelCheckView.swift         # 按 1～15 级定数分组的全难度完成度进度表
     ├── FinaleToDxView.swift         # 旧框 (FiNALE) 音符判定换算 DX 达成率工具（保留实现，待后续重构挂载）
-    ├── SettingsView.swift           # 3 组 7 行目录式设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于二级页）
+    ├── SettingsView.swift           # 顶部成绩档案卡 + 2 组 5 行设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于二级页）
     ├── AccountManagementView.swift  # L1 成绩档案列表（单行名称/当前标识/绑定摘要 + 添加档案与切换激活档案）
     ├── IdentityDetailView.swift     # L2 成绩档案详情页（ID、B50 玩家图片名称开关、上次同步时间、SyncPlan 动态同步区、上传查分器与渠道管理）
     └── LoginSheet.swift             # L3 弹窗集合（AddIdentitySheet 新增档案、主/次分层 ChannelBindSheet 渠道绑定、FullSyncSheet 完整同步）
@@ -95,7 +94,7 @@ MaimaiData/
   - `AppTheme.rowMinHeight` (`50pt`)：标准表单输入框与设置行最小触控高度
 - **通用间距阶梯 (`AppTheme.Space`)**：
   - `xs = 4` · `s = 8` · `m = 12` · `l = 16` · `xl = 24`
-  - 编写新视图时应优先选用上述阶梯令牌，避免随意引入 `5 / 7 / 9 / 11 / 14` 等非标魔数。
+  - 编写新视图时应优先选用上述阶梯令牌，避免随意引入 `5 / 7 / 9 / 11 / 14` 等非标魔数。B35 / B15 三行小卡的 3pt 与 5pt 为已确认的光学间距例外。
 
 ### 2.3 圆角令牌 (`AppTheme.Radius`)
 所有 `RoundedRectangle` **必须统一指定 `style: .continuous`**，并使用以下语义圆角：
@@ -111,11 +110,12 @@ MaimaiData/
 | `Radius.badge` | `6pt` | 难度定数小徽章（`DifficultyLevelBadge`） |
 
 ### 2.4 语义字阶 (`AppTheme.Typography`)
-视觉层级严格遵循 **`20pt Hero > 17pt Card Title > 15pt Row / Input > 12pt Caption / Inline Action > 11pt Badge`**：
+视觉层级严格遵循 **`34pt Rating > 20pt Hero > 17pt Card Title > 15pt Row / Input > 13pt Cell > 12pt Caption / Inline Action > 11pt Badge`**：
 
 | 层级 | 令牌名 | 底层定义 | 标准用途 |
 | :--- | :--- | :--- | :--- |
-| **L1 标题与核心指标** | `heroTitle` | `title3.bold.monospacedDigit` (20pt) | 详情页曲名、核心换算结果、`.metric` 大胶囊数值 |
+| **L1 标题与核心指标** | `ratingDisplay` | `system(34).bold.monospacedDigit` (34pt) | Rating 首页总分 |
+| | `heroTitle` | `title3.bold.monospacedDigit` (20pt) | 详情页曲名、核心换算结果、`.metric` 大胶囊数值 |
 | | `metricDisplay` | `title3.bold` (20pt) | 居中指标砖块大数字（比例字宽，避免等宽 `1` 左侧留白偏移） |
 | | `sectionMetric` | `headline.bold.monospacedDigit` (17pt) | 总览卡片大号数字指标、等级进度表标题 |
 | | `cardTitle` | `headline` (17pt) | `AppSectionHeader` 卡片标题、玩家总览标题 |
@@ -125,6 +125,8 @@ MaimaiData/
 | | `input` | `subheadline.medium.monospacedDigit` (15pt) | `AppTextField` / `AppSecureField` 输入文本 |
 | | `rowMetric` | `subheadline.bold.monospacedDigit` (15pt) | 行内达成率等醒目数字指标 |
 | | `body` | `subheadline` (15pt) | 常规正文、搜索框输入、设置项副文本 |
+| **L2 紧凑成绩卡** | `cellTitle` | `system(13).semibold` (13pt) | B35 / B15 小卡曲名 |
+| | `cellMetric` | `system(13).medium.monospacedDigit` (13pt) | B35 / B15 小卡达成率 |
 | **L3 辅助说明与行内操作** | `inlineAction` | `caption.semibold` (12pt) | `AppInlineButton` / `AppMenuCapsule` / `StatusToast` 文案、表格左侧字段名 |
 | | `captionBold` | `caption.bold` (12pt) | 难度切换简称、表格表头、右侧导航箭头 |
 | | `tag` | `caption.medium` (12pt) | `FilterCapsuleChip`、输入框上方标签、同步状态提示 |
@@ -162,9 +164,10 @@ MaimaiData/
 | `AppSectionHeader` | `Containers.swift` | 带左侧蓝色渐变竖条的标准分组标题栏（含可选 `subtitle` 与右侧 `trailing` 槽位） |
 | `AppSectionCard` | `Containers.swift` | 组合 `AppCard` + `AppSectionHeader` 的页面主力业务卡片，凡带标题的卡片一律使用它 |
 | `AppInsetGroup` | `Containers.swift` | 卡片内部的浅底圆角内嵌容器（内置 `clipShape` 自动裁切首尾行外侧圆角，内部统一用通栏 `AppInsetDivider()` 分割），用于承载设置组、工具入口列表、数据表格或指标块 |
+| `AppIconTile` | `Containers.swift` | 工具行与首页四宫格共用的着色图标底块，四宫格使用 36pt |
 | `AppInsetRow` / `AppInsetToggleRow` / `.appInsetRowHighlight` | `Containers.swift` | `AppInsetGroup` 内的标准行、开关设置行及显式 `Rectangle()` 通栏高亮修饰符（严禁对表格行裸调 `.background(color)` 以免继承外层圆角） |
 | `FlowLayout` | `Containers.swift` | 自适应折行流式布局，用于筛选条件 Chip、歌曲别名胶囊等多标签排布 |
-| `PhotoPreviewScaffold` | `Containers.swift` | 全屏纯黑底图片缩放预览、系统分享与保存相册通用脚手架（`CoverZoomView` 与 `B50PreviewSheet` 共用） |
+| `PhotoPreviewScaffold` | `Containers.swift` | 全屏纯黑底图片缩放预览、系统分享与保存相册通用脚手架（`CoverZoomView` 与 Rating 首页 B50 预览共用） |
 | `RatingTierTable` | `RatingTierTable.swift` | 谱面各达成率分段（含 SSS 区间 +1 跳分线）单曲分与 B50 净涨分对照表（未登录自动退化为两列） |
 | `ChecklistStatsHeader` | `Checklist.swift` | 进度表顶部「完成度统计」（SSS / FC / AP / FSD 四宫格点击切换角标 + 仅看未达成过滤开关） |
 | `ChecklistSongGrid` / `ChecklistSongTile` | `Checklist.swift` | 进度表标准自适应网格与 72×72 曲绘网格单元（内置评级/连击/同步无障碍标签与难度边框） |
@@ -182,7 +185,7 @@ MaimaiData/
 | 组件名 | 所在文件 | 职责与选型要求 |
 | :--- | :--- | :--- |
 | `AppCapsuleLabel` | `Badges.swift` | 标准着色胶囊标签：`.count`（分组计数如 `"24 首"`）、`.filter`（带描边的已筛选条件摘要）、`.compact`（行内状态/排名如 `"#1"` / `"当前"` / `"4x"`）、`.metric(prefix:)`（醒目指标如 `"Ra 333"`） |
-| `AppMetricTile` | `Badges.swift` | 内嵌浅底指标块（上小标题 + 下数值或自定义定数视图，用于详情页与 Rating 总览） |
+| `AppMetricTile` | `Badges.swift` | 内嵌浅底指标块（上小标题 + 下数值或自定义定数视图，用于详情页指标） |
 | `AppValueBadge` | `Badges.swift` | 滑块配套定宽数值徽章（内置深浅色对比度适配） |
 | `AppStatTile` | `Badges.swift` | 居中上标题下数值的着色统计砖块（用于完成度四宫格统计） |
 | `DifficultyLevelBadge` | `Badges.swift` | 难度定数/等级徽章（自动处理 Re:MASTER 白底紫框及浅/深色文字对比度） |
@@ -226,7 +229,7 @@ MaimaiData/
    - `DataStore.performSyncRecords` 内部使用非结构化 `Task` 承载网络请求，防止 SwiftUI `.refreshable` 在状态更新重绘瞬间取消底层 `URLSession` 请求（`NSURLErrorCancelled`）。
    - 切换档案异步回填本地成绩缓存（`restoreCachedRecords`）受单调递增令牌 `recordsEpoch` 保护，绝不能覆盖网络刚拉回的新鲜成绩。
 6. **导航栈复用与图片缩放约束 (`RatingToolsView` & `ZoomableImageScrollView`)**：
-   - 「Rating 与查分」Tab 下的二级工具页（`ProberView`、`VersionCheckView`、`LevelCheckView`）点击曲目进入详情页时，统一复用根视图 `RatingToolsView` 注册的 `.navigationDestination(for: SongDetailRoute.self)`，**严禁在子页面重复注册同类型 `navigationDestination`**。
+   - 「Rating 与查分」Tab 下的二级工具页（`VersionCheckView`、`LevelCheckView`）点击曲目进入详情页时，统一复用根视图 `RatingToolsView` 注册的 `.navigationDestination(for: SongDetailRoute.self)`，**严禁在子页面重复注册同类型 `navigationDestination`**。
    - `ZoomableImageScrollView` 内的 `UIImageView` 必须同时绑定 `contentLayoutGuide`（四边）与 `frameLayoutGuide`（宽高）共 6 条约束，确保初始自适应居中且支持 `1.0x–4.5x` 双指与双击缩放。
 7. **工程配置同步与测试宿主隔离 (`project.yml` & `MaimaiData.xcodeproj` & `MaimaiDataApp`)**：
    - 增删源码/资源文件或修改构建配置时，必须同步维护 `project.yml` 与 `MaimaiData.xcodeproj/project.pbxproj`。
@@ -246,4 +249,4 @@ MaimaiData/
 - [ ] **无障碍支持**：所有纯图标按钮（如 `AppCircleIconButton`、Toolbar 图标）与状态贴图是否均提供了准确的中文 `accessibilityLabel`？
 - [ ] **工程与测试**：新增文件是否同时加入 `project.yml` 与 `MaimaiData.xcodeproj`？核心计算/筛选逻辑是否补充了 `MaimaiDataTests` 单元测试且 `xcodebuild build-for-testing` 零警告通过？
 
-设置页当前由三组七行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `Services/DirectSyncConfigService.swift`、`Services/BootstrapService.swift`、`Services/FeedbackService.swift` 与 `Services/CrashReportStore.swift` 维护。
+设置页当前由顶部成绩档案卡、两组五行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `Services/DirectSyncConfigService.swift`、`Services/BootstrapService.swift`、`Services/FeedbackService.swift` 与 `Services/CrashReportStore.swift` 维护。

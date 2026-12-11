@@ -147,7 +147,11 @@ fun RatingToolsScreen(
             topBar = { AppTopBar(title = "Rating 与查分") },
             containerColor = Color.Transparent
         ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
                 PullToRefreshBox(
                     isRefreshing = isPullRefreshing,
                     onRefresh = {
@@ -166,7 +170,10 @@ fun RatingToolsScreen(
                 ) {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                        contentPadding = PaddingValues(
+                            horizontal = AppTheme.pagePadding,
+                            vertical = AppTheme.Space.m
+                        ),
                         verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                     ) {
                         store.syncAnnouncement?.let { announcement ->
@@ -317,7 +324,10 @@ private fun RatingSummaryCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                ) {
                     Row(
                         modifier = Modifier.clickable(onClick = onOpenProfile),
                         verticalAlignment = Alignment.CenterVertically,
@@ -398,30 +408,51 @@ private fun RatingSummaryCard(
 
 @Composable
 private fun SummaryLabel(title: String) {
-    Text(text = title, style = AppTheme.AppTypography.caption, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(vertical = 2.dp))
+    Text(
+        text = title,
+        style = AppTheme.AppTypography.caption,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 2.dp)
+    )
 }
 
 @Composable
 private fun SummaryValue(value: String) {
-    Text(text = value, style = AppTheme.AppTypography.rowMetric, color = MaterialTheme.colorScheme.onSurface)
+    Text(
+        text = value,
+        style = AppTheme.AppTypography.rowMetric,
+        color = MaterialTheme.colorScheme.onSurface
+    )
 }
 
 @Composable
 private fun AddProfileCard(onAdd: () -> Unit) {
     AppCard {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(top = AppTheme.Space.s),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = AppTheme.Space.s),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
             Box(
-                modifier = Modifier.size(52.dp).background(AppTheme.accent.copy(alpha = 0.12f), CircleShape),
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(AppTheme.accent.copy(alpha = 0.12f), CircleShape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.PersonAdd, contentDescription = null, tint = AppTheme.accentText, modifier = Modifier.size(28.dp))
+                Icon(
+                    imageVector = Icons.Rounded.PersonAdd,
+                    contentDescription = null,
+                    tint = AppTheme.accentText,
+                    modifier = Modifier.size(28.dp)
+                )
             }
-            Text("添加成绩档案", style = AppTheme.AppTypography.cardTitle, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                text = "添加成绩档案",
+                style = AppTheme.AppTypography.cardTitle,
+                color = MaterialTheme.colorScheme.onSurface
+            )
             Text(
                 text = "绑定成绩档案后即可查看 Rating 与 Best 50",
                 style = AppTheme.AppTypography.caption,
@@ -450,18 +481,29 @@ private fun RatingToolTile(
         onClick = if (isLoading) null else onClick
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = AppTheme.Space.xs),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = AppTheme.Space.xs),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
             if (isLoading) {
                 Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AppTheme.accentText, strokeWidth = 2.dp)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        color = AppTheme.accentText,
+                        strokeWidth = 2.dp
+                    )
                 }
             } else {
                 AppIconTile(icon = icon, tint = tint, size = 36.dp)
             }
-            Text(title, style = AppTheme.AppTypography.inlineAction, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            Text(
+                text = title,
+                style = AppTheme.AppTypography.inlineAction,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
         }
     }
 }
@@ -528,7 +570,12 @@ private fun BestRecordCell(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SongCoverBadgeView(song = song, sizeDp = 56.dp, cornerRadius = AppTheme.Radius.tile, borderColor = record.difficulty.boardDarkColor)
+            SongCoverBadgeView(
+                song = song,
+                sizeDp = 56.dp,
+                cornerRadius = AppTheme.Radius.tile,
+                borderColor = record.difficulty.boardDarkColor
+            )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = record.title,
@@ -557,7 +604,11 @@ private fun BestRecordCell(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
                         modifier = Modifier.size(12.dp)
                     )
-                    Text(record.computedRating.toString(), style = AppTheme.AppTypography.captionMetaBold, color = AppTheme.accentText)
+                    Text(
+                        text = record.computedRating.toString(),
+                        style = AppTheme.AppTypography.captionMetaBold,
+                        color = AppTheme.accentText
+                    )
                 }
             }
         }

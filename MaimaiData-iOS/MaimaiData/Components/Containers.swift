@@ -366,7 +366,7 @@ struct AppInsetToggleRow: View {
     }
 }
 
-/// Shared full-screen photo preview scaffold used by `CoverZoomView` and `B50PreviewSheet`.
+/// Shared full-screen photo preview scaffold used by `CoverZoomView` and the Rating home Best 50 preview.
 /// Owns the black backdrop, dark navigation bar, pinch-to-zoom scroll view, share sheet, and save toast.
 struct PhotoPreviewScaffold<Placeholder: View>: View {
     @Environment(\.dismiss) private var dismiss
