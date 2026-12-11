@@ -167,7 +167,7 @@ fun RatingCalculatorScreen(
                                     verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                                 ) {
                                     AppLabeledSliderRow(
-                                        label = "整数",
+                                        label = "等级",
                                         valueText = "$clampedIntPart",
                                         value = clampedIntPart,
                                         onValueChange = { intPart = it },
@@ -176,8 +176,8 @@ fun RatingCalculatorScreen(
                                     )
 
                                     AppLabeledSliderRow(
-                                        label = "小数",
-                                        valueText = ".$effectiveDecPart",
+                                        label = "定数",
+                                        valueText = "$clampedIntPart.$effectiveDecPart",
                                         value = effectiveDecPart,
                                         onValueChange = { next ->
                                             if (clampedIntPart < MaimaiConstants.MAX_LEVEL_INTEGER) {
@@ -186,7 +186,8 @@ fun RatingCalculatorScreen(
                                         },
                                         valueRange = 0..9,
                                         enabled = clampedIntPart < MaimaiConstants.MAX_LEVEL_INTEGER,
-                                        accessibilityLabel = "定数小数部分"
+                                        accessibilityLabel = "定数小数部分",
+                                        accessibilityValue = ".$effectiveDecPart"
                                     )
                                 }
                             }

@@ -478,6 +478,7 @@ fun AppLabeledSliderRow(
     isActive: Boolean = true,
     enabled: Boolean = true,
     accessibilityLabel: String = label,
+    accessibilityValue: String = valueText,
     modifier: Modifier = Modifier
 ) {
     Row(
@@ -502,7 +503,7 @@ fun AppLabeledSliderRow(
             modifier = Modifier
                 .weight(1f)
                 .alpha(if (enabled) 1f else 0.45f)
-                .semantics { contentDescription = "$accessibilityLabel：$valueText" }
+                .semantics { contentDescription = "$accessibilityLabel：$accessibilityValue" }
         )
     }
 }

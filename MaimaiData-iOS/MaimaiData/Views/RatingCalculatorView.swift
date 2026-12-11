@@ -105,7 +105,7 @@ struct RatingCalculatorView: View {
                     AppInsetGroup(padding: AppTheme.Space.m) {
                         VStack(spacing: AppTheme.Space.m) {
                             AppLabeledSliderRow(
-                                label: "整数",
+                                label: "等级",
                                 valueText: "\(intPart)",
                                 value: $intLevelSlider,
                                 range: Double(MaimaiConstants.minLevelInteger)...Double(MaimaiConstants.maxLevelInteger),
@@ -113,8 +113,8 @@ struct RatingCalculatorView: View {
                             )
 
                             AppLabeledSliderRow(
-                                label: "小数",
-                                valueText: ".\(decPart)",
+                                label: "定数",
+                                valueText: "\(intPart).\(decPart)",
                                 value: Binding(
                                     get: { intPart >= MaimaiConstants.maxLevelInteger ? 0 : preferredDecimal },
                                     set: { next in
@@ -125,7 +125,8 @@ struct RatingCalculatorView: View {
                                 ),
                                 range: 0...9,
                                 enabled: intPart < MaimaiConstants.maxLevelInteger,
-                                accessibilityLabel: "定数小数部分"
+                                accessibilityLabel: "定数小数部分",
+                                accessibilityValue: ".\(decPart)"
                             )
                         }
                     }

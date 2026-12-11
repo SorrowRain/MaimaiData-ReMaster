@@ -166,8 +166,8 @@ struct RatingToolsView: View {
                     }
                     Spacer(minLength: 0)
                     Grid(alignment: .trailing, horizontalSpacing: AppTheme.Space.m, verticalSpacing: AppTheme.Space.xs) {
-                        summaryRow(title: "旧版本 B35", value: hasRecords ? "\(summary.b35Rating)" : "—")
-                        summaryRow(title: "现行版本 B15", value: hasRecords ? "\(summary.b15Rating)" : "—")
+                        summaryRow(title: "B35", value: hasRecords ? "\(summary.b35Rating)" : "—")
+                        summaryRow(title: "B15", value: hasRecords ? "\(summary.b15Rating)" : "—")
                     }
                 }
             }

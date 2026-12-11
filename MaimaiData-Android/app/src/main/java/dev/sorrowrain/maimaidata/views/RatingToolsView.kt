@@ -399,8 +399,8 @@ private fun RatingSummaryCard(
                         horizontalAlignment = Alignment.End,
                         verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
                     ) {
-                        SummaryLabel("旧版本 B35")
-                        SummaryLabel("现行版本 B15")
+                        SummaryLabel("B35")
+                        SummaryLabel("B15")
                     }
                     Column(
                         horizontalAlignment = Alignment.End,
