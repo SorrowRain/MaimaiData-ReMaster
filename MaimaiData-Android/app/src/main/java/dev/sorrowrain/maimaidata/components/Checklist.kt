@@ -34,6 +34,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.models.ChecklistStats
 import dev.sorrowrain.maimaidata.models.DifficultyType
@@ -198,6 +199,40 @@ private fun StatModeTile(
     )
 }
 
+data class ChecklistGridLayout(
+    val columns: Int,
+    val tileSize: Dp
+)
+
+/**
+ * Resolves checklist jacket columns and tile size for [availableWidth].
+ * Keeps standard `72.dp` tiles whenever 4+ columns fit naturally, and gracefully scales down
+ * to `60.dp` on ultra-narrow windows so portrait phones avoid collapsing to awkward 3-column gaps.
+ */
+fun resolveChecklistGridLayout(
+    availableWidth: Dp,
+    spacing: Dp = AppTheme.Space.s,
+    preferredTileSize: Dp = 72.dp,
+    minTileSize: Dp = 60.dp
+): ChecklistGridLayout {
+    if (availableWidth <= 0.dp) {
+        return ChecklistGridLayout(columns = 1, tileSize = preferredTileSize)
+    }
+    val naturalColumns = ((availableWidth + spacing) / (preferredTileSize + spacing)).toInt()
+    val maxColumnsAtMin = ((availableWidth + spacing) / (minTileSize + spacing)).toInt()
+    val columns = when {
+        naturalColumns >= 4 -> naturalColumns
+        maxColumnsAtMin >= 4 -> 4
+        else -> maxColumnsAtMin.coerceAtLeast(1)
+    }
+    val tileSize = if (naturalColumns >= columns) {
+        preferredTileSize
+    } else {
+        ((availableWidth - spacing * (columns - 1)) / columns).coerceIn(minTileSize, preferredTileSize)
+    }
+    return ChecklistGridLayout(columns = columns, tileSize = tileSize)
+}
+
 /**
  * Responsive 72dp tile grid for checklist groups (1:1 counterpart of iOS `ChecklistSongGrid`),
  * avoiding nested scrollable grids inside `LazyColumn`.
@@ -207,12 +242,12 @@ fun <T> ChecklistSongGrid(
     items: List<T>,
     itemKey: (T) -> Any,
     modifier: Modifier = Modifier,
-    tileContent: @Composable (T) -> Unit
+    tileContent: @Composable (T, Dp) -> Unit
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val tileSize = 72.dp
         val spacing = AppTheme.Space.s
-        val columns = ((maxWidth + spacing) / (tileSize + spacing)).toInt().coerceAtLeast(1)
+        val layout = resolveChecklistGridLayout(availableWidth = maxWidth, spacing = spacing)
+        val columns = layout.columns
         val rows = items.chunked(columns)
 
         Column(
@@ -230,11 +265,11 @@ fun <T> ChecklistSongGrid(
                 ) {
                     rowItems.forEach { item ->
                         key(itemKey(item)) {
-                            tileContent(item)
+                            tileContent(item, layout.tileSize)
                         }
                     }
                     repeat(columns - rowItems.size) {
-                        Spacer(modifier = Modifier.size(tileSize))
+                        Spacer(modifier = Modifier.size(layout.tileSize))
                     }
                 }
             }
@@ -254,6 +289,7 @@ fun ChecklistSongTile(
     displayMode: CheckDisplayMode,
     showTypeBadge: Boolean = false,
     region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
+    tileSize: Dp = 72.dp,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -292,7 +328,7 @@ fun ChecklistSongTile(
 
     Box(
         modifier = modifier
-            .size(72.dp)
+            .size(tileSize)
             .clip(shape)
             .semantics(mergeDescendants = true) {
                 contentDescription = accessibilityText

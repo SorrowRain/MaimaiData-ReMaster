@@ -468,13 +468,14 @@ fun VersionCheckScreen(
                                 ChecklistSongGrid(
                                     items = group.songs,
                                     itemKey = { it.id }
-                                ) { song ->
+                                ) { song, tileSize ->
                                     ChecklistSongTile(
                                         song = song,
                                         record = store.record(song.numericId, diffIdx),
                                         difficulty = effectiveDifficulty,
                                         displayMode = effectiveMode,
                                         region = store.serverRegion,
+                                        tileSize = tileSize,
                                         onClick = { onOpenSong(song.id, diffIdx) }
                                     )
                                 }

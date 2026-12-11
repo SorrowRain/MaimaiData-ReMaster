@@ -288,29 +288,3 @@ enum RatingCalculator {
         }
     }
 }
-
-struct MaxNotesStats {
-    let total: Int
-    let tap: Int
-    let hold: Int
-    let slide: Int
-    let touch: Int
-    let breakCount: Int
-
-    static let fallback = MaxNotesStats(total: 1400, tap: 1000, hold: 300, slide: 400, touch: 300, breakCount: 150)
-
-    static func compute(from songs: [SongData]) -> MaxNotesStats {
-        var maxTotal = 1, maxTap = 1, maxHold = 1, maxSlide = 1, maxTouch = 1, maxBreak = 1
-        for song in songs {
-            for chart in song.resolvedCharts {
-                maxTotal = max(maxTotal, chart.totalNotes)
-                maxTap = max(maxTap, chart.tap)
-                maxHold = max(maxHold, chart.hold)
-                maxSlide = max(maxSlide, chart.slide)
-                maxTouch = max(maxTouch, chart.touch)
-                maxBreak = max(maxBreak, chart.breakCount)
-            }
-        }
-        return MaxNotesStats(total: maxTotal, tap: maxTap, hold: maxHold, slide: maxSlide, touch: maxTouch, breakCount: maxBreak)
-    }
-}

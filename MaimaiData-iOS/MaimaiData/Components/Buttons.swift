@@ -2,6 +2,8 @@ import SwiftUI
 
 struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     let pages: [Page]
+    let accessibilityTitle: String
+    let horizontalPadding: CGFloat
     let title: (Page) -> String
     let content: (Page) -> Content
 
@@ -11,8 +13,16 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     @State private var pagePosition: CGFloat = 0
     @State private var heights: [Page: CGFloat] = [:]
 
-    init(pages: [Page], title: @escaping (Page) -> String, @ViewBuilder content: @escaping (Page) -> Content) {
+    init(
+        pages: [Page],
+        accessibilityTitle: String = "",
+        horizontalPadding: CGFloat = 0,
+        title: @escaping (Page) -> String,
+        @ViewBuilder content: @escaping (Page) -> Content
+    ) {
         self.pages = pages
+        self.accessibilityTitle = accessibilityTitle
+        self.horizontalPadding = horizontalPadding
         self.title = title
         self.content = content
         _selectedPage = State(initialValue: pages.first)
@@ -24,39 +34,29 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
             let count = CGFloat(pages.count)
             let isRTL = layoutDirection == .rightToLeft
 
-            VStack(spacing: AppTheme.cardSpacing) {
-                HStack(spacing: 0) {
-                    ForEach(pages.indices, id: \.self) { index in
-                        let page = pages[index]
-                        let weight = max(0, 1 - abs(pagePosition - CGFloat(index)))
-                        Button {
-                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                                selectedPage = page
-                            }
-                        } label: {
-                            Text(title(page))
-                                .font(AppTheme.Typography.inlineAction)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(AppTheme.accentText.opacity(0.16 * weight))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(page == currentPage ? .isSelected : [])
-                        if index < pages.count - 1 {
-                            Divider()
-                        }
+            let selectionBinding = Binding<Page>(
+                get: { selectedPage ?? firstPage },
+                set: { newValue in
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                        selectedPage = newValue
                     }
                 }
-                .fixedSize(horizontal: false, vertical: true)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(Capsule())
-                .overlay { Capsule().strokeBorder(Color(.separator), lineWidth: 0.5).allowsHitTesting(false) }
+            )
+
+            VStack(spacing: AppTheme.cardSpacing) {
+                Picker(accessibilityTitle, selection: selectionBinding) {
+                    ForEach(pages, id: \.self) { page in
+                        Text(title(page)).tag(page)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, horizontalPadding)
 
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(pages, id: \.self) { page in
                             content(page)
+                                .padding(.horizontal, horizontalPadding)
                                 .containerRelativeFrame(.horizontal)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
@@ -79,10 +79,24 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 .scrollIndicators(.hidden)
                 .scrollTargetBehavior(.paging)
                 .scrollPosition(id: $selectedPage, anchor: .center)
-                .frame(height: heights[currentPage] ?? heights[firstPage], alignment: .top)
+                .frame(
+                    height: interpolatedHeight(defaultHeight: heights[currentPage] ?? heights[firstPage]),
+                    alignment: .top
+                )
             }
             .sensoryFeedback(.selection, trigger: currentPage)
         }
+    }
+
+    private func interpolatedHeight(defaultHeight: CGFloat?) -> CGFloat? {
+        guard !pages.isEmpty else { return defaultHeight }
+        let clamped = min(max(pagePosition, 0), CGFloat(pages.count - 1))
+        let lowerIndex = Int(floor(clamped))
+        let upperIndex = min(lowerIndex + 1, pages.count - 1)
+        let fraction = clamped - CGFloat(lowerIndex)
+        guard let lowerHeight = heights[pages[lowerIndex]] ?? defaultHeight else { return defaultHeight }
+        let upperHeight = heights[pages[upperIndex]] ?? lowerHeight
+        return lowerHeight + (upperHeight - lowerHeight) * fraction
     }
 }
 

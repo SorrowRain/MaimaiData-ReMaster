@@ -22,7 +22,6 @@ import dev.sorrowrain.maimaidata.models.LXNSConfiguration
 import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSSecret
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
-import dev.sorrowrain.maimaidata.models.MaxNotesStats
 import dev.sorrowrain.maimaidata.models.PlateCheckScope
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
@@ -161,8 +160,6 @@ class DataStore(context: Context) {
         get() = _records
 
     var catalogRevision: Int by mutableIntStateOf(0)
-        private set
-    var maxNotesStats: MaxNotesStats by mutableStateOf(MaxNotesStats.fallback)
         private set
 
     // Monotonic concurrency race guards
@@ -773,7 +770,6 @@ class DataStore(context: Context) {
         val songs: List<SongData>,
         val songsById: Map<Int, SongData>,
         val levelCheckBuckets: Map<String, List<LevelCheckDSBucket>>,
-        val maxNotes: MaxNotesStats
     )
 
     private suspend fun loadLocalCaches() {
@@ -911,7 +907,6 @@ class DataStore(context: Context) {
         songs = snapshot.songs
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
-        maxNotesStats = snapshot.maxNotes
         catalogRevision += 1
         rebuildPlateScopeCache()
     }
@@ -998,7 +993,6 @@ class DataStore(context: Context) {
                     songs = emptyList()
                     songsById = emptyMap()
                     levelCheckBuckets = emptyMap()
-                    maxNotesStats = MaxNotesStats.fallback
                     catalogRevision += 1
                     rebuildPlateScopeCache()
                 }
@@ -3503,8 +3497,7 @@ class DataStore(context: Context) {
             return SongSnapshot(
                 songs = ordered,
                 songsById = map,
-                levelCheckBuckets = levelBuckets,
-                maxNotes = MaxNotesStats.compute(ordered)
+                levelCheckBuckets = levelBuckets
             )
         }
 

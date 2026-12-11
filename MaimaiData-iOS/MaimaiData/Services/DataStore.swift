@@ -30,7 +30,6 @@ final class DataStore {
     private var recordsOwnerIdentityId: String?
     /// Monotonic token distinguishing network-fetched records from a slower cache backfill.
     private var recordsEpoch = 0
-    private(set) var maxNotesStats: MaxNotesStats = .fallback
 
     // MARK: - Loading & Status
     private var isFetchingCNSongs = false
@@ -607,7 +606,6 @@ final class DataStore {
         songs = snapshot.songs
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
-        maxNotesStats = snapshot.maxNotes
         catalogRevision &+= 1
         rebuildPlateScopeCache()
     }
@@ -691,8 +689,7 @@ final class DataStore {
         return SongSnapshot(
             songs: ordered,
             songsById: map,
-            levelCheckBuckets: levelBuckets,
-            maxNotes: MaxNotesStats.compute(from: ordered)
+            levelCheckBuckets: levelBuckets
         )
     }
 
@@ -728,7 +725,6 @@ final class DataStore {
                 songs = []
                 songsById = [:]
                 levelCheckBuckets = [:]
-                maxNotesStats = .fallback
                 catalogRevision &+= 1
                 rebuildPlateScopeCache()
                 await loadOrFetchZetaraku(for: newRegion, epoch: epoch)
@@ -2880,7 +2876,6 @@ private struct SongSnapshot {
     let songs: [SongData]
     let songsById: [Int: SongData]
     let levelCheckBuckets: [String: [LevelCheckDSBucket]]
-    let maxNotes: MaxNotesStats
 }
 
 struct LevelCheckChartItem: Identifiable, Equatable {

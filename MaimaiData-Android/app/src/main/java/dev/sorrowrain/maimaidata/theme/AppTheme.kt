@@ -15,6 +15,7 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
@@ -33,6 +34,21 @@ enum class AppSurfaceLevel {
 }
 
 val LocalSurfaceLevel = staticCompositionLocalOf { AppSurfaceLevel.Page }
+
+internal const val MIN_LOGICAL_SHORTEST_WIDTH_DP = 392f
+internal const val MIN_ADAPTIVE_DENSITY_SCALE = 0.85f
+
+/**
+ * Floors the logical shortest screen width to [MIN_LOGICAL_SHORTEST_WIDTH_DP] so high-DPI
+ * phones reporting `360dp` (e.g. 1080p@480dpi / 2K@640dpi) match modern `~393–411dp` proportions,
+ * while leaving `>= 392dp` phones and tablets completely untouched (`1f`).
+ */
+internal fun resolveAdaptiveDensityScale(smallestWidthDp: Int): Float {
+    if (smallestWidthDp <= 0 || smallestWidthDp >= MIN_LOGICAL_SHORTEST_WIDTH_DP.toInt()) {
+        return 1f
+    }
+    return (smallestWidthDp / MIN_LOGICAL_SHORTEST_WIDTH_DP).coerceIn(MIN_ADAPTIVE_DENSITY_SCALE, 1f)
+}
 
 /**
  * Global Material 3 + maimai DX domain design tokens (1:1 locked palette with iOS `AppTheme.swift`).
@@ -73,6 +89,8 @@ object AppTheme {
         val noteHold = Color(0xFFFF9C24)
         val noteSlide = Color(0xFF2FCA4C)
         val noteBreak = Color(0xFFF43F7E)
+        val noteTouch: Color
+            get() = ratingPurple
 
         // Chart / delta
         val chartRemaster = Color(0xFF762D8C)
@@ -322,15 +340,17 @@ fun MaimaiDataTheme(
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
     val baseDensity = LocalDensity.current
-    val cappedDensity = remember(baseDensity.density, baseDensity.fontScale) {
+    val smallestWidthDp = LocalConfiguration.current.smallestScreenWidthDp
+    val adaptiveDensity = remember(baseDensity.density, baseDensity.fontScale, smallestWidthDp) {
+        val scale = resolveAdaptiveDensityScale(smallestWidthDp)
         Density(
-            density = baseDensity.density,
+            density = baseDensity.density * scale,
             fontScale = baseDensity.fontScale.coerceAtMost(1.3f)
         )
     }
     CompositionLocalProvider(
         LocalIsDarkTheme provides darkTheme,
-        LocalDensity provides cappedDensity
+        LocalDensity provides adaptiveDensity
     ) {
         MaterialTheme(
             colorScheme = colorScheme,

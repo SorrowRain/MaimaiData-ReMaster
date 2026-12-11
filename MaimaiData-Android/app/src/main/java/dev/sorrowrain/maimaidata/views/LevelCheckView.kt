@@ -51,6 +51,7 @@ import dev.sorrowrain.maimaidata.components.AppSlider
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CheckDisplayMode
 import dev.sorrowrain.maimaidata.components.ChecklistSongTile
+import dev.sorrowrain.maimaidata.components.resolveChecklistGridLayout
 import dev.sorrowrain.maimaidata.components.ChecklistStatsHeader
 import dev.sorrowrain.maimaidata.models.ChecklistStats
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
@@ -224,9 +225,8 @@ fun LevelCheckScreen(
                     .padding(innerPadding)
             ) {
                 val availableGridWidth = maxWidth - AppTheme.pagePadding * 2 - AppTheme.cardPadding * 2
-                val gridColumns = ((availableGridWidth + AppTheme.Space.s) / (72.dp + AppTheme.Space.s))
-                    .toInt()
-                    .coerceAtLeast(1)
+                val gridLayout = resolveChecklistGridLayout(availableWidth = availableGridWidth)
+                val gridColumns = gridLayout.columns
 
                 val lazyRows = remember(visibleGroups, selectedLevel, gridColumns) {
                     buildList {
@@ -450,13 +450,14 @@ fun LevelCheckScreen(
                                                         displayMode = effectiveDisplayMode,
                                                         showTypeBadge = true,
                                                         region = store.serverRegion,
+                                                        tileSize = gridLayout.tileSize,
                                                         onClick = {
                                                             onOpenSong(item.song.id, item.chart.index)
                                                         }
                                                     )
                                                 }
                                                 repeat(row.columns - row.items.size) {
-                                                    Spacer(modifier = Modifier.size(72.dp))
+                                                    Spacer(modifier = Modifier.size(gridLayout.tileSize))
                                                 }
                                             }
                                         }

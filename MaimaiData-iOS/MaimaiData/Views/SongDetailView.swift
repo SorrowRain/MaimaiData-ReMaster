@@ -46,23 +46,30 @@ struct SongDetailView: View {
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
                 headerCard(genreColors: genreColors)
+                    .padding(.horizontal, AppTheme.pagePadding)
 
                 if !chartsDesc.isEmpty {
                     difficultyPicker
+                        .padding(.horizontal, AppTheme.pagePadding)
 
                     let currentIndex = min(selectedChartIndex, chartsDesc.count - 1)
                     let chart = chartsDesc[currentIndex]
 
                     if currentSong.isUtage {
                         overviewSection(chart: chart)
+                            .padding(.horizontal, AppTheme.pagePadding)
                     } else {
-                        AppSegmentedPager(pages: DetailTab.allCases, title: \.title) { tab in
+                        AppSegmentedPager(
+                            pages: DetailTab.allCases,
+                            accessibilityTitle: "详情分区",
+                            horizontalPadding: AppTheme.pagePadding,
+                            title: \.title
+                        ) { tab in
                             tabContent(tab, chart: chart)
                         }
                     }
                 }
             }
-            .padding(.horizontal, AppTheme.pagePadding)
             .padding(.vertical, AppTheme.Space.m)
         }
         .appPageBackground()
@@ -440,7 +447,7 @@ struct SongDetailView: View {
             }
 
             if !currentSong.isUtage {
-                ChartNotesBarCard(chart: chart, maxStats: store.maxNotesStats, barColor: chart.difficulty.color)
+                ChartNotesBarCard(chart: chart)
             }
 
             if !aliases.isEmpty {
@@ -564,52 +571,62 @@ struct SongDetailView: View {
 
 private struct ChartNotesBarCard: View {
     let chart: ResolvedChart
-    let maxStats: MaxNotesStats
-    let barColor: Color
 
     var body: some View {
-        let rows: [(String, Int, Int)] = [
-            ("Total", chart.totalNotes, maxStats.total),
-            ("Tap", chart.tap, maxStats.tap),
-            ("Hold", chart.hold, maxStats.hold),
-            ("Slide", chart.slide, maxStats.slide),
-            ("Touch", chart.touch, maxStats.touch),
-            ("Break", chart.breakCount, maxStats.breakCount)
+        let total = chart.totalNotes
+        let rows: [(label: String, value: Int, color: Color)] = [
+            ("Tap", chart.tap, AppTheme.Palette.noteTap),
+            ("Hold", chart.hold, AppTheme.Palette.noteHold),
+            ("Slide", chart.slide, AppTheme.Palette.noteSlide),
+            ("Touch", chart.touch, AppTheme.Palette.noteTouch),
+            ("Break", chart.breakCount, AppTheme.Palette.noteBreak)
         ]
 
-        AppSectionCard(title: "物量分布") {
+        AppSectionCard(
+            title: "物量分布",
+            subtitle: "各类型音符占本谱面总物量比例"
+        ) {
             Text("共 \(chart.totalNotes) Notes")
                 .font(AppTheme.Typography.captionMeta)
                 .foregroundStyle(.secondary)
                 .contentTransition(.numericText())
         } content: {
             VStack(spacing: AppTheme.Space.s) {
-                ForEach(rows, id: \.0) { label, value, maxValue in
-                    HStack(spacing: AppTheme.itemSpacing) {
-                        Text(label)
-                            .font(AppTheme.Typography.captionMeta)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 44, alignment: .trailing)
+                ForEach(rows, id: \.label) { item in
+                    let ratio = total > 0 ? min(max(CGFloat(item.value) / CGFloat(total), 0), 1) : 0
+                    HStack(spacing: AppTheme.Space.s) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(item.color)
+                                .frame(width: 7, height: 7)
+                            Text(item.label)
+                                .font(AppTheme.Typography.captionMeta)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 40, alignment: .leading)
+                        }
+                        .frame(width: 53, alignment: .leading)
 
                         GeometryReader { geo in
-                            let ratio = maxValue > 0 ? min(1.0, CGFloat(value) / CGFloat(maxValue)) : 0
-                            let barW = value == 0 ? 0 : max(10, geo.size.width * ratio)
+                            let barW = item.value == 0 ? 0 : max(6, geo.size.width * ratio)
                             ZStack(alignment: .leading) {
                                 Capsule()
                                     .fill(Color.primary.opacity(0.07))
                                 Capsule()
-                                    .fill(barColor.gradient)
+                                    .fill(item.color)
                                     .frame(width: barW)
                                     .animation(.snappy(duration: 0.28), value: barW)
                             }
                         }
-                        .frame(height: 12)
+                        .frame(height: 10)
 
-                        Text("\(value)")
+                        Text("\(item.value)")
                             .font(AppTheme.Typography.captionMeta)
+                            .foregroundStyle(.primary)
                             .contentTransition(.numericText())
-                            .frame(width: 40, alignment: .leading)
+                            .frame(width: 40, alignment: .trailing)
                     }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(item.label) \(item.value) 个")
                 }
             }
         }

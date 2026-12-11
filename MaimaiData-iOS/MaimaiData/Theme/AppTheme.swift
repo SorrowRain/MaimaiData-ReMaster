@@ -31,6 +31,7 @@ enum AppTheme {
         static let noteHold = Color(hex: 0xFF9C24)
         static let noteSlide = Color(hex: 0x2FCA4C)
         static let noteBreak = Color(hex: 0xF43F7E)
+        static let noteTouch = ratingPurple
 
         // Chart / delta
         static let chartRemaster = Color(hex: 0x762D8C)

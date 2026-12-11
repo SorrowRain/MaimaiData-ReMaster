@@ -261,36 +261,3 @@ object RatingCalculator {
         }
     }
 }
-
-data class MaxNotesStats(
-    val total: Int,
-    val tap: Int,
-    val hold: Int,
-    val slide: Int,
-    val touch: Int,
-    val breakCount: Int
-) {
-    companion object {
-        val fallback = MaxNotesStats(total = 1400, tap = 1000, hold = 300, slide = 400, touch = 300, breakCount = 150)
-
-        fun compute(songs: List<SongData>): MaxNotesStats {
-            var maxTotal = 1
-            var maxTap = 1
-            var maxHold = 1
-            var maxSlide = 1
-            var maxTouch = 1
-            var maxBreak = 1
-            for (song in songs) {
-                for (chart in song.resolvedCharts) {
-                    maxTotal = max(maxTotal, chart.totalNotes)
-                    maxTap = max(maxTap, chart.tap)
-                    maxHold = max(maxHold, chart.hold)
-                    maxSlide = max(maxSlide, chart.slide)
-                    maxTouch = max(maxTouch, chart.touch)
-                    maxBreak = max(maxBreak, chart.breakCount)
-                }
-            }
-            return MaxNotesStats(maxTotal, maxTap, maxHold, maxSlide, maxTouch, maxBreak)
-        }
-    }
-}

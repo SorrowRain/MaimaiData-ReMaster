@@ -95,7 +95,6 @@ import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
-import dev.sorrowrain.maimaidata.models.MaxNotesStats
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.RatingCalculator
 import dev.sorrowrain.maimaidata.models.ResolvedChart
@@ -110,7 +109,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Exact 3-tab layout matching iOS `SongDetailView.swift`:
- * 1. `谱面概览` (Chart Info 3 tiles + 2-row Charter/Record inset + Utage comment + 6-bar Notes + Aliases)
+ * 1. `谱面概览` (Chart Info 3 tiles + 2-row Charter/Record inset + Utage comment + 5-bar Notes + Aliases)
  * 2. `Rating与推分` (3-column RatingTierTable across all 3 server regions when logged in)
  * 3. `容错参考` (4-column Tap/Hold/Slide loss table + 2-3-2 Break cells + SD FiNALE max)
  */
@@ -237,8 +236,6 @@ fun SongDetailScreen(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
-                        start = AppTheme.pagePadding,
-                        end = AppTheme.pagePadding,
                         top = innerPadding.calculateTopPadding() + AppTheme.Space.m,
                         bottom = innerPadding.calculateBottomPadding() + AppTheme.Space.xl
                     ),
@@ -246,41 +243,47 @@ fun SongDetailScreen(
                 ) {
                     // 1. Hero Header Card (Cover + Title/Artist + top-right SD/DX badge + 3 Fact Pills: BPM / 歌曲分类 / 歌曲 ID)
                     item(key = "hero_header") {
-                        SongHeroHeaderCard(
-                            song = song,
-                            counterpart = counterpart,
-                            onZoomCover = { showCoverZoom = true },
-                            onSwitchCounterpart = { target ->
-                                val currentDifficulty = activeChart?.difficulty
-                                val targetChartsDesc = target.resolvedCharts.reversed()
-                                val matchedIdx = currentDifficulty?.let { diff ->
-                                    targetChartsDesc.firstOrNull { it.difficulty == diff }?.index
-                                } ?: targetChartsDesc.firstOrNull()?.index ?: 0
-                                activeSongId = target.id
-                                selectedRawChartIndex = matchedIdx
-                            },
-                            onCopyText = copyToClipboard
-                        )
+                        Box(modifier = Modifier.padding(horizontal = AppTheme.pagePadding)) {
+                            SongHeroHeaderCard(
+                                song = song,
+                                counterpart = counterpart,
+                                onZoomCover = { showCoverZoom = true },
+                                onSwitchCounterpart = { target ->
+                                    val currentDifficulty = activeChart?.difficulty
+                                    val targetChartsDesc = target.resolvedCharts.reversed()
+                                    val matchedIdx = currentDifficulty?.let { diff ->
+                                        targetChartsDesc.firstOrNull { it.difficulty == diff }?.index
+                                    } ?: targetChartsDesc.firstOrNull()?.index ?: 0
+                                    activeSongId = target.id
+                                    selectedRawChartIndex = matchedIdx
+                                },
+                                onCopyText = copyToClipboard
+                            )
+                        }
                     }
 
                     if (chartsDesc.isNotEmpty() && activeChart != null) {
                         // 2. Difficulty Switcher Row
                         item(key = "difficulty_selector") {
-                            DifficultySelectorRow(
-                                song = song,
-                                chartsDesc = chartsDesc,
-                                selectedChartIndex = activeChart.index,
-                                onSelectChart = { chartIdx -> selectedRawChartIndex = chartIdx }
-                            )
+                            Box(modifier = Modifier.padding(horizontal = AppTheme.pagePadding)) {
+                                DifficultySelectorRow(
+                                    song = song,
+                                    chartsDesc = chartsDesc,
+                                    selectedChartIndex = activeChart.index,
+                                    onSelectChart = { chartIdx -> selectedRawChartIndex = chartIdx }
+                                )
+                            }
                         }
 
                         if (song.isUtage) {
                             item(key = "utage_overview") {
-                                OverviewSection(
-                                    song = song,
-                                    chart = activeChart,
-                                    onCopyText = copyToClipboard
-                                )
+                                Box(modifier = Modifier.padding(horizontal = AppTheme.pagePadding)) {
+                                    OverviewSection(
+                                        song = song,
+                                        chart = activeChart,
+                                        onCopyText = copyToClipboard
+                                    )
+                                }
                             }
                         } else {
                             // 3. 3-Way Segmented Picker: 谱面概览 | Rating与推分 | 容错参考
@@ -289,14 +292,18 @@ fun SongDetailScreen(
                                     options = DetailTab.entries.map { it.title },
                                     selectedIndex = pagerState.settledPage,
                                     selectionPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-                                    onSelect = { page -> scope.launch { pagerState.animateScrollToPage(page) } }
+                                    onSelect = { page -> scope.launch { pagerState.animateScrollToPage(page) } },
+                                    modifier = Modifier.padding(horizontal = AppTheme.pagePadding)
                                 )
                             }
 
                             item(key = "detail_pages") {
                                 HorizontalPager(
                                     state = pagerState,
-                                    verticalAlignment = Alignment.Top
+                                    contentPadding = PaddingValues(horizontal = AppTheme.pagePadding),
+                                    pageSpacing = AppTheme.pagePadding,
+                                    verticalAlignment = Alignment.Top,
+                                    modifier = Modifier.fillMaxWidth()
                                 ) { page ->
                                     when (DetailTab.entries[page]) {
                                         DetailTab.OVERVIEW -> OverviewSection(
@@ -822,13 +829,9 @@ private fun OverviewSection(
             }
         }
 
-        // 3. 物量分布 Card (6 bars: Total, Tap, Hold, Slide, Touch, Break)
+        // 3. 物量分布 Card (5 bars: Tap, Hold, Slide, Touch, Break)
         if (!song.isUtage) {
-            ChartNotesBarCard(
-                chart = chart,
-                maxStats = store.maxNotesStats,
-                barColor = chart.difficulty.color
-            )
+            ChartNotesBarCard(chart = chart)
         }
 
         // 4. 歌曲别名 Card
@@ -922,23 +925,22 @@ private fun RecordSummarySlot(
 
 @Composable
 private fun ChartNotesBarCard(
-    chart: ResolvedChart,
-    maxStats: MaxNotesStats,
-    barColor: Color
+    chart: ResolvedChart
 ) {
-    val rows = remember(chart, maxStats) {
+    val total = chart.totalNotes
+    val rows = remember(chart) {
         listOf(
-            Triple("Total", chart.totalNotes, maxStats.total),
-            Triple("Tap", chart.tap, maxStats.tap),
-            Triple("Hold", chart.hold, maxStats.hold),
-            Triple("Slide", chart.slide, maxStats.slide),
-            Triple("Touch", chart.touch, maxStats.touch),
-            Triple("Break", chart.breakCount, maxStats.breakCount)
+            Triple("Tap", chart.tap, AppTheme.Palette.noteTap),
+            Triple("Hold", chart.hold, AppTheme.Palette.noteHold),
+            Triple("Slide", chart.slide, AppTheme.Palette.noteSlide),
+            Triple("Touch", chart.touch, AppTheme.Palette.noteTouch),
+            Triple("Break", chart.breakCount, AppTheme.Palette.noteBreak)
         )
     }
 
     AppSectionCard(
         title = "物量分布",
+        subtitle = "各类型音符占本谱面总物量比例",
         trailing = {
             Text(
                 text = "共 ${chart.totalNotes} Notes",
@@ -951,50 +953,61 @@ private fun ChartNotesBarCard(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            rows.forEach { (label, value, maxValue) ->
-                val targetRatio = if (maxValue > 0 && value > 0) {
-                    (value.toFloat() / maxValue.toFloat()).coerceIn(0f, 1f)
+            rows.forEach { (label, value, color) ->
+                val ratio = if (total > 0) {
+                    (value.toFloat() / total.toFloat()).coerceIn(0f, 1f)
                 } else {
                     0f
                 }
                 val animatedRatio by animateFloatAsState(
-                    targetValue = targetRatio,
+                    targetValue = ratio,
                     animationSpec = tween(durationMillis = 260),
                     label = "note_bar_$label"
                 )
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = "$label $value 个"
+                        },
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                 ) {
-                    Text(
-                        text = label,
-                        style = AppTheme.AppTypography.captionMeta,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.width(44.dp)
-                    )
+                    Row(
+                        modifier = Modifier.width(53.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                        )
+                        Text(
+                            text = label,
+                            style = AppTheme.AppTypography.captionMeta,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(40.dp)
+                        )
+                    }
 
                     BoxWithConstraints(
                         modifier = Modifier
                             .weight(1f)
-                            .height(12.dp)
+                            .height(10.dp)
                             .clip(CircleShape)
                             .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f))
                     ) {
                         if (value > 0) {
-                            val barW = (maxWidth * animatedRatio).coerceAtLeast(10.dp)
+                            val barW = (maxWidth * animatedRatio).coerceAtLeast(6.dp)
                             Box(
                                 modifier = Modifier
                                     .width(barW)
                                     .fillMaxHeight()
                                     .clip(CircleShape)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            colors = listOf(barColor, barColor.copy(alpha = 0.80f))
-                                        )
-                                    )
+                                    .background(color)
                             )
                         }
                     }
@@ -1003,6 +1016,7 @@ private fun ChartNotesBarCard(
                         text = "$value",
                         style = AppTheme.AppTypography.captionMeta,
                         color = MaterialTheme.colorScheme.onSurface,
+                        textAlign = TextAlign.End,
                         modifier = Modifier.width(40.dp)
                     )
                 }
