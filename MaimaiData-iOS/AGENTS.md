@@ -169,7 +169,7 @@ MaimaiData/
 | `FlowLayout` | `Containers.swift` | 自适应折行流式布局，用于筛选条件 Chip、歌曲别名胶囊等多标签排布 |
 | `PhotoPreviewScaffold` | `Containers.swift` | 全屏纯黑底图片缩放预览、系统分享与保存相册通用脚手架（`CoverZoomView` 与 Rating 首页 B50 预览共用） |
 | `RatingTierTable` | `RatingTierTable.swift` | 谱面各达成率分段（含 SSS 区间 +1 跳分线）单曲分与 B50 净涨分对照表（未登录自动退化为两列） |
-| `ChecklistStatsHeader` | `Checklist.swift` | 进度表顶部「完成度统计」（SSS / FC / AP / FSD 四宫格点击切换角标 + 仅看未达成过滤开关） |
+| `ChecklistStatsHeader` | `Checklist.swift` | 进度表顶部「完成度统计」（SSS / FC / AP / FSD 两行彩色分段，系统语义填充胶囊底槽 + appGlass 胶囊滑动选中块，含仅看未达成过滤开关，CLEAR 目标使用 AppStatTile） |
 | `ChecklistSongGrid` / `ChecklistSongTile` | `Checklist.swift` | 进度表标准自适应网格与 72×72 曲绘网格单元（内置评级/连击/同步无障碍标签与难度边框） |
 
 ### 3.2 按钮与菜单触发器 (`Buttons.swift`)

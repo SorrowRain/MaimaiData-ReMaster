@@ -189,10 +189,11 @@ struct RatingToolsView: View {
     }
 
     private func summaryRow(title: String, value: String) -> some View {
-        GridRow {
+        GridRow(alignment: .firstTextBaseline) {
             Text(title)
-                .font(AppTheme.Typography.caption)
+                .font(AppTheme.Typography.captionMono)
                 .foregroundStyle(.secondary)
+                .gridColumnAlignment(.leading)
             Text(value)
                 .font(AppTheme.Typography.rowMetric)
                 .foregroundStyle(.primary)

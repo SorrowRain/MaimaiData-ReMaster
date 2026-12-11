@@ -94,13 +94,13 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                     )
                     .accessibilityLabel("CLEAR 进度 \(stats.clearCount) / \(stats.totalCount)")
                 } else {
-                    AppInsetGroup(padding: 2) {
-                        HStack(spacing: 0) {
-                            ForEach(CheckDisplayMode.standardModes, id: \.self) { mode in
-                                modeSegment(for: mode)
-                            }
+                    HStack(spacing: 0) {
+                        ForEach(CheckDisplayMode.standardModes, id: \.self) { mode in
+                            modeSegment(for: mode)
                         }
                     }
+                    .padding(2)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
                     .appDenseDynamicType()
                 }
 
@@ -157,9 +157,8 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
             .frame(maxWidth: .infinity, minHeight: 44)
             .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
-                        .fill(isDark ? AppTheme.Palette.raisedDark : Color(.systemBackground))
-                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                    Color.clear
+                        .appGlass(in: Capsule(), interactive: false)
                         .matchedGeometryEffect(id: "selection", in: selectionNamespace)
                 }
             }
