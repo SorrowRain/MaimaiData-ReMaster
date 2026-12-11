@@ -59,12 +59,15 @@ struct RatingCalculatorView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                Picker("计算模式", selection: $mode.animation(.snappy(duration: 0.22))) {
-                    ForEach(CalculatorMode.allCases, id: \.self) { item in
-                        Text(item.title).tag(item)
+                AppSegmentedControl(
+                    options: CalculatorMode.allCases.map(\.title),
+                    selectedIndex: mode.rawValue
+                ) { index in
+                    withAnimation(.snappy(duration: 0.22)) {
+                        mode = CalculatorMode.allCases[index]
                     }
                 }
-                .pickerStyle(.segmented)
+                .accessibilityLabel("计算模式")
 
                 switch mode {
                 case .singleSong:

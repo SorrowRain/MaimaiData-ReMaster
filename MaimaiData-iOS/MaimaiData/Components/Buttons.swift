@@ -1,5 +1,65 @@
 import SwiftUI
 
+struct AppSegmentedTrack<Content: View>: View {
+    let segmentCount: Int
+    let selectedIndex: Int
+    var selectionPosition: CGFloat? = nil
+    let onSelect: (Int) -> Void
+    @ViewBuilder let content: (Int, CGFloat) -> Content
+
+    var body: some View {
+        let position = selectionPosition ?? CGFloat(selectedIndex)
+
+        HStack(spacing: 0) {
+            ForEach(0..<segmentCount, id: \.self) { index in
+                Button {
+                    onSelect(index)
+                } label: {
+                    content(index, position)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(index == selectedIndex ? .isSelected : [])
+            }
+        }
+        .background {
+            GeometryReader { geometry in
+                let segmentWidth = geometry.size.width / CGFloat(segmentCount)
+                Color.clear
+                    .appGlass(in: Capsule(), interactive: false)
+                    .frame(width: segmentWidth)
+                    .offset(x: segmentWidth * position)
+                    .animation(selectionPosition == nil ? .snappy(duration: 0.2) : nil, value: selectedIndex)
+            }
+        }
+        .padding(2)
+        .background(Color(.tertiarySystemFill), in: Capsule())
+    }
+}
+
+struct AppSegmentedControl: View {
+    let options: [String]
+    let selectedIndex: Int
+    var selectionPosition: CGFloat? = nil
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        AppSegmentedTrack(
+            segmentCount: options.count,
+            selectedIndex: selectedIndex,
+            selectionPosition: selectionPosition,
+            onSelect: onSelect
+        ) { index, position in
+            Text(options[index])
+                .font(AppTheme.Typography.inlineAction)
+                .foregroundStyle(index == Int(position.rounded()) ? .primary : .secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 36)
+        }
+    }
+}
+
 struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     let pages: [Page]
     let accessibilityTitle: String
@@ -44,12 +104,14 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
             )
 
             VStack(spacing: AppTheme.cardSpacing) {
-                Picker(accessibilityTitle, selection: selectionBinding) {
-                    ForEach(pages, id: \.self) { page in
-                        Text(title(page)).tag(page)
-                    }
+                AppSegmentedControl(
+                    options: pages.map(title),
+                    selectedIndex: pages.firstIndex(of: currentPage) ?? 0,
+                    selectionPosition: pagePosition
+                ) { index in
+                    selectionBinding.wrappedValue = pages[index]
                 }
-                .pickerStyle(.segmented)
+                .accessibilityLabel(accessibilityTitle)
                 .padding(.horizontal, horizontalPadding)
 
                 ScrollView(.horizontal) {

@@ -40,7 +40,6 @@ private let checklistGridColumns = [GridItem(.adaptive(minimum: 72), spacing: Ap
 
 struct ChecklistStatsHeader<ExtraTrailing: View>: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Namespace private var selectionNamespace
 
     let stats: ChecklistStats
     @Binding var displayMode: CheckDisplayMode
@@ -94,13 +93,14 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                     )
                     .accessibilityLabel("CLEAR 进度 \(stats.clearCount) / \(stats.totalCount)")
                 } else {
-                    HStack(spacing: 0) {
-                        ForEach(CheckDisplayMode.standardModes, id: \.self) { mode in
-                            modeSegment(for: mode)
-                        }
+                    AppSegmentedTrack(
+                        segmentCount: CheckDisplayMode.standardModes.count,
+                        selectedIndex: CheckDisplayMode.standardModes.firstIndex(of: displayMode) ?? 0
+                    ) { index in
+                        displayMode = CheckDisplayMode.standardModes[index]
+                    } content: { index, _ in
+                        modeSegment(for: CheckDisplayMode.standardModes[index])
                     }
-                    .padding(2)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
                     .appDenseDynamicType()
                 }
 
@@ -138,35 +138,19 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         }
         let selected = displayMode == mode
         let isDark = colorScheme == .dark
-        return Button {
-            withAnimation(.snappy(duration: 0.2)) {
-                displayMode = mode
-            }
-        } label: {
-            VStack(spacing: 2) {
-                Text(mode.title)
-                    .font(AppTheme.Typography.caption2Bold)
-                    .foregroundStyle(isDark ? tint.brightened(toAtLeast: 0.95, maxSaturation: 0.6) : tint)
-                Text("\(count)/\(stats.totalCount)")
-                    .font(AppTheme.Typography.captionMetaBold)
-                    .foregroundStyle(selected ? .primary : .secondary)
-                    .contentTransition(.numericText())
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .background {
-                if selected {
-                    Color.clear
-                        .appGlass(in: Capsule(), interactive: false)
-                        .matchedGeometryEffect(id: "selection", in: selectionNamespace)
-                }
-            }
-            .contentShape(Rectangle())
+        return VStack(spacing: 2) {
+            Text(mode.title)
+                .font(AppTheme.Typography.caption2Bold)
+                .foregroundStyle(isDark ? tint.brightened(toAtLeast: 0.95, maxSaturation: 0.6) : tint)
+            Text("\(count)/\(stats.totalCount)")
+                .font(AppTheme.Typography.captionMetaBold)
+                .foregroundStyle(selected ? .primary : .secondary)
+                .contentTransition(.numericText())
         }
-        .buttonStyle(.plain)
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .frame(maxWidth: .infinity, minHeight: 44)
         .accessibilityLabel("\(mode.title) 进度 \(count) / \(stats.totalCount)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

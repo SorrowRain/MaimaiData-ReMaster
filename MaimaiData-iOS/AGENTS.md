@@ -13,7 +13,7 @@ MaimaiData/
 │   └── AppTheme.swift               # 全局设计令牌（品牌色、游戏语义调色板、圆角、间距阶梯、语义字阶、页面背景）
 ├── Components/                      # 跨页面复用的标准 UI 组件（严禁在 Views/ 下定义通用组件）
 │   ├── Badges.swift                 # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
-│   ├── Buttons.swift                # 主按钮、次级玻璃按钮、行内胶囊按钮、菜单触发胶囊、圆形玻璃图标按钮
+│   ├── Buttons.swift                # 主按钮、次级玻璃按钮、行内胶囊按钮、菜单触发胶囊、圆形玻璃图标按钮、共用玻璃分段底座 AppSegmentedTrack、单行分段 AppSegmentedControl、分页分段 AppSegmentedPager
 │   ├── Checklist.swift              # 进度表顶部完成度统计卡片与歌曲网格封面格
 │   ├── Containers.swift             # 标准卡片、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow、图片预览脚手架
 │   ├── RatingTierTable.swift        # 分段达成率与单曲 Rating / B50 净涨分三列对照表（详情页与计算器共用）
@@ -169,12 +169,15 @@ MaimaiData/
 | `FlowLayout` | `Containers.swift` | 自适应折行流式布局，用于筛选条件 Chip、歌曲别名胶囊等多标签排布 |
 | `PhotoPreviewScaffold` | `Containers.swift` | 全屏纯黑底图片缩放预览、系统分享与保存相册通用脚手架（`CoverZoomView` 与 Rating 首页 B50 预览共用） |
 | `RatingTierTable` | `RatingTierTable.swift` | 谱面各达成率分段（含 SSS 区间 +1 跳分线）单曲分与 B50 净涨分对照表（未登录自动退化为两列） |
-| `ChecklistStatsHeader` | `Checklist.swift` | 进度表顶部「完成度统计」（SSS / FC / AP / FSD 两行彩色分段，系统语义填充胶囊底槽 + appGlass 胶囊滑动选中块，含仅看未达成过滤开关，CLEAR 目标使用 AppStatTile） |
+| `ChecklistStatsHeader` | `Checklist.swift` | 进度表顶部「完成度统计」（SSS / FC / AP / FSD 两行彩色分段复用 AppSegmentedTrack，含仅看未达成过滤开关，CLEAR 目标使用 AppStatTile） |
 | `ChecklistSongGrid` / `ChecklistSongTile` | `Checklist.swift` | 进度表标准自适应网格与 72×72 曲绘网格单元（内置评级/连击/同步无障碍标签与难度边框） |
 
 ### 3.2 按钮与菜单触发器 (`Buttons.swift`)
 | 组件名 | 所在文件 | 职责与选型要求 |
 | :--- | :--- | :--- |
+| `AppSegmentedTrack` | `Buttons.swift` | 等宽分段共用胶囊底槽与玻璃滑动选中块，支持外部连续位置和选中语义 |
+| `AppSegmentedControl` | `Buttons.swift` | 基于 AppSegmentedTrack 的单行文字分段，最小高度 36pt |
+| `AppSegmentedPager` | `Buttons.swift` | 组合单行分段与横向分页，选中块跟随分页位置并插值页面高度 |
 | `AppPrimaryButton` | `Buttons.swift` | 主操作玻璃按钮：`.standard` 用于页面/表单底部通栏主按钮（46pt）；`.inputCompanion` 用于与 `AppTextField` 并排的操作按钮（50pt） |
 | `AppSecondaryButton` | `Buttons.swift` | 次级无底色玻璃按钮（46pt，如筛选弹窗底部的「重置选项」） |
 | `AppInlineButton` | `Buttons.swift` | 卡片标题栏右侧或行内的 12pt 紧凑胶囊操作按钮（支持图标、`isLoading` 与深色对比度提亮；凡卡片内「清空 / 重置 / 刷新 / 同步」一律使用它，禁止手写裸文字 `Button`） |
