@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E02000000000000000000001 /* shared_test_vectors in Resources */ = {isa = PBXBuildFile; fileRef = E02000000000000000000002 /* shared_test_vectors */; };
 		ED6E00000000000000000001 /* BootstrapService.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED6E00000000000000000011 /* BootstrapService.swift */; };
 		ED3C00000000000000000001 /* DirectSyncConfigService.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED3C00000000000000000011 /* DirectSyncConfigService.swift */; };
 		ED3D00000000000000000001 /* CNDirectSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED3D00000000000000000011 /* CNDirectSyncEngine.swift */; };
@@ -82,6 +83,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		E02000000000000000000002 /* shared_test_vectors */ = {isa = PBXFileReference; lastKnownFileType = folder; name = shared_test_vectors; path = ../shared_test_vectors; sourceTree = SOURCE_ROOT; };
 		ED6E00000000000000000011 /* BootstrapService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootstrapService.swift; sourceTree = "<group>"; };
 		ED3C00000000000000000011 /* DirectSyncConfigService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectSyncConfigService.swift; sourceTree = "<group>"; };
 		ED3D00000000000000000011 /* CNDirectSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CNDirectSyncEngine.swift; sourceTree = "<group>"; };
@@ -164,6 +166,7 @@
 		16D32964663BC8EA744A1B3F /* MaimaiDataTests */ = {
 			isa = PBXGroup;
 			children = (
+				E02000000000000000000002 /* shared_test_vectors */,
 				CEC8E1214ACB060EEC4D0796 /* MultiRegionTests.swift */,
 				B4B1DD5EEBBCC06EAB4C8BC8 /* RatingCalculatorTests.swift */,
 				25ECF48FAD4A0CD8913F4D31 /* ScoreProfileAndLXNSTests.swift */,
@@ -313,6 +316,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 71C1EDEC5023E1221FB35302 /* Build configuration list for PBXNativeTarget "MaimaiDataTests" */;
 			buildPhases = (
+				E02000000000000000000003 /* Resources */,
 				78A7C20E123C7820981BAD9D /* Sources */,
 			);
 			buildRules = (
@@ -385,6 +389,14 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		E02000000000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E02000000000000000000001 /* shared_test_vectors in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		95FBC89F393AA1EA4AF44AD6 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -541,7 +553,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = D5F492VR43;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -561,7 +573,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.2.3;
+				MARKETING_VERSION = 1.2.4;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -643,7 +655,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = D5F492VR43;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -657,7 +669,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 1.2.3;
+				MARKETING_VERSION = 1.2.4;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

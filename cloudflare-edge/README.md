@@ -27,6 +27,12 @@ npx wrangler r2 object put remaidata-edge/bootstrap/s1.json --file /tmp/s1.json 
 
 日常发布时更新输入 JSON 的 `configVersion` 和内容，重新签名并上传。配置文件使用 `audience: "config"`，上传路径使用 `config/s1.json` 等版本文件。签名覆盖输入文件的原始字节，上传后不要修改信封内容。
 
+## 应用版本发布
+
+- `payload.latestRelease.version` 填写应用版本号（如 `1.2.4`），`build` 填写双端对应的整数构建号（如 `10`）。同版本继续递增 Build 时，客户端也会提示更新。
+- GitHub 首次版本发布使用 `v1.2.4`，后续构建使用 `v1.2.4-build.11` 等标签。APK 文件名包含版本号与 Build，以对应独立下载地址。
+- 先上传并核验 APK，再更新 `androidDownloadUrl`、`androidSha256`、发布说明与 GitHub / TestFlight 入口，最后递增 `configVersion`、签名并上传 `bootstrap/s1.json`。
+
 ## Analytics Engine 查询
 
 以下查询使用 Cloudflare Analytics Engine SQL API。计数是请求中上报活跃标记的加权总量，客户端重复上报会重复计数。`_sample_interval` 修正采样。

@@ -411,10 +411,12 @@ struct SongFilterCriteria: Equatable {
 }
 
 struct AppReleaseInfo: Identifiable, Equatable {
-    var id: String { version }
+    var id: String { build.map { "\(version)#\($0)" } ?? version }
+    var displayVersion: String { "v\(version)" + (build.map { " (\($0))" } ?? "") }
     let version: String
     let notes: String
     let htmlURL: String
+    var build: Int? = nil
 
     private enum AtomError: Error {
         case invalidXML
@@ -440,11 +442,13 @@ struct AppReleaseInfo: Identifiable, Equatable {
         return latest
     }
 
-    func isNewer(than currentVersion: String) -> Bool {
+    func isNewer(than currentVersion: String, currentBuild: Int? = nil) -> Bool {
         let cleanedCurrent = currentVersion
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"^[vV]+"#, with: "", options: .regularExpression)
-        return VersionString.isNewer(version, than: cleanedCurrent)
+        let versionOrder = VersionString.compare(version, cleanedCurrent)
+        if versionOrder != 0 { return versionOrder > 0 }
+        return (build ?? 0) > (currentBuild ?? 0)
     }
 }
 
@@ -461,7 +465,7 @@ private final class ReleaseAtomParser: NSObject, XMLParserDelegate {
     private var depth = 0
     private var inEntry = false
     private var readingContent = false
-    private var link: (version: String, url: String)?
+    private var link: (version: String, build: Int?, url: String)?
     private var content: (isHTML: Bool, text: String)?
     private(set) var latest: AppReleaseInfo?
 
@@ -482,10 +486,18 @@ private final class ReleaseAtomParser: NSObject, XMLParserDelegate {
             content = nil
         case (3, "link") where inEntry && link == nil && attributes["rel"] == "alternate":
             guard let url = attributes["href"], url.hasPrefix(Self.linkPrefix) else { return }
-            let version = String(url.dropFirst(Self.linkPrefix.count))
-            guard version.range(of: #"\A[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
-                  version.split(separator: ".").allSatisfy({ Int32($0) != nil }) else { return }
-            link = (version, url)
+            let tag = String(url.dropFirst(Self.linkPrefix.count))
+            guard tag.range(of: #"\A[0-9]+\.[0-9]+\.[0-9]+(?:-build\.[1-9][0-9]*)?\z"#,
+                            options: .regularExpression) != nil else { return }
+            let parts = tag.components(separatedBy: "-build.")
+            let version = parts[0]
+            guard version.split(separator: ".").allSatisfy({ Int32($0) != nil }) else { return }
+            var build: Int?
+            if parts.count == 2 {
+                guard let value = Int32(parts[1]) else { return }
+                build = Int(value)
+            }
+            link = (version, build, url)
         case (3, "content") where inEntry && content == nil:
             let type = attributes["type"] ?? "text"
             if ["html", "text", "text/plain"].contains(type) {
@@ -512,12 +524,14 @@ private final class ReleaseAtomParser: NSObject, XMLParserDelegate {
         if depth == 3 { readingContent = false }
         guard depth == 2, inEntry else { return }
         inEntry = false
-        guard let link, latest.map({ VersionString.isNewer(link.version, than: $0.version) }) ?? true else { return }
+        guard let link else { return }
         let notes = (content.map { $0.isHTML ? Self.plainText($0.text) : $0.text } ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let scalars = notes.unicodeScalars
         let cappedNotes = scalars.count > 420 ? String(scalars.prefix(420)) + "…" : notes
-        latest = AppReleaseInfo(version: link.version, notes: cappedNotes, htmlURL: link.url)
+        let release = AppReleaseInfo(version: link.version, notes: cappedNotes, htmlURL: link.url, build: link.build)
+        if let latest, !release.isNewer(than: latest.version, currentBuild: latest.build) { return }
+        latest = release
     }
 
     private static func plainText(_ html: String) -> String {

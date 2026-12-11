@@ -166,6 +166,39 @@ class RatingCalculatorTests {
     }
 
     @Test
+    fun testAppReleaseInfoComparesBuildAndIdentifiesUpdates() {
+        val release = AppReleaseInfo("1.2.4", "", "https://example.com", build = 11)
+        assertTrue(release.isNewerThan("1.2.4", 10))
+        assertFalse(release.isNewerThan("v1.2.4", 11))
+        assertFalse(release.isNewerThan("1.2.4", 12))
+        assertTrue(release.isNewerThan("1.2.3", 99))
+        assertFalse(release.isNewerThan("1.2.5", 1))
+        assertEquals("1.2.4#11", release.id)
+        assertEquals("v1.2.4 (11)", release.displayVersion)
+        assertFalse(release.id == release.copy(build = 12).id)
+        assertFalse(release.id == "1.2.4")
+        val legacy = release.copy(build = null)
+        assertFalse(legacy.isNewerThan("1.2.4", 10))
+        assertTrue(legacy.isNewerThan("1.2.3", 99))
+        assertEquals("1.2.4", legacy.id)
+        assertEquals("v1.2.4", legacy.displayVersion)
+    }
+
+    @Test
+    fun testAppReleaseInfoUsesHighestBuildAtomTag() {
+        val releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        val tags = listOf("v1.2.3-build.99", "v1.2.4-build.11", "v1.2.4", "v1.2.4-build.10")
+        for (orderedTags in listOf(tags, tags.reversed())) {
+            val entries = orderedTags.joinToString("") { "<entry><link rel=\"alternate\" href=\"$releases$it\"/></entry>" }
+            val feed = "<feed xmlns=\"http://www.w3.org/2005/Atom\">$entries</feed>"
+            val release = AppReleaseInfo.fromAtom(feed.toByteArray())
+            assertEquals("1.2.4", release.version)
+            assertEquals(11, release.build)
+            assertEquals("${releases}v1.2.4-build.11", release.htmlUrl)
+        }
+    }
+
+    @Test
     fun testAppReleaseInfoUsesHighestStableAtomTag() {
         val releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
         val feed = """
@@ -206,6 +239,10 @@ class RatingCalculatorTests {
             "$openFeed$entry",
             "$valid<extra/>",
             valid.replace("v1.2.1", "v1.2.1-rc.1"),
+            valid.replace("v1.2.1", "v1.2.1-build.0"),
+            valid.replace("v1.2.1", "v1.2.1-build.-1"),
+            valid.replace("v1.2.1", "v1.2.1-build.01"),
+            valid.replace("v1.2.1", "v1.2.1-build.2147483648"),
             valid.replace("<feed", "<other").replace("</feed>", "</other>"),
             valid.replace(namespace, "urn:other"),
             "$openFeed<wrapper>$entry</wrapper></feed>",

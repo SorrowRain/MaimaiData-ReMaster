@@ -3,6 +3,23 @@ import XCTest
 @testable import MaimaiData
 
 final class SyncEngineAndIdentityTests: XCTestCase {
+    func testBootstrapReleaseBuildCompatibilityAndMerge() throws {
+        let oldPayload = #"{"latestRelease":{"version":"1.2.4","notes":"old"}}"#
+        let newPayload = #"{"latestRelease":{"version":"1.2.4","notes":"new","build":11}}"#
+        XCTAssertNil(try JSONDecoder().decode(BootstrapPayload.self, from: Data(oldPayload.utf8)).latestRelease?.build)
+        XCTAssertEqual(try JSONDecoder().decode(BootstrapPayload.self, from: Data(newPayload.utf8)).latestRelease?.build, 11)
+        let edge = EdgeReleaseInfo(version: "1.2.4", notes: "edge", androidDownloadUrl: "https://example.com/app.apk", build: 11)
+        let github = AppReleaseInfo(version: "1.2.4", notes: "github", htmlURL: "https://example.com/release", build: 12)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload"), github)
+        var sameBuild = github
+        sameBuild.build = 11
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: sameBuild, platform: "android", iosChannel: "sideload")?.notes, "edge")
+        sameBuild.build = nil
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: sameBuild, platform: "android", iosChannel: "sideload")?.build, 11)
+        let higherVersion = AppReleaseInfo(version: "1.2.5", notes: "new version", htmlURL: github.htmlURL)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: higherVersion, platform: "android", iosChannel: "sideload"), higherVersion)
+    }
+
     func testBootstrapFilteringReleaseMergeAndActiveFlags() throws {
         XCTAssertFalse(EdgeServiceConfig.resolve(baseURL: "http://example.com", publicKeyK1: "key", publicKeyK2: "").isConfigured)
         XCTAssertFalse(EdgeServiceConfig.resolve(baseURL: "https://example.com", publicKeyK1: "", publicKeyK2: "").isConfigured)
@@ -129,14 +146,9 @@ final class SyncEngineAndIdentityTests: XCTestCase {
     }
 
     private func loadVectorData(_ filename: String) throws -> Data {
-        let testFileURL = URL(fileURLWithPath: #filePath)
-        let repoRoot = testFileURL
-            .deletingLastPathComponent() // MaimaiDataTests
-            .deletingLastPathComponent() // MaimaiData-iOS
-            .deletingLastPathComponent() // MaimaiData
-        let vectorURL = repoRoot
-            .appendingPathComponent("shared_test_vectors", isDirectory: true)
-            .appendingPathComponent(filename)
+        let vectorURL = try XCTUnwrap(Bundle(for: Self.self).url(
+            forResource: filename, withExtension: nil, subdirectory: "shared_test_vectors"
+        ))
         return try Data(contentsOf: vectorURL)
     }
 

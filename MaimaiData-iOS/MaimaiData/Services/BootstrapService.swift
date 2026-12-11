@@ -33,6 +33,7 @@ struct EdgeReleaseInfo: Decodable {
     var androidSha256: String? = nil
     var iosTestFlightUrl: String? = nil
     var githubReleaseUrl: String? = nil
+    var build: Int? = nil
 }
 
 struct AppAnnouncement: Decodable, Equatable {
@@ -258,12 +259,12 @@ final class BootstrapService {
             let preferred = platform == "android" ? edge.androidDownloadUrl :
                 (iosChannel == "testFlight" ? edge.iosTestFlightUrl : edge.githubReleaseUrl)
             if let url = httpsURL(preferred) ?? httpsURL(edge.githubReleaseUrl) {
-                edgeRelease = AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url)
+                edgeRelease = AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url, build: edge.build)
             }
         }
         guard let edgeRelease else { return github }
         guard let github else { return edgeRelease }
-        return VersionString.compare(edgeRelease.version, github.version) >= 0 ? edgeRelease : github
+        return github.isNewer(than: edgeRelease.version, currentBuild: edgeRelease.build) ? github : edgeRelease
     }
 
     nonisolated static func computeActiveFlags(lastUtcDay: String?, lastUtcWeek: String?, lastUtcMonth: String?,

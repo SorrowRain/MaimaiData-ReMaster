@@ -69,6 +69,21 @@ import java.util.concurrent.TimeUnit
 
 class SyncEngineAndIdentityTests {
     @Test
+    fun testBootstrapReleaseBuildCompatibilityAndMerge() {
+        val oldPayload = """{"payload":{"latestRelease":{"version":"1.2.4","notes":"old"}}}"""
+        val newPayload = """{"payload":{"latestRelease":{"version":"1.2.4","notes":"new","build":11}}}"""
+        assertNull(BootstrapService.decodePayload(oldPayload).latestRelease?.build)
+        assertEquals(11, BootstrapService.decodePayload(newPayload).latestRelease?.build)
+        val edge = EdgeReleaseInfo("1.2.4", "edge", androidDownloadUrl = "https://example.com/app.apk", build = 11)
+        val github = AppReleaseInfo("1.2.4", "github", "https://example.com/release", build = 12)
+        assertEquals(github, BootstrapService.mergeLatestRelease(edge, github, "android", "sideload"))
+        assertEquals("edge", BootstrapService.mergeLatestRelease(edge, github.copy(build = 11), "android", "sideload")?.notes)
+        assertEquals(11, BootstrapService.mergeLatestRelease(edge, github.copy(build = null), "android", "sideload")?.build)
+        val higherVersion = github.copy(version = "1.2.5", build = null)
+        assertEquals(higherVersion, BootstrapService.mergeLatestRelease(edge, higherVersion, "android", "sideload"))
+    }
+
+    @Test
     fun testBootstrapFilteringReleaseMergeAndActiveFlags() {
         assertFalse(EdgeServiceConfig.resolve("http://example.com", "key", "").isConfigured)
         assertFalse(EdgeServiceConfig.resolve("https://example.com", "", "").isConfigured)

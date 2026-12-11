@@ -717,11 +717,11 @@ class DataStore(context: Context) {
             prefs.edit().putLong(PreferenceKeys.appUpdateCheck, System.currentTimeMillis()).apply()
             val currentShort = BuildConfig.VERSION_NAME
 
-            val isNewer = latest.isNewerThan(currentShort)
+            val isNewer = latest.isNewerThan(currentShort, BuildConfig.VERSION_CODE)
             finishDiagnostic("update_check", if (isNewer) "发现新版本（来源：$source）" else "当前已是最新版本", start)
             if (isNewer) {
                 val ignored = prefs.getString(PreferenceKeys.ignoredAppUpdateVersion, null)
-                if (manual || ignored != latest.version) {
+                if (manual || ignored != latest.id) {
                     if (!manual && appUpdateBlockerCount > 0) {
                         pendingAppUpdate = latest
                     } else {
@@ -730,7 +730,7 @@ class DataStore(context: Context) {
                     }
                 }
             } else if (manual) {
-                appUpdateToast = "当前已是最新版本（v$currentShort）"
+                appUpdateToast = "当前已是最新版本（v$currentShort (${BuildConfig.VERSION_CODE})）"
             }
         } catch (error: Throwable) {
             recordDiagnosticFailure(operation = "update_check", error = error, start = start, message = "检查更新失败")
@@ -758,8 +758,8 @@ class DataStore(context: Context) {
         }
     }
 
-    fun ignoreAppUpdate(version: String) {
-        prefs.edit().putString(PreferenceKeys.ignoredAppUpdateVersion, version).apply()
+    fun ignoreAppUpdate(release: AppReleaseInfo) {
+        prefs.edit().putString(PreferenceKeys.ignoredAppUpdateVersion, release.id).apply()
         availableAppUpdate = null
         pendingAppUpdate = null
     }

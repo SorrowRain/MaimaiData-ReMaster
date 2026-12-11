@@ -45,7 +45,7 @@ struct MainTabView: View {
                     }
                 },
                 onIgnore: {
-                    store.ignoreAppUpdate(version: release.version)
+                    store.ignoreAppUpdate(release)
                 },
                 onDismiss: {
                     store.availableAppUpdate = nil
@@ -146,7 +146,7 @@ private struct AppUpdateSheet: View {
                     .font(AppTheme.Typography.cardTitle)
                     .foregroundStyle(.primary)
 
-                AppCapsuleLabel(text: "v\(release.version)", isNeutral: false, style: .count)
+                AppCapsuleLabel(text: release.displayVersion, isNeutral: false, style: .count)
 
                 Spacer(minLength: 0)
             }
@@ -183,7 +183,7 @@ private struct AppUpdateSheet: View {
                 }
 
                 Button(action: onIgnore) {
-                    Text("忽略此版本")
+                    Text("忽略此更新")
                         .font(AppTheme.Typography.rowTitle)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 44)

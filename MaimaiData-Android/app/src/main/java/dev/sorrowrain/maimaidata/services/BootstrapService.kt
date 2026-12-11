@@ -46,7 +46,8 @@ data class EdgeReleaseInfo(
     val androidDownloadUrl: String? = null,
     val androidSha256: String? = null,
     val iosTestFlightUrl: String? = null,
-    val githubReleaseUrl: String? = null
+    val githubReleaseUrl: String? = null,
+    val build: Int? = null
 )
 
 @Serializable
@@ -262,10 +263,10 @@ class BootstrapService(
             val preferred = if (platform == "android") edge?.androidDownloadUrl
                 else if (iosChannel == "testFlight") edge?.iosTestFlightUrl else edge?.githubReleaseUrl
             val url = httpsURL(preferred) ?: httpsURL(edge?.githubReleaseUrl)
-            val edgeRelease = if (edge != null && url != null) AppReleaseInfo(edge.version, edge.notes, url) else null
+            val edgeRelease = if (edge != null && url != null) AppReleaseInfo(edge.version, edge.notes, url, edge.build) else null
             if (edgeRelease == null) return github
             if (github == null) return edgeRelease
-            return if (VersionString.compare(edgeRelease.version, github.version) >= 0) edgeRelease else github
+            return if (github.isNewerThan(edgeRelease.version, edgeRelease.build)) github else edgeRelease
         }
 
         fun computeActiveFlags(lastUtcDay: String?, lastUtcWeek: String?, lastUtcMonth: String?, now: Long): ActiveFlags {

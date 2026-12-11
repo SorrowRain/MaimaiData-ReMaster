@@ -319,17 +319,23 @@ data class SongFilterCriteria(
 data class AppReleaseInfo(
     val version: String,
     val notes: String,
-    val htmlUrl: String
+    val htmlUrl: String,
+    val build: Int? = null
 ) {
-    fun isNewerThan(currentVersion: String): Boolean {
+    val id: String get() = build?.let { "$version#$it" } ?: version
+    val displayVersion: String get() = "v$version" + (build?.let { " ($it)" } ?: "")
+
+    fun isNewerThan(currentVersion: String, currentBuild: Int? = null): Boolean {
         val cleanedCurrent = currentVersion.trim().trimStart('v', 'V')
-        return VersionString.isNewer(version, than = cleanedCurrent)
+        val versionOrder = VersionString.compare(version, cleanedCurrent)
+        if (versionOrder != 0) return versionOrder > 0
+        return (build ?: 0) > (currentBuild ?: 0)
     }
 
     companion object {
         private const val ATOM_NAMESPACE = "http://www.w3.org/2005/Atom"
         private const val RELEASE_TAG_PREFIX = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v"
-        private val stableVersion = Regex("""[0-9]+\.[0-9]+\.[0-9]+""")
+        private val stableVersion = Regex("""([0-9]+\.[0-9]+\.[0-9]+)(?:-build\.([1-9][0-9]*))?""")
         private val otherEncoding = Regex("""\A<\?xml\s+[^?]*\bencoding\s*=\s*(['"])(?!UTF-8\1)""", RegexOption.IGNORE_CASE)
         private val noteTypes = setOf(null, "text", "text/plain", "html")
         private val listStart = Regex("""(?i)(<li\b[^>]*>)\s*(?:<p\b[^>]*>\s*)?""")
@@ -348,14 +354,22 @@ data class AppReleaseInfo(
 
             var latest: AppReleaseInfo? = null
             for (entry in root.atomChildren("entry")) {
-                val (version, url) = entry.atomChildren("link").firstNotNullOfOrNull { link ->
+                val release = entry.atomChildren("link").firstNotNullOfOrNull { link ->
                     val href = link.getAttribute("href")
-                    val tag = href.removePrefix(RELEASE_TAG_PREFIX)
-                    if (link.getAttribute("rel") == "alternate" && href.startsWith(RELEASE_TAG_PREFIX) &&
-                        stableVersion.matches(tag) && tag.split('.').all { it.toIntOrNull() != null }
-                    ) tag to href else null
+                    if (link.getAttribute("rel") != "alternate" || !href.startsWith(RELEASE_TAG_PREFIX)) {
+                        return@firstNotNullOfOrNull null
+                    }
+                    val match = stableVersion.matchEntire(href.removePrefix(RELEASE_TAG_PREFIX))
+                        ?: return@firstNotNullOfOrNull null
+                    val version = match.groupValues[1]
+                    if (version.split('.').any { it.toIntOrNull() == null }) return@firstNotNullOfOrNull null
+                    val buildText = match.groupValues[2]
+                    val build = if (buildText.isEmpty()) null else {
+                        buildText.toIntOrNull() ?: return@firstNotNullOfOrNull null
+                    }
+                    AppReleaseInfo(version, "", href, build)
                 } ?: continue
-                if (latest != null && !VersionString.isNewer(version, than = latest.version)) continue
+                if (latest != null && !release.isNewerThan(latest.version, latest.build)) continue
                 val content = entry.atomChildren("content").firstOrNull { it.getAttributeNode("type")?.value in noteTypes }
                 val rawNotes = content?.childNodes?.let { children ->
                     (0 until children.length).joinToString("") { (children.item(it) as? Text)?.data.orEmpty() }
@@ -364,7 +378,7 @@ data class AppReleaseInfo(
                 val cappedNotes = if (notes.codePointCount(0, notes.length) > 420) {
                     notes.substring(0, notes.offsetByCodePoints(0, 420)) + "…"
                 } else notes
-                latest = AppReleaseInfo(version, cappedNotes, url)
+                latest = release.copy(notes = cappedNotes)
             }
             return requireNotNull(latest) { "No stable release in GitHub release feed" }
         }

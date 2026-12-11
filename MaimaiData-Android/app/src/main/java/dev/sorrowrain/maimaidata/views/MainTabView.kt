@@ -443,7 +443,7 @@ fun MainTabView() {
                 store.availableAppUpdate = null
                 ExternalLinkLauncher.open(context, url)
             },
-            onIgnore = { store.ignoreAppUpdate(pendingRelease.version) },
+            onIgnore = { store.ignoreAppUpdate(pendingRelease) },
             onDismiss = { store.availableAppUpdate = null }
         )
     }
@@ -521,7 +521,7 @@ private fun AppUpdateSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     AppCapsuleLabel(
-                        text = "v${release.version}",
+                        text = release.displayVersion,
                         isNeutral = false,
                         style = CapsuleStyle.Count
                     )
@@ -603,7 +603,7 @@ private fun AppUpdateSheet(
                     ) {
                         TextButton(onClick = onIgnore) {
                             Text(
-                                text = "忽略此版本",
+                                text = "忽略此更新",
                                 style = AppTheme.AppTypography.rowTitle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

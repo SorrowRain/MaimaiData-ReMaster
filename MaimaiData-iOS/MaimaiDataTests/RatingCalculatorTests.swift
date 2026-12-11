@@ -137,6 +137,38 @@ final class RatingCalculatorTests: XCTestCase {
         XCTAssertTrue(loggedOutRows.allSatisfy { $0.b50Gain == nil })
     }
 
+    func testAppReleaseInfoComparesBuildAndIdentifiesUpdates() {
+        let release = AppReleaseInfo(version: "1.2.4", notes: "", htmlURL: "https://example.com", build: 11)
+        XCTAssertTrue(release.isNewer(than: "1.2.4", currentBuild: 10))
+        XCTAssertFalse(release.isNewer(than: "v1.2.4", currentBuild: 11))
+        XCTAssertFalse(release.isNewer(than: "1.2.4", currentBuild: 12))
+        XCTAssertTrue(release.isNewer(than: "1.2.3", currentBuild: 99))
+        XCTAssertFalse(release.isNewer(than: "1.2.5", currentBuild: 1))
+        XCTAssertEqual(release.id, "1.2.4#11")
+        XCTAssertEqual(release.displayVersion, "v1.2.4 (11)")
+        let next = AppReleaseInfo(version: "1.2.4", notes: "", htmlURL: "https://example.com", build: 12)
+        XCTAssertNotEqual(release.id, next.id)
+        XCTAssertNotEqual(release.id, "1.2.4")
+        let legacy = AppReleaseInfo(version: "1.2.4", notes: "", htmlURL: "https://example.com")
+        XCTAssertFalse(legacy.isNewer(than: "1.2.4", currentBuild: 10))
+        XCTAssertTrue(legacy.isNewer(than: "1.2.3", currentBuild: 99))
+        XCTAssertEqual(legacy.id, "1.2.4")
+        XCTAssertEqual(legacy.displayVersion, "v1.2.4")
+    }
+
+    func testAppReleaseInfoUsesHighestBuildAtomTag() throws {
+        let releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        let tags = ["v1.2.3-build.99", "v1.2.4-build.11", "v1.2.4", "v1.2.4-build.10"]
+        for orderedTags in [tags, Array(tags.reversed())] {
+            let entries = orderedTags.map { "<entry><link rel=\"alternate\" href=\"\(releases)\($0)\"/></entry>" }.joined()
+            let feed = "<feed xmlns=\"http://www.w3.org/2005/Atom\">\(entries)</feed>"
+            let release = try AppReleaseInfo.fromAtom(Data(feed.utf8))
+            XCTAssertEqual(release.version, "1.2.4")
+            XCTAssertEqual(release.build, 11)
+            XCTAssertEqual(release.htmlURL, "\(releases)v1.2.4-build.11")
+        }
+    }
+
     func testAppReleaseInfoUsesHighestStableAtomTag() throws {
         let releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
         let feed = """
@@ -177,6 +209,10 @@ final class RatingCalculatorTests: XCTestCase {
             "\(openFeed)\(entry)",
             "\(valid)<extra/>",
             valid.replacingOccurrences(of: "v1.2.1", with: "v1.2.1-rc.1"),
+            valid.replacingOccurrences(of: "v1.2.1", with: "v1.2.1-build.0"),
+            valid.replacingOccurrences(of: "v1.2.1", with: "v1.2.1-build.-1"),
+            valid.replacingOccurrences(of: "v1.2.1", with: "v1.2.1-build.01"),
+            valid.replacingOccurrences(of: "v1.2.1", with: "v1.2.1-build.2147483648"),
             valid.replacingOccurrences(of: "feed", with: "other"),
             valid.replacingOccurrences(of: "http://www.w3.org/2005/Atom", with: "urn:other"),
             "\(openFeed)<wrapper>\(entry)</wrapper></feed>",

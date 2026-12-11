@@ -555,11 +555,12 @@ final class DataStore {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.appUpdateCheck)
             let currentShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
 
-            let isNewer = latest.isNewer(than: currentShort)
+            let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+            let isNewer = latest.isNewer(than: currentShort, currentBuild: currentBuild)
             finishDiagnostic("update_check", isNewer ? "发现新版本（来源：\(source)）" : "当前已是最新版本", since: start)
             if isNewer {
                 let ignored = UserDefaults.standard.string(forKey: Keys.ignoredAppUpdateVersion)
-                if manual || ignored != latest.version {
+                if manual || ignored != latest.id {
                     if !manual && appUpdateBlockerCount > 0 {
                         pendingAppUpdate = latest
                     } else {
@@ -568,7 +569,8 @@ final class DataStore {
                     }
                 }
             } else if manual {
-                appUpdateToast = "当前已是最新版本（v\(currentShort)）"
+                let buildText = currentBuild.map { " (\($0))" } ?? ""
+                appUpdateToast = "当前已是最新版本（v\(currentShort)\(buildText)）"
             }
         } catch {
             recordDiagnosticFailure(operation: "update_check", error: error, since: start, message: "检查更新失败")
@@ -592,8 +594,8 @@ final class DataStore {
         }
     }
 
-    func ignoreAppUpdate(version: String) {
-        UserDefaults.standard.set(version, forKey: Keys.ignoredAppUpdateVersion)
+    func ignoreAppUpdate(_ release: AppReleaseInfo) {
+        UserDefaults.standard.set(release.id, forKey: Keys.ignoredAppUpdateVersion)
         availableAppUpdate = nil
         pendingAppUpdate = nil
     }

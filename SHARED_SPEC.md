@@ -18,7 +18,10 @@
 | **客户端版本检查** | 已配置 Edge 时并发读取签名 `/v1/bootstrap` 与 GitHub Atom `https://github.com/SorrowRain/MaimaiData-ReMaster/releases.atom` | `PreferenceKeys.appUpdateCheck` | 冷启动即检 + 前台 2 小时节流（Android 全渠道；iOS TestFlight 与自签/开发渠道） | 「关于」页手动点击即时检测 |
 
 - 节流命中提示统一为 **`当前已是最新数据`**，全量曲库与规则更新成功提示统一为 **`已更新至最新数据`**，拟合定数刷新成功提示统一为 **`拟合定数已刷新`**。
-- 已配置 Edge 时，客户端并发读取签名 `bootstrap` 与 GitHub Atom，任一源成功即可继续，按 `VersionString.compare` 选取更高版本，相同版本优先 Edge（Android 使用 R2 APK 镜像）。TestFlight 优先 TestFlight 链接，自签使用 GitHub Release；App Store 渠道不显示外部下载更新。未配置 Edge 时沿用 GitHub Atom 稳定版本 `vX.Y.Z` 检查。
+- 已配置 Edge 时，客户端并发读取签名 `bootstrap` 与 GitHub Atom，任一源成功即可继续，先按 `VersionString.compare` 比较版本号，同版本再比较整数 Build，版本号与 Build 都相同时优先 Edge（Android 使用 R2 APK 镜像）。TestFlight 优先 TestFlight 链接，自签使用 GitHub Release；App Store 渠道不显示外部下载更新。
+- `latestRelease.build` 为可选正整数，与 iOS `CFBundleVersion` / Android `VERSION_CODE` 对应。缺少 Build 的历史发布按 `0` 参与比较，仍可提示更高版本号，本机 Build 同样按整数读取。双端正式发布使用统一且持续递增的 Build。
+- GitHub Atom 同时识别稳定标签 `vX.Y.Z` 与构建标签 `vX.Y.Z-build.N`（`N` 为正的 32 位整数），按版本号、Build 选择最新条目。
+- 更新弹窗显示 `vX.Y.Z (N)`，未知 Build 时显示 `vX.Y.Z`。弹窗身份及「忽略此更新」记录使用 `version#build`，历史无 Build 的忽略记录仍使用 `version`，带 Build 的后续更新独立提示。手动检查更新可重新显示已忽略的更新。
 
 ---
 
