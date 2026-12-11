@@ -28,13 +28,11 @@ import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -125,21 +123,20 @@ fun ChecklistStatsHeader(
                         }
                 )
             } else {
-                AppInsetGroup(padding = 2.dp) {
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        CheckDisplayMode.standardModes.forEach { mode ->
-                            val (count, tint) = statAppearance(mode, stats)
-                            StatModeSegment(
-                                mode = mode,
-                                count = count,
-                                total = stats.totalCount,
-                                tint = tint,
-                                isSelected = displayMode == mode,
-                                modifier = Modifier.weight(1f),
-                                onSelect = { onDisplayModeChange(mode) }
-                            )
-                        }
-                    }
+                AppSegmentedTrack(
+                    segmentCount = CheckDisplayMode.standardModes.size,
+                    selectedIndex = CheckDisplayMode.standardModes.indexOf(displayMode),
+                    onSelect = { onDisplayModeChange(CheckDisplayMode.standardModes[it]) }
+                ) { index, _ ->
+                    val mode = CheckDisplayMode.standardModes[index]
+                    val (count, tint) = statAppearance(mode, stats)
+                    StatModeSegment(
+                        mode = mode,
+                        count = count,
+                        total = stats.totalCount,
+                        tint = tint,
+                        isSelected = displayMode == mode
+                    )
                 }
             }
 
@@ -171,33 +168,18 @@ private fun StatModeSegment(
     count: Int,
     total: Int,
     tint: Color,
-    isSelected: Boolean,
-    modifier: Modifier = Modifier,
-    onSelect: () -> Unit
+    isSelected: Boolean
 ) {
     val isDark = LocalIsDarkTheme.current
-    val shape = RoundedCornerShape(AppTheme.Radius.tile)
-    val thumbColor = if (isDark) AppTheme.Palette.raisedDark else MaterialTheme.colorScheme.surface
 
     AppDenseFontScale {
         Column(
-            modifier = modifier
+            modifier = Modifier
+                .fillMaxWidth()
                 .defaultMinSize(minHeight = 44.dp)
-                .then(
-                    if (isSelected) {
-                        Modifier
-                            .shadow(1.dp, shape)
-                            .background(thumbColor, shape)
-                    } else {
-                        Modifier
-                    }
-                )
-                .clip(shape)
                 .semantics {
-                    selected = isSelected
                     contentDescription = "${mode.title} 进度 $count / $total"
-                }
-                .clickable(role = Role.Tab, onClick = onSelect),
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
         ) {

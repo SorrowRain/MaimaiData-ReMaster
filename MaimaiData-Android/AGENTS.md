@@ -14,8 +14,8 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 │   └── AppTheme.kt                  # Material 3 主题封装、锁定街机色板 Palette、间距 Space、圆角 Radius、字阶 AppTypography
 ├── components/                      # 跨页面复用的标准 Compose 组件（严禁在 views/ 内重复编写野生通用组件）
 │   ├── Badges.kt                    # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
-│   ├── Buttons.kt                   # 主/次操作按钮、行内胶囊按钮 AppInlineButton、菜单触发胶囊 AppMenuCapsule、圆形图标按钮、统一分段选择器 AppSegmentedControl
-│   ├── Checklist.kt                 # 进度表顶部完成度统计头 ChecklistStatsHeader、自适应网格 ChecklistSongGrid 与曲绘网格单元 ChecklistSongTile
+│   ├── Buttons.kt                   # 主/次操作按钮、行内胶囊按钮 AppInlineButton、菜单触发胶囊 AppMenuCapsule、圆形图标按钮、共用底槽与滑动选中块 AppSegmentedTrack、单行分段选择器 AppSegmentedControl
+│   ├── Checklist.kt                 # 进度表顶部完成度统计头 ChecklistStatsHeader（复用 AppSegmentedTrack 承载两行彩色统计分段）、自适应网格 ChecklistSongGrid 与曲绘网格单元 ChecklistSongTile
 │   ├── Containers.kt                # AppCard / AppSectionCard、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow
 │   ├── RatingTierTable.kt           # 分段达成率与单曲分 / B50 净涨分三列对照表（详情页与计算器共用）
 │   ├── Feedback.kt                    # 底部弹窗标题头 AppSheetHeader、底部轻提示 ToastState / StatusToastHost、同步横幅、弹窗 AppErrorDialog / AppConfirmDialog、加载与空状态
@@ -99,3 +99,5 @@ app/src/main/java/dev/sorrowrain/maimaidata/
 - `AppSectionCard` 承载 B35 / B15 分区标题及最低 / 平均副标题。卡内双列成绩格列间距 16dp、行间距 24dp，封面 56dp。三行文字的 3dp 与 5dp 间距为已确认的光学间距例外。
 - `AppTopBar` 的可选 `titleMenu` 为曲库标题提供下拉箭头与原生 DropdownMenu，菜单仅含三个区服选项并勾选当前项。
 - Rating 首页使用 PullToRefreshBox、AppEmptyState、PhotoPreviewDialog 与既有同步 / 图片渲染入口。设置页档案卡整卡进入成绩档案管理。
+- `AppSegmentedTrack` 统一详情页 Tab、计算器模式与进度表统计分段，复用 `AppInsetGroup(padding = 2.dp)` 底槽，整条仅有一个 `Radius.tile` 圆角、1dp 阴影的滑动选中块，浅色使用 `surface`、深色使用 `raisedDark`。外部连续位置直接跟随分页偏移，内部切换使用 200ms 动画，各等宽分段提供 Tab 角色与选中语义。
+- `AppSegmentedControl` 使用 `inlineAction` 单行文本和 36dp 最小高度，文字随选中位置在 `onSurfaceVariant` 与 `onSurface` 间插值。`ChecklistStatsHeader` 保留 44dp 最小高度、彩色标题与统计数值、字号缩放和无障碍进度文案，CLEAR 目标使用 `AppStatTile`。

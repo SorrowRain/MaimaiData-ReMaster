@@ -1,5 +1,7 @@
 package dev.sorrowrain.maimaidata.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -9,13 +11,19 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -23,14 +31,10 @@ import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -40,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -381,48 +386,93 @@ fun AppCircleIconButton(
     }
 }
 
-/**
- * Unified single-choice segmented control with consistent brand container, adaptive border,
- * and `inlineAction` typography across all screens and bottom sheets.
- */
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppSegmentedTrack(
+    segmentCount: Int,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    selectionPosition: Float? = null,
+    content: @Composable (index: Int, selectionPosition: Float) -> Unit
+) {
+    val position = selectionPosition ?: animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = tween(durationMillis = 200),
+        label = "Segment selection"
+    ).value
+    val shape = RoundedCornerShape(AppTheme.Radius.tile)
+    val thumbColor = if (LocalIsDarkTheme.current) {
+        AppTheme.Palette.raisedDark
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+
+    AppInsetGroup(modifier = modifier, padding = 2.dp) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val segmentWidth = maxWidth / segmentCount
+            Box(modifier = Modifier.matchParentSize()) {
+                Box(
+                    modifier = Modifier
+                        .offset(x = segmentWidth * position)
+                        .width(segmentWidth)
+                        .fillMaxHeight()
+                        .shadow(1.dp, shape)
+                        .background(thumbColor, shape)
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .selectableGroup()
+            ) {
+                repeat(segmentCount) { index ->
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .selectable(
+                                selected = selectedIndex == index,
+                                role = Role.Tab,
+                                onClick = { onSelect(index) }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        content(index, position)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun AppSegmentedControl(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    selectionPosition: Float = selectedIndex.toFloat()
+    selectionPosition: Float? = null
 ) {
     val scheme = MaterialTheme.colorScheme
-    val activeBorder = AppTheme.accentText.copy(alpha = 0.55f)
-
-    SingleChoiceSegmentedButtonRow(modifier = modifier.fillMaxWidth()) {
-        options.forEachIndexed { index, label ->
-            val weight = (1f - abs(selectionPosition - index)).coerceIn(0f, 1f)
-            val fill = lerp(scheme.surface, scheme.primaryContainer, weight)
-            val content = lerp(scheme.onSurfaceVariant, scheme.onPrimaryContainer, weight)
-            val border = lerp(scheme.outlineVariant, activeBorder, weight)
-            SegmentedButton(
-                selected = selectedIndex == index,
-                onClick = { onSelect(index) },
-                enabled = enabled,
-                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
-                colors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = fill, inactiveContainerColor = fill,
-                    activeContentColor = content, inactiveContentColor = content,
-                    activeBorderColor = border, inactiveBorderColor = border
-                ),
-                icon = {}
-            ) {
-                Text(
-                    text = label,
-                    style = AppTheme.AppTypography.inlineAction,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
+    AppSegmentedTrack(
+        segmentCount = options.size,
+        selectedIndex = selectedIndex,
+        onSelect = onSelect,
+        modifier = modifier,
+        selectionPosition = selectionPosition
+    ) { index, position ->
+        val weight = (1f - abs(position - index)).coerceIn(0f, 1f)
+        Box(
+            modifier = Modifier.defaultMinSize(minHeight = 36.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = options[index],
+                style = AppTheme.AppTypography.inlineAction,
+                color = lerp(scheme.onSurfaceVariant, scheme.onSurface, weight),
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
