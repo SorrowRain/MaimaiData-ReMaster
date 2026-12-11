@@ -429,7 +429,7 @@ fun AppTopBar(
             Box {
                 Row(
                     modifier = if (titleMenu != null) {
-                        Modifier.clickable { isTitleMenuExpanded = true }
+                        Modifier.clickable(onClickLabel = "打开菜单") { isTitleMenuExpanded = true }
                     } else {
                         Modifier
                     },
@@ -443,7 +443,7 @@ fun AppTopBar(
                         overflow = TextOverflow.Ellipsis
                     )
                     if (titleMenu != null) {
-                        Icon(Icons.Rounded.ExpandMore, contentDescription = "切换游戏区服", modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.ExpandMore, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                 }
                 if (titleMenu != null) {

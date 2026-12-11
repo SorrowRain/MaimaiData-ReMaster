@@ -36,7 +36,7 @@ targets:
     type: application
     platform: iOS
     sources:
-      - path: MaimaiData # Discovers current Views and Services sources automatically.
+      - path: MaimaiData # Includes all Services sources (including CN direct sync).
     info:
       path: MaimaiData/Info.plist
       properties:

@@ -65,13 +65,13 @@ struct SearchFilterSheet: View {
 
                                 // 第二条：小数（最左关闭，往右 .0 ~ .9；15 级锁 .0 / OFF）
                                 AppLabeledSliderRow(
-                                    label: "小数",
+                                    label: "定数",
                                     valueText: secondSliderLabelText,
                                     value: $decSliderIndex,
                                     range: 0...10,
                                     isActive: currentDecIndex > 0,
                                     enabled: !isLevel15,
-                                    accessibilityLabel: "定数小数位筛选"
+                                    accessibilityLabel: "定数筛选"
                                 )
                                 .onChange(of: decSliderIndex) { _, _ in
                                     syncFromSliders(changedDecimal: true)
@@ -187,7 +187,7 @@ struct SearchFilterSheet: View {
     }
 
     private var firstSliderLabelText: String {
-        guard currentLevelIndex > 0 else { return "ALL" }
+        guard currentLevelIndex > 0 else { return "全部" }
         if currentDecIndex > 0 {
             return "\(baseIntegerLevel)"
         }
@@ -195,19 +195,18 @@ struct SearchFilterSheet: View {
     }
 
     private var secondSliderLabelText: String {
-        guard currentDecIndex > 0 else { return "OFF" }
-        if baseIntegerLevel >= MaimaiConstants.maxLevelInteger { return ".0" }
-        return ".\(currentDecIndex - 1)"
+        guard currentDecIndex > 0, draft.useExactDS else { return "不限" }
+        return String(format: "%.1f", draft.exactDS)
     }
 
     private var levelHeaderText: String {
         if draft.useExactDS {
-            return String(format: "定数筛选：%.1f", draft.exactDS)
+            return String(format: "定数 %.1f", draft.exactDS)
         }
         if draft.selectedLevel == "ALL" {
-            return "等级与定数筛选"
+            return "等级与定数"
         }
-        return "等级筛选：LEVEL \(draft.selectedLevel)"
+        return "等级 \(draft.selectedLevel)"
     }
 
     private func syncFromSliders(changedDecimal: Bool) {

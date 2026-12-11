@@ -52,7 +52,7 @@ import java.util.Locale
 
 /**
  * Exact 1:1 structural parity with iOS `SearchFilterSheet.swift`:
- * - Card 1: Coupled 2-slider (`等级` ALL..15 + `小数` OFF.. .9, 15 locks .0/OFF) with sort `AppMenuCapsule` dropdown
+ * - Card 1: Coupled 2-slider (`等级` 全部..15 + `定数` 不限..x.9, 15 locks x.0/不限) with sort `AppMenuCapsule` dropdown
  * - Card 2: `歌曲分类` multi-select FlowRow
  * - Card 3: `收录版本` multi-select FlowRow
  * - Bottom bar: `重置选项` + `应用筛选`
@@ -136,20 +136,19 @@ fun SearchFilterSheet(
     }
 
     val firstSliderLabelText = when {
-        currentLevelIndex == 0 -> "ALL"
+        currentLevelIndex == 0 -> "全部"
         currentDecIndex > 0 -> "$baseIntegerLevel"
         else -> MaimaiConstants.allLevels[currentLevelIndex]
     }
     val secondSliderLabelText = when {
-        currentDecIndex == 0 -> "OFF"
-        isLevel15 -> ".0"
-        else -> ".${currentDecIndex - 1}"
+        currentDecIndex == 0 || !draft.useExactDS -> "不限"
+        else -> String.format(Locale.US, "%.1f", draft.exactDS)
     }
 
     val levelHeaderText = when {
-        draft.useExactDS -> String.format(Locale.US, "定数筛选：%.1f", draft.exactDS)
-        draft.selectedLevel == "ALL" -> "等级与定数筛选"
-        else -> "等级筛选：LEVEL ${draft.selectedLevel}"
+        draft.useExactDS -> String.format(Locale.US, "定数 %.1f", draft.exactDS)
+        draft.selectedLevel == "ALL" -> "等级与定数"
+        else -> "等级 ${draft.selectedLevel}"
     }
 
     val versionChips = remember(region) {
@@ -226,7 +225,7 @@ fun SearchFilterSheet(
                                 )
 
                                 AppLabeledSliderRow(
-                                    label = "小数",
+                                    label = "定数",
                                     valueText = secondSliderLabelText,
                                     value = currentDecIndex,
                                     onValueChange = { syncFromSliders(currentLevelIndex, it, changedDecimal = true) },

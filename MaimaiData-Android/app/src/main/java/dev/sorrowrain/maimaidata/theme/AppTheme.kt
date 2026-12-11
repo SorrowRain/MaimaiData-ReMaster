@@ -162,12 +162,10 @@ object AppTheme {
         val genreOtherText = Color(0xFF125BB8)
         val genreGameCardFill = Color(0xFF398428)
 
-        // Checklist stat pills (solid fill tokens darken SSS/AP for >= 4.5:1 white text contrast)
+        // Checklist stat segment title tints
         val statSSS = Color(0xFFB46900)
-        val statSSSFill = Color(0xFFA35F00)
         val statFC = Color(0xFF237818)
         val statAP = Color(0xFFC85A00)
-        val statAPFill = Color(0xFFB55000)
         val statFSD = Color(0xFF0A6BA1)
 
         val progressAccent = noteHold
@@ -238,8 +236,6 @@ object AppTheme {
 
         // L1 Hero & Section Headers
         val ratingDisplay = TextStyle(fontSize = 34.sp, lineHeight = 41.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
-        val cellTitle = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
-        val cellMetric = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val heroTitle = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val metricDisplay = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
         val sectionMetric = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
@@ -252,6 +248,10 @@ object AppTheme {
         val input = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val rowMetric = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val body = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
+
+        // Compact Record Cells
+        val cellTitle = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
+        val cellMetric = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
 
         // L3 Captions, Tags & Inline Actions
         val inlineAction = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)

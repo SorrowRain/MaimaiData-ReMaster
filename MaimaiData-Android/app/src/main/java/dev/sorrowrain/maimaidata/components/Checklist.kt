@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -27,12 +28,13 @@ import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -41,7 +43,9 @@ import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
+import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.services.CoverImageView
+import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 
@@ -83,8 +87,6 @@ fun ChecklistStatsHeader(
     footnote: String? = null,
     extraTrailing: (@Composable () -> Unit)? = null
 ) {
-    val useTwoByTwo = LocalDensity.current.fontScale >= 1.2f
-
     AppSectionCard(
         title = "完成度统计",
         modifier = modifier,
@@ -123,30 +125,19 @@ fun ChecklistStatsHeader(
                         }
                 )
             } else {
-                val modeRows = CheckDisplayMode.standardModes.chunked(if (useTwoByTwo) 2 else 4)
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                ) {
-                    modeRows.forEach { rowModes ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                        ) {
-                            rowModes.forEach { mode ->
-                                val (count, tint, fillTint) = statAppearance(mode, stats)
-                                StatModeTile(
-                                    mode = mode,
-                                    shortLabel = mode.title,
-                                    count = count,
-                                    total = stats.totalCount,
-                                    tint = tint,
-                                    fillTint = fillTint,
-                                    isSelected = displayMode == mode,
-                                    modifier = Modifier.weight(1f),
-                                    onSelect = { onDisplayModeChange(mode) }
-                                )
-                            }
+                AppInsetGroup(padding = 2.dp) {
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        CheckDisplayMode.standardModes.forEach { mode ->
+                            val (count, tint) = statAppearance(mode, stats)
+                            StatModeSegment(
+                                mode = mode,
+                                count = count,
+                                total = stats.totalCount,
+                                tint = tint,
+                                isSelected = displayMode == mode,
+                                modifier = Modifier.weight(1f),
+                                onSelect = { onDisplayModeChange(mode) }
+                            )
                         }
                     }
                 }
@@ -166,37 +157,72 @@ fun ChecklistStatsHeader(
 private fun statAppearance(
     mode: CheckDisplayMode,
     stats: ChecklistStats
-): Triple<Int, Color, Color?> = when (mode) {
-    CheckDisplayMode.SSS -> Triple(stats.sssCount, AppTheme.Palette.statSSS, AppTheme.Palette.statSSSFill)
-    CheckDisplayMode.FC -> Triple(stats.fcCount, AppTheme.Palette.statFC, null)
-    CheckDisplayMode.AP -> Triple(stats.apCount, AppTheme.Palette.statAP, AppTheme.Palette.statAPFill)
-    CheckDisplayMode.FSD -> Triple(stats.fsdCount, AppTheme.Palette.statFSD, null)
-    CheckDisplayMode.CLEAR -> Triple(stats.clearCount, AppTheme.accent, AppTheme.accent)
+): Pair<Int, Color> = when (mode) {
+    CheckDisplayMode.SSS -> stats.sssCount to AppTheme.Palette.statSSS
+    CheckDisplayMode.FC -> stats.fcCount to AppTheme.Palette.statFC
+    CheckDisplayMode.AP -> stats.apCount to AppTheme.Palette.statAP
+    CheckDisplayMode.FSD -> stats.fsdCount to AppTheme.Palette.statFSD
+    CheckDisplayMode.CLEAR -> stats.clearCount to AppTheme.accent
 }
 
 @Composable
-private fun StatModeTile(
+private fun StatModeSegment(
     mode: CheckDisplayMode,
-    shortLabel: String,
     count: Int,
     total: Int,
     tint: Color,
-    fillTint: Color? = null,
     isSelected: Boolean,
     modifier: Modifier = Modifier,
     onSelect: () -> Unit
 ) {
-    AppStatTile(
-        title = shortLabel,
-        value = "$count/$total",
-        tint = tint,
-        fillTint = fillTint,
-        isSelected = isSelected,
-        modifier = modifier.semantics {
-            contentDescription = "${mode.title} 进度 $count / $total"
-        },
-        onClick = onSelect
-    )
+    val isDark = LocalIsDarkTheme.current
+    val shape = RoundedCornerShape(AppTheme.Radius.tile)
+    val thumbColor = if (isDark) AppTheme.Palette.raisedDark else MaterialTheme.colorScheme.surface
+
+    AppDenseFontScale {
+        Column(
+            modifier = modifier
+                .defaultMinSize(minHeight = 44.dp)
+                .then(
+                    if (isSelected) {
+                        Modifier
+                            .shadow(1.dp, shape)
+                            .background(thumbColor, shape)
+                    } else {
+                        Modifier
+                    }
+                )
+                .clip(shape)
+                .semantics {
+                    selected = isSelected
+                    contentDescription = "${mode.title} 进度 $count / $total"
+                }
+                .clickable(role = Role.Tab, onClick = onSelect),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+        ) {
+            AppAutoShrinkText(
+                text = mode.title,
+                style = AppTheme.AppTypography.caption2Bold,
+                color = if (isDark) {
+                    tint.brightened(minimumBrightness = 0.95f, maxSaturation = 0.60f)
+                } else {
+                    tint
+                },
+                minScale = 0.75f
+            )
+            AppAutoShrinkText(
+                text = "$count/$total",
+                style = AppTheme.AppTypography.captionMetaBold,
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.onSurface
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                minScale = 0.75f
+            )
+        }
+    }
 }
 
 data class ChecklistGridLayout(

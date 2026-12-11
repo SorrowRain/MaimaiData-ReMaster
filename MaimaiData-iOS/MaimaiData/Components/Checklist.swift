@@ -39,7 +39,8 @@ enum CheckDisplayMode: Int, CaseIterable {
 private let checklistGridColumns = [GridItem(.adaptive(minimum: 72), spacing: AppTheme.itemSpacing)]
 
 struct ChecklistStatsHeader<ExtraTrailing: View>: View {
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var selectionNamespace
 
     let stats: ChecklistStats
     @Binding var displayMode: CheckDisplayMode
@@ -62,11 +63,6 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         self.isClearGoal = isClearGoal
         self.footnote = footnote
         self.extraTrailing = extraTrailing
-    }
-
-    private var statColumns: [GridItem] {
-        let count = dynamicTypeSize >= .xxLarge ? 2 : 4
-        return Array(repeating: GridItem(.flexible(), spacing: AppTheme.Space.s), count: count)
     }
 
     var body: some View {
@@ -98,11 +94,14 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                     )
                     .accessibilityLabel("CLEAR 进度 \(stats.clearCount) / \(stats.totalCount)")
                 } else {
-                    LazyVGrid(columns: statColumns, spacing: AppTheme.Space.s) {
-                        ForEach(CheckDisplayMode.standardModes, id: \.self) { mode in
-                            statButton(for: mode)
+                    AppInsetGroup(padding: 2) {
+                        HStack(spacing: 0) {
+                            ForEach(CheckDisplayMode.standardModes, id: \.self) { mode in
+                                modeSegment(for: mode)
+                            }
                         }
                     }
+                    .appDenseDynamicType()
                 }
 
                 if let footnote, !footnote.isEmpty {
@@ -117,47 +116,56 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         .sensoryFeedback(.selection, trigger: onlyUnfinished)
     }
 
-    private func statButton(for mode: CheckDisplayMode) -> some View {
+    private func modeSegment(for mode: CheckDisplayMode) -> some View {
         let count: Int
         let tint: Color
-        let fillTint: Color?
         switch mode {
         case .sss:
             count = stats.sssCount
             tint = AppTheme.Palette.statSSS
-            fillTint = AppTheme.Palette.statSSSFill
         case .fc:
             count = stats.fcCount
             tint = AppTheme.Palette.statFC
-            fillTint = nil
         case .ap:
             count = stats.apCount
             tint = AppTheme.Palette.statAP
-            fillTint = AppTheme.Palette.statAPFill
         case .fsd:
             count = stats.fsdCount
             tint = AppTheme.Palette.statFSD
-            fillTint = nil
         case .clear:
             count = stats.clearCount
             tint = AppTheme.accent
-            fillTint = AppTheme.accent
         }
         let selected = displayMode == mode
+        let isDark = colorScheme == .dark
         return Button {
             withAnimation(.snappy(duration: 0.2)) {
                 displayMode = mode
             }
         } label: {
-            AppStatTile(
-                title: mode.title,
-                value: "\(count)/\(stats.totalCount)",
-                tint: tint,
-                fillTint: fillTint,
-                isSelected: selected
-            )
+            VStack(spacing: 2) {
+                Text(mode.title)
+                    .font(AppTheme.Typography.caption2Bold)
+                    .foregroundStyle(isDark ? tint.brightened(toAtLeast: 0.95, maxSaturation: 0.6) : tint)
+                Text("\(count)/\(stats.totalCount)")
+                    .font(AppTheme.Typography.captionMetaBold)
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .contentTransition(.numericText())
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
+                        .fill(isDark ? AppTheme.Palette.raisedDark : Color(.systemBackground))
+                        .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                        .matchedGeometryEffect(id: "selection", in: selectionNamespace)
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(ScalePressButtonStyle())
+        .buttonStyle(.plain)
         .accessibilityLabel("\(mode.title) 进度 \(count) / \(stats.totalCount)")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }

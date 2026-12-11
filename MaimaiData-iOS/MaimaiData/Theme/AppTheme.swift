@@ -93,12 +93,10 @@ enum AppTheme {
         static let genreUtageText = Color(hex: 0x8F1863)
         static let genreOtherText = Color(hex: 0x125BB8)
 
-        // Checklist stat pills (solid fill tokens darken SSS/AP for >= 4.5:1 white text contrast)
+        // Checklist stat segment title tints
         static let statSSS = Color(hex: 0xB46900)
-        static let statSSSFill = Color(hex: 0xA35F00)
         static let statFC = Color(hex: 0x237818)
         static let statAP = Color(hex: 0xC85A00)
-        static let statAPFill = Color(hex: 0xB55000)
         static let statFSD = Color(hex: 0x0A6BA1)
 
         // Level progress header tint
@@ -150,12 +148,10 @@ enum AppTheme {
     }
 
     // MARK: - Semantic Typography Hierarchy
-    // Visual hierarchy: 34pt Rating > 20pt Hero > 17pt Card Title > 15pt Row / Input > 12pt Caption / Inline Action > 11pt Badge
+    // Visual hierarchy: 34pt Rating > 20pt Hero > 17pt Card Title > 15pt Row / Input > 13pt Cell > 12pt Caption / Inline Action > 11pt Badge
     enum Typography {
-        // 1. Hero & Section Headers (20pt / 17pt / 16pt)
-        static let ratingDisplay = Font.system(size: 34, weight: .bold).monospacedDigit()
-        static let cellTitle = Font.system(size: 13, weight: .semibold)
-        static let cellMetric = Font.system(size: 13, weight: .medium).monospacedDigit()
+        // 1. Hero & Section Headers (34pt / 20pt / 17pt)
+        static let ratingDisplay = Font.largeTitle.weight(.bold).monospacedDigit()
         static let heroTitle = Font.title3.weight(.bold).monospacedDigit()
         /// Proportional 20pt bold for centered KPI metric tiles (avoids tabular '1' left-sidebearing shift).
         static let metricDisplay = Font.title3.weight(.bold)
@@ -170,7 +166,11 @@ enum AppTheme {
         static let rowMetric = Font.subheadline.weight(.bold).monospacedDigit()
         static let body = Font.subheadline
 
-        // 3. Captions, Tags & Inline Actions (12pt)
+        // 3. Compact Record Cells (13pt)
+        static let cellTitle = Font.footnote.weight(.semibold)
+        static let cellMetric = Font.footnote.weight(.medium).monospacedDigit()
+
+        // 4. Captions, Tags & Inline Actions (12pt)
         static let inlineAction = Font.caption.weight(.semibold)
         static let captionBold = Font.caption.weight(.bold)
         static let tag = Font.caption.weight(.medium)
@@ -179,7 +179,7 @@ enum AppTheme {
         static let captionMeta = Font.caption.weight(.semibold).monospacedDigit()
         static let captionMetaBold = Font.caption.weight(.bold).monospacedDigit()
 
-        // 4. Compact Badges & Micro Labels (11pt)
+        // 5. Compact Badges & Micro Labels (11pt)
         static let badge = Font.caption2.weight(.bold).monospacedDigit()
         static let caption2Bold = Font.caption2.weight(.bold)
         static let caption2Semibold = Font.caption2.weight(.semibold)

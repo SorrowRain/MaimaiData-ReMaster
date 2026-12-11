@@ -114,7 +114,7 @@ MaimaiData/
 
 | 层级 | 令牌名 | 底层定义 | 标准用途 |
 | :--- | :--- | :--- | :--- |
-| **L1 标题与核心指标** | `ratingDisplay` | `system(34).bold.monospacedDigit` (34pt) | Rating 首页总分 |
+| **L1 标题与核心指标** | `ratingDisplay` | `largeTitle.bold.monospacedDigit` (34pt) | Rating 首页总分 |
 | | `heroTitle` | `title3.bold.monospacedDigit` (20pt) | 详情页曲名、核心换算结果、`.metric` 大胶囊数值 |
 | | `metricDisplay` | `title3.bold` (20pt) | 居中指标砖块大数字（比例字宽，避免等宽 `1` 左侧留白偏移） |
 | | `sectionMetric` | `headline.bold.monospacedDigit` (17pt) | 总览卡片大号数字指标、等级进度表标题 |
@@ -125,8 +125,8 @@ MaimaiData/
 | | `input` | `subheadline.medium.monospacedDigit` (15pt) | `AppTextField` / `AppSecureField` 输入文本 |
 | | `rowMetric` | `subheadline.bold.monospacedDigit` (15pt) | 行内达成率等醒目数字指标 |
 | | `body` | `subheadline` (15pt) | 常规正文、搜索框输入、设置项副文本 |
-| **L2 紧凑成绩卡** | `cellTitle` | `system(13).semibold` (13pt) | B35 / B15 小卡曲名 |
-| | `cellMetric` | `system(13).medium.monospacedDigit` (13pt) | B35 / B15 小卡达成率 |
+| **L2 紧凑成绩卡** | `cellTitle` | `footnote.semibold` (13pt) | B35 / B15 小卡曲名 |
+| | `cellMetric` | `footnote.medium.monospacedDigit` (13pt) | B35 / B15 小卡达成率 |
 | **L3 辅助说明与行内操作** | `inlineAction` | `caption.semibold` (12pt) | `AppInlineButton` / `AppMenuCapsule` / `StatusToast` 文案、表格左侧字段名 |
 | | `captionBold` | `caption.bold` (12pt) | 难度切换简称、表格表头、右侧导航箭头 |
 | | `tag` | `caption.medium` (12pt) | `FilterCapsuleChip`、输入框上方标签、同步状态提示 |
@@ -187,7 +187,7 @@ MaimaiData/
 | `AppCapsuleLabel` | `Badges.swift` | 标准着色胶囊标签：`.count`（分组计数如 `"24 首"`）、`.filter`（带描边的已筛选条件摘要）、`.compact`（行内状态/排名如 `"#1"` / `"当前"` / `"4x"`）、`.metric(prefix:)`（醒目指标如 `"Ra 333"`） |
 | `AppMetricTile` | `Badges.swift` | 内嵌浅底指标块（上小标题 + 下数值或自定义定数视图，用于详情页指标） |
 | `AppValueBadge` | `Badges.swift` | 滑块配套定宽数值徽章（内置深浅色对比度适配） |
-| `AppStatTile` | `Badges.swift` | 居中上标题下数值的着色统计砖块（用于完成度四宫格统计） |
+| `AppStatTile` | `Badges.swift` | 居中上标题下数值的着色统计砖块（用于 CLEAR 目标的完成度统计） |
 | `DifficultyLevelBadge` | `Badges.swift` | 难度定数/等级徽章（自动处理 Re:MASTER 白底紫框及浅/深色文字对比度） |
 | `GenreCapsuleTag` | `Badges.swift` | 歌曲分类与详情页别名胶囊标签（`.compact` 11pt 分类 / `.regular` 12pt 别名） |
 | `RecordStatusBadges` | `Badges.swift` | 成绩评级 + FC/FS 贴图组合横条（`.compact` / `.regular`，内置完整无障碍标签） |
