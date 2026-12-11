@@ -98,7 +98,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                         withAnimation(.snappy(duration: 0.2)) {
                             displayMode = CheckDisplayMode.standardModes[index]
                         }
-                    } content: { index in
+                    } content: { index, _ in
                         modeSegment(for: CheckDisplayMode.standardModes[index])
                     }
                     .appDenseDynamicType()

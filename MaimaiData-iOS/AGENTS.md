@@ -175,9 +175,9 @@ MaimaiData/
 ### 3.2 按钮与菜单触发器 (`Buttons.swift`)
 | 组件名 | 所在文件 | 职责与选型要求 |
 | :--- | :--- | :--- |
-| `AppSegmentedTrack` | `Buttons.swift` | 等宽分段共用胶囊底槽与玻璃滑动选中块，选中项变化时带滑动动画 |
+| `AppSegmentedTrack` | `Buttons.swift` | 等宽分段共用胶囊底槽与玻璃滑动选中块；可传入外部连续位置让选中块跟随，否则选中项变化时带滑动动画 |
 | `AppSegmentedControl` | `Buttons.swift` | 基于 AppSegmentedTrack 的单行文字分段，最小高度 36pt |
-| `AppSegmentedPager` | `Buttons.swift` | 组合单行分段与横向分页，按分页位置插值页面高度；滚动帧只更新高度，不重建页面内容 |
+| `AppSegmentedPager` | `Buttons.swift` | 组合单行分段与横向分页，选中块与页面高度跟随分页位置；滚动帧只更新这两处，不重建页面内容 |
 | `AppPrimaryButton` | `Buttons.swift` | 主操作玻璃按钮：`.standard` 用于页面/表单底部通栏主按钮（46pt）；`.inputCompanion` 用于与 `AppTextField` 并排的操作按钮（50pt） |
 | `AppSecondaryButton` | `Buttons.swift` | 次级无底色玻璃按钮（46pt，如筛选弹窗底部的「重置选项」） |
 | `AppInlineButton` | `Buttons.swift` | 卡片标题栏右侧或行内的 12pt 紧凑胶囊操作按钮（支持图标、`isLoading` 与深色对比度提亮；凡卡片内「清空 / 重置 / 刷新 / 同步」一律使用它，禁止手写裸文字 `Button`） |
