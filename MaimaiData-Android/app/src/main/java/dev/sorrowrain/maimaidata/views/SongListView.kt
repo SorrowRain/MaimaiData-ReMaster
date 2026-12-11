@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -189,7 +191,25 @@ fun SongListScreen(
         Scaffold(
             topBar = {
                 AppTopBar(
-                    title = "曲目列表",
+                    title = "${store.serverRegion.shortName}曲库",
+                    titleMenu = { dismiss ->
+                        MaimaiConstants.ServerRegion.entries.forEach { region ->
+                            DropdownMenuItem(
+                                text = { Text(region.displayName, style = AppTheme.AppTypography.rowTitle) },
+                                onClick = {
+                                    dismiss()
+                                    scope.launch { store.switchServerRegion(region) }
+                                },
+                                trailingIcon = if (store.serverRegion == region) {
+                                    {
+                                        Icon(Icons.Rounded.Check, contentDescription = "已选中", tint = AppTheme.accentText)
+                                    }
+                                } else {
+                                    null
+                                }
+                            )
+                        }
+                    },
                     actions = {
                         IconButton(
                             onClick = {

@@ -135,7 +135,19 @@ struct SongListView: View {
                 }
             }
             .appPageBackground()
-            .navigationTitle("曲目列表")
+            .navigationTitle("\(store.serverRegion.shortName)曲库")
+            .toolbarTitleMenu {
+                Picker("游戏区服", selection: Binding(
+                    get: { store.serverRegion },
+                    set: { region in
+                        Task { await store.switchServerRegion(region) }
+                    }
+                )) {
+                    ForEach(MaimaiConstants.ServerRegion.allCases) { region in
+                        Text(region.displayName).tag(region)
+                    }
+                }
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {

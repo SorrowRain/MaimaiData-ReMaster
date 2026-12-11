@@ -116,9 +116,6 @@ data class RouteIdentityDetail(
 )
 
 @Serializable
-data object RouteRegionSettings
-
-@Serializable
 data object RoutePreferencesSettings
 
 @Serializable
@@ -354,7 +351,6 @@ fun MainTabView() {
             composable<RouteSettings> {
                 SettingsScreen(
                     onNavigateAccounts = { navController.navigate(RouteAccounts) },
-                    onNavigateRegion = { navController.navigate(RouteRegionSettings) },
                     onNavigatePreferences = { navController.navigate(RoutePreferencesSettings) },
                     onNavigateDataStorage = { navController.navigate(RouteDataStorageSettings) },
                     onNavigateAbout = { navController.navigate(RouteAbout) },
@@ -407,10 +403,6 @@ fun MainTabView() {
                     identityId = route.identityId,
                     onBack = navigateBack
                 )
-            }
-
-            composable<RouteRegionSettings> {
-                ServerRegionSettingsScreen(onBack = navigateBack)
             }
 
             composable<RoutePreferencesSettings> {

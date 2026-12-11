@@ -5,6 +5,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.text.format.Formatter
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,7 +30,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -88,9 +90,7 @@ import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
 import dev.sorrowrain.maimaidata.components.StatusToastHost
-import dev.sorrowrain.maimaidata.components.appInsetRowHighlight
 import dev.sorrowrain.maimaidata.components.rememberToastState
-import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CrashReportStore
 import dev.sorrowrain.maimaidata.services.EdgeServiceConfig
@@ -110,7 +110,6 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SettingsScreen(
     onNavigateAccounts: () -> Unit,
-    onNavigateRegion: () -> Unit,
     onNavigatePreferences: () -> Unit,
     onNavigateDataStorage: () -> Unit,
     onNavigateAbout: () -> Unit,
@@ -119,8 +118,6 @@ fun SettingsScreen(
 ) {
     val store = LocalDataStore.current
     val toastState = rememberToastState()
-    val activeProfileSummary = store.activeIdentity?.primaryDisplayName ?: "未添加"
-    val shortVersionText = "v${BuildConfig.VERSION_NAME}"
 
     AppPageBackground {
         Scaffold(
@@ -141,53 +138,7 @@ fun SettingsScreen(
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
-                    // 1. 账号与区服
-                    AppSectionCard(title = "账号与区服") {
-                        AppInsetGroup {
-                            AppInsetRow(
-                                title = "成绩档案",
-                                showsChevron = true,
-                                onClick = onNavigateAccounts,
-                                trailing = {
-                                    Text(
-                                        text = activeProfileSummary,
-                                        style = AppTheme.AppTypography.body,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            )
-                            AppInsetDivider()
-                            AppInsetRow(
-                                title = "游戏区服",
-                                showsChevron = true,
-                                onClick = onNavigateRegion,
-                                trailing = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                                    ) {
-                                        if (store.isSyncingSongs &&
-                                            store.serverRegion != MaimaiConstants.ServerRegion.CN
-                                        ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(14.dp),
-                                                strokeWidth = 2.dp,
-                                                color = AppTheme.accentText
-                                            )
-                                        }
-                                        Text(
-                                            text = store.serverRegion.shortName,
-                                            style = AppTheme.AppTypography.body,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
+                    SettingsProfileCard(onClick = onNavigateAccounts)
 
                     // 2. 偏好与数据
                     AppSectionCard(title = "偏好与数据") {
@@ -241,70 +192,52 @@ fun SettingsScreen(
 }
 
 @Composable
-fun ServerRegionSettingsScreen(onBack: () -> Unit) {
+private fun SettingsProfileCard(onClick: () -> Unit) {
     val store = LocalDataStore.current
-    val scope = rememberCoroutineScope()
-    val regions = MaimaiConstants.ServerRegion.entries
-
-    AppPageBackground {
-        Scaffold(
-            topBar = {
-                AppTopBar(
-                    title = "游戏区服",
-                    onBack = onBack
-                )
-            },
-            containerColor = Color.Transparent
-        ) { innerPadding ->
-            Column(
+    val identity = store.activeIdentity
+    AppCard(onClick = onClick) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+        ) {
+            Box(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                    .size(48.dp)
+                    .background(AppTheme.accent.copy(alpha = 0.12f), CircleShape),
+                contentAlignment = Alignment.Center
             ) {
-                AppSectionCard(title = "曲库区服") {
-                    AppInsetGroup {
-                        regions.forEachIndexed { idx, region ->
-                            if (idx > 0) {
-                                AppInsetDivider()
-                            }
-                            val isSelected = store.serverRegion == region
-                            AppInsetRow(
-                                title = region.displayName,
-                                modifier = Modifier.appInsetRowHighlight(isSelected),
-                                onClick = {
-                                    if (!isSelected) {
-                                        scope.launch {
-                                            store.switchServerRegion(region)
-                                        }
-                                    }
-                                },
-                                trailing = {
-                                    if (store.isSyncingSongs &&
-                                        isSelected &&
-                                        region != MaimaiConstants.ServerRegion.CN
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = AppTheme.accentText
-                                        )
-                                    } else if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "已选中",
-                                            tint = AppTheme.accentText,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = AppTheme.accentText,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            ) {
+                Text(
+                    text = identity?.primaryDisplayName ?: "添加成绩档案",
+                    style = AppTheme.AppTypography.cardTitle,
+                    color = if (identity == null) AppTheme.accentText else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (identity == null) {
+                    Text(
+                        text = "绑定成绩档案后即可查看 Rating 与 Best 50",
+                        style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }

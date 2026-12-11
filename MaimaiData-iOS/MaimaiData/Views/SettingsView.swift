@@ -3,7 +3,6 @@ import UIKit
 
 private enum SettingsRoute: Hashable {
     case scoreProfiles
-    case serverRegion
     case preferences
     case dataAndStorage
     case feedbackCommunity
@@ -20,42 +19,14 @@ struct SettingsView: View {
         return "v\(short)"
     }
 
-    private var activeProfileSummary: String {
-        guard let identity = store.activeIdentity else { return "未添加" }
-        return identity.primaryDisplayName
-    }
-
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    // 1. 账号与区服
-                    AppSectionCard(title: "账号与区服") {
-                        AppInsetGroup {
-                            VStack(spacing: 0) {
-                                NavigationLink(value: SettingsRoute.scoreProfiles) {
-                                    directoryRow(title: "成绩档案", value: activeProfileSummary)
-                                }
-                                .buttonStyle(.plain)
-
-                                AppInsetDivider()
-
-                                NavigationLink(value: SettingsRoute.serverRegion) {
-                                    AppInsetRow(title: "游戏区服", showsChevron: true) {
-                                        HStack(spacing: AppTheme.Space.s) {
-                                            if store.isSyncingSongs && store.serverRegion != .cn {
-                                                ProgressView().controlSize(.small)
-                                            }
-                                            Text(store.serverRegion.shortName)
-                                                .font(AppTheme.Typography.body)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
+                    NavigationLink(value: SettingsRoute.scoreProfiles) {
+                        profileCard
                     }
+                    .buttonStyle(.plain)
 
                     // 2. 偏好与数据
                     AppSectionCard(title: "偏好与数据") {
@@ -115,8 +86,6 @@ struct SettingsView: View {
                 switch route {
                 case .scoreProfiles:
                     AccountManagementView()
-                case .serverRegion:
-                    ServerRegionSettingsView()
                 case .preferences:
                     PreferencesSettingsView()
                 case .dataAndStorage:
@@ -137,6 +106,34 @@ struct SettingsView: View {
         }
     }
 
+    private var profileCard: some View {
+        AppCard {
+            HStack(spacing: AppTheme.Space.m) {
+                Image(systemName: "person.fill")
+                    .font(AppTheme.Typography.heroTitle)
+                    .foregroundStyle(AppTheme.accentText)
+                    .frame(width: 48, height: 48)
+                    .background(AppTheme.accent.opacity(0.12), in: Circle())
+                VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                    Text(store.activeIdentity?.primaryDisplayName ?? "添加成绩档案")
+                        .font(AppTheme.Typography.cardTitle)
+                        .foregroundStyle(store.activeIdentity == nil ? AppTheme.accentText : Color.primary)
+                        .lineLimit(1)
+                    if store.activeIdentity == nil {
+                        Text("绑定成绩档案后即可查看 Rating 与 Best 50")
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right")
+                    .font(AppTheme.Typography.captionBold)
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+    }
+
     private func directoryRow(title: String, value: String? = nil) -> some View {
         AppInsetRow(title: title, showsChevron: true) {
             if let value {
@@ -146,59 +143,6 @@ struct SettingsView: View {
                     .lineLimit(1)
             }
         }
-    }
-}
-
-// MARK: - Secondary Page 1: 游戏区服选择
-
-private struct ServerRegionSettingsView: View {
-    @Environment(DataStore.self) private var store
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: AppTheme.cardSpacing) {
-                AppSectionCard(title: "曲库区服") {
-                    AppInsetGroup {
-                        VStack(spacing: 0) {
-                            ForEach(Array(MaimaiConstants.ServerRegion.allCases.enumerated()), id: \.element.id) { idx, region in
-                                if idx > 0 {
-                                    AppInsetDivider()
-                                }
-                                regionRow(region)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, AppTheme.pagePadding)
-            .padding(.vertical, AppTheme.Space.m)
-        }
-        .appPageBackground()
-        .sensoryFeedback(.selection, trigger: store.serverRegion)
-        .navigationTitle("游戏区服")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func regionRow(_ region: MaimaiConstants.ServerRegion) -> some View {
-        let isSelected = (store.serverRegion == region)
-
-        return Button {
-            guard !isSelected else { return }
-            Task { await store.switchServerRegion(region) }
-        } label: {
-            AppInsetRow(title: region.displayName) {
-                if store.isSyncingSongs && isSelected && region != .cn {
-                    ProgressView().controlSize(.small)
-                } else if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(AppTheme.Typography.subheadlineBold)
-                        .foregroundStyle(AppTheme.accentText)
-                        .accessibilityLabel("已选中")
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .appInsetRowHighlight(isSelected)
     }
 }
 

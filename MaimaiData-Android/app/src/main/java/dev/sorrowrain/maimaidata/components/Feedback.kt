@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
@@ -417,16 +420,41 @@ fun AppTopBar(
     title: String,
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    titleMenu: (@Composable (() -> Unit) -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
+    var isTitleMenuExpanded by remember { mutableStateOf(false) }
     CenterAlignedTopAppBar(
         title = {
-            Text(
-                text = title,
-                style = AppTheme.AppTypography.cardTitle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Box {
+                Row(
+                    modifier = if (titleMenu != null) {
+                        Modifier.clickable { isTitleMenuExpanded = true }
+                    } else {
+                        Modifier
+                    },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                ) {
+                    Text(
+                        text = title,
+                        style = AppTheme.AppTypography.cardTitle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (titleMenu != null) {
+                        Icon(Icons.Rounded.ExpandMore, contentDescription = "切换游戏区服", modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (titleMenu != null) {
+                    DropdownMenu(
+                        expanded = isTitleMenuExpanded,
+                        onDismissRequest = { isTitleMenuExpanded = false }
+                    ) {
+                        titleMenu { isTitleMenuExpanded = false }
+                    }
+                }
+            }
         },
         navigationIcon = {
             if (onBack != null) {
