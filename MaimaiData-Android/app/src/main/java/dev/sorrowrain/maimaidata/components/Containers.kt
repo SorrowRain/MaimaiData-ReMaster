@@ -281,6 +281,35 @@ fun Modifier.appInsetRowHighlight(
     )
 }
 
+@Composable
+fun AppIconTile(
+    icon: ImageVector,
+    tint: Color,
+    size: Dp = 30.dp
+) {
+    val isDark = LocalIsDarkTheme.current
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(
+                color = tint.copy(alpha = if (isDark) 0.22f else 0.14f),
+                shape = RoundedCornerShape(AppTheme.Radius.tile)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (isDark) {
+                tint.brightened(minimumBrightness = 0.90f, maxSaturation = 0.65f)
+            } else {
+                tint
+            },
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
 /**
  * Standard 52dp min-height row inside [AppInsetGroup] with optional 30dp tinted icon tile,
  * title/subtitle, custom trailing slot, and optional forward chevron.
@@ -297,8 +326,6 @@ fun AppInsetRow(
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val isDark = LocalIsDarkTheme.current
-    val iconShape = RoundedCornerShape(AppTheme.Radius.tile)
 
     Row(
         modifier = modifier
@@ -316,26 +343,7 @@ fun AppInsetRow(
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {
         if (icon != null) {
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .background(
-                        color = iconTint.copy(alpha = if (isDark) 0.22f else 0.14f),
-                        shape = iconShape
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = if (isDark) {
-                        iconTint.brightened(minimumBrightness = 0.90f, maxSaturation = 0.65f)
-                    } else {
-                        iconTint
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            AppIconTile(icon = icon, tint = iconTint)
         }
 
         Column(

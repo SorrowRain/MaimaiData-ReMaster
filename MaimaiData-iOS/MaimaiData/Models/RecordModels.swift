@@ -199,6 +199,12 @@ struct ProberRecord: Identifiable, Hashable {
     }
 }
 
+func bestRatingStatistics(_ records: [ProberRecord]) -> (minimum: Int, average: Double)? {
+    let ratings = records.map(\.computedRating)
+    guard let minimum = ratings.min() else { return nil }
+    return (minimum, Double(ratings.reduce(0, +)) / Double(ratings.count))
+}
+
 extension ProberRecord: Codable {
     enum CodingKeys: String, CodingKey {
         case achievements, ds

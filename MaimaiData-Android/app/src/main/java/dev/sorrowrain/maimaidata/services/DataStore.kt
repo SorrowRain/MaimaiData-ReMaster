@@ -3360,21 +3360,6 @@ class DataStore(context: Context) {
         return 0
     }
 
-    fun sortedRecords(isNewVersion: Boolean): List<ProberRecord> {
-        val region = serverRegion
-        return records.mapNotNull { rec ->
-            val song = songsById[rec.songId] ?: return@mapNotNull null
-            if (song.isUtage ||
-                song.isDisabled == true ||
-                song.chartArrayIndex(rec.levelIndex) == null ||
-                song.basicInfo.isNew != isNewVersion
-            ) {
-                return@mapNotNull null
-            }
-            rec.projected(onto = song, region = region)
-        }.sortedWith(recordComparator)
-    }
-
     fun best35AndBest15(): Best50Summary {
         val region = serverRegion
         val oldList = ArrayList<ProberRecord>()

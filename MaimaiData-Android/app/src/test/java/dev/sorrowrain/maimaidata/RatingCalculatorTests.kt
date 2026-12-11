@@ -13,9 +13,21 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import dev.sorrowrain.maimaidata.models.bestRatingStatistics
 import org.junit.Test
 
 class RatingCalculatorTests {
+
+    @Test
+    fun testBestRatingStatisticsUsesComputedRating() {
+        val records = listOf(14.8, 14.9).map { constant ->
+            ProberRecord(achievements = 100.5, ds = constant, levelIndex = 3, ra = 1, songId = 1, title = "Test", type = "DX")
+        }
+        val statistics = bestRatingStatistics(records)
+        assertEquals(333, statistics?.first)
+        assertEquals(334.0, statistics!!.second, 0.001)
+        assertNull(bestRatingStatistics(emptyList()))
+    }
 
     @Test
     fun testSSSPlusCapsAtMaxAchievement() {

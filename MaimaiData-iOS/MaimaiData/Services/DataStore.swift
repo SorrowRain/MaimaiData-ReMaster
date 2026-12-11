@@ -2801,20 +2801,6 @@ final class DataStore {
         return nil
     }
 
-    func sortedRecords(isNewVersion: Bool) -> [ProberRecord] {
-        let region = serverRegion
-        return records.compactMap { rec in
-            guard let song = songsById[rec.songId],
-                  !song.isUtage,
-                  song.isDisabled != true,
-                  song.chartArrayIndex(forRecordLevelIndex: rec.levelIndex) != nil,
-                  song.basicInfo.isNew == isNewVersion else {
-                return nil
-            }
-            return rec.projected(onto: song, region: region)
-        }.sorted(by: Self.recordOrder)
-    }
-
     func best35AndBest15() -> Best50Summary {
         let region = serverRegion
         var oldList: [ProberRecord] = []

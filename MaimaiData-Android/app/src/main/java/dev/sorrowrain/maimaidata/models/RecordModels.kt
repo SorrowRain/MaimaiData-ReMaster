@@ -9,6 +9,12 @@ import org.xml.sax.InputSource
 import java.io.StringReader
 import javax.xml.parsers.DocumentBuilderFactory
 
+fun bestRatingStatistics(records: List<ProberRecord>): Pair<Int, Double>? {
+    val ratings = records.map { it.computedRating }
+    val minimum = ratings.minOrNull() ?: return null
+    return minimum to ratings.average()
+}
+
 @Serializable
 data class ChartStatsResponse(
     val charts: Map<String, List<ChartStatEntry>> = emptyMap()

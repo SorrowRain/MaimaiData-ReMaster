@@ -150,9 +150,12 @@ enum AppTheme {
     }
 
     // MARK: - Semantic Typography Hierarchy
-    // Visual hierarchy: 20pt Hero > 17pt Card Title > 15pt Row / Input > 12pt Caption / Inline Action > 11pt Badge
+    // Visual hierarchy: 34pt Rating > 20pt Hero > 17pt Card Title > 15pt Row / Input > 12pt Caption / Inline Action > 11pt Badge
     enum Typography {
         // 1. Hero & Section Headers (20pt / 17pt / 16pt)
+        static let ratingDisplay = Font.system(size: 34, weight: .bold).monospacedDigit()
+        static let cellTitle = Font.system(size: 13, weight: .semibold)
+        static let cellMetric = Font.system(size: 13, weight: .medium).monospacedDigit()
         static let heroTitle = Font.title3.weight(.bold).monospacedDigit()
         /// Proportional 20pt bold for centered KPI metric tiles (avoids tabular '1' left-sidebearing shift).
         static let metricDisplay = Font.title3.weight(.bold)

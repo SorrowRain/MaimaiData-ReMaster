@@ -210,6 +210,24 @@ struct AppInsetDivider: View {
     }
 }
 
+struct AppIconTile: View {
+    let icon: String
+    let tint: Color
+    var size: CGFloat = 34
+
+    var body: some View {
+        Image(systemName: icon)
+            .font(AppTheme.Typography.subheadlineBold)
+            .foregroundStyle(.white)
+            .frame(width: size, height: size)
+            .background(
+                tint.gradient,
+                in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
+            )
+            .accessibilityHidden(true)
+    }
+}
+
 /// Standard row inside `AppInsetGroup` (leading optional icon + title/subtitle + trailing control/chevron).
 struct AppInsetRow<Leading: View, Trailing: View>: View {
     let title: String
@@ -265,14 +283,7 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
             showsChevron: showsChevron,
             leading: {
                 AnyView(
-                    Image(systemName: icon)
-                        .font(AppTheme.Typography.subheadlineBold)
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
-                        .background(
-                            iconColor.gradient,
-                            in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
-                        )
+                    AppIconTile(icon: icon, tint: iconColor)
                 )
             },
             trailing: { EmptyView() }

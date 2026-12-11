@@ -96,9 +96,6 @@ data class RouteSongDetail(
 )
 
 @Serializable
-data object RouteProber
-
-@Serializable
 data object RouteVersionCheck
 
 @Serializable
@@ -345,13 +342,12 @@ fun MainTabView() {
 
             composable<RouteRatingTools> {
                 RatingToolsScreen(
-                    onNavigateProber = { navController.navigate(RouteProber) },
                     onNavigateVersionCheck = { navController.navigate(RouteVersionCheck) },
                     onNavigateLevelCheck = { navController.navigate(RouteLevelCheck) },
                     onNavigateCalculator = { navController.navigate(RouteCalculator) },
-                    onNavigateFinaleToDx = { navController.navigate(RouteFinaleToDx) },
                     onNavigateAccountManagement = { navController.navigate(RouteAccounts) },
-                    onNavigateIdentityDetail = { id -> navController.navigate(RouteIdentityDetail(id)) }
+                    onNavigateIdentityDetail = { id -> navController.navigate(RouteIdentityDetail(id)) },
+                    onOpenSong = navigateToSong
                 )
             }
 
@@ -373,13 +369,6 @@ fun MainTabView() {
                     songId = route.songId,
                     initialDifficultyIndex = route.initialDifficultyIndex.takeIf { it >= 0 },
                     onBack = navigateBack
-                )
-            }
-
-            composable<RouteProber> {
-                ProberScreen(
-                    onBack = navigateBack,
-                    onOpenSong = navigateToSong
                 )
             }
 

@@ -2,6 +2,16 @@ import XCTest
 @testable import MaimaiData
 
 final class RatingCalculatorTests: XCTestCase {
+    func testBestRatingStatisticsUsesComputedRating() {
+        let records = [14.8, 14.9].map { constant in
+            ProberRecord(achievements: 100.5, ds: constant, levelIndex: 3, ra: 1, songId: 1, title: "Test", type: "DX")
+        }
+        let statistics = bestRatingStatistics(records)
+        XCTAssertEqual(statistics?.minimum, 333)
+        XCTAssertEqual(statistics?.average ?? 0, 334.0, accuracy: 0.001)
+        XCTAssertNil(bestRatingStatistics([]))
+    }
+
     func testSSSPlusCapsAtMaxAchievement() {
         // 14.8 @ 100.5% -> 148 * 1005000 * 22.4 / 1e7 = 333.2 -> 333
         XCTAssertEqual(RatingCalculator.singleSongRating(ds: 14.8, achievement: 100.5), 333)

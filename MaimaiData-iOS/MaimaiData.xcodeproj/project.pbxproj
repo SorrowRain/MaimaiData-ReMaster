@@ -53,7 +53,6 @@
 		A84E0E3FF3A7DB375D78E26A /* SongDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 121595B1DF3114C6764E0B90 /* SongDetailView.swift */; };
 		AA488C3E286E54025256694E /* ScoreProfileAndLXNSTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 25ECF48FAD4A0CD8913F4D31 /* ScoreProfileAndLXNSTests.swift */; };
 		A101B203C405D607E809F007 /* SyncEngineAndIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A101B203C405D607E809F008 /* SyncEngineAndIdentityTests.swift */; };
-		B92C78500EEF586D05DAA5F2 /* ProberView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADF21D74D8B1396E1179DFF6 /* ProberView.swift */; };
 		BB79F48D558267E82B105F2B /* Containers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85F2592736A85FCD20FC22CB /* Containers.swift */; };
 		BFD912A4D8BD321F89BDB7F9 /* RatingCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 681603465FDC54A748392D7F /* RatingCalculator.swift */; };
 		C5B99FB94B7319FF5AC234EE /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B59D3B984723A819C8BFBD3 /* SettingsView.swift */; };
@@ -136,7 +135,6 @@
 		8B746487EEEE2B1F0C7F6F93 /* RatingCalculatorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculatorView.swift; sourceTree = "<group>"; };
 		966EABA0343D835D3B3D6C7F /* MaimaiData.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MaimaiData.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9ED998B07CF1D367866AFE2E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		ADF21D74D8B1396E1179DFF6 /* ProberView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProberView.swift; sourceTree = "<group>"; };
 		B4B1DD5EEBBCC06EAB4C8BC8 /* RatingCalculatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculatorTests.swift; sourceTree = "<group>"; };
 		BC02C11CEC716B77962D93D2 /* SongFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongFilter.swift; sourceTree = "<group>"; };
 		C306167D619FC61CCCA481F6 /* DataStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataStore.swift; sourceTree = "<group>"; };
@@ -256,7 +254,6 @@
 				A101B203C405D607E809F012 /* IdentityDetailView.swift */,
 				E54374623C23A45F46C0AC2C /* LoginSheet.swift */,
 				E1519A8BABE8FF45D1E1B15E /* MainTabView.swift */,
-				ADF21D74D8B1396E1179DFF6 /* ProberView.swift */,
 				8B746487EEEE2B1F0C7F6F93 /* RatingCalculatorView.swift */,
 				6CE1E37C350837527444B41F /* RatingToolsView.swift */,
 				536B797AF09027241D77F099 /* SearchFilterSheet.swift */,
@@ -457,7 +454,6 @@
 				A101B203C405D607E809F009 /* SyncServiceConfig.swift in Sources */,
 				A101B203C405D607E809F011 /* IdentityDetailView.swift in Sources */,
 				A101B203C405D607E809F001 /* SyncModels.swift in Sources */,
-				B92C78500EEF586D05DAA5F2 /* ProberView.swift in Sources */,
 				BFD912A4D8BD321F89BDB7F9 /* RatingCalculator.swift in Sources */,
 				F4F4743C192E8FE22D5B68B2 /* RatingCalculatorView.swift in Sources */,
 				63EDED7ED7514E0F31501357 /* RatingTierTable.swift in Sources */,
