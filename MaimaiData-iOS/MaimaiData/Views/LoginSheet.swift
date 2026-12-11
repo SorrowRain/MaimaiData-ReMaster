@@ -630,7 +630,7 @@ private struct QRPasteInputRow: View {
         )
         .sheet(isPresented: $showScanner) {
             NavigationStack {
-                Group {
+                ZStack {
                     if cameraAvailable == true {
                         QRScannerView(onScan: { result in
                             text = result.trimmingCharacters(in: .whitespacesAndNewlines)
