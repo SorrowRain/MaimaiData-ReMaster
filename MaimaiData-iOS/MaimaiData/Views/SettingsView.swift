@@ -109,11 +109,7 @@ struct SettingsView: View {
     private var profileCard: some View {
         AppCard {
             HStack(spacing: AppTheme.Space.m) {
-                Image(systemName: "person.fill")
-                    .font(AppTheme.Typography.heroTitle)
-                    .foregroundStyle(AppTheme.accentText)
-                    .frame(width: 48, height: 48)
-                    .background(AppTheme.accent.opacity(0.12), in: Circle())
+                PlayerAvatarView(identity: store.activeIdentity)
                 VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
                     Text(store.activeIdentity?.primaryDisplayName ?? "添加成绩档案")
                         .font(AppTheme.Typography.cardTitle)

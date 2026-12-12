@@ -60,13 +60,19 @@ data class LXNSUserInfo(
 }
 
 @Serializable
+data class LXNSCollectionRef(
+    val id: Int = 0
+)
+
+@Serializable
 data class LXNSPlayer(
     val name: String,
     val rating: Int? = null,
     @SerialName("friend_code") val friendCode: Long? = null,
     @SerialName("course_rank") val courseRank: Int? = null,
     @SerialName("class_rank") val classRank: Int? = null,
-    @SerialName("upload_time") val uploadTime: String? = null
+    @SerialName("upload_time") val uploadTime: String? = null,
+    val icon: LXNSCollectionRef? = null
 )
 
 @Serializable

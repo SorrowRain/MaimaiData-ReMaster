@@ -87,7 +87,8 @@ data class SelfHostedBinding(
     val externalUserId: Long,
     val displayName: String = "",
     val playerRating: Int? = null,
-    val boundAtEpochMs: Long
+    val boundAtEpochMs: Long,
+    val iconId: Int? = null
 )
 
 @Serializable
@@ -97,7 +98,8 @@ data class LXNSBinding(
     val displayName: String,
     val friendCode: Long? = null,
     val hasWriteScope: Boolean = false,
-    val boundAtEpochMs: Long
+    val boundAtEpochMs: Long,
+    val iconId: Int? = null
 )
 
 @Serializable
@@ -147,6 +149,38 @@ data class PlayerIdentity(
 
     val b50PlayerName: String
         get() = customNickname.trim().ifEmpty { primaryDisplayName }
+
+    /** Player avatar icon id: CN Direct wins over LXNS; only positive ids are usable. */
+    val resolvedIconId: Int?
+        get() = selfHosted?.iconId?.takeIf { it > 0 } ?: lxns?.iconId?.takeIf { it > 0 }
+
+    /** First grapheme of [primaryDisplayName] for the avatar fallback; ASCII letters are uppercased. */
+    val avatarInitial: String?
+        get() = avatarInitialFor(primaryDisplayName)
+
+    companion object {
+        fun avatarInitialFor(displayName: String): String? {
+            val trimmed = displayName.trim()
+            if (trimmed.isEmpty()) return null
+            val grapheme = run {
+                val iterator = java.text.BreakIterator.getCharacterInstance(Locale.ROOT)
+                iterator.setText(trimmed)
+                val start = iterator.first()
+                val end = iterator.next()
+                if (start != java.text.BreakIterator.DONE && end != java.text.BreakIterator.DONE && end > start) {
+                    trimmed.substring(start, end)
+                } else {
+                    trimmed.take(1)
+                }
+            }
+            if (grapheme.length == 1) {
+                val ch = grapheme[0]
+                if (ch in 'a'..'z') return ch.uppercaseChar().toString()
+                return ch.toString()
+            }
+            return grapheme
+        }
+    }
 
     val syncPlan: SyncPlan
         get() = when {

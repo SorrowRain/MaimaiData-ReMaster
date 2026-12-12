@@ -1236,11 +1236,14 @@ final class DataStore {
                 ? resp.syncedAtUnixMs
                 : Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
             let displayName = (resp.profile.userName?.isEmpty == false) ? resp.profile.userName! : "UID \(resp.profile.userId)"
+            let existingIconId = identities.first(where: { $0.id == resolvedId })?.selfHosted?.iconId
+            let bindingIconId = (resp.profile.iconId ?? 0) > 0 ? resp.profile.iconId : existingIconId
             let binding = SelfHostedBinding(
                 externalUserId: resp.profile.userId,
                 displayName: displayName,
                 playerRating: resp.profile.playerRating,
-                boundAtEpochMs: nowMs
+                boundAtEpochMs: nowMs,
+                iconId: bindingIconId
             )
 
             var list = identities
@@ -1413,6 +1416,9 @@ final class DataStore {
                 }
                 if let pr = resp.profile.playerRating {
                     list[idx].selfHosted?.playerRating = pr
+                }
+                if let iconId = resp.profile.iconId, iconId > 0 {
+                    list[idx].selfHosted?.iconId = iconId
                 }
                 list[idx].lastSyncMode = .full
                 list[idx].lastSyncedAtEpochMs = nowMs
@@ -1640,7 +1646,11 @@ final class DataStore {
                 if identity.selfHosted != nil || identity.divingFish != nil {
                     identity.hasMixedScoreSources = true
                 }
-                identity.lxns = binding
+                var preservedBinding = binding
+                if preservedBinding.iconId == nil || (preservedBinding.iconId ?? 0) <= 0 {
+                    preservedBinding.iconId = identity.lxns?.iconId
+                }
+                identity.lxns = preservedBinding
             }
 
             guard AccountCredentialStore.saveLXNSSecret(
@@ -1697,13 +1707,15 @@ final class DataStore {
             let nickname = (player?.name.isEmpty == false) ? player!.name : (trimmedRemark.isEmpty ? "落雪用户" : trimmedRemark)
             let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
 
+            let playerIconId = (player?.icon?.id ?? 0) > 0 ? player?.icon?.id : nil
             let binding = LXNSBinding(
                 authMethod: .lxnsPersonalToken,
                 accountKey: accountKey,
                 displayName: nickname,
                 friendCode: player?.friendCode,
                 hasWriteScope: true,
-                boundAtEpochMs: nowMs
+                boundAtEpochMs: nowMs,
+                iconId: playerIconId
             )
             let targetId = resolveOrCreateIdentity(
                 targetIdentityId: targetIdentityId,
@@ -1713,7 +1725,11 @@ final class DataStore {
                 if identity.selfHosted != nil || identity.divingFish != nil {
                     identity.hasMixedScoreSources = true
                 }
-                identity.lxns = binding
+                var preservedBinding = binding
+                if preservedBinding.iconId == nil || (preservedBinding.iconId ?? 0) <= 0 {
+                    preservedBinding.iconId = identity.lxns?.iconId
+                }
+                identity.lxns = preservedBinding
                 if identity.selfHosted == nil {
                     identity.lastSyncMode = .lxns
                     identity.lastSyncedAtEpochMs = nowMs
@@ -1809,7 +1825,7 @@ final class DataStore {
                 throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
             }
             let start = DispatchTime.now().uptimeNanoseconds
-            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, records: [ProberRecord]), Error> = {
+            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, iconId: Int?, records: [ProberRecord]), Error> = {
                 do {
                     return .success(try await withTransientRetry { try await self.fetchLXNSRecordsRaw(for: targetId) })
                 } catch is CancellationError {
@@ -1838,6 +1854,7 @@ final class DataStore {
                 if let idx = list.firstIndex(where: { $0.id == targetId }) {
                     if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
                     if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
+                    if let iconId = lx.iconId { list[idx].lxns?.iconId = iconId }
                     if let uname = df.username, !uname.isEmpty { list[idx].divingFish?.username = uname }
                     if let nick = df.nickname, !nick.isEmpty { list[idx].divingFish?.nickname = nick }
                     list[idx].lastSyncMode = .lxns
@@ -1859,6 +1876,7 @@ final class DataStore {
                 if let idx = list.firstIndex(where: { $0.id == targetId }) {
                     if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
                     if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
+                    if let iconId = lx.iconId { list[idx].lxns?.iconId = iconId }
                     list[idx].lastSyncMode = .lxns
                     list[idx].lastSyncedAtEpochMs = nowMs
                     list[idx].hasMixedScoreSources = true
@@ -2094,7 +2112,7 @@ final class DataStore {
 
     private func fetchLXNSRecordsRaw(
         for identityId: String
-    ) async throws -> (playerName: String?, friendCode: Int64?, records: [ProberRecord]) {
+    ) async throws -> (playerName: String?, friendCode: Int64?, iconId: Int?, records: [ProberRecord]) {
         guard let identity = identities.first(where: { $0.id == identityId }),
               let lxns = identity.lxns else {
             throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
@@ -2139,7 +2157,8 @@ final class DataStore {
         let converted = await Task.detached(priority: .userInitiated) {
             LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
         }.value
-        return (player?.name, player?.friendCode, converted)
+        let playerIconId = (player?.icon?.id ?? 0) > 0 ? player?.icon?.id : nil
+        return (player?.name, player?.friendCode, playerIconId, converted)
     }
 
     private func performPullDivingFish(for identityId: String, mergeExisting: Bool, makeActive: Bool) async throws {
@@ -2187,6 +2206,9 @@ final class DataStore {
             }
             if let fc = fetched.friendCode {
                 list[idx].lxns?.friendCode = fc
+            }
+            if let iconId = fetched.iconId {
+                list[idx].lxns?.iconId = iconId
             }
             list[idx].lastSyncMode = .lxns
             list[idx].lastSyncedAtEpochMs = nowMs

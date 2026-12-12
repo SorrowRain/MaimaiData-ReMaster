@@ -94,6 +94,10 @@ struct LXNSUserInfo: Codable, Equatable {
     }
 }
 
+struct LXNSCollectionRef: Codable, Equatable {
+    let id: Int
+}
+
 struct LXNSPlayer: Codable, Equatable {
     let name: String
     let rating: Int?
@@ -101,6 +105,7 @@ struct LXNSPlayer: Codable, Equatable {
     let courseRank: Int?
     let classRank: Int?
     let uploadTime: String?
+    let icon: LXNSCollectionRef?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -109,6 +114,7 @@ struct LXNSPlayer: Codable, Equatable {
         case courseRank = "course_rank"
         case classRank = "class_rank"
         case uploadTime = "upload_time"
+        case icon
     }
 }
 

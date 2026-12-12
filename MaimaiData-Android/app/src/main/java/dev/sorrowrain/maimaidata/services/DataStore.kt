@@ -1654,11 +1654,14 @@ class DataStore(context: Context) {
         val mode = if (initialFullSync) SyncMode.FULL else SyncMode.QUICK
         val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
         val displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: "UID ${resp.profile.userId}"
+        val existingIconId = identities.firstOrNull { it.id == resolvedId }?.selfHosted?.iconId
+        val bindingIconId = resp.profile.iconId?.takeIf { it > 0 } ?: existingIconId
         val binding = SelfHostedBinding(
             externalUserId = resp.profile.userId,
             displayName = displayName,
             playerRating = resp.profile.playerRating,
-            boundAtEpochMs = nowMs
+            boundAtEpochMs = nowMs,
+            iconId = bindingIconId
         )
 
         val list = identities.toMutableList()
@@ -1835,7 +1838,8 @@ class DataStore(context: Context) {
                 val curSh = cur.selfHosted
                 val nextSh = curSh?.copy(
                     displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: curSh.displayName,
-                    playerRating = resp.profile.playerRating ?: curSh.playerRating
+                    playerRating = resp.profile.playerRating ?: curSh.playerRating,
+                    iconId = resp.profile.iconId?.takeIf { it > 0 } ?: curSh.iconId
                 )
                 list[idx] = cur.copy(
                     selfHosted = nextSh,
@@ -1919,7 +1923,8 @@ class DataStore(context: Context) {
                 defaultLabel = binding.displayName
             ) { cur ->
                 val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
-                cur.copy(lxns = binding, hasMixedScoreSources = mixed)
+                val effectiveBinding = binding.copy(iconId = binding.iconId ?: cur.lxns?.iconId)
+                cur.copy(lxns = effectiveBinding, hasMixedScoreSources = mixed)
             }
 
             val savedSecret = withContext(NonCancellable + Dispatchers.IO) {
@@ -1990,7 +1995,8 @@ class DataStore(context: Context) {
             displayName = nickname,
             friendCode = playerAndScores.player?.friendCode,
             hasWriteScope = true,
-            boundAtEpochMs = nowMs
+            boundAtEpochMs = nowMs,
+            iconId = playerAndScores.player?.icon?.id?.takeIf { it > 0 }
         )
         val targetId = resolveOrCreateIdentity(
             targetIdentityId = targetIdentityId,
@@ -1998,15 +2004,16 @@ class DataStore(context: Context) {
             defaultLabel = nickname
         ) { cur ->
             val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
+            val effectiveBinding = binding.copy(iconId = binding.iconId ?: cur.lxns?.iconId)
             if (cur.selfHosted == null) {
                 cur.copy(
-                    lxns = binding,
+                    lxns = effectiveBinding,
                     lastSyncMode = SyncMode.LXNS,
                     lastSyncedAtEpochMs = nowMs,
                     hasMixedScoreSources = mixed
                 )
             } else {
-                cur.copy(lxns = binding, hasMixedScoreSources = mixed)
+                cur.copy(lxns = effectiveBinding, hasMixedScoreSources = mixed)
             }
         }
 
@@ -2287,7 +2294,8 @@ class DataStore(context: Context) {
                         val cur = list[idx]
                         val nextLx = cur.lxns?.copy(
                             displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode,
+                            iconId = lxSuccess.iconId ?: cur.lxns.iconId
                         )
                         val nextDf = cur.divingFish?.copy(
                             username = dfSuccess.username?.takeIf { it.isNotEmpty() } ?: cur.divingFish.username,
@@ -2323,7 +2331,8 @@ class DataStore(context: Context) {
                         val cur = list[idx]
                         val nextLx = cur.lxns?.copy(
                             displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode,
+                            iconId = lxSuccess.iconId ?: cur.lxns.iconId
                         )
                         list[idx] = cur.copy(
                             lxns = nextLx,
@@ -2477,6 +2486,7 @@ class DataStore(context: Context) {
     private data class LXNSRawResult(
         val playerName: String?,
         val friendCode: Long?,
+        val iconId: Int?,
         val records: List<ProberRecord>
     )
 
@@ -2634,6 +2644,7 @@ class DataStore(context: Context) {
         return LXNSRawResult(
             playerName = playerAndScores.player?.name,
             friendCode = playerAndScores.player?.friendCode,
+            iconId = playerAndScores.player?.icon?.id?.takeIf { it > 0 },
             records = converted
         )
     }
@@ -2695,7 +2706,8 @@ class DataStore(context: Context) {
             val curLxns = cur.lxns
             val nextLxns = curLxns?.copy(
                 displayName = fetched.playerName?.takeIf { it.isNotEmpty() } ?: curLxns.displayName,
-                friendCode = fetched.friendCode ?: curLxns.friendCode
+                friendCode = fetched.friendCode ?: curLxns.friendCode,
+                iconId = fetched.iconId ?: curLxns.iconId
             )
             list[idx] = cur.copy(
                 lxns = nextLxns,

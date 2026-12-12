@@ -418,6 +418,55 @@ struct SongCoverBadgeView: View {
     }
 }
 
+/// 48×48 player avatar: real maimai icon once loaded, name initial while loading / without an icon,
+/// `person.fill` when there is no active identity (or the display name yields no initial).
+struct PlayerAvatarView: View {
+    let identity: PlayerIdentity?
+
+    @State private var image: UIImage?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
+        ZStack {
+            shape.fill(AppTheme.accent.opacity(0.12))
+
+            if let identity, let initial = identity.avatarInitial {
+                Text(initial)
+                    .font(AppTheme.Typography.heroTitle)
+                    .foregroundStyle(AppTheme.accentText)
+            } else {
+                Image(systemName: "person.fill")
+                    .font(AppTheme.Typography.heroTitle)
+                    .foregroundStyle(AppTheme.accentText)
+            }
+
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 48, height: 48)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            }
+        }
+        .frame(width: 48, height: 48)
+        .clipShape(shape)
+        .accessibilityHidden(true)
+        .task(id: identity?.resolvedIconId) {
+            guard let iconId = identity?.resolvedIconId, iconId > 0 else {
+                image = nil
+                return
+            }
+            if let mem = CoverImageCache.shared.cachedMemoryPlayerIcon(for: iconId) {
+                image = mem
+                return
+            }
+            image = nil
+            image = await CoverImageCache.shared.loadPlayerIcon(iconId: iconId)
+        }
+    }
+}
+
 private struct InstantChipButtonStyle: PrimitiveButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

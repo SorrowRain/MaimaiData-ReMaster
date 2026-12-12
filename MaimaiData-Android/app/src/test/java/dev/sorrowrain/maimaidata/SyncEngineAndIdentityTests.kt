@@ -4,6 +4,7 @@ import dev.sorrowrain.maimaidata.models.ChannelBindingStatus
 import dev.sorrowrain.maimaidata.models.DivingFishBinding
 import dev.sorrowrain.maimaidata.models.DivingFishUploadRecordDTO
 import dev.sorrowrain.maimaidata.models.LXNSBinding
+import dev.sorrowrain.maimaidata.models.LXNSPlayer
 import dev.sorrowrain.maimaidata.models.LXNSConfiguration
 import dev.sorrowrain.maimaidata.models.LXNSUploadScoreDTO
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
@@ -31,6 +32,7 @@ import dev.sorrowrain.maimaidata.services.EdgeServiceConfig
 import dev.sorrowrain.maimaidata.services.EdgeReleaseInfo
 import dev.sorrowrain.maimaidata.services.FeedbackService
 import dev.sorrowrain.maimaidata.services.FeedbackCategory
+import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CrashReportStore
 import dev.sorrowrain.maimaidata.models.AppReleaseInfo
 import dev.sorrowrain.maimaidata.services.AccountCredentialStore
@@ -1172,6 +1174,63 @@ class SyncEngineAndIdentityTests {
         assertFalse(summary.contains("secret-token"))
         assertTrue(summary.contains("timestamp=2026-12-02T00:00:00Z"))
         assertFalse(summary.contains("stack[25]"))
+    }
+
+    @Test
+    fun testPlayerAvatarIconIdDecodingResolutionAndInitial() {
+        // LXNSPlayer icon decoding: extra fields ignored, icon itself optional.
+        val withIcon = """{"name":"Tester","rating":15321,"friend_code":123456789,"icon":{"id":42,"name":"ignored","genre":"ignored","extra":1}}"""
+        val playerWithIcon = MaimaiAPI.json.decodeFromString<LXNSPlayer>(withIcon)
+        assertEquals(42, playerWithIcon.icon?.id)
+        val withoutIcon = """{"name":"Tester","rating":15321}"""
+        val playerWithoutIcon = MaimaiAPI.json.decodeFromString<LXNSPlayer>(withoutIcon)
+        assertNull(playerWithoutIcon.icon)
+
+        // Backwards-compatible binding decoding with and without iconId.
+        val legacySelfHosted = """{"externalUserId":1001,"displayName":"国服号","playerRating":15000,"boundAtEpochMs":1000}"""
+        assertNull(MaimaiAPI.json.decodeFromString<SelfHostedBinding>(legacySelfHosted).iconId)
+        val iconSelfHosted = """{"externalUserId":1001,"displayName":"国服号","playerRating":15000,"boundAtEpochMs":1000,"iconId":7}"""
+        assertEquals(7, MaimaiAPI.json.decodeFromString<SelfHostedBinding>(iconSelfHosted).iconId)
+
+        val legacyLXNS = """{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000}"""
+        assertNull(MaimaiAPI.json.decodeFromString<LXNSBinding>(legacyLXNS).iconId)
+        val iconLXNS = """{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000,"iconId":9}"""
+        assertEquals(9, MaimaiAPI.json.decodeFromString<LXNSBinding>(iconLXNS).iconId)
+
+        // Stored identities JSON without iconId loads cleanly and resolves to null.
+        val legacyIdentities = """[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","selfHosted":{"externalUserId":1001,"displayName":"国服号","boundAtEpochMs":1000},"lxns":{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000}}]"""
+        val decodedLegacy = MaimaiAPI.json.decodeFromString<List<PlayerIdentity>>(legacyIdentities)
+        assertEquals(1, decodedLegacy.size)
+        assertNull(decodedLegacy[0].resolvedIconId)
+
+        // resolvedIconId precedence: CN Direct wins, non-positive ids are skipped.
+        fun selfHosted(iconId: Int?) = SelfHostedBinding(externalUserId = 1001L, displayName = "国服号", boundAtEpochMs = 1000L, iconId = iconId)
+        fun lxns(iconId: Int?) = LXNSBinding(authMethod = ScoreAuthMethod.LXNS_OAUTH, accountKey = "oidc_1", displayName = "落雪号", boundAtEpochMs = 1000L, iconId = iconId)
+        assertEquals(7, PlayerIdentity(selfHosted = selfHosted(7), lxns = lxns(9)).resolvedIconId)
+        assertEquals(9, PlayerIdentity(selfHosted = selfHosted(null), lxns = lxns(9)).resolvedIconId)
+        assertEquals(9, PlayerIdentity(selfHosted = selfHosted(0), lxns = lxns(9)).resolvedIconId)
+        assertEquals(9, PlayerIdentity(selfHosted = selfHosted(-1), lxns = lxns(9)).resolvedIconId)
+        assertNull(PlayerIdentity(selfHosted = selfHosted(0), lxns = lxns(0)).resolvedIconId)
+        assertNull(PlayerIdentity(lxns = lxns(null)).resolvedIconId)
+        val dfOnly = PlayerIdentity(divingFish = DivingFishBinding(authMethod = ScoreAuthMethod.DIVING_FISH_PASSWORD, accountKey = "d1", username = "d1", nickname = "水鱼号", boundAtEpochMs = 1000L))
+        assertNull(dfOnly.resolvedIconId)
+
+        // Fallback initial extraction: trim, first grapheme, ASCII uppercased, blank -> null.
+        assertEquals("A", PlayerIdentity(selfHosted = SelfHostedBinding(externalUserId = 1L, displayName = "  alice", boundAtEpochMs = 1L)).avatarInitial)
+        assertEquals("落", PlayerIdentity(lxns = lxns(null)).avatarInitial)
+        assertEquals("水", dfOnly.avatarInitial)
+        assertEquals("备", PlayerIdentity(label = "备用档案").avatarInitial)
+        assertEquals("玩", PlayerIdentity().avatarInitial)
+        assertNull(PlayerIdentity.avatarInitialFor("  "))
+        assertNull(PlayerIdentity.avatarInitialFor(""))
+        assertEquals("B", PlayerIdentity.avatarInitialFor("bob"))
+        assertEquals("🎵", PlayerIdentity.avatarInitialFor("🎵music"))
+        assertEquals("1", PlayerIdentity.avatarInitialFor("123abc"))
+
+        // Avatar CDN URL and isolated cache key never collide with jacket keys.
+        assertEquals("player_icon_42", CoverImageManager.playerIconCacheKey(42))
+        assertFalse(CoverImageManager.playerIconCacheKey(42) == "jacket_42")
+        assertEquals("https://assets2.lxns.net/maimai/icon/42.png", CoverImageManager.playerIconUrl(42))
     }
 
 }

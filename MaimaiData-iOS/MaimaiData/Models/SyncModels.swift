@@ -89,21 +89,24 @@ struct SelfHostedBinding: Codable, Equatable, Hashable {
     var displayName: String
     var playerRating: Int?
     var boundAtEpochMs: Int64
+    var iconId: Int? = nil
 
     enum CodingKeys: String, CodingKey {
-        case externalUserId, displayName, playerRating, boundAtEpochMs
+        case externalUserId, displayName, playerRating, boundAtEpochMs, iconId
     }
 
     init(
         externalUserId: Int64,
         displayName: String,
         playerRating: Int?,
-        boundAtEpochMs: Int64
+        boundAtEpochMs: Int64,
+        iconId: Int? = nil
     ) {
         self.externalUserId = externalUserId
         self.displayName = displayName
         self.playerRating = playerRating
         self.boundAtEpochMs = boundAtEpochMs
+        self.iconId = iconId
     }
 
     init(from decoder: Decoder) throws {
@@ -112,6 +115,7 @@ struct SelfHostedBinding: Codable, Equatable, Hashable {
         self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
         self.playerRating = try c.decodeIfPresent(Int.self, forKey: .playerRating)
         self.boundAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .boundAtEpochMs) ?? 0
+        self.iconId = try c.decodeIfPresent(Int.self, forKey: .iconId)
     }
 }
 
@@ -122,9 +126,10 @@ struct LXNSBinding: Codable, Equatable, Hashable {
     var friendCode: Int64?
     var hasWriteScope: Bool
     var boundAtEpochMs: Int64
+    var iconId: Int? = nil
 
     enum CodingKeys: String, CodingKey {
-        case authMethod, accountKey, displayName, friendCode, hasWriteScope, boundAtEpochMs
+        case authMethod, accountKey, displayName, friendCode, hasWriteScope, boundAtEpochMs, iconId
     }
 
     init(
@@ -133,7 +138,8 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         displayName: String,
         friendCode: Int64?,
         hasWriteScope: Bool,
-        boundAtEpochMs: Int64
+        boundAtEpochMs: Int64,
+        iconId: Int? = nil
     ) {
         self.authMethod = authMethod
         self.accountKey = accountKey
@@ -141,6 +147,7 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         self.friendCode = friendCode
         self.hasWriteScope = hasWriteScope
         self.boundAtEpochMs = boundAtEpochMs
+        self.iconId = iconId
     }
 
     init(from decoder: Decoder) throws {
@@ -151,6 +158,7 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         self.friendCode = try c.decodeIfPresent(Int64.self, forKey: .friendCode)
         self.hasWriteScope = try c.decodeIfPresent(Bool.self, forKey: .hasWriteScope) ?? false
         self.boundAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .boundAtEpochMs) ?? 0
+        self.iconId = try c.decodeIfPresent(Int.self, forKey: .iconId)
     }
 }
 
@@ -282,6 +290,27 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
     var b50PlayerName: String {
         let trimmed = customNickname.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? primaryDisplayName : trimmed
+    }
+
+    /// Player avatar icon id: CN Direct wins over LXNS; only positive ids are usable.
+    var resolvedIconId: Int? {
+        if let iconId = selfHosted?.iconId, iconId > 0 { return iconId }
+        if let iconId = lxns?.iconId, iconId > 0 { return iconId }
+        return nil
+    }
+
+    /// First grapheme of `primaryDisplayName` for the avatar fallback; ASCII letters are uppercased.
+    var avatarInitial: String? {
+        Self.avatarInitial(for: primaryDisplayName)
+    }
+
+    static func avatarInitial(for displayName: String) -> String? {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return nil }
+        if let ascii = first.asciiValue, (65...90).contains(ascii) || (97...122).contains(ascii) {
+            return first.uppercased()
+        }
+        return String(first)
     }
 
     var syncPlan: SyncPlan {

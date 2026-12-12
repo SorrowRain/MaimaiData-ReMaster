@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -35,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -44,11 +46,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
+import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.brightened
+import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CoverImageView
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppTheme
@@ -557,6 +564,68 @@ fun SongCoverBadgeView(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(if (sizeDp >= 90.dp) 6.dp else AppTheme.Space.xs)
+            )
+        }
+    }
+}
+
+/**
+ * 48×48 player avatar: real maimai icon once loaded, name initial while loading / without an icon,
+ * `Person` when there is no active identity (or the display name yields no initial).
+ */
+@Composable
+fun PlayerAvatarView(
+    identity: PlayerIdentity?,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(AppTheme.Radius.inset)
+    val iconId = identity?.resolvedIconId?.takeIf { it > 0 }
+
+    Box(modifier = modifier.size(48.dp)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AppTheme.accent.copy(alpha = 0.12f), shape),
+            contentAlignment = Alignment.Center
+        ) {
+            val initial = identity?.avatarInitial
+            if (initial != null) {
+                Text(
+                    text = initial,
+                    style = AppTheme.AppTypography.heroTitle,
+                    color = AppTheme.accentText,
+                    maxLines = 1
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Person,
+                    contentDescription = null,
+                    tint = AppTheme.accentText,
+                    modifier = Modifier.size(26.dp)
+                )
+            }
+        }
+
+        if (iconId != null) {
+            val context = LocalContext.current
+            val cacheKey = CoverImageManager.playerIconCacheKey(iconId)
+            val request = remember(context, cacheKey) {
+                ImageRequest.Builder(context)
+                    .data(CoverImageManager.playerIconUrl(iconId))
+                    .memoryCacheKey(cacheKey)
+                    .diskCacheKey(cacheKey)
+                    .crossfade(true)
+                    .build()
+            }
+            AsyncImage(
+                model = request,
+                imageLoader = CoverImageManager.imageLoader(context),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(shape)
+                    .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), shape)
             )
         }
     }

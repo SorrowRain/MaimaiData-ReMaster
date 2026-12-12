@@ -114,6 +114,13 @@ object CoverImageManager {
         }
     }
 
+    /** Player avatar icon CDN URL on the same `assets2.lxns.net` domain as song jackets. */
+    fun playerIconUrl(iconId: Int): String =
+        "https://assets2.lxns.net/maimai/icon/$iconId.png"
+
+    /** Isolated cache key for player icons; never collides with `jacket_{baseId}` keys. */
+    fun playerIconCacheKey(iconId: Int): String = "player_icon_$iconId"
+
     suspend fun loadCoverBitmap(
         context: Context,
         song: SongData,

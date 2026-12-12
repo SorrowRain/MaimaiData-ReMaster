@@ -87,6 +87,43 @@ final class CoverImageCache: @unchecked Sendable {
         return loaded
     }
 
+    // MARK: - Player Avatar Icon (shares the same memory + disk cache as song covers)
+
+    static func playerIconCacheKey(for iconId: Int) -> String {
+        "player_icon_\(iconId)"
+    }
+
+    static func playerIconURL(for iconId: Int) -> URL? {
+        URL(string: "https://assets2.lxns.net/maimai/icon/\(iconId).png")
+    }
+
+    func cachedMemoryPlayerIcon(for iconId: Int) -> UIImage? {
+        memory.object(forKey: Self.playerIconCacheKey(for: iconId) as NSString)
+    }
+
+    func loadPlayerIcon(iconId: Int) async -> UIImage? {
+        guard iconId > 0, let url = Self.playerIconURL(for: iconId) else { return nil }
+        let keyString = Self.playerIconCacheKey(for: iconId)
+        let key = keyString as NSString
+        if let cached = memory.object(forKey: key) {
+            return cached
+        }
+        let diskFile = diskDir.appendingPathComponent("\(keyString).png")
+        let loaded = await coordinator.coalesce(key: keyString) { [session, diskDir, diskMaintenance] in
+            await Self.fetchFromDiskOrNetwork(
+                diskFile: diskFile,
+                diskDir: diskDir,
+                urls: [url],
+                session: session,
+                diskMaintenance: diskMaintenance
+            )
+        }
+        if let loaded {
+            memory.setObject(loaded, forKey: key, cost: Self.imageMemoryCost(loaded))
+        }
+        return loaded
+    }
+
     private static func imageMemoryCost(_ image: UIImage) -> Int {
         let pixelsW = Int(image.size.width * image.scale)
         let pixelsH = Int(image.size.height * image.scale)

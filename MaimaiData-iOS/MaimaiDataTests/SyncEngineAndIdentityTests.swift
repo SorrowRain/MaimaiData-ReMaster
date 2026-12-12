@@ -1203,4 +1203,64 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertTrue(summary.contains("timestamp=2026-12-02T00:00:00Z"))
     }
 
+    func testPlayerAvatarIconIdDecodingResolutionAndInitial() throws {
+        // LXNSPlayer icon decoding: extra fields ignored, icon itself optional.
+        let withIcon = #"{"name":"Tester","rating":15321,"friend_code":123456789,"icon":{"id":42,"name":"ignored","genre":"ignored","extra":1}}"#
+        let playerWithIcon = try JSONDecoder().decode(LXNSPlayer.self, from: Data(withIcon.utf8))
+        XCTAssertEqual(playerWithIcon.icon?.id, 42)
+        let withoutIcon = #"{"name":"Tester","rating":15321}"#
+        let playerWithoutIcon = try JSONDecoder().decode(LXNSPlayer.self, from: Data(withoutIcon.utf8))
+        XCTAssertNil(playerWithoutIcon.icon)
+
+        // Backwards-compatible binding decoding with and without iconId.
+        let legacySelfHosted = #"{"externalUserId":1001,"displayName":"国服号","playerRating":15000,"boundAtEpochMs":1000}"#
+        XCTAssertNil(try JSONDecoder().decode(SelfHostedBinding.self, from: Data(legacySelfHosted.utf8)).iconId)
+        let iconSelfHosted = #"{"externalUserId":1001,"displayName":"国服号","playerRating":15000,"boundAtEpochMs":1000,"iconId":7}"#
+        XCTAssertEqual(try JSONDecoder().decode(SelfHostedBinding.self, from: Data(iconSelfHosted.utf8)).iconId, 7)
+
+        let legacyLXNS = #"{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000}"#
+        XCTAssertNil(try JSONDecoder().decode(LXNSBinding.self, from: Data(legacyLXNS.utf8)).iconId)
+        let iconLXNS = #"{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000,"iconId":9}"#
+        XCTAssertEqual(try JSONDecoder().decode(LXNSBinding.self, from: Data(iconLXNS.utf8)).iconId, 9)
+
+        // Stored identities JSON without iconId loads cleanly and resolves to nil.
+        let legacyIdentities = #"[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","selfHosted":{"externalUserId":1001,"displayName":"国服号","boundAtEpochMs":1000},"lxns":{"authMethod":"lxnsOAuth","accountKey":"oidc_1","displayName":"落雪号","boundAtEpochMs":1000}}]"#
+        let decodedLegacy = try JSONDecoder().decode([PlayerIdentity].self, from: Data(legacyIdentities.utf8))
+        XCTAssertEqual(decodedLegacy.count, 1)
+        XCTAssertNil(decodedLegacy[0].resolvedIconId)
+
+        // resolvedIconId precedence: CN Direct wins, non-positive ids are skipped.
+        func selfHosted(_ iconId: Int?) -> SelfHostedBinding {
+            SelfHostedBinding(externalUserId: 1001, displayName: "国服号", playerRating: nil, boundAtEpochMs: 1000, iconId: iconId)
+        }
+        func lxns(_ iconId: Int?) -> LXNSBinding {
+            LXNSBinding(authMethod: .lxnsOAuth, accountKey: "oidc_1", displayName: "落雪号", friendCode: nil, hasWriteScope: true, boundAtEpochMs: 1000, iconId: iconId)
+        }
+        XCTAssertEqual(PlayerIdentity(selfHosted: selfHosted(7), lxns: lxns(9)).resolvedIconId, 7)
+        XCTAssertEqual(PlayerIdentity(selfHosted: selfHosted(nil), lxns: lxns(9)).resolvedIconId, 9)
+        XCTAssertEqual(PlayerIdentity(selfHosted: selfHosted(0), lxns: lxns(9)).resolvedIconId, 9)
+        XCTAssertEqual(PlayerIdentity(selfHosted: selfHosted(-1), lxns: lxns(9)).resolvedIconId, 9)
+        XCTAssertNil(PlayerIdentity(selfHosted: selfHosted(0), lxns: lxns(0)).resolvedIconId)
+        XCTAssertNil(PlayerIdentity(lxns: lxns(nil)).resolvedIconId)
+        let dfOnly = PlayerIdentity(divingFish: DivingFishBinding(authMethod: .divingFishPassword, accountKey: "d1", username: "d1", nickname: "水鱼号", boundAtEpochMs: 1000))
+        XCTAssertNil(dfOnly.resolvedIconId)
+
+        // Fallback initial extraction: trim, first grapheme, ASCII uppercased, blank -> nil.
+        XCTAssertEqual(PlayerIdentity(selfHosted: SelfHostedBinding(externalUserId: 1, displayName: "  alice", playerRating: nil, boundAtEpochMs: 1)).avatarInitial, "A")
+        XCTAssertEqual(PlayerIdentity(lxns: lxns(nil)).avatarInitial, "落")
+        XCTAssertEqual(dfOnly.avatarInitial, "水")
+        XCTAssertEqual(PlayerIdentity(label: "备用档案").avatarInitial, "备")
+        XCTAssertEqual(PlayerIdentity().avatarInitial, "玩")
+        XCTAssertNil(PlayerIdentity.avatarInitial(for: "  "))
+        XCTAssertNil(PlayerIdentity.avatarInitial(for: ""))
+        XCTAssertEqual(PlayerIdentity.avatarInitial(for: "bob"), "B")
+        XCTAssertEqual(PlayerIdentity.avatarInitial(for: "🎵music"), "🎵")
+        XCTAssertEqual(PlayerIdentity.avatarInitial(for: "123abc"), "1")
+
+        // Avatar CDN URL and isolated cache key never collide with jacket keys.
+        XCTAssertEqual(CoverImageCache.playerIconCacheKey(for: 42), "player_icon_42")
+        XCTAssertNotEqual(CoverImageCache.playerIconCacheKey(for: 42), "jacket_42")
+        XCTAssertEqual(CoverImageCache.playerIconURL(for: 42)?.absoluteString, "https://assets2.lxns.net/maimai/icon/42.png")
+    }
+
 }

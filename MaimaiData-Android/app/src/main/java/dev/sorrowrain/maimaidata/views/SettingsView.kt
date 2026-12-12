@@ -5,9 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.text.format.Formatter
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.rounded.Person
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -89,6 +86,7 @@ import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
+import dev.sorrowrain.maimaidata.components.PlayerAvatarView
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.services.CoverImageManager
@@ -200,19 +198,7 @@ private fun SettingsProfileCard(onClick: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .background(AppTheme.accent.copy(alpha = 0.12f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Person,
-                    contentDescription = null,
-                    tint = AppTheme.accentText,
-                    modifier = Modifier.size(26.dp)
-                )
-            }
+            PlayerAvatarView(identity = identity)
             Column(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
