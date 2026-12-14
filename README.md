@@ -17,10 +17,11 @@ MaimaiData-ReMaster/
 
 ## 核心功能
 
-- **多区服曲库与多维检索**：支持 **国服（CN）/ 国际服（INTL）/ 日服（JP）** 实时切换；支持曲名、别名、谱师、曲目 ID 搜索，支持按等级、精确小数定数、歌曲分类、对应区服版本与收藏状态组合筛选及多难度排序。
-- **谱面详情与容错分析**：展示各难度定数（含跨服国服定数对比与水鱼拟合定数）、物量分布条、Tap / Hold / Slide / Break 单项容错损失参考，以及高清曲绘缩放预览与相册保存。
-- **多供应方成绩档案**：支持 **落雪咖啡屋（OAuth 2.0 + PKCE / 个人 API 密钥）** 与 **水鱼查分器（账号密码 / Import-Token）** 多账号接入与毫秒级本地切换；凭据分别由 iOS Keychain 与 Android 应用私有存储隔离保护。
-- **Rating 计算与 Best 50 出图**：支持 B35 / B15 分段列表与 **Best 50 高清成绩图导出**；支持按日服 / 国际服新规（`AP +1` 与双代 B15）实时重排模拟。
+- **多区服曲库与多维检索**：支持 **国服（CN）/ 国际服（INTL）/ 日服（JP）** 切换；支持曲名、别名、谱师、ID 搜索，支持按等级、精确小数定数、分类、版本、收藏及定数调整组合筛选与多难度排序。
+- **谱面详情与容错分析**：展示各难度定数（含跨服对比与水鱼拟合定数）、物量条、Tap / Hold / Slide / Break 容错参考，及高清曲绘预览/保存。
+- **多供应方成绩档案**：支持 **国服直连（扫码快速/完整同步）**、**落雪咖啡屋（OAuth 2.0 + PKCE / 个人 API 密钥）**、**水鱼查分器（账号密码 / Import-Token）** 多账号接入；凭据由 iOS Keychain / AndroidKeyStore 隔离。
+- **Rating 计算与 Best 50 出图**：支持 B35 / B15 列表与 **CiRCLE 风格 Best 50 导出**（1400×1600、按区服 Logo）；按三区服现行规则（双代 B15、`AP/AP+ +1`，国服 2027 起不清空）重排模拟。
+- **段位认定与推分规划**：支持国服 2027 段位课题认定进度查询，以及基于水鱼客观统计数据的分档推分规划。
 - **版本牌子与定数进度表**：支持国服官方牌子、日服 / 国际服旧框（含真超紫菫白輝舞/覇者）与 DX 全世代版本完成度进度表，以及 1～15 级定数完成度清单。
 
 ## 下载与安装
@@ -63,7 +64,7 @@ cd MaimaiData-Android
 - **LXNS（落雪咖啡屋）**（[maimai.lxns.net](https://maimai.lxns.net)）：国服官方曲库、别名、官方牌子规则、OAuth 接口与高清曲绘源
 - **Diving-Fish（水鱼查分器）**（[GitHub](https://github.com/Diving-Fish/maimaidx-prober)）：成绩查分接口、全服拟合定数统计与曲绘兜底
 - **zetaraku / arcade-songs-fetch**（[GitHub](https://github.com/zetaraku/arcade-songs-fetch)）：日服与国际服多区服曲库与外服封面源
-- **DXRating**（[GitHub](https://github.com/gekichumai/dxrating)）与 **Yuri-YuzuChaN/maimaiDX**（[GitHub](https://github.com/Yuri-YuzuChaN/maimaiDX)）：底层数字 ID 映射与社区别名素材支持
+- **DXRating**（[GitHub](https://github.com/gekichumai/dxrating)）与 **Yuri-YuzuChaN/maimaiDX**（[GitHub](https://github.com/Yuri-YuzuChaN/maimaiDX)）：数字 ID 映射、CiRCLE B50 设计与社区别名素材支持
 
 ## 开源许可
 

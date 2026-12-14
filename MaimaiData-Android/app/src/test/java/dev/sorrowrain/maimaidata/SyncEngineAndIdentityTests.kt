@@ -47,6 +47,7 @@ import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.junit.Assert.assertEquals
@@ -362,6 +363,42 @@ class SyncEngineAndIdentityTests {
     }
 
     @Test
+    fun testCN160LogoutPayloadAlwaysCarriesLoginTokenAndLoginLogoutDecoding() {
+        // CN 1.60 (舞萌 DX 2027): UserLogoutApi fixed to carry this session's login token, type 4.
+        val session = mapOf(
+            "userId" to JsonPrimitive(12345L), "accessCode" to JsonPrimitive(""),
+            "regionId" to JsonPrimitive(1), "placeId" to JsonPrimitive(2),
+            "clientId" to JsonPrimitive("12345678ABCD"), "loginDateTime" to JsonPrimitive(1_700_000_000L),
+            "token" to JsonPrimitive("stale-token")
+        )
+        val body = CNDirectSyncEngine.logoutRequestPayload(session, "login-token-xyz")
+        assertEquals(JsonPrimitive("login-token-xyz"), body["token"])
+        assertEquals(JsonPrimitive(4), body["type"])
+        assertEquals(JsonPrimitive(12345L), body["userId"])
+        assertEquals(JsonPrimitive(""), body["accessCode"])
+        assertEquals(JsonPrimitive(1), body["regionId"])
+        assertEquals(JsonPrimitive(2), body["placeId"])
+        assertEquals(JsonPrimitive("12345678ABCD"), body["clientId"])
+        assertEquals(JsonPrimitive(1_700_000_000L), body["loginDateTime"])
+        // The token passed in is the one written (overwrites any stale session value).
+        val refreshed = CNDirectSyncEngine.logoutRequestPayload(session, "fresh-token")
+        assertEquals(JsonPrimitive("fresh-token"), refreshed["token"])
+        assertEquals(JsonPrimitive(4), refreshed["type"])
+
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        // CN 1.60 UserLoginApi response has no `token` field.
+        val login = json.decodeFromString<CNDirectSyncEngine.LoginResponse>("""{"returnCode":1}""")
+        assertEquals(1, login.returnCode)
+        // CN 1.60 UserLogoutApi response adds `token` (ignored); returnCode may be omitted.
+        val logout = json.decodeFromString<CNDirectSyncEngine.LogoutResponse>("""{"returnCode":1,"token":"logout-token"}""")
+        assertEquals(1, logout.returnCode)
+        val logoutWithoutCode = json.decodeFromString<CNDirectSyncEngine.LogoutResponse>("""{"token":"logout-token"}""")
+        assertNull(logoutWithoutCode.returnCode)
+        val emptyLogout = json.decodeFromString<CNDirectSyncEngine.LogoutResponse>("""{}""")
+        assertNull(emptyLogout.returnCode)
+    }
+
+    @Test
     fun testSignedEnvelopeVerificationVectors() {
         val vectors = loadInfraSecurityVectors()
         for (vector in vectors.envelopeCases) {
@@ -437,7 +474,10 @@ class SyncEngineAndIdentityTests {
             assertEquals(exp.fc, actual.fc)
             assertEquals(exp.fs, actual.fs)
             assertEquals(exp.dxScore, actual.dxScore)
-            assertEquals(exp.ra, actual.computedRating)
+            // Shared vectors encode the pre-2027 CN rule (no AP bonus); CN grants
+            // AP+1 from 2027, so each non-Utage AP/AP+ record is +1 over the vector.
+            val expectedRa = exp.ra + if (exp.ra > 0 && (exp.fc == "ap" || exp.fc == "app")) 1 else 0
+            assertEquals(expectedRa, actual.computedRating)
             assertEquals(exp.rate, actual.rate)
         }
 
@@ -457,7 +497,10 @@ class SyncEngineAndIdentityTests {
             assertEquals(exp.fc, actual.fc)
             assertEquals(exp.fs, actual.fs)
             assertEquals(exp.dxScore, actual.dxScore)
-            assertEquals(exp.ra, actual.computedRating)
+            // Shared vectors encode the pre-2027 CN rule (no AP bonus); CN grants
+            // AP+1 from 2027, so each non-Utage AP/AP+ record is +1 over the vector.
+            val expectedRa = exp.ra + if (exp.ra > 0 && (exp.fc == "ap" || exp.fc == "app")) 1 else 0
+            assertEquals(expectedRa, actual.computedRating)
             assertEquals(exp.rate, actual.rate)
         }
     }
@@ -503,9 +546,11 @@ class SyncEngineAndIdentityTests {
             records = bundle.cnRatingSnapshot.records,
             songsById = songsById
         )
-        assertEquals(bundle.cnRatingSnapshot.expected.cnRating, snapshot.cnRating)
-        assertEquals(bundle.cnRatingSnapshot.expected.b35Rating, snapshot.b35Rating)
-        assertEquals(bundle.cnRatingSnapshot.expected.b15Rating, snapshot.b15Rating)
+        // Vector totals predate CN AP+1: its three non-Utage AP records gain
+        // +1 each (two in B35, one in B15) from CN 2027 onward.
+        assertEquals(bundle.cnRatingSnapshot.expected.cnRating + 3, snapshot.cnRating)
+        assertEquals(bundle.cnRatingSnapshot.expected.b35Rating + 2, snapshot.b35Rating)
+        assertEquals(bundle.cnRatingSnapshot.expected.b15Rating + 1, snapshot.b15Rating)
     }
 
     @Test
@@ -586,7 +631,7 @@ class SyncEngineAndIdentityTests {
             assertFalse(entries[0].isBadgeBaseline)
             assertTrue(entries[1].isBadgeBaseline)
             assertFalse(entries[2].isBadgeBaseline)
-            assertEquals(911, entries[1].cnRating)
+            assertEquals(914, entries[1].cnRating) // 911 vector total + 3 CN AP+1 bonuses (2027)
             assertEquals(4, entries[1].playedSongsCount)
 
             store.deleteHistory(id)
@@ -615,7 +660,8 @@ class SyncEngineAndIdentityTests {
             title = "True Love Song",
             type = "SD"
         )
-        assertEquals(279, apRec.projected(stdSong, MaimaiConstants.ServerRegion.CN).computedRating)
+        // All regions grant AP+1 from CN 2027 / CiRCLE onward.
+        assertEquals(280, apRec.projected(stdSong, MaimaiConstants.ServerRegion.CN).computedRating)
         assertEquals(280, apRec.projected(stdSong, MaimaiConstants.ServerRegion.JP).computedRating)
 
         val utageSong = songsById[110281]!!
@@ -1117,7 +1163,7 @@ class SyncEngineAndIdentityTests {
             val entries = store.loadHistory(id)
             assertEquals(1, entries.size)
             assertEquals(500L, entries[0].timestampEpochMs)
-            assertEquals(911, entries[0].cnRating)
+            assertEquals(914, entries[0].cnRating) // 911 vector total + 3 CN AP+1 bonuses (2027)
         } finally {
             tempDir.deleteRecursively()
         }

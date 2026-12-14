@@ -49,7 +49,7 @@ struct RatingTierTable: View {
                         .frame(width: 46, height: 18, alignment: .leading)
                         .accessibilityLabel("AP")
                 } else {
-                    // All PRiSM & CiRCLE rank PNGs share a 256x120 canvas (38.4x18pt at height 18).
+                    // All CiRCLE rank PNGs share a 256x120 canvas (38.4x18pt at height 18).
                     // `+` variants shift base letters slightly left to center the trailing `+`;
                     // measured per-theme offsets align the base `S` glyphs identically within each tier.
                     Image(row.badgeAssetName(for: region))
@@ -107,21 +107,13 @@ struct RatingTierTable: View {
     }
 
     private func opticalLetterOffset(for rate: String) -> CGFloat {
-        switch MaimaiConstants.rankIconTheme(for: region) {
-        case .prism:
-            switch rate {
-            case "sssp": return 2.25
-            case "ssp": return 2.40
-            case "sp": return 2.55
-            default: return 0
-            }
-        case .circle:
-            switch rate {
-            case "sssp": return 2.55
-            case "ssp": return 2.25
-            case "sp": return 3.45
-            default: return 0
-            }
+        // CiRCLE theme only (all regions): `+` variants shift base letters
+        // slightly left to center the trailing `+`.
+        switch rate {
+        case "sssp": return 2.55
+        case "ssp": return 2.25
+        case "sp": return 3.45
+        default: return 0
         }
     }
 }

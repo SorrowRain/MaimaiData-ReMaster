@@ -8,6 +8,7 @@ private struct SearchBarHeightKey: PreferenceKey {
 }
 
 struct SongListView: View {
+    var selectedTab: Int = 0
     @Environment(DataStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var criteria = SongFilterCriteria()
@@ -135,6 +136,10 @@ struct SongListView: View {
                 }
             }
             .appPageBackground()
+            .background(
+                TabCrossfadeBridge(selectedTab: selectedTab)
+                    .frame(width: 0, height: 0)
+            )
             .navigationTitle("\(store.serverRegion.shortName)曲库")
             .toolbarTitleMenu {
                 Picker("游戏区服", selection: Binding(
@@ -306,6 +311,13 @@ struct SongListView: View {
                         if criteria.onlyFavorites {
                             filterBadge("仅看收藏", tint: AppTheme.favoritePink) {
                                 criteria.onlyFavorites = false
+                            }
+                        }
+                        ForEach(ConstantChangeFilter.allCases) { filter in
+                            if criteria.constantChangeFilters.contains(filter) {
+                                filterBadge("定数调整 · \(filter.title)", tint: filter.difficulty.color) {
+                                    criteria.constantChangeFilters.remove(filter)
+                                }
                             }
                         }
                         if criteria.sortOption != .defaultDesc {

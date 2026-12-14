@@ -267,12 +267,68 @@ final class CNDirectSyncEngine: Sendable {
             ban = flag(.ban) ?? flag(.isBan) ?? "unknown"
         }
     }
+    /// `GetUserDataApi` payload (`userData` object). Every field is optional:
+    /// the title server may omit fields, and a partial object must still
+    /// decode so the caller can fall back to `GetUserPreviewApi` values.
+    /// Internal (not private) so unit tests can exercise decoding/merging.
+    struct UserData: Decodable, Equatable {
+        let userName: String?
+        let iconId, plateId, titleId, frameId, partnerId: Int?
+        let courseRank, classRank, playerRating, highestRating: Int?
+        let playCount, totalAwake: Int?
+        let lastDataVersion, lastPlayDate: String?
+    }
+    struct UserDataResponse: Decodable, Equatable {
+        let userData: UserData?
+    }
+    /// Merges a full-sync `GetUserDataApi` profile over the preview fallback:
+    /// `UserData` fields win when present, preview values fill the gaps
+    /// (`plateId` → nameplate, `titleId` → trophy). A `nil` `userData`
+    /// (fetch failure) yields exactly the preview profile.
+    static func mergedFullProfile(
+        userId: Int64,
+        userName: String,
+        previewPlayerRating: Int?,
+        previewIconId: Int?,
+        previewNameplateId: Int?,
+        previewTrophyId: Int?,
+        previewLastDataVersion: String?,
+        previewLastPlayDate: String?,
+        userData: UserData?
+    ) -> SyncBackendProfileDTO {
+        // Resolve each field into a typed local first: feeding fifteen
+        // optional-chaining `??` expressions straight into the memberwise
+        // initializer blows the type-checker's time budget.
+        let rating: Int? = userData?.playerRating ?? previewPlayerRating
+        let icon: Int? = userData?.iconId ?? previewIconId
+        let plate: Int? = userData?.plateId ?? previewNameplateId
+        let title: Int? = userData?.titleId ?? previewTrophyId
+        let version: String? = userData?.lastDataVersion ?? previewLastDataVersion
+        let playDate: String? = userData?.lastPlayDate ?? previewLastPlayDate
+        return SyncBackendProfileDTO(
+            userId: userId,
+            userName: userName,
+            playerRating: rating,
+            iconId: icon,
+            nameplateId: plate,
+            trophyId: title,
+            frameId: userData?.frameId,
+            partnerId: userData?.partnerId,
+            courseRank: userData?.courseRank,
+            classRank: userData?.classRank,
+            highestRating: userData?.highestRating,
+            playCount: userData?.playCount,
+            totalAwake: userData?.totalAwake,
+            lastDataVersion: version,
+            lastPlayDate: playDate
+        )
+    }
     private struct Rival: Decodable {
         struct Data: Decodable { let rivalName: String? }
         let userRivalData: Data?
     }
-    private struct Login: Decodable { let returnCode: Int }
-    private struct Logout: Decodable { let returnCode: Int? }
+    struct LoginResponse: Decodable, Equatable { let returnCode: Int }
+    struct LogoutResponse: Decodable, Equatable { let returnCode: Int? }
     struct MusicPage: Decodable {
         let nextIndex: Int?
         let userMusicList, userRivalMusicList: [Song]?
@@ -333,11 +389,29 @@ final class CNDirectSyncEngine: Sendable {
         let name: String
         if let previewName = preview.userName, !previewName.isEmpty { name = previewName }
         else { name = try await rivalName(uid) }
+        if fullSync {
+            // Full sync also pulls the complete player profile
+            // (`GetUserDataApi`) inside the logged-in session; on any
+            // failure it degrades to the preview-only profile.
+            let (records, userData) = try await loginAndFetchFullMusic(uid, token, chip)
+            let merged = Self.mergedFullProfile(
+                userId: uid,
+                userName: name,
+                previewPlayerRating: preview.playerRating ?? 0,
+                previewIconId: preview.iconId,
+                previewNameplateId: preview.nameplateId,
+                previewTrophyId: preview.trophyId,
+                previewLastDataVersion: preview.lastDataVersion,
+                previewLastPlayDate: preview.lastPlayDate,
+                userData: userData
+            )
+            return response(merged, records, full: true)
+        }
         let profile = SyncBackendProfileDTO(userId: uid, userName: name, playerRating: preview.playerRating ?? 0,
             iconId: preview.iconId, nameplateId: preview.nameplateId, trophyId: preview.trophyId,
             lastDataVersion: preview.lastDataVersion, lastPlayDate: preview.lastPlayDate)
-        let records = fullSync ? try await loginAndFetchFullMusic(uid, token, chip) : try await fetchMusic(uid)
-        return response(profile, records, full: fullSync)
+        let records = try await fetchMusic(uid)
+        return response(profile, records, full: false)
     }
 
     func fullSync(expectedUserID: Int64, qrContent: String) async throws -> SyncBackendResponse {
@@ -418,7 +492,7 @@ final class CNDirectSyncEngine: Sendable {
 
     #if canImport(UIKit)
     @MainActor
-    private func loginAndFetchFullMusic(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> [SyncBackendRecordDTO] {
+    private func loginAndFetchFullMusic(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> (records: [SyncBackendRecordDTO], userData: UserData?) {
         try Task.checkCancellation()
         let background = FullSyncBackgroundTask()
         background.begin()
@@ -456,7 +530,7 @@ final class CNDirectSyncEngine: Sendable {
         }
     }
     #else
-    private func loginAndFetchFullMusic(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> [SyncBackendRecordDTO] {
+    private func loginAndFetchFullMusic(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> (records: [SyncBackendRecordDTO], userData: UserData?) {
         try await runFullMusicSession(uid, token, chip)
     }
     #endif
@@ -534,7 +608,7 @@ final class CNDirectSyncEngine: Sendable {
         }
     }
 
-    private func runFullMusicSession(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> [SyncBackendRecordDTO] {
+    private func runFullMusicSession(_ uid: Int64, _ token: String, _ chip: DirectKeychipConfig) async throws -> (records: [SyncBackendRecordDTO], userData: UserData?) {
         try Task.checkCancellation()
         let ts = Int64(Date().timeIntervalSince1970)
         let session: [String: any Sendable] = ["userId": uid, "accessCode": "", "regionId": chip.regionId,
@@ -543,7 +617,7 @@ final class CNDirectSyncEngine: Sendable {
         let transfer = LoginTransfer(anchors: titleTrust.anchors)
         let loginSession = Self.makeSession(timeout: config.requestTimeoutSec, trust: transfer)
         defer { loginSession.invalidateAndCancel() }
-        let login: Login
+        let login: LoginResponse
         let start = DispatchTime.now().uptimeNanoseconds
         do {
             login = try await callTitle("UserLoginApi", loginPayload, ua: chip.clientId, via: loginSession, retryable: false, loginTransfer: transfer)
@@ -551,7 +625,7 @@ final class CNDirectSyncEngine: Sendable {
             let fields = SyncDiagnostics.failureFields(error)
             breadcrumb("UserLogin 失败（\(fields.code)）", since: start, status: fields.status, code: fields.code)
             if (error as? CNDirectSyncError)?.isAmbiguousLogin == true || error is CancellationError {
-                await logout(session, chip.clientId, transfer.cookies)
+                await logout(session, loginToken: token, client: chip.clientId, cookies: transfer.cookies)
             }
             throw error
         }
@@ -564,23 +638,57 @@ final class CNDirectSyncEngine: Sendable {
                 message: "\(reason)（\(login.returnCode)）", retryAfterSec: nil)
         }
         breadcrumb("UserLogin 成功（returnCode=\(login.returnCode)）", since: start, status: 200)
+        // Complete player profile, fetched in the same logged-in session
+        // (same cookies, ua = user id). Best-effort only: any failure is
+        // logged and degrades to the preview profile — it must never block
+        // or fail the music fetch below.
+        var userData: UserData?
+        let userDataStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            let response: UserDataResponse = try await callTitle(
+                "GetUserDataApi", ["userId": uid], ua: String(uid),
+                cookies: transfer.cookies, retryable: false)
+            userData = response.userData
+            breadcrumb("GetUserData 成功", since: userDataStart, status: 200)
+        } catch {
+            let fields = SyncDiagnostics.failureFields(error)
+            breadcrumb("GetUserData 失败，降级使用 Preview 数据（\(fields.code)）", since: userDataStart,
+                       status: fields.status, code: fields.code)
+            userData = nil
+        }
         let result: Result<[SyncBackendRecordDTO], Error>
         do {
             try Task.checkCancellation()
             result = .success(try await fetchMusic(uid, cookies: transfer.cookies))
         } catch { result = .failure(error) }
-        await logout(session, chip.clientId, transfer.cookies)
+        await logout(session, loginToken: token, client: chip.clientId, cookies: transfer.cookies)
         try Task.checkCancellation()
-        return try result.get()
+        return (try result.get(), userData)
     }
 
-    private func logout(_ payload: [String: any Sendable], _ client: String, _ cookies: String) async {
+    /// CN 1.60 `UserLogoutApi` always carries this session's login `token` (type 4).
+    static func logoutRequestPayload(
+        session: [String: any Sendable],
+        loginToken: String,
+        type: Int = 4
+    ) -> [String: any Sendable] {
+        var body = session
+        body["type"] = type
+        body["token"] = loginToken
+        return body
+    }
+
+    private func logout(_ payload: [String: any Sendable], loginToken: String, client: String, cookies: String) async {
         await Task.detached {
             let cleanup = Self.makeSession(timeout: 10, trust: self.titleTrust)
             defer { cleanup.invalidateAndCancel() }
             let start = DispatchTime.now().uptimeNanoseconds
+            let logoutBody = Self.logoutRequestPayload(
+                session: payload,
+                loginToken: loginToken
+            )
             do {
-                let result: Logout = try await self.callTitle("UserLogoutApi", payload.merging(["type": 4]) { _, new in new },
+                let result: LogoutResponse = try await self.callTitle("UserLogoutApi", logoutBody,
                     ua: client, cookies: cookies, via: cleanup, retryable: false)
                 if let code = result.returnCode, code != 1 {
                     self.breadcrumb("UserLogout 失败（rejected，returnCode=\(code)）", since: start, status: 200, code: "rejected")

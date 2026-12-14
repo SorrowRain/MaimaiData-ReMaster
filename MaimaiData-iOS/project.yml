@@ -37,12 +37,21 @@ targets:
     platform: iOS
     sources:
       - path: MaimaiData # Includes all Services sources (including CN direct sync).
+        excludes:
+          - "Resources/B50Assets"
+      # CiRCLE sheet art ships as loose WebP files (folder reference copied
+      # verbatim into the bundle) instead of asset-catalog PNGs, so actool
+      # does not inflate Assets.car with them.
+      - path: MaimaiData/Resources/B50Assets
+        type: folder
     info:
       path: MaimaiData/Info.plist
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        UIAppFonts:
+          - Torus-SemiBold.otf
         EdgeServiceBaseURL: $(EDGE_SERVICE_BASE_URL)
         EdgePublicKeyK1: $(EDGE_PUBLIC_KEY_K1)
         EdgePublicKeyK2: $(EDGE_PUBLIC_KEY_K2)

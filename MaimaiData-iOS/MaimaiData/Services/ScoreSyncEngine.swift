@@ -131,7 +131,7 @@ enum ScoreSyncEngine {
             if let prev = mergedByKey[key] {
                 mergedByKey[key] = mergePairBest(existing: prev, incoming: local)
             } else {
-                mergedByKey[key] = local
+                mergedByKey[key] = withLocallyDerivedRate(local)
             }
         }
 
@@ -177,7 +177,8 @@ enum ScoreSyncEngine {
                 level: item.level,
                 levelIndex: item.levelIndex,
                 ra: item.ra,
-                rate: item.rate.isEmpty ? LXNSCatalogConverter.fallbackRateString(for: item.achievements) : item.rate,
+                // Rate is always re-derived locally; never trust the stored string.
+                rate: LXNSCatalogConverter.fallbackRateString(for: item.achievements),
                 songId: item.songId,
                 title: item.title,
                 type: item.type,
@@ -598,6 +599,26 @@ enum ScoreSyncEngine {
         return lower
     }
 
+    /// Copy of a record whose `rate` is re-derived locally from achievements
+    /// (the stored/prober-returned string is never trusted).
+    private static func withLocallyDerivedRate(_ record: ProberRecord) -> ProberRecord {
+        ProberRecord(
+            achievements: record.achievements,
+            ds: record.ds,
+            fc: record.fc,
+            fs: record.fs,
+            level: record.level,
+            levelIndex: record.levelIndex,
+            ra: record.ra,
+            rate: LXNSCatalogConverter.fallbackRateString(for: record.achievements),
+            songId: record.songId,
+            title: record.title,
+            type: record.type,
+            dxScore: record.dxScore,
+            apBonusEnabled: record.apBonusEnabled
+        )
+    }
+
     private static func mergePairBest(existing: ProberRecord, incoming: ProberRecord) -> ProberRecord {
         let bestAchievements = max(existing.achievements, incoming.achievements)
         let bestDxScore = max(existing.dxScore, incoming.dxScore)
@@ -697,7 +718,24 @@ enum ScoreSyncEngine {
                     apBonusEnabled: rec.apBonusEnabled
                 )
             } else {
-                normalized = rec
+                // Non-Utage cached records keep their constants (the catalog
+                // re-projects them at display time), but `rate` is re-derived
+                // locally so a stale stored string can never survive a reload.
+                normalized = ProberRecord(
+                    achievements: rec.achievements,
+                    ds: rec.ds,
+                    fc: rec.fc,
+                    fs: rec.fs,
+                    level: rec.level,
+                    levelIndex: rec.levelIndex,
+                    ra: rec.ra,
+                    rate: LXNSCatalogConverter.fallbackRateString(for: rec.achievements),
+                    songId: rec.songId,
+                    title: rec.title,
+                    type: rec.type,
+                    dxScore: rec.dxScore,
+                    apBonusEnabled: rec.apBonusEnabled
+                )
             }
             let key = recordMergeKey(normalized)
             if let existing = bestByKey[key] {

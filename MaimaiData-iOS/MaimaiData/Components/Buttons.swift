@@ -66,6 +66,10 @@ struct AppSegmentedControl: View {
 private final class PagerMetrics<Page: Hashable> {
     var position: CGFloat = 0
     var heights: [Page: CGFloat] = [:]
+
+    init(position: CGFloat = 0) {
+        self.position = position
+    }
 }
 
 private struct PagerTabs<Page: Hashable>: View {
@@ -108,6 +112,8 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     let horizontalPadding: CGFloat
     let title: (Page) -> String
     let content: (Page) -> Content
+    /// External controlled selection; `nil` in the uncontrolled variant.
+    private let controlledSelection: Binding<Page>?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
@@ -126,7 +132,33 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
         self.horizontalPadding = horizontalPadding
         self.title = title
         self.content = content
+        self.controlledSelection = nil
         _selectedPage = State(initialValue: pages.first)
+    }
+
+    /// Controlled variant: `selection` is the source of truth. The internal
+    /// scroll position and metrics start directly on the bound page (no
+    /// flash back to page 0) and stay in sync both ways without looping:
+    /// swipe/tap writes back only on a real difference, and an external
+    /// change is applied only when it differs from the internal page.
+    init(
+        pages: [Page],
+        selection: Binding<Page>,
+        accessibilityTitle: String = "",
+        horizontalPadding: CGFloat = 0,
+        title: @escaping (Page) -> String,
+        @ViewBuilder content: @escaping (Page) -> Content
+    ) {
+        self.pages = pages
+        self.accessibilityTitle = accessibilityTitle
+        self.horizontalPadding = horizontalPadding
+        self.title = title
+        self.content = content
+        self.controlledSelection = selection
+        let initialPage = pages.contains(selection.wrappedValue) ? selection.wrappedValue : pages.first
+        _selectedPage = State(initialValue: initialPage)
+        let initialIndex = initialPage.flatMap { pages.firstIndex(of: $0) } ?? 0
+        _metrics = State(initialValue: PagerMetrics(position: CGFloat(initialIndex)))
     }
 
     var body: some View {
@@ -179,6 +211,18 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 .modifier(PagerHeight(pages: pages, metrics: metrics))
             }
             .sensoryFeedback(.selection, trigger: currentPage)
+            .onChange(of: selectedPage) { _, newPage in
+                // Internal swipe/tap -> external binding (difference-guarded).
+                guard let newPage, let controlledSelection,
+                      controlledSelection.wrappedValue != newPage else { return }
+                controlledSelection.wrappedValue = newPage
+            }
+            .onChange(of: controlledSelection?.wrappedValue) { _, newSelection in
+                // External binding -> internal scroll position (difference-guarded).
+                guard let newSelection, newSelection != selectedPage,
+                      pages.contains(newSelection) else { return }
+                selectedPage = newSelection
+            }
         }
     }
 }

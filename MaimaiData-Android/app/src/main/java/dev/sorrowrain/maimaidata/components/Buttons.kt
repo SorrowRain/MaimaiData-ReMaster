@@ -12,6 +12,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -22,6 +23,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -39,7 +42,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -49,11 +59,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlin.math.abs
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /**
  * Clean Material 3 filled primary button (`48.dp` standard height, `52.dp` input companion height).
@@ -477,4 +490,104 @@ fun AppSegmentedControl(
             )
         }
     }
+}
+
+/**
+ * Controlled swipeable pager with a segmented tab bar, 1:1 with the iOS
+ * `AppSegmentedPager` controlled variant. The pager starts directly on
+ * [selectedIndex] (no flash back to page 0) and syncs both ways without
+ * looping: settled-page changes call [onSelect] only when they differ from
+ * the latest [selectedIndex], and external [selectedIndex] changes animate
+ * to the page only when it is neither the current nor the target page.
+ * Horizontal margins are owned here via [horizontalPadding] (applied to the
+ * tab bar and as pager content padding/page spacing), so callers must not
+ * add their own horizontal padding around this component.
+ */
+@Composable
+fun <T> AppSegmentedPager(
+    pages: List<T>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    title: (T) -> String,
+    horizontalPadding: Dp = AppTheme.pagePadding,
+    modifier: Modifier = Modifier,
+    content: @Composable (T) -> Unit
+) {
+    if (pages.isEmpty()) return
+    val initialIndex = selectedIndex.coerceIn(0, pages.lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = initialIndex,
+        pageCount = { pages.size }
+    )
+    val scope = rememberCoroutineScope()
+    val latestSelectedIndex by rememberUpdatedState(selectedIndex)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { settled ->
+                if (settled != latestSelectedIndex) {
+                    latestOnSelect(settled)
+                }
+            }
+    }
+
+    LaunchedEffect(selectedIndex) {
+        val clamped = selectedIndex.coerceIn(0, pages.lastIndex)
+        if (clamped != pagerState.targetPage && clamped != pagerState.currentPage) {
+            pagerState.animateScrollToPage(clamped)
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+    ) {
+        AppSegmentedControl(
+            options = pages.map(title),
+            selectedIndex = pagerState.settledPage,
+            selectionPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+            onSelect = { page ->
+                if (page != latestSelectedIndex) {
+                    latestOnSelect(page)
+                }
+                scope.launch { pagerState.animateScrollToPage(page) }
+            },
+            modifier = Modifier.padding(horizontal = horizontalPadding)
+        )
+        HorizontalPager(
+            state = pagerState,
+            contentPadding = PaddingValues(horizontal = horizontalPadding),
+            pageSpacing = horizontalPadding,
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier.fillMaxWidth()
+        ) { page ->
+            content(pages[page])
+        }
+    }
+}
+
+/**
+ * Uncontrolled variant with internal selection state, for pages that do not
+ * hoist the selected page (mirrors the iOS uncontrolled `AppSegmentedPager`).
+ */
+@Composable
+fun <T> AppSegmentedPager(
+    pages: List<T>,
+    title: (T) -> String,
+    horizontalPadding: Dp = AppTheme.pagePadding,
+    modifier: Modifier = Modifier,
+    content: @Composable (T) -> Unit
+) {
+    var selectedIndex by remember { mutableIntStateOf(0) }
+    AppSegmentedPager(
+        pages = pages,
+        selectedIndex = selectedIndex,
+        onSelect = { selectedIndex = it },
+        title = title,
+        horizontalPadding = horizontalPadding,
+        modifier = modifier,
+        content = content
+    )
 }

@@ -1,5 +1,20 @@
 import Foundation
 
+/// Bundled CN 2027 (CiRCLE PLUS-era) constant fallback shipped as
+/// `Resources/cn_2027_ds_fallback.json`. Applied only while the LXNS catalog
+/// has not yet reached version 26000; once LXNS publishes 2027 constants the
+/// bundled table is ignored wholesale (see `applyCN2027DSFallbackIfNeeded`).
+struct CN2027DSFallback: Codable, Equatable, Sendable {
+    let targetVersion: Int
+    let source: String?
+    let overrides: [String: CN2027DSOverride]
+}
+
+struct CN2027DSOverride: Codable, Equatable, Sendable {
+    let ds: [Double]
+    let level: [String]
+}
+
 enum LXNSCatalogConverter {
     private static let genreMap: [String: String] = [
         "POPSアニメ": "流行&动漫",
@@ -31,8 +46,63 @@ enum LXNSCatalogConverter {
         "宙/星": ("宙星", "宙 / 星 · 舞萌DX 2022", "maimaidx_2022"),
         "祭/祝": ("祭祝", "祭 / 祝 · 舞萌DX 2023", "maimaidx_2023"),
         "双/宴": ("双宴", "双 / 宴 · 舞萌DX 2024", "maimaidx_2024"),
-        "鏡": ("鏡", "鏡 · 舞萌DX 2025", "maimaidx_2025")
+        "鏡": ("鏡", "鏡 · 舞萌DX 2025", "maimaidx_2025"),
+        "彩": ("彩", "彩 · 舞萌DX 2026", "maimaidx_2026"),
+        "丸/廻": ("丸廻", "丸 / 廻 · 舞萌DX 2027", "maimaidx_2027"),
+        "丸": ("丸", "丸 · 舞萌DX 2027", "maimaidx_2027"),
+        "廻": ("廻", "廻 · 舞萌DX 2027", "maimaidx_2027")
     ]
+
+    // MARK: - CN 2027 Constant Fallback (bundled CiRCLE PLUS-era table)
+
+    /// Decodes the bundled `cn_2027_ds_fallback.json`, or `nil` when absent/corrupt.
+    static func loadCN2027DSFallback() -> CN2027DSFallback? {
+        guard let url = Bundle.main.url(forResource: "cn_2027_ds_fallback", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(CN2027DSFallback.self, from: data)
+    }
+
+    /// Pure overlay of the bundled 2027 constants onto a CN catalog.
+    ///
+    /// - When the catalog's highest major version has reached 26000, LXNS has
+    ///   published 2027 constants itself: return `songs` untouched.
+    /// - Otherwise, per-song overrides replace `ds`/`level` only when the
+    ///   override counts match the song's chart/`ds`/`level` counts, and the
+    ///   pre-overlay `ds` is preserved in `oldDs` for the detail-page arrows.
+    ///   Re-applying to an already-overlaid song is a no-op (its `oldDs` is kept).
+    static func applyCN2027DSFallbackIfNeeded(to songs: [SongData], fallback: CN2027DSFallback?) -> [SongData] {
+        guard let fallback, !fallback.overrides.isEmpty else { return songs }
+        let maxMajor = songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+        guard maxMajor < 26000 else { return songs }
+
+        return songs.map { song in
+            guard !song.isUtage, song.numericId > 0,
+                  let override = fallback.overrides[song.id] ?? fallback.overrides[String(song.numericId)],
+                  override.ds.count == song.ds.count,
+                  override.level.count == song.level.count,
+                  override.ds.count == song.charts.count else {
+                return song
+            }
+            let preservedOldDs = song.ds == override.ds ? song.oldDs : song.ds
+            return SongData(
+                basicInfo: song.basicInfo,
+                charts: song.charts,
+                ds: override.ds,
+                oldDs: preservedOldDs,
+                id: song.id,
+                level: override.level,
+                title: song.title,
+                type: song.type,
+                alias: song.alias,
+                comment: song.comment,
+                remoteCoverName: song.remoteCoverName,
+                preferRemoteCover: song.preferRemoteCover,
+                sortOrder: song.sortOrder,
+                releaseDate: song.releaseDate,
+                isDisabled: song.isDisabled
+            )
+        }
+    }
 
     // MARK: - 1. CN Song & Alias Catalog Conversion
 
@@ -43,6 +113,14 @@ enum LXNSCatalogConverter {
     ) -> (songs: [SongData], latestMajorVersion: Int) {
         let sortedVersions = songResponse.versions.sorted { $0.version < $1.version }
         let latestMajor = sortedVersions.last?.version ?? 25500
+        // From CN 2027 (26000) on, B15 no longer clears: the two most recent
+        // majors (2026 + 2027) both count as `isNew`. Before 26000 only the
+        // latest major counts, as before.
+        let b15MinVersion: Int = if latestMajor >= 26000, sortedVersions.count >= 2 {
+            sortedVersions[sortedVersions.count - 2].version
+        } else {
+            latestMajor
+        }
 
         var aliasByBaseId: [Int: [String]] = [:]
         if let aliasResponse {
@@ -169,7 +247,7 @@ enum LXNSCatalogConverter {
                 let stdDiffs = song.difficulties.standard.sorted { $0.difficulty < $1.difficulty }
                 let cver = stdDiffs.first?.version ?? song.version
                 let fromName = resolveFromName(for: cver)
-                let isNew = cver >= latestMajor
+                let isNew = cver >= b15MinVersion
                 let charts = stdDiffs.map { diff in
                     SongData.RawChart(
                         charter: (diff.noteDesigner?.isEmpty == false) ? diff.noteDesigner! : "-",
@@ -207,7 +285,7 @@ enum LXNSCatalogConverter {
                 let dxSongId = sid < 10_000 ? sid + 10_000 : sid
                 let cver = dxDiffs.first?.version ?? song.version
                 let fromName = resolveFromName(for: cver)
-                let isNew = cver >= latestMajor
+                let isNew = cver >= b15MinVersion
                 let charts = dxDiffs.map { diff in
                     SongData.RawChart(
                         charter: (diff.noteDesigner?.isEmpty == false) ? diff.noteDesigner! : "-",
@@ -381,18 +459,19 @@ enum LXNSCatalogConverter {
             let fc = (score.fc ?? "").lowercased()
             let fs = (score.fs ?? "").lowercased()
             let dxScore = score.dxScore ?? 0
-            let rate = (score.rate?.isEmpty == false)
-                ? score.rate!.lowercased()
-                : fallbackRateString(for: score.achievements)
+            // `rate` is always derived locally from achievements; the
+            // prober-returned string is never trusted.
+            let rate = fallbackRateString(for: score.achievements)
+            // `ra` is likewise computed locally only — never from the
+            // prober's precomputed `dxRating` (`ds <= 0` / Utage => 0).
             let computedRa: Int = {
-                if isUtage { return 0 }
-                if ds > 0 {
-                    return RatingCalculator.singleSongRating(ds: ds, achievement: score.achievements)
-                }
-                if let dxRating = score.dxRating {
-                    return Int(floor(dxRating))
-                }
-                return 0
+                if isUtage || ds <= 0 { return 0 }
+                return RatingCalculator.singleSongRating(
+                    ds: ds,
+                    achievement: score.achievements,
+                    isAP: (fc == "ap" || fc == "app"),
+                    apBonusEnabled: MaimaiConstants.ServerRegion.cn.usesAPBonus
+                )
             }()
 
             let record = ProberRecord(
@@ -407,7 +486,8 @@ enum LXNSCatalogConverter {
                 songId: songId,
                 title: title,
                 type: recordType,
-                dxScore: dxScore
+                dxScore: dxScore,
+                apBonusEnabled: MaimaiConstants.ServerRegion.cn.usesAPBonus
             )
 
             let key = "\(songId)_\(canonicalLevelIndex)"

@@ -87,7 +87,13 @@ final class CoverImageCache: @unchecked Sendable {
         return loaded
     }
 
-    // MARK: - Player Avatar Icon (shares the same memory + disk cache as song covers)
+    // MARK: - Player Decoration Images (share the memory + disk cache with song covers)
+    //
+    // Avatar icons, nameplates and frames all persist through this cache
+    // (memory + `MaimaiCovers` disk files, isolated by key prefix) instead of
+    // being re-fetched over a throwaway session on every B50 render. Candidate
+    // URLs are `[URL]` lists so a future Cloudflare R2 mirror can be prepended
+    // without changing callers.
 
     static func playerIconCacheKey(for iconId: Int) -> String {
         "player_icon_\(iconId)"
@@ -97,13 +103,50 @@ final class CoverImageCache: @unchecked Sendable {
         URL(string: "https://assets2.lxns.net/maimai/icon/\(iconId).png")
     }
 
+    static func playerIconURLs(for iconId: Int) -> [URL] {
+        [playerIconURL(for: iconId)].compactMap { $0 }
+    }
+
+    static func playerPlateCacheKey(for plateId: Int) -> String {
+        "player_plate_\(plateId)"
+    }
+
+    static func playerPlateURLs(for plateId: Int) -> [URL] {
+        [URL(string: "https://assets2.lxns.net/maimai/plate/\(plateId).png")].compactMap { $0 }
+    }
+
+    static func playerFrameCacheKey(for frameId: Int) -> String {
+        "player_frame_\(frameId)"
+    }
+
+    static func playerFrameURLs(for frameId: Int) -> [URL] {
+        [URL(string: "https://assets2.lxns.net/maimai/frame/\(frameId).png")].compactMap { $0 }
+    }
+
     func cachedMemoryPlayerIcon(for iconId: Int) -> UIImage? {
         memory.object(forKey: Self.playerIconCacheKey(for: iconId) as NSString)
     }
 
     func loadPlayerIcon(iconId: Int) async -> UIImage? {
-        guard iconId > 0, let url = Self.playerIconURL(for: iconId) else { return nil }
-        let keyString = Self.playerIconCacheKey(for: iconId)
+        guard iconId > 0 else { return nil }
+        return await loadDecorationImage(keyString: Self.playerIconCacheKey(for: iconId),
+                                  urls: Self.playerIconURLs(for: iconId))
+    }
+
+    func loadPlayerPlate(plateId: Int) async -> UIImage? {
+        guard plateId > 0 else { return nil }
+        return await loadDecorationImage(keyString: Self.playerPlateCacheKey(for: plateId),
+                                  urls: Self.playerPlateURLs(for: plateId))
+    }
+
+    func loadPlayerFrame(frameId: Int) async -> UIImage? {
+        guard frameId > 0 else { return nil }
+        return await loadDecorationImage(keyString: Self.playerFrameCacheKey(for: frameId),
+                                  urls: Self.playerFrameURLs(for: frameId))
+    }
+
+    private func loadDecorationImage(keyString: String, urls: [URL]) async -> UIImage? {
+        guard !urls.isEmpty else { return nil }
         let key = keyString as NSString
         if let cached = memory.object(forKey: key) {
             return cached
@@ -113,7 +156,7 @@ final class CoverImageCache: @unchecked Sendable {
             await Self.fetchFromDiskOrNetwork(
                 diskFile: diskFile,
                 diskDir: diskDir,
-                urls: [url],
+                urls: urls,
                 session: session,
                 diskMaintenance: diskMaintenance
             )

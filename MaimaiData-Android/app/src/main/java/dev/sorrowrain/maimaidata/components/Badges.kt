@@ -34,7 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -471,17 +473,29 @@ fun GenreCapsuleTag(
 
 val LocalCatalogRegion = compositionLocalOf { MaimaiConstants.ServerRegion.CN }
 
+private fun painterAspectRatio(painter: Painter, fallback: Float): Float {
+    val size = painter.intrinsicSize
+    return if (size.isSpecified && size.width > 0f && size.height > 0f) {
+        size.width / size.height
+    } else {
+        fallback
+    }
+}
+
 @Composable
 fun ChartTypeBadge(
     isDX: Boolean,
     compact: Boolean = false,
     modifier: Modifier = Modifier
 ) {
+    val height = if (compact) 13.dp else 15.dp
+    val painter = painterResource(MaimaiConstants.chartTypeAsset(isDX, LocalCatalogRegion.current))
+    val ratio = painterAspectRatio(painter, fallback = 190f / 52f)
     Image(
-        painter = painterResource(MaimaiConstants.chartTypeAsset(isDX, LocalCatalogRegion.current)),
+        painter = painter,
         contentDescription = if (isDX) "DX 谱面" else "标准谱面",
         contentScale = ContentScale.Fit,
-        modifier = modifier.height(if (compact) 13.dp else 15.dp)
+        modifier = modifier.size(width = height * ratio, height = height)
     )
 }
 
@@ -504,11 +518,13 @@ fun RecordStatusBadges(
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
     ) {
         MaimaiConstants.drawableResId(record.rankAssetName(region))?.let { rankRes ->
+            val rankPainter = painterResource(rankRes)
+            val rankRatio = painterAspectRatio(rankPainter, fallback = 256f / 120f)
             Image(
-                painter = painterResource(rankRes),
+                painter = rankPainter,
                 contentDescription = record.rankAccessibilityLabel,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.height(rankHeight)
+                modifier = Modifier.size(width = rankHeight * rankRatio, height = rankHeight)
             )
         }
 
@@ -517,7 +533,7 @@ fun RecordStatusBadges(
                 painter = painterResource(fcRes),
                 contentDescription = record.fcAccessibilityLabel,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.height(markHeight)
+                modifier = Modifier.size(markHeight)
             )
         }
 
@@ -526,7 +542,7 @@ fun RecordStatusBadges(
                 painter = painterResource(fsRes),
                 contentDescription = record.fsAccessibilityLabel,
                 contentScale = ContentScale.Fit,
-                modifier = Modifier.height(markHeight)
+                modifier = Modifier.size(markHeight)
             )
         }
     }

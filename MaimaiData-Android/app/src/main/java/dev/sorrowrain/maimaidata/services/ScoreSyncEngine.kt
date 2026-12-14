@@ -150,7 +150,7 @@ object ScoreSyncEngine {
         for (local in existing) {
             val key = recordMergeKey(local)
             val prev = mergedByKey[key]
-            mergedByKey[key] = if (prev != null) mergePairBest(prev, local) else local
+            mergedByKey[key] = if (prev != null) mergePairBest(prev, local) else withLocallyDerivedRate(local)
         }
         for (remote in incoming) {
             val key = recordMergeKey(remote)
@@ -174,7 +174,8 @@ object ScoreSyncEngine {
             val normalized = item.copy(
                 fc = normalizedBadgeWithAchievementFloor(item.fc, item.achievements),
                 fs = item.fs.lowercase(Locale.ROOT),
-                rate = item.rate.ifEmpty { LXNSCatalogConverter.fallbackRateString(item.achievements) }
+                // Rate is always re-derived locally; never trust the stored string.
+                rate = LXNSCatalogConverter.fallbackRateString(item.achievements)
             )
             val key = recordMergeKey(normalized)
             val prev = byKey[key]
@@ -582,6 +583,10 @@ object ScoreSyncEngine {
         )
     }
 
+    /** Copy of a record whose `rate` is re-derived locally from achievements (the stored/prober-returned string is never trusted). */
+    private fun withLocallyDerivedRate(record: ProberRecord): ProberRecord =
+        record.copy(rate = LXNSCatalogConverter.fallbackRateString(record.achievements))
+
     private fun resolveDivingFishTitle(
         local: ProberRecord,
         cloud: ProberRecord?,
@@ -617,7 +622,10 @@ object ScoreSyncEngine {
                     type = "utage"
                 )
             } else {
-                rec
+                // Non-Utage cached records keep their constants (the catalog
+                // re-projects them at display time), but `rate` is re-derived
+                // locally so a stale stored string can never survive a reload.
+                rec.copy(rate = LXNSCatalogConverter.fallbackRateString(rec.achievements))
             }
             val key = recordMergeKey(normalized)
             val existing = bestByKey[key]

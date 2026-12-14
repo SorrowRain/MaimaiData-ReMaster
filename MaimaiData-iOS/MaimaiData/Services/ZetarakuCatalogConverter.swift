@@ -77,13 +77,39 @@ struct ZetarakuSheetOverride: Codable, Sendable {
 }
 
 /// Compact persisted lookup table distilled from DXRating's live `dxdata` endpoint (`miruku.dxrating.net/api/v1/dxdata`).
+///
+/// `versionConstantsByKey` maps `"<title>|<cnGenre>|<SD|DX>"` -> version ->
+/// per-difficulty constants (indices `0...4` = Basic...Re:MASTER, `0` when the
+/// chart does not exist in that version). Only the most recent versions are
+/// persisted (see `extract`), which is all the converter needs to derive
+/// `oldDs` as "this region's current version vs its previous version".
+/// The field is optional so caches written by older builds (ids only) still
+/// decode; `DataStore` backfills them by refetching `dxdata`.
 struct DXDataIdMap: Codable, Sendable {
     let updatedAt: String?
     let idsByKey: [String: Int]
+    var versionConstantsByKey: [String: [String: [Double]]]? = nil
+
+    /// Versions kept in `versionConstantsByKey`: enough to cover JP
+    /// (current + previous) and INTL (current + previous, one version
+    /// behind JP) with one spare, while bounding the persisted JSON size.
+    static let persistedVersionWindow = 4
 
     static func extract(from raw: DXDataRawCatalog) -> DXDataIdMap {
         var map: [String: Int] = [:]
         map.reserveCapacity(raw.songs.count + 256)
+        var versionConstants: [String: [String: [Double]]] = [:]
+
+        let orderedVersions = raw.versions?.map(\.version) ?? []
+        var versionRank: [String: Int] = [:]
+        for (idx, name) in orderedVersions.enumerated() {
+            versionRank[name] = idx
+        }
+        // Recent-version window only; without a version list, fall back to
+        // whatever versions `multiverInternalLevelValue` itself mentions.
+        let recentVersions: [String] = orderedVersions.isEmpty
+            ? Array(Set(raw.songs.flatMap { $0.sheets.flatMap { $0.multiverInternalLevelValue?.keys ?? [:].keys } })).sorted()
+            : Array(orderedVersions.suffix(persistedVersionWindow))
 
         for song in raw.songs {
             let cnGenre = ZetarakuCatalogConverter.mapCategoryToCNGenre(song.category)
@@ -104,16 +130,86 @@ struct DXDataIdMap: Codable, Sendable {
                         if map[key] == nil { map[key] = normalized }
                     }
                 }
+
+                // Historical constants per chart type. DXRating's
+                // `multiverInternalLevelValue` only lists versions whose
+                // constant differs from the sheet's current
+                // `internalLevelValue` (plus a chart's debut/current
+                // versions) — verified against the live payload: for
+                // Expert/Master/Re:MASTER there are no interior gaps in
+                // the recent window, a missing recent version simply means
+                // "unchanged, equal to the current value", and
+                // `multiver["CiRCLE PLUS"]` matches the INTL server
+                // override / Zetaraku INTL constant whenever present.
+                // So fill each recent version at/after the chart's debut
+                // with `multiver[version] ?? internalLevelValue`.
+                for chartType in [MaimaiConstants.chartTypeSD, MaimaiConstants.chartTypeDX] {
+                    let rawType = chartType == MaimaiConstants.chartTypeSD ? "std" : "dx"
+                    let sheets = song.sheets.filter { $0.type == rawType }
+                    guard !sheets.isEmpty else { continue }
+                    var perVersion: [String: [Double]] = [:]
+                    perVersion.reserveCapacity(recentVersions.count)
+                    for version in recentVersions {
+                        var values = [Double](repeating: 0, count: 5)
+                        var hasAny = false
+                        for sheet in sheets {
+                            guard let difficulty = sheet.difficulty,
+                                  let diffIdx = ZetarakuCatalogConverter.difficultyOrder[difficulty]
+                            else { continue }
+                            if let mvValue = sheet.multiverInternalLevelValue?[version] {
+                                values[diffIdx] = mvValue
+                                hasAny = true
+                            } else if let current = sheet.internalLevelValue, current > 0,
+                                      isVersionAtOrAfterDebut(version, sheetVersion: sheet.version, versionRank: versionRank) {
+                                values[diffIdx] = current
+                                hasAny = true
+                            }
+                        }
+                        if hasAny {
+                            perVersion[version] = values
+                        }
+                    }
+                    if !perVersion.isEmpty {
+                        let key = "\(song.title)|\(cnGenre)|\(chartType)"
+                        if versionConstants[key] == nil {
+                            versionConstants[key] = perVersion
+                        }
+                    }
+                }
             }
         }
 
-        return DXDataIdMap(updatedAt: raw.updatedAt, idsByKey: map)
+        return DXDataIdMap(
+            updatedAt: raw.updatedAt,
+            idsByKey: map,
+            versionConstantsByKey: versionConstants.isEmpty ? nil : versionConstants
+        )
+    }
+
+    /// True when `version` is the chart's debut version or later. Unknown
+    /// debut/version names (payload without a version list) fill
+    /// conservatively so explicit `multiver` entries still win.
+    private static func isVersionAtOrAfterDebut(
+        _ version: String,
+        sheetVersion: String?,
+        versionRank: [String: Int]
+    ) -> Bool {
+        guard let sheetVersion, let debutRank = versionRank[sheetVersion],
+              let targetRank = versionRank[version] else {
+            return true
+        }
+        return targetRank >= debutRank
     }
 }
 
 struct DXDataRawCatalog: Decodable, Sendable {
     let updatedAt: String?
+    let versions: [DXDataRawVersion]?
     let songs: [DXDataRawSong]
+}
+
+struct DXDataRawVersion: Decodable, Sendable {
+    let version: String
 }
 
 struct DXDataRawSong: Decodable, Sendable {
@@ -124,7 +220,18 @@ struct DXDataRawSong: Decodable, Sendable {
 
 struct DXDataRawSheet: Decodable, Sendable {
     let type: String
+    let difficulty: String?
     let internalId: Int?
+    let internalLevelValue: Double?
+    let version: String?
+    let multiverInternalLevelValue: [String: Double]?
+    let serverOverrides: [String: DXDataServerOverride]?
+}
+
+struct DXDataServerOverride: Decodable, Sendable {
+    let level: String?
+    let levelValue: Double?
+    let version: String?
 }
 
 /// Pure converter transforming Zetaraku `maimai/data.json` + optional live `DXDataIdMap` into `[SongData]`
@@ -142,7 +249,7 @@ enum ZetarakuCatalogConverter {
         let type: String
     }
 
-    private static let difficultyOrder: [String: Int] = [
+    static let difficultyOrder: [String: Int] = [
         "basic": 0,
         "advanced": 1,
         "expert": 2,
@@ -173,6 +280,28 @@ enum ZetarakuCatalogConverter {
 
     /// Post-`CiRCLE` SEGA rule: `B15` covers the active version plus 1 immediately preceding half-version.
     /// Dynamically advances when newer versions appear in `catalog.versions` or INTL sheets, with static registry fallback.
+    /// Index of a region's current arcade version in `orderedVersions`:
+    /// JP tracks the newest known version; INTL tracks the newest version
+    /// the INTL cabinet has actually reached (registry default
+    /// `CiRCLE PLUS`, advanced when INTL sheets already carry newer ones).
+    static func currentVersionIndex(
+        for region: MaimaiConstants.ServerRegion,
+        orderedVersions: [String],
+        presentVersions: Set<String> = []
+    ) -> Int? {
+        guard !orderedVersions.isEmpty else { return nil }
+        switch region {
+        case .cn:
+            return nil
+        case .jp:
+            return orderedVersions.count - 1
+        case .intl:
+            let defaultMaxIdx = MaimaiConstants.jpVersionRegistry.lastIndex(where: \.isIntlAvailableByDefault) ?? 0
+            let presentMaxIdx = orderedVersions.lastIndex(where: { presentVersions.contains($0) }) ?? defaultMaxIdx
+            return min(max(defaultMaxIdx, presentMaxIdx), orderedVersions.count - 1)
+        }
+    }
+
     static func activeB15Versions(
         for region: MaimaiConstants.ServerRegion,
         orderedVersions: [String],
@@ -184,10 +313,9 @@ enum ZetarakuCatalogConverter {
         case .jp:
             return Set(orderedVersions.suffix(2))
         case .intl:
-            let defaultMaxIdx = MaimaiConstants.jpVersionRegistry.lastIndex(where: \.isIntlAvailableByDefault) ?? 0
-            let presentMaxIdx = orderedVersions.lastIndex(where: { presentVersions.contains($0) }) ?? defaultMaxIdx
-            let latestIdx = max(defaultMaxIdx, presentMaxIdx)
-            guard latestIdx < orderedVersions.count else { return Set(orderedVersions.suffix(2)) }
+            guard let latestIdx = currentVersionIndex(for: region, orderedVersions: orderedVersions, presentVersions: presentVersions) else {
+                return []
+            }
             let startIdx = max(0, latestIdx - 1)
             return Set(orderedVersions[startIdx...latestIdx])
         }
@@ -347,6 +475,23 @@ enum ZetarakuCatalogConverter {
             presentVersions: presentVersions
         )
 
+        // `oldDs` is always "this region's current version vs its previous
+        // version", never another region's constants: JP compares
+        // `orderedVersions.last` (currently MAGiCAL) against the one before
+        // it (CiRCLE PLUS); INTL compares its own current version
+        // (currently CiRCLE PLUS) against CiRCLE. Historical constants come
+        // from DXRating `dxdata` (`DXDataIdMap.versionConstantsByKey`).
+        let regionCurrentVersion: String? = currentVersionIndex(
+            for: region,
+            orderedVersions: orderedVersions,
+            presentVersions: presentVersions
+        ).map { orderedVersions[$0] }
+        let regionPreviousVersion: String? = currentVersionIndex(
+            for: region,
+            orderedVersions: orderedVersions,
+            presentVersions: presentVersions
+        ).flatMap { $0 > 0 ? orderedVersions[$0 - 1] : nil }
+
         var output: [SongData] = []
         var migratedPairs: [(legacyId: String, resolvedId: String)] = []
         output.reserveCapacity(catalog.songs.count + 256)
@@ -473,9 +618,22 @@ enum ZetarakuCatalogConverter {
                     let effectiveReleaseDate = (fromVersion == zSong.version)
                         ? zSong.releaseDate
                         : (versionEarliestDate[fromVersion] ?? zSong.releaseDate)
+                    // JP/INTL `oldDs` comes from dxdata history (see
+                    // `regionalOldDs`); the CN baseline is only kept as a
+                    // fallback for the (unused) `.cn` conversion path.
                     let cnBaselineDs: [Double]? = matchedCN.map { cn in
                         sortedSheets.indices.map { idx in cn.ds[safe: idx] ?? 0 }
                     }
+                    let regionalOldDs = regionalOldDs(
+                        for: region,
+                        sortedSheets: sortedSheets,
+                        songVersion: zSong.version,
+                        dxMapKey: dxMapKey,
+                        dxIdMap: dxIdMap,
+                        versionRank: versionRank,
+                        currentVersion: regionCurrentVersion,
+                        previousVersion: regionPreviousVersion
+                    )
 
                     var resolvedAliases = matchedCN?.alias ?? cnShareableAliasesBySong["\(cnLookupTitle)|\(mappedGenre)"]
                     if zSong.songId == "Link (2)" {
@@ -496,7 +654,7 @@ enum ZetarakuCatalogConverter {
                             isDX: isDX,
                             fromVersion: fromVersion,
                             isNew: b15Versions.contains(fromVersion),
-                            oldDs: cnBaselineDs,
+                            oldDs: region == .cn ? cnBaselineDs : regionalOldDs,
                             aliases: resolvedAliases,
                             preferRemoteCover: matchedCN == nil ? true : nil,
                             sortOrder: sortOrder,
@@ -636,6 +794,75 @@ enum ZetarakuCatalogConverter {
             .replacingOccurrences(of: "　", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+    }
+
+    // MARK: - Regional Previous-Version Constants (`oldDs`)
+
+    /// Per-chart previous-version constants for JP/INTL, aligned with
+    /// `sortedSheets` (`0` = chart did not exist in the previous version).
+    /// Returns `nil` when no dxdata history is available for this song at
+    /// all (e.g. legacy cache without `versionConstantsByKey`), so new
+    /// songs are never misflagged as constant-changed.
+    ///
+    /// DXRating stores fitted constants that can differ slightly from
+    /// Zetaraku's effective constants for a handful of ambiguous charts
+    /// (e.g. level-`12` sheets fitted at 12.5 by DXRating vs 12.0 in
+    /// Zetaraku). Applying the dxdata *delta* between the previous and
+    /// current versions onto the app's own current constant keeps both
+    /// scales consistent and avoids pseudo-differences, while reproducing
+    /// the dxdata previous-version value directly whenever the scales
+    /// already agree (the overwhelming majority).
+    private static func regionalOldDs(
+        for region: MaimaiConstants.ServerRegion,
+        sortedSheets: [ZetarakuSheet],
+        songVersion: String,
+        dxMapKey: String,
+        dxIdMap: DXDataIdMap?,
+        versionRank: [String: Int],
+        currentVersion: String?,
+        previousVersion: String?
+    ) -> [Double]? {
+        guard region != .cn,
+              let currentVersion, let previousVersion,
+              let perVersion = dxIdMap?.versionConstantsByKey?[dxMapKey]
+        else { return nil }
+
+        let previousRank = versionRank[previousVersion] ?? 0
+        var result: [Double] = []
+        result.reserveCapacity(sortedSheets.count)
+        var anyPrevious = false
+
+        for (position, sheet) in sortedSheets.enumerated() {
+            let appCurrent = effectiveDS(of: sheet, region: region)
+
+            // Chart debuted (in this region) only in the current version:
+            // it has no previous-version constant.
+            let effectiveVersion = effectiveVersion(of: sheet, songVersion: songVersion, region: region)
+            if (versionRank[effectiveVersion] ?? 0) > previousRank {
+                result.append(0)
+                continue
+            }
+
+            let difficultyIdx = difficultyOrder[sheet.difficulty] ?? position
+            guard let previousValues = perVersion[previousVersion],
+                  let currentValues = perVersion[currentVersion],
+                  let dxCurrent = currentValues[safe: difficultyIdx], dxCurrent > 0,
+                  let dxPrevious = previousValues[safe: difficultyIdx], dxPrevious > 0
+            else {
+                // History window does not cover this chart/version pair:
+                // conservatively assume "unchanged" instead of inventing
+                // a difference from another region's scale.
+                result.append(appCurrent)
+                anyPrevious = true
+                continue
+            }
+
+            let previousApp = ((appCurrent - (dxCurrent - dxPrevious)) * 10).rounded() / 10
+            result.append(previousApp)
+            anyPrevious = true
+        }
+
+        return anyPrevious ? result : nil
     }
 
     // MARK: - Field Helpers

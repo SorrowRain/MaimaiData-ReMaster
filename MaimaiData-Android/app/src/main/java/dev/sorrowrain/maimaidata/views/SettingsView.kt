@@ -458,6 +458,16 @@ private val multiRegionReferences = listOf(
     )
 )
 
+private val circleB50References = listOf(
+    ReferenceEntry(
+        name = "CiRCLE B50 成绩图 — Yuri-YuzuChaN & BlueDeer233",
+        tag = "竖版 B50 设计",
+        summary = "竖版 CiRCLE B50 成绩图的版式与绘制代码参考上游 Yuri-YuzuChaN/maimaiDX（commit 2b2e932994a581fd7115385ba727554d8682b37e），设计出处为 Yuri-YuzuChaN & BlueDeer233。上游代码采用 MIT License（仅覆盖代码，不覆盖游戏美术素材）；底图、Logo 与评级、牌子、称号等美术素材版权归 SEGA 及华立科技所有，不属于 MIT 授权范围。",
+        urlString = "https://github.com/Yuri-YuzuChaN/maimaiDX/commit/2b2e932994a581fd7115385ba727554d8682b37e",
+        displayHost = "github.com/Yuri-YuzuChaN/maimaiDX"
+    )
+)
+
 private val designReferences = listOf(
     ReferenceEntry(
         name = "PaperPig / MaimaiData",
@@ -687,6 +697,12 @@ fun AcknowledgmentsScreen(onBack: () -> Unit) {
                 ReferenceSectionCard(
                     title = "多区服数据与社区生态",
                     items = multiRegionReferences,
+                    onOpenUrl = ::openExternalUrl
+                )
+
+                ReferenceSectionCard(
+                    title = "CiRCLE B50 成绩图",
+                    items = circleB50References,
                     onOpenUrl = ::openExternalUrl
                 )
 

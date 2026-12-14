@@ -33,17 +33,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkRemove
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -55,7 +64,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +71,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -74,8 +83,10 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppAutoShrinkText
+import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
@@ -84,7 +95,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppMetricTile
 import dev.sorrowrain.maimaidata.components.AppSectionCard
-import dev.sorrowrain.maimaidata.components.AppSegmentedControl
+import dev.sorrowrain.maimaidata.components.AppSegmentedPager
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.GenreCapsuleTag
@@ -92,6 +103,7 @@ import dev.sorrowrain.maimaidata.components.RatingTierTable
 import dev.sorrowrain.maimaidata.components.RecordStatusBadges
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
 import dev.sorrowrain.maimaidata.components.StatusToastHost
+import dev.sorrowrain.maimaidata.components.ToastState
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
@@ -100,12 +112,13 @@ import dev.sorrowrain.maimaidata.models.RatingCalculator
 import dev.sorrowrain.maimaidata.models.ResolvedChart
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.services.LocalDataStore
+import dev.sorrowrain.maimaidata.services.RecommendPlanStatus
+import dev.sorrowrain.maimaidata.services.ScoreRecommender
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import java.util.Locale
-import kotlinx.coroutines.launch
 
 /**
  * Exact 3-tab layout matching iOS `SongDetailView.swift`:
@@ -154,9 +167,6 @@ fun SongDetailScreen(
             lastResolvedSong = song
         }
     }
-
-    val pagerState = rememberPagerState { DetailTab.entries.size }
-    val scope = rememberCoroutineScope()
 
     var showCoverZoom by rememberSaveable { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -228,6 +238,15 @@ fun SongDetailScreen(
                                     tint = if (isFav) AppTheme.favoritePink else MaterialTheme.colorScheme.onSurface
                                 )
                             }
+                            if (!song.isUtage && chartsDesc.isNotEmpty() && song.numericId > 0) {
+                                activeChart?.let { chart ->
+                                    ChartPlanMenuButton(
+                                        song = song,
+                                        currentChart = chart,
+                                        toastState = toastState
+                                    )
+                                }
+                            }
                         }
                     )
                 },
@@ -286,26 +305,14 @@ fun SongDetailScreen(
                                 }
                             }
                         } else {
-                            // 3. 3-Way Segmented Picker: 谱面概览 | Rating与推分 | 容错参考
-                            item(key = "detail_segmented_tabs") {
-                                AppSegmentedControl(
-                                    options = DetailTab.entries.map { it.title },
-                                    selectedIndex = pagerState.settledPage,
-                                    selectionPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
-                                    onSelect = { page -> scope.launch { pagerState.animateScrollToPage(page) } },
-                                    modifier = Modifier.padding(horizontal = AppTheme.pagePadding)
-                                )
-                            }
-
-                            item(key = "detail_pages") {
-                                HorizontalPager(
-                                    state = pagerState,
-                                    contentPadding = PaddingValues(horizontal = AppTheme.pagePadding),
-                                    pageSpacing = AppTheme.pagePadding,
-                                    verticalAlignment = Alignment.Top,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) { page ->
-                                    when (DetailTab.entries[page]) {
+                            // 3. 3-Way Segmented Pager: 谱面概览 | Rating与推分 | 容错参考
+                            item(key = "detail_pager") {
+                                AppSegmentedPager(
+                                    pages = DetailTab.entries,
+                                    title = { it.title },
+                                    horizontalPadding = AppTheme.pagePadding
+                                ) { tab ->
+                                    when (tab) {
                                         DetailTab.OVERVIEW -> OverviewSection(
                                             song = song,
                                             chart = activeChart,
@@ -641,6 +648,262 @@ private fun DifficultySelectorRow(
     }
 }
 
+// MARK: - Chart Plan Menu (wishlist / excluded list)
+
+private fun difficultyLongName(difficulty: DifficultyType): String = when (difficulty) {
+    DifficultyType.BASIC -> "BASIC"
+    DifficultyType.ADVANCED -> "ADVANCED"
+    DifficultyType.EXPERT -> "EXPERT"
+    DifficultyType.MASTER -> "MASTER"
+    DifficultyType.REMASTER -> "RE:MASTER"
+    DifficultyType.UTAGE -> "宴会場"
+    DifficultyType.UTAGE_PLAYER2 -> "宴会場 2P"
+    DifficultyType.UNKNOWN -> "?"
+}
+
+/**
+ * Ellipsis menu next to the favorite button (1:1 with iOS `chartPlanMenu`):
+ * only Expert/Master/Re:MASTER charts are ever offered — `pushableCharts`
+ * keeps charts that can still raise the player's bucket Rating, and any
+ * already-marked (pinned/excluded) charts stay manageable even when a
+ * chart itself can no longer gain points.
+ */
+@Composable
+private fun ChartPlanMenuButton(
+    song: SongData,
+    currentChart: ResolvedChart,
+    toastState: ToastState
+) {
+    val store = LocalDataStore.current
+    var expanded by remember { mutableStateOf(false) }
+    var otherExpanded by remember { mutableStateOf(false) }
+
+    val eligibleDifficulties = setOf(
+        DifficultyType.EXPERT,
+        DifficultyType.MASTER,
+        DifficultyType.REMASTER
+    )
+    val eligibleCharts = song.resolvedCharts.filter {
+        it.ds > 0 && it.difficulty in eligibleDifficulties
+    }
+    val pushable: List<ResolvedChart> = if (store.isLoggedIn) {
+        ScoreRecommender.pushableCharts(
+            song = song,
+            records = store.records,
+            best50 = store.best50Summary,
+            region = store.serverRegion
+        )
+    } else {
+        eligibleCharts.sortedWith { lhs, rhs ->
+            when {
+                lhs.index == currentChart.index && rhs.index != currentChart.index -> -1
+                rhs.index == currentChart.index && lhs.index != currentChart.index -> 1
+                else -> lhs.ds.compareTo(rhs.ds)
+            }
+        }
+    }
+    val pushableIndices = pushable.mapTo(HashSet()) { it.index }
+    val managedOnlyCharts = eligibleCharts.filter { chart ->
+        store.recommendPlanStatus(song.numericId, chart.index) != RecommendPlanStatus.NONE &&
+            chart.index !in pushableIndices
+    }
+
+    fun shortLabel(chart: ResolvedChart): String =
+        String.format(Locale.US, "%s %.1f", chart.difficulty.shortName, chart.ds)
+
+    fun longLabel(chart: ResolvedChart): String =
+        String.format(Locale.US, "%s %.1f", difficultyLongName(chart.difficulty), chart.ds)
+
+    @Composable
+    fun sectionDivider() {
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 4.dp),
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+        )
+    }
+
+    @Composable
+    fun sectionHeader(text: String, showTopDivider: Boolean = false) {
+        if (showTopDivider) {
+            sectionDivider()
+        }
+        Text(
+            text = text,
+            style = AppTheme.AppTypography.captionBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 4.dp)
+        )
+    }
+
+    @Composable
+    fun planMenuItem(
+        text: String,
+        icon: ImageVector,
+        textColor: Color = MaterialTheme.colorScheme.onSurface,
+        iconTint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+        enabled: Boolean = true,
+        trailingIcon: (@Composable () -> Unit)? = null,
+        onClick: () -> Unit
+    ) {
+        DropdownMenuItem(
+            modifier = Modifier.height(40.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            enabled = enabled,
+            text = {
+                Text(
+                    text = text,
+                    style = AppTheme.AppTypography.body,
+                    color = if (enabled) textColor else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (enabled) iconTint else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            },
+            trailingIcon = trailingIcon,
+            onClick = onClick
+        )
+    }
+
+    @Composable
+    fun chartPlanSection(
+        chart: ResolvedChart,
+        headerTitle: String,
+        showTopDivider: Boolean = false
+    ) {
+        val status = store.recommendPlanStatus(song.numericId, chart.index)
+        val label = longLabel(chart)
+        val isPinned = status == RecommendPlanStatus.PINNED
+        val isExcluded = status == RecommendPlanStatus.EXCLUDED
+
+        sectionHeader(headerTitle, showTopDivider = showTopDivider)
+        planMenuItem(
+            text = if (isPinned) "移出规划清单" else "加入规划清单",
+            icon = if (isPinned) Icons.Rounded.BookmarkRemove else Icons.Rounded.Bookmark,
+            onClick = {
+                store.toggleRecommendPinned(song.numericId, chart.index)
+                toastState.show(
+                    if (isPinned) "已将 $label 移出规划清单" else "已将 $label 加入规划清单"
+                )
+                expanded = false
+                otherExpanded = false
+            }
+        )
+        planMenuItem(
+            text = if (isExcluded) "恢复推荐" else "不再推荐",
+            icon = if (isExcluded) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+            textColor = if (isExcluded) MaterialTheme.colorScheme.onSurface else AppTheme.destructiveText,
+            iconTint = if (isExcluded) MaterialTheme.colorScheme.onSurfaceVariant else AppTheme.destructiveText,
+            onClick = {
+                store.toggleRecommendExcluded(song.numericId, chart.index)
+                toastState.show(
+                    if (isExcluded) "已恢复 $label 的推荐" else "已将 $label 移入排除列表"
+                )
+                expanded = false
+                otherExpanded = false
+            }
+        )
+    }
+
+    Box {
+        IconButton(onClick = { expanded = true }) {
+            Icon(
+                imageVector = Icons.Rounded.MoreVert,
+                contentDescription = "更多"
+            )
+        }
+        AppDropdownMenu(
+            expanded = expanded,
+            offset = DpOffset(x = (-12).dp, y = 4.dp),
+            onDismissRequest = {
+                expanded = false
+                otherExpanded = false
+            }
+        ) {
+            if (pushable.isNotEmpty()) {
+                val primary = pushable.first()
+                val otherCharts = pushable.drop(1) + managedOnlyCharts
+
+                chartPlanSection(
+                    chart = primary,
+                    headerTitle = if (primary.index == currentChart.index) {
+                        "当前 · ${shortLabel(primary)}"
+                    } else {
+                        "推荐 · ${shortLabel(primary)}"
+                    }
+                )
+
+                if (otherCharts.isNotEmpty()) {
+                    sectionDivider()
+                    planMenuItem(
+                        text = "其他难度",
+                        icon = Icons.Rounded.Tune,
+                        trailingIcon = {
+                            Icon(
+                                imageVector = if (otherExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = { otherExpanded = !otherExpanded }
+                    )
+                    if (otherExpanded) {
+                        otherCharts.forEachIndexed { index, chart ->
+                            chartPlanSection(
+                                chart = chart,
+                                headerTitle = shortLabel(chart),
+                                showTopDivider = index > 0
+                            )
+                        }
+                    }
+                }
+            } else {
+                sectionHeader("推分规划")
+                planMenuItem(
+                    text = "该曲目已无推分空间",
+                    icon = Icons.Rounded.CheckCircle,
+                    enabled = false,
+                    onClick = {}
+                )
+                if (managedOnlyCharts.isNotEmpty()) {
+                    sectionHeader("已标记谱面", showTopDivider = true)
+                    managedOnlyCharts.forEach { chart ->
+                        val status = store.recommendPlanStatus(song.numericId, chart.index)
+                        val label = longLabel(chart)
+                        if (status == RecommendPlanStatus.PINNED) {
+                            planMenuItem(
+                                text = "移出规划清单（${shortLabel(chart)}）",
+                                icon = Icons.Rounded.BookmarkRemove,
+                                onClick = {
+                                    store.toggleRecommendPinned(song.numericId, chart.index)
+                                    toastState.show("已将 $label 移出规划清单")
+                                    expanded = false
+                                }
+                            )
+                        } else if (status == RecommendPlanStatus.EXCLUDED) {
+                            planMenuItem(
+                                text = "恢复推荐（${shortLabel(chart)}）",
+                                icon = Icons.Rounded.Visibility,
+                                onClick = {
+                                    store.toggleRecommendExcluded(song.numericId, chart.index)
+                                    toastState.show("已恢复 $label 的推荐")
+                                    expanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Tab 1: 谱面概览 (Exact iOS overviewSection parity)
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
@@ -659,8 +922,7 @@ private fun OverviewSection(
     )
 
     val dsTileTitle = chart.oldDs?.let { old ->
-        val prefix = if (store.serverRegion == MaimaiConstants.ServerRegion.CN) "旧" else "国服"
-        String.format(Locale.US, "定数 (%s%.1f)", prefix, old)
+        String.format(Locale.US, "定数 (旧%.1f)", old)
     } ?: "谱面定数"
 
     val aliases = remember(song.id, song.alias, store.enableShowAlias) {

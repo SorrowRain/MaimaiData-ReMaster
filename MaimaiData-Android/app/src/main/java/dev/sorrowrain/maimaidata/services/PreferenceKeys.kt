@@ -10,6 +10,8 @@ object PreferenceKeys {
     const val PREFS_NAME = "maimaidata_prefs"
 
     const val favorites = "favorite_ids"
+    const val recommendPinnedCharts = "recommend_pinned_charts"
+    const val recommendExcludedCharts = "recommend_excluded_charts"
     const val searchHistory = "search_history"
     const val activeProfileId = "active_score_profile_id"
     const val activeIdentityId = "active_player_identity_id"

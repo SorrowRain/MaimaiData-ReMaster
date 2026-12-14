@@ -121,6 +121,78 @@ object CoverImageManager {
     /** Isolated cache key for player icons; never collides with `jacket_{baseId}` keys. */
     fun playerIconCacheKey(iconId: Int): String = "player_icon_$iconId"
 
+    // Player Decoration Images (share the memory + disk cache with song covers)
+    //
+    // Avatar icons, nameplates and frames all persist through this cache
+    // (memory + Coil disk cache, isolated by key prefix) instead of being
+    // re-fetched over a throwaway session on every B50 render. Candidate
+    // URLs are lists so a future Cloudflare R2 mirror can be prepended
+    // without changing callers.
+
+    fun playerIconURLs(iconId: Int): List<String> = listOf(playerIconUrl(iconId))
+
+    fun playerPlateCacheKey(plateId: Int): String = "player_plate_$plateId"
+
+    fun playerPlateUrl(plateId: Int): String =
+        "https://assets2.lxns.net/maimai/plate/$plateId.png"
+
+    fun playerPlateURLs(plateId: Int): List<String> = listOf(playerPlateUrl(plateId))
+
+    fun playerFrameCacheKey(frameId: Int): String = "player_frame_$frameId"
+
+    fun playerFrameUrl(frameId: Int): String =
+        "https://assets2.lxns.net/maimai/frame/$frameId.png"
+
+    fun playerFrameURLs(frameId: Int): List<String> = listOf(playerFrameUrl(frameId))
+
+    suspend fun loadPlayerIconBitmap(context: Context, iconId: Int): Bitmap? {
+        if (iconId <= 0) return null
+        return loadDecorationBitmap(context, playerIconCacheKey(iconId), playerIconURLs(iconId))
+    }
+
+    suspend fun loadPlayerPlateBitmap(context: Context, plateId: Int): Bitmap? {
+        if (plateId <= 0) return null
+        return loadDecorationBitmap(context, playerPlateCacheKey(plateId), playerPlateURLs(plateId))
+    }
+
+    suspend fun loadPlayerFrameBitmap(context: Context, frameId: Int): Bitmap? {
+        if (frameId <= 0) return null
+        return loadDecorationBitmap(context, playerFrameCacheKey(frameId), playerFrameURLs(frameId))
+    }
+
+    private suspend fun loadDecorationBitmap(context: Context, cacheKey: String, urls: List<String>): Bitmap? =
+        withContext(Dispatchers.IO) {
+            if (urls.isEmpty()) return@withContext null
+            val appContext = context.applicationContext
+            val loader = imageLoader(appContext)
+            for (url in urls) {
+                try {
+                    val request = ImageRequest.Builder(appContext)
+                        .data(url)
+                        .memoryCacheKey(cacheKey)
+                        .diskCacheKey(cacheKey)
+                        .build()
+                    val result = loader.execute(request)
+                    if (result is SuccessResult) {
+                        val bmp = result.image.toBitmap()
+                        val softwareBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                            bmp.config == Bitmap.Config.HARDWARE
+                        ) {
+                            bmp.copy(Bitmap.Config.ARGB_8888, false)
+                        } else {
+                            bmp
+                        }
+                        if (softwareBmp != null) return@withContext softwareBmp
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Advance to next candidate URL
+                }
+            }
+            null
+        }
+
     suspend fun loadCoverBitmap(
         context: Context,
         song: SongData,

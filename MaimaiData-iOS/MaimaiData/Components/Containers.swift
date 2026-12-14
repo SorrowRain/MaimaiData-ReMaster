@@ -214,17 +214,36 @@ struct AppIconTile: View {
     let icon: String
     let tint: Color
     var size: CGFloat = 34
+    var assetIcon: String? = nil
+
+    init(icon: String = "", assetIcon: String? = nil, tint: Color, size: CGFloat = 34) {
+        self.icon = icon
+        self.tint = tint
+        self.size = size
+        self.assetIcon = assetIcon
+    }
 
     var body: some View {
-        Image(systemName: icon)
-            .font(AppTheme.Typography.subheadlineBold)
-            .foregroundStyle(.white)
-            .frame(width: size, height: size)
-            .background(
-                tint.gradient,
-                in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
-            )
-            .accessibilityHidden(true)
+        Group {
+            if let assetIcon {
+                Image(assetIcon)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: size * 0.56, height: size * 0.56)
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: icon)
+                    .font(AppTheme.Typography.subheadlineBold)
+                    .foregroundStyle(.white)
+            }
+        }
+        .frame(width: size, height: size)
+        .background(
+            tint.gradient,
+            in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
+        )
+        .accessibilityHidden(true)
     }
 }
 

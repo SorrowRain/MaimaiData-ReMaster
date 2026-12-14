@@ -64,6 +64,29 @@ struct SongData: Codable, Identifiable, Hashable {
         let rem = numericId % 10000
         return rem > 0 ? rem : numericId
     }
+
+    /// True when at least one chart in this song changed its constant (`ds`)
+    /// by `>= 0.05` compared with the previous version's `oldDs`.
+    var hasConstantChange: Bool {
+        hasConstantChange(in: Set(ds.indices))
+    }
+
+    /// True when any chart whose index is in `difficultyIndices` changed its
+    /// constant by `>= 0.05` vs `oldDs`. Only the given indices are inspected,
+    /// so callers can restrict the check to Expert/Master/Re:MASTER and
+    /// strictly ignore Basic/Advanced changes.
+    func hasConstantChange(in difficultyIndices: Set<Int>) -> Bool {
+        guard let oldDs else { return false }
+        for idx in difficultyIndices {
+            guard ds.indices.contains(idx) else { continue }
+            let current = ds[idx]
+            let old = oldDs[safe: idx] ?? 0
+            if current > 0, old > 0, abs(old - current) >= 0.05 {
+                return true
+            }
+        }
+        return false
+    }
     var isUtage: Bool { basicInfo.genre == MaimaiConstants.genreUtage }
     var isDX: Bool { type == MaimaiConstants.chartTypeDX }
 

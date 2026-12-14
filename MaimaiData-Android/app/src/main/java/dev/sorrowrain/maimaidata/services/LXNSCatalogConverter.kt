@@ -1,5 +1,6 @@
 package dev.sorrowrain.maimaidata.services
 
+import android.content.Context
 import dev.sorrowrain.maimaidata.models.CNPlateCatalog
 import dev.sorrowrain.maimaidata.models.CNPlateRuleGroup
 import dev.sorrowrain.maimaidata.models.LXNSAliasListResponse
@@ -12,10 +13,30 @@ import dev.sorrowrain.maimaidata.models.PlateCheckScope
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.RatingCalculator
 import dev.sorrowrain.maimaidata.models.SongData
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import java.time.LocalDate
 import java.util.Locale
-import kotlin.math.floor
 import kotlin.math.roundToInt
+
+/**
+ * Bundled CN 2027 (CiRCLE PLUS-era) constant fallback shipped as
+ * `assets/cn_2027_ds_fallback.json`. Applied only while the LXNS catalog
+ * has not yet reached version 26000; once LXNS publishes 2027 constants the
+ * bundled table is ignored wholesale (see `applyCN2027DSFallbackIfNeeded`).
+ */
+@Serializable
+data class CN2027DSFallback(
+    val targetVersion: Int,
+    val source: String? = null,
+    val overrides: Map<String, CN2027DSOverride> = emptyMap()
+)
+
+@Serializable
+data class CN2027DSOverride(
+    val ds: List<Double>,
+    val level: List<String>
+)
 
 /**
  * Pure converter for LXNS public song/alias/plate catalogs, player score mapping, and
@@ -63,8 +84,64 @@ object LXNSCatalogConverter {
         "宙/星" to PlateMeta("宙星", "宙 / 星 · 舞萌DX 2022", "maimaidx_2022"),
         "祭/祝" to PlateMeta("祭祝", "祭 / 祝 · 舞萌DX 2023", "maimaidx_2023"),
         "双/宴" to PlateMeta("双宴", "双 / 宴 · 舞萌DX 2024", "maimaidx_2024"),
-        "鏡" to PlateMeta("鏡", "鏡 · 舞萌DX 2025", "maimaidx_2025")
+        "鏡" to PlateMeta("鏡", "鏡 · 舞萌DX 2025", "maimaidx_2025"),
+        "彩" to PlateMeta("彩", "彩 · 舞萌DX 2026", "maimaidx_2026"),
+        "丸/廻" to PlateMeta("丸廻", "丸 / 廻 · 舞萌DX 2027", "maimaidx_2027"),
+        "丸" to PlateMeta("丸", "丸 · 舞萌DX 2027", "maimaidx_2027"),
+        "廻" to PlateMeta("廻", "廻 · 舞萌DX 2027", "maimaidx_2027")
     )
+
+    // MARK: - CN 2027 Constant Fallback (bundled CiRCLE PLUS-era table)
+
+    private val fallbackJson = Json { ignoreUnknownKeys = true }
+
+    /// Decodes the bundled `cn_2027_ds_fallback.json` asset, or `null` when absent/corrupt.
+    fun loadCN2027DSFallback(context: Context): CN2027DSFallback? = try {
+        val text = context.applicationContext.assets.open("cn_2027_ds_fallback.json")
+            .use { String(it.readBytes(), Charsets.UTF_8) }
+        fallbackJson.decodeFromString(text)
+    } catch (_: Exception) {
+        null
+    }
+
+    /// Decodes the bundled fallback table from raw JSON text (tests/previews).
+    fun loadCN2027DSFallback(text: String): CN2027DSFallback? = try {
+        fallbackJson.decodeFromString(text)
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Pure overlay of the bundled 2027 constants onto a CN catalog.
+     *
+     * - When the catalog's highest major version has reached 26000, LXNS has
+     *   published 2027 constants itself: return `songs` untouched.
+     * - Otherwise, per-song overrides replace `ds`/`level` only when the
+     *   override counts match the song's chart/`ds`/`level` counts, and the
+     *   pre-overlay `ds` is preserved in `oldDs` for the detail-page arrows.
+     *   Re-applying to an already-overlaid song is a no-op (its `oldDs` is kept).
+     */
+    fun applyCN2027DSFallbackIfNeeded(
+        songs: List<SongData>,
+        fallback: CN2027DSFallback?
+    ): List<SongData> {
+        if (fallback == null || fallback.overrides.isEmpty()) return songs
+        val maxMajor = songs.mapNotNull { it.basicInfo.version.toIntOrNull() }.maxOrNull() ?: 0
+        if (maxMajor >= 26000) return songs
+
+        return songs.map { song ->
+            if (song.isUtage || song.numericId <= 0) return@map song
+            val override = fallback.overrides[song.id] ?: fallback.overrides[song.numericId.toString()]
+                ?: return@map song
+            if (override.ds.size != song.ds.size || override.level.size != song.level.size ||
+                override.ds.size != song.charts.size
+            ) {
+                return@map song
+            }
+            val preservedOldDs = if (song.ds == override.ds) song.oldDs else song.ds
+            song.copy(ds = override.ds, level = override.level, oldDs = preservedOldDs)
+        }
+    }
 
     // 1. CN Song & Alias Catalog Conversion
 
@@ -75,6 +152,14 @@ object LXNSCatalogConverter {
     ): CatalogConversionResult {
         val sortedVersions = songResponse.versions.sortedBy { it.version }
         val latestMajor = sortedVersions.lastOrNull()?.version ?: 25_500
+        // From CN 2027 (26000) on, B15 no longer clears: the two most recent
+        // majors (2026 + 2027) both count as `isNew`. Before 26000 only the
+        // latest major counts, as before.
+        val b15MinVersion: Int = if (latestMajor >= 26000 && sortedVersions.size >= 2) {
+            sortedVersions[sortedVersions.size - 2].version
+        } else {
+            latestMajor
+        }
 
         val aliasByBaseId = HashMap<Int, List<String>>(aliasResponse?.aliases?.size ?: 0)
         aliasResponse?.aliases?.forEach { item ->
@@ -206,7 +291,7 @@ object LXNSCatalogConverter {
                 val stdDiffs = song.difficulties.standard.sortedBy { it.difficulty }
                 val cver = stdDiffs.first().version ?: song.version
                 val fromName = resolveFromName(cver)
-                val isNew = cver >= latestMajor
+                val isNew = cver >= b15MinVersion
                 val charts = stdDiffs.map { diff ->
                     SongData.RawChart(
                         charter = diff.noteDesigner?.takeIf { it.isNotEmpty() } ?: "-",
@@ -242,7 +327,7 @@ object LXNSCatalogConverter {
                 val dxSongId = if (sid < 10_000) sid + 10_000 else sid
                 val cver = dxDiffs.first().version ?: song.version
                 val fromName = resolveFromName(cver)
-                val isNew = cver >= latestMajor
+                val isNew = cver >= b15MinVersion
                 val charts = dxDiffs.map { diff ->
                     SongData.RawChart(
                         charter = diff.noteDesigner?.takeIf { it.isNotEmpty() } ?: "-",
@@ -419,13 +504,20 @@ object LXNSCatalogConverter {
             val fc = score.fc.orEmpty().lowercase(Locale.ROOT)
             val fs = score.fs.orEmpty().lowercase(Locale.ROOT)
             val dxScore = score.dxScore ?: 0
-            val rate = score.rate?.takeIf { it.isNotEmpty() }?.lowercase(Locale.ROOT)
-                ?: fallbackRateString(score.achievements)
-            val computedRa = when {
-                isUtage -> 0
-                ds > 0.0 -> RatingCalculator.singleSongRating(ds = ds, achievement = score.achievements)
-                score.dxRating != null -> floor(score.dxRating).toInt()
-                else -> 0
+            // `rate` is always derived locally from achievements; the
+            // prober-returned string is never trusted.
+            val rate = fallbackRateString(score.achievements)
+            // `ra` is likewise computed locally only — never from the
+            // prober's precomputed `dxRating` (`ds <= 0` / Utage => 0).
+            val computedRa: Int = if (isUtage || ds <= 0.0) {
+                0
+            } else {
+                RatingCalculator.singleSongRating(
+                    ds = ds,
+                    achievement = score.achievements,
+                    isAP = fc == "ap" || fc == "app",
+                    apBonusEnabled = MaimaiConstants.ServerRegion.CN.usesAPBonus
+                )
             }
 
             val record = ProberRecord(
@@ -440,7 +532,8 @@ object LXNSCatalogConverter {
                 songId = songId,
                 title = title,
                 type = recordType,
-                dxScore = dxScore
+                dxScore = dxScore,
+                apBonusEnabled = MaimaiConstants.ServerRegion.CN.usesAPBonus
             )
 
             val key = "${songId}_$canonicalLevelIndex"

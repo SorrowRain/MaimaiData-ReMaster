@@ -147,7 +147,10 @@ class ScoreProfileAndLXNSTests {
         assertEquals(12.4, stdRec.ds, 0.0001)
         assertEquals("ap", stdRec.fc)
         assertEquals("fsd", stdRec.fs)
-        assertEquals(RatingCalculator.singleSongRating(ds = 12.4, achievement = 100.5123), stdRec.computedRating)
+        // CN AP+1 applies from 2027: the AP record gains the +1 bonus both in
+        // the stored `ra` and in the derived `computedRating`.
+        assertEquals(RatingCalculator.singleSongRating(ds = 12.4, achievement = 100.5123, isAP = true, apBonusEnabled = true), stdRec.computedRating)
+        assertEquals(stdRec.computedRating, stdRec.ra)
 
         val dxRec = bySongId[10008]!!
         assertEquals("DX", dxRec.type)

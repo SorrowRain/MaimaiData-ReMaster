@@ -40,6 +40,32 @@ data class SongData(
             return if (rem > 0) rem else numericId
         }
 
+    /**
+     * True when at least one chart in this song changed its constant (`ds`)
+     * by `>= 0.05` compared with the previous version's `oldDs`.
+     */
+    val hasConstantChange: Boolean
+        get() = hasConstantChange(ds.indices.toSet())
+
+    /**
+     * True when any chart whose index is in [difficultyIndices] changed its
+     * constant by `>= 0.05` vs `oldDs`. Only the given indices are inspected,
+     * so callers can restrict the check to Expert/Master/Re:MASTER and
+     * strictly ignore Basic/Advanced changes.
+     */
+    fun hasConstantChange(difficultyIndices: Set<Int>): Boolean {
+        val old = oldDs ?: return false
+        for (idx in difficultyIndices) {
+            if (idx !in ds.indices) continue
+            val current = ds[idx]
+            val oldValue = old.getOrElse(idx) { 0.0 }
+            if (current > 0.0 && oldValue > 0.0 && abs(oldValue - current) >= 0.05) {
+                return true
+            }
+        }
+        return false
+    }
+
     val isUtage: Boolean
         get() = basicInfo.genre == MaimaiConstants.GENRE_UTAGE
 

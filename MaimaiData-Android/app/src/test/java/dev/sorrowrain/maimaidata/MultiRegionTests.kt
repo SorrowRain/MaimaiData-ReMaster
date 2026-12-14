@@ -96,9 +96,12 @@ class MultiRegionTests {
             alias = null
         )
 
+        // Catalog constants are authoritative in every region (CN included):
+        // the stale cached `ds` 14.7 is replaced by the song's 14.8, and CN
+        // joins the AP+1 rule in 2027 (333 base + 1).
         val cnProjected = cnRecord.projected(onto = jpSong, region = MaimaiConstants.ServerRegion.CN)
-        assertEquals(14.7, cnProjected.ds, 0.0001)
-        assertEquals(330, cnProjected.computedRating)
+        assertEquals(14.8, cnProjected.ds, 0.0001)
+        assertEquals(334, cnProjected.computedRating)
 
         val jpProjected = cnRecord.projected(onto = jpSong, region = MaimaiConstants.ServerRegion.JP)
         assertEquals(14.8, jpProjected.ds, 0.0001)
@@ -367,13 +370,15 @@ class MultiRegionTests {
             val cnAsset = MaimaiConstants.rankAssetName(rate, MaimaiConstants.ServerRegion.CN)
             val intlAsset = MaimaiConstants.rankAssetName(rate, MaimaiConstants.ServerRegion.INTL)
             val jpAsset = MaimaiConstants.rankAssetName(rate, MaimaiConstants.ServerRegion.JP)
-            assertTrue(cnAsset.contains("_prism_"))
+            assertTrue(cnAsset.contains("_circle_"))
             assertTrue(intlAsset.contains("_circle_"))
+            assertEquals(cnAsset, intlAsset)
             assertEquals(intlAsset, jpAsset)
-            assertNotNull("Missing PRiSM rank asset: $cnAsset", MaimaiConstants.drawableResId(cnAsset))
+            assertNotNull("Missing CiRCLE rank asset: $cnAsset", MaimaiConstants.drawableResId(cnAsset))
             assertNotNull("Missing CiRCLE rank asset: $jpAsset", MaimaiConstants.drawableResId(jpAsset))
         }
         assertNotNull(MaimaiConstants.drawableResId(MaimaiConstants.rankAssetName("ap", MaimaiConstants.ServerRegion.JP)))
-        assertNotNull(MaimaiConstants.drawableResId(Best50Renderer.ratingPlateName(15_500)))
+        // CiRCLE header rating plate is a bundled WebP sprite name (no drawable).
+        assertEquals("11", Best50Renderer.ratingPlateName(15_500))
     }
 }

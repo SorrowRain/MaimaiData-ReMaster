@@ -98,6 +98,14 @@ struct LXNSCollectionRef: Codable, Equatable {
     let id: Int
 }
 
+/// Trophy reference embedded in the LXNS player payload (`trophy` object).
+/// Also the shape of the public trophy metadata endpoint's `data` object.
+struct LXNSTrophy: Codable, Equatable {
+    let id: Int
+    let name: String?
+    let color: String?
+}
+
 struct LXNSPlayer: Codable, Equatable {
     let name: String
     let rating: Int?
@@ -106,6 +114,10 @@ struct LXNSPlayer: Codable, Equatable {
     let classRank: Int?
     let uploadTime: String?
     let icon: LXNSCollectionRef?
+    let namePlate: LXNSCollectionRef?
+    let trophy: LXNSTrophy?
+    let frame: LXNSCollectionRef?
+    let star: Int?
 
     enum CodingKeys: String, CodingKey {
         case name
@@ -115,6 +127,36 @@ struct LXNSPlayer: Codable, Equatable {
         case classRank = "class_rank"
         case uploadTime = "upload_time"
         case icon
+        case namePlate = "name_plate"
+        case trophy
+        case frame
+        case star
+    }
+
+    /// Decoration carried by this player payload. Non-positive asset ids and
+    /// blank trophy name/color are treated as absent (callers retain prior
+    /// same-account values for absent fields); ranks pass through as-is.
+    var decoration: PlayerDecoration {
+        func positiveId(_ value: Int?) -> Int? {
+            value.flatMap { $0 > 0 ? $0 : nil }
+        }
+        func cleaned(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let trophyId = positiveId(trophy?.id)
+        return PlayerDecoration(
+            iconId: positiveId(icon?.id),
+            nameplateId: positiveId(namePlate?.id),
+            trophyId: trophyId,
+            courseRank: courseRank,
+            classRank: classRank,
+            trophyName: trophyId == nil ? nil : cleaned(trophy?.name),
+            trophyColor: trophyId == nil ? nil : cleaned(trophy?.color),
+            frameId: positiveId(frame?.id),
+            totalAwake: star
+        )
     }
 }
 

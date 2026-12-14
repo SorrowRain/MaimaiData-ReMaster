@@ -20,6 +20,8 @@ struct RatingToolsView: View {
         case versionCheck
         case levelCheck
         case calculator
+        case courseCheck
+        case scoreRecommend
         case accountManagement
     }
 
@@ -94,6 +96,10 @@ struct RatingToolsView: View {
                     LevelCheckView()
                 case .calculator:
                     RatingCalculatorView()
+                case .courseCheck:
+                    CourseCheckView()
+                case .scoreRecommend:
+                    ScoreRecommendView()
                 case .accountManagement:
                     AccountManagementView()
                 }
@@ -226,26 +232,36 @@ struct RatingToolsView: View {
     // MARK: - Tools & Best Records
 
     private var toolsCard: some View {
-        AppCard {
-            Grid(horizontalSpacing: AppTheme.Space.m, verticalSpacing: AppTheme.Space.l) {
+        AppCard(padding: AppTheme.Space.m) {
+            Grid(horizontalSpacing: AppTheme.Space.s, verticalSpacing: AppTheme.Space.s) {
                 GridRow {
                     Button {
                         Task { await generateBest50Image() }
                     } label: {
-                        RatingToolTile(title: "生成 B50", icon: "photo.on.rectangle.angled", tint: AppTheme.accent, isLoading: isRenderingB50)
+                        RatingToolTile(title: "生成 B50", assetIcon: "tool_icon_b50", tint: AppTheme.accent, isLoading: isRenderingB50)
                     }
                     .disabled(isRenderingB50)
 
-                    NavigationLink(value: ToolRoute.versionCheck) {
-                        RatingToolTile(title: "牌子进度", icon: "square.grid.3x3.fill", tint: AppTheme.Palette.ratingPurple)
+                    NavigationLink(value: ToolRoute.calculator) {
+                        RatingToolTile(title: "Ra 计算器", assetIcon: "tool_icon_calculator", tint: AppTheme.Palette.ratingBlue)
+                    }
+
+                    NavigationLink(value: ToolRoute.scoreRecommend) {
+                        RatingToolTile(title: "推分规划", assetIcon: "tool_icon_plan", tint: AppTheme.Palette.noteSlide)
                     }
                 }
+
                 GridRow {
-                    NavigationLink(value: ToolRoute.levelCheck) {
-                        RatingToolTile(title: "等级进度", icon: "slider.horizontal.3", tint: AppTheme.Palette.ratingOrange)
+                    NavigationLink(value: ToolRoute.versionCheck) {
+                        RatingToolTile(title: "牌子进度", assetIcon: "tool_icon_plate", tint: AppTheme.Palette.ratingPurple)
                     }
-                    NavigationLink(value: ToolRoute.calculator) {
-                        RatingToolTile(title: "Ra 计算器", icon: "function", tint: AppTheme.Palette.ratingBlue)
+
+                    NavigationLink(value: ToolRoute.levelCheck) {
+                        RatingToolTile(title: "等级进度", assetIcon: "tool_icon_level", tint: AppTheme.Palette.ratingOrange)
+                    }
+
+                    NavigationLink(value: ToolRoute.courseCheck) {
+                        RatingToolTile(title: "段位认定", assetIcon: "tool_icon_course", tint: AppTheme.Palette.noteBreak)
                     }
                 }
             }
@@ -310,14 +326,33 @@ struct RatingToolsView: View {
     private func generateBest50Image() async {
         isRenderingB50 = true
         defer { isRenderingB50 = false }
-        let summary = store.best50Summary
+        // Freeze every render input before the first await so a profile or
+        // region switch mid-render cannot mix another archive into the image.
+        let frozenSummary = store.best50Summary
+        let frozenPlayerName = store.activeB50PlayerName
+        let frozenSongsById = store.songsById
+        let frozenRegion = store.serverRegion
+        let frozenDecoration = store.activeIdentity?.resolvedDecoration ?? PlayerDecoration()
+        let frozenIdentityId = store.activeIdentityId
         if let image = await Best50Renderer.render(
-            playerName: store.activeB50PlayerName,
-            songsById: store.songsById,
-            b35: summary.b35,
-            b15: summary.b15,
-            region: store.serverRegion
+            playerName: frozenPlayerName,
+            songsById: frozenSongsById,
+            b35: frozenSummary.b35,
+            b15: frozenSummary.b15,
+            region: frozenRegion,
+            decoration: frozenDecoration
         ) {
+            // The render may have fetched trophy metadata into the persistent
+            // cache; backfill it onto the frozen archive's binding (only when
+            // its trophy id is unchanged) so later renders/settings reuse it.
+            if let frozenIdentityId,
+               let trophyId = frozenDecoration.positiveTrophyId,
+               let metadata = TrophyMetadataCache.shared.metadata(for: trophyId) {
+                store.backfillTrophyMetadata(identityId: frozenIdentityId,
+                                             trophyId: trophyId,
+                                             name: metadata.name,
+                                             color: metadata.color)
+            }
             b50PreviewItem = B50PreviewItem(image: image)
         } else {
             syncAlertTitle = "提示"
@@ -327,26 +362,37 @@ struct RatingToolsView: View {
 }
 
 private struct RatingToolTile: View {
+    @Environment(\.colorScheme) private var colorScheme
     let title: String
-    let icon: String
+    let assetIcon: String
     let tint: Color
     var isLoading = false
 
     var body: some View {
-        HStack(spacing: AppTheme.Space.m) {
+        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
+        VStack(spacing: 7) {
             if isLoading {
                 ProgressView()
-                    .frame(width: 36, height: 36)
+                    .frame(width: 38, height: 38)
             } else {
-                AppIconTile(icon: icon, tint: tint, size: 36)
+                AppIconTile(assetIcon: assetIcon, tint: tint, size: 38)
             }
             Text(title)
-                .font(AppTheme.Typography.rowTitle)
+                .font(AppTheme.Typography.captionBold)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, AppTheme.Space.m)
+        .padding(.horizontal, AppTheme.Space.xs)
+        .background(
+            colorScheme == .dark
+                ? AppTheme.Palette.insetDark
+                : AppTheme.Palette.hairline.opacity(0.04),
+            in: shape
+        )
+        .contentShape(shape)
     }
 }
 

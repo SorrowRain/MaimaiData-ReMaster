@@ -33,6 +33,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>UIAppFonts</key>
+	<array>
+		<string>Torus-SemiBold.otf</string>
+	</array>
 	<key>SyncServiceHost</key>
 	<string>$(SYNC_SERVICE_HOST)</string>
 	<key>SyncServiceAccessKey</key>

@@ -82,6 +82,7 @@ import dev.sorrowrain.maimaidata.components.SyncStatusBanner
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
+import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
 import dev.sorrowrain.maimaidata.models.SongSortOption
 import dev.sorrowrain.maimaidata.services.DataSyncNotice
 import dev.sorrowrain.maimaidata.services.LocalDataStore
@@ -102,7 +103,8 @@ private val SongFilterCriteriaSaver = listSaver<SongFilterCriteria, Any>(
             c.useExactDS,
             c.exactDS,
             c.onlyFavorites,
-            c.sortOption.name
+            c.sortOption.name,
+            ArrayList(c.constantChangeFilters.map { it.name })
         )
     },
     restore = { list ->
@@ -116,7 +118,16 @@ private val SongFilterCriteriaSaver = listSaver<SongFilterCriteria, Any>(
             exactDS = list[5] as Double,
             onlyFavorites = list[6] as Boolean,
             sortOption = runCatching { SongSortOption.valueOf(list[7] as String) }
-                .getOrDefault(SongSortOption.DEFAULT_DESC)
+                .getOrDefault(SongSortOption.DEFAULT_DESC),
+            constantChangeFilters = if (list.size > 8) {
+                (list[8] as List<*>).mapNotNull { entry ->
+                    (entry as? String)?.let { name ->
+                        runCatching { ConstantChangeFilter.valueOf(name) }.getOrNull()
+                    }
+                }.toSet()
+            } else {
+                emptySet()
+            }
         )
     }
 )
@@ -635,6 +646,18 @@ private fun ActiveFilterSummaryCard(
                         style = CapsuleStyle.Filter,
                         onRemove = { onUpdate(criteria.copy(onlyFavorites = false)) }
                     )
+                }
+                ConstantChangeFilter.entries.forEach { filter ->
+                    if (filter in criteria.constantChangeFilters) {
+                        AppCapsuleLabel(
+                            text = "定数调整 · ${filter.title}",
+                            tint = filter.difficulty.color,
+                            style = CapsuleStyle.Filter,
+                            onRemove = {
+                                onUpdate(criteria.copy(constantChangeFilters = criteria.constantChangeFilters - filter))
+                            }
+                        )
+                    }
                 }
                 if (criteria.sortOption != SongSortOption.DEFAULT_DESC) {
                     AppCapsuleLabel(

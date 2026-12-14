@@ -127,6 +127,34 @@ struct SearchFilterSheet: View {
                             }
                         }
                     }
+
+                    // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
+                    AppSectionCard(
+                        title: "定数调整",
+                        subtitle: draft.constantChangeFilters.isEmpty ? nil : "已选 \(draft.constantChangeFilters.count) 项"
+                    ) {
+                        if !draft.constantChangeFilters.isEmpty {
+                            AppInlineButton(title: "清空", tint: .secondary) {
+                                draft.constantChangeFilters.removeAll()
+                            }
+                        }
+                    } content: {
+                        FlowLayout(spacing: AppTheme.Space.s, lineSpacing: AppTheme.Space.s) {
+                            ForEach(ConstantChangeFilter.allCases) { filter in
+                                FilterCapsuleChip(
+                                    title: filter.title,
+                                    isSelected: draft.constantChangeFilters.contains(filter),
+                                    selectedColor: filter.difficulty.color
+                                ) {
+                                    if draft.constantChangeFilters.contains(filter) {
+                                        draft.constantChangeFilters.remove(filter)
+                                    } else {
+                                        draft.constantChangeFilters.insert(filter)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)

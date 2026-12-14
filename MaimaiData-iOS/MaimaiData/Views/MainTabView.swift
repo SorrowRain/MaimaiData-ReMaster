@@ -7,11 +7,7 @@ struct MainTabView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            SongListView()
-                .background(
-                    TabCrossfadeBridge(selectedTab: selectedTab)
-                        .frame(width: 0, height: 0)
-                )
+            SongListView(selectedTab: selectedTab)
                 .tabItem {
                     Label("曲库", systemImage: "music.note.list")
                 }

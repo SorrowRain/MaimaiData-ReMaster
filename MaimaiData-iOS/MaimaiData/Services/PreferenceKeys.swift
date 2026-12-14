@@ -3,6 +3,8 @@ import Foundation
 /// UserDefaults / Keychain key names used by DataStore.
 enum PreferenceKeys {
     static let favorites = "favorite_ids"
+    static let recommendPinnedCharts = "recommend_pinned_charts"
+    static let recommendExcludedCharts = "recommend_excluded_charts"
     static let searchHistory = "search_history"
     static let activeProfileId = "active_score_profile_id"
     static let activeIdentityId = "active_player_identity_id"

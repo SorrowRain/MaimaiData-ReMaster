@@ -84,15 +84,88 @@ enum SyncMode: String, Codable, CaseIterable, Hashable {
     }
 }
 
+/// Player decoration (avatar / nameplate / trophy / ranks) carried per bound channel.
+/// All fields are optional: a missing field means "not provided by this source",
+/// so callers can retain the same account's previously known value instead of erasing it.
+struct PlayerDecoration: Codable, Equatable, Hashable, Sendable {
+    var iconId: Int?
+    var nameplateId: Int?
+    var trophyId: Int?
+    var courseRank: Int?
+    var classRank: Int?
+    var trophyName: String?
+    var trophyColor: String?
+    /// Player frame (background plate) asset id. CN `GetUserDataApi.frameId`
+    /// or LXNS `frame.id`; only positive values address a real asset.
+    var frameId: Int?
+    /// CN partner character id (`GetUserDataApi.partnerId`); LXNS has no counterpart.
+    var partnerId: Int?
+    /// Total awakening stars: CN `totalAwake`, LXNS `star`.
+    var totalAwake: Int?
+
+    init(
+        iconId: Int? = nil,
+        nameplateId: Int? = nil,
+        trophyId: Int? = nil,
+        courseRank: Int? = nil,
+        classRank: Int? = nil,
+        trophyName: String? = nil,
+        trophyColor: String? = nil,
+        frameId: Int? = nil,
+        partnerId: Int? = nil,
+        totalAwake: Int? = nil
+    ) {
+        self.iconId = iconId
+        self.nameplateId = nameplateId
+        self.trophyId = trophyId
+        self.courseRank = courseRank
+        self.classRank = classRank
+        self.trophyName = trophyName
+        self.trophyColor = trophyColor
+        self.frameId = frameId
+        self.partnerId = partnerId
+        self.totalAwake = totalAwake
+    }
+
+    /// Only positive ids can address a decoration asset / trophy metadata record.
+    var positiveIconId: Int? { iconId.flatMap { $0 > 0 ? $0 : nil } }
+    var positiveNameplateId: Int? { nameplateId.flatMap { $0 > 0 ? $0 : nil } }
+    var positiveTrophyId: Int? { trophyId.flatMap { $0 > 0 ? $0 : nil } }
+    var positiveFrameId: Int? { frameId.flatMap { $0 > 0 ? $0 : nil } }
+    var positivePartnerId: Int? { partnerId.flatMap { $0 > 0 ? $0 : nil } }
+
+    /// LXNS spelling of `totalAwake`.
+    var star: Int? { totalAwake }
+}
+
 struct SelfHostedBinding: Codable, Equatable, Hashable {
     let externalUserId: Int64
     var displayName: String
     var playerRating: Int?
     var boundAtEpochMs: Int64
     var iconId: Int? = nil
+    var nameplateId: Int? = nil
+    var trophyId: Int? = nil
+    var courseRank: Int? = nil
+    var classRank: Int? = nil
+    var trophyName: String? = nil
+    var trophyColor: String? = nil
+    // Full CN player profile (`GetUserDataApi`), persisted when a full sync
+    // provides it. All optional so legacy `player_identities_v3` JSON without
+    // these keys decodes unchanged; quick sync (which omits them) retains
+    // the values already stored for the same account.
+    var frameId: Int? = nil
+    var partnerId: Int? = nil
+    var highestRating: Int? = nil
+    var playCount: Int? = nil
+    var totalAwake: Int? = nil
+    var lastDataVersion: String? = nil
+    var lastPlayDate: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case externalUserId, displayName, playerRating, boundAtEpochMs, iconId
+        case nameplateId, trophyId, courseRank, classRank, trophyName, trophyColor
+        case frameId, partnerId, highestRating, playCount, totalAwake, lastDataVersion, lastPlayDate
     }
 
     init(
@@ -100,13 +173,39 @@ struct SelfHostedBinding: Codable, Equatable, Hashable {
         displayName: String,
         playerRating: Int?,
         boundAtEpochMs: Int64,
-        iconId: Int? = nil
+        iconId: Int? = nil,
+        nameplateId: Int? = nil,
+        trophyId: Int? = nil,
+        courseRank: Int? = nil,
+        classRank: Int? = nil,
+        trophyName: String? = nil,
+        trophyColor: String? = nil,
+        frameId: Int? = nil,
+        partnerId: Int? = nil,
+        highestRating: Int? = nil,
+        playCount: Int? = nil,
+        totalAwake: Int? = nil,
+        lastDataVersion: String? = nil,
+        lastPlayDate: String? = nil
     ) {
         self.externalUserId = externalUserId
         self.displayName = displayName
         self.playerRating = playerRating
         self.boundAtEpochMs = boundAtEpochMs
         self.iconId = iconId
+        self.nameplateId = nameplateId
+        self.trophyId = trophyId
+        self.courseRank = courseRank
+        self.classRank = classRank
+        self.trophyName = trophyName
+        self.trophyColor = trophyColor
+        self.frameId = frameId
+        self.partnerId = partnerId
+        self.highestRating = highestRating
+        self.playCount = playCount
+        self.totalAwake = totalAwake
+        self.lastDataVersion = lastDataVersion
+        self.lastPlayDate = lastPlayDate
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +215,79 @@ struct SelfHostedBinding: Codable, Equatable, Hashable {
         self.playerRating = try c.decodeIfPresent(Int.self, forKey: .playerRating)
         self.boundAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .boundAtEpochMs) ?? 0
         self.iconId = try c.decodeIfPresent(Int.self, forKey: .iconId)
+        self.nameplateId = try c.decodeIfPresent(Int.self, forKey: .nameplateId)
+        self.trophyId = try c.decodeIfPresent(Int.self, forKey: .trophyId)
+        self.courseRank = try c.decodeIfPresent(Int.self, forKey: .courseRank)
+        self.classRank = try c.decodeIfPresent(Int.self, forKey: .classRank)
+        self.trophyName = try c.decodeIfPresent(String.self, forKey: .trophyName)
+        self.trophyColor = try c.decodeIfPresent(String.self, forKey: .trophyColor)
+        self.frameId = try c.decodeIfPresent(Int.self, forKey: .frameId)
+        self.partnerId = try c.decodeIfPresent(Int.self, forKey: .partnerId)
+        self.highestRating = try c.decodeIfPresent(Int.self, forKey: .highestRating)
+        self.playCount = try c.decodeIfPresent(Int.self, forKey: .playCount)
+        self.totalAwake = try c.decodeIfPresent(Int.self, forKey: .totalAwake)
+        self.lastDataVersion = try c.decodeIfPresent(String.self, forKey: .lastDataVersion)
+        self.lastPlayDate = try c.decodeIfPresent(String.self, forKey: .lastPlayDate)
+    }
+
+    /// Applies a CN-direct profile onto this binding. Only positive asset ids
+    /// overwrite (quick sync returns empty ids and must not erase known
+    /// decoration); a changed trophy id clears stored trophy name/color so
+    /// they can never describe a different trophy. Absent scalar fields
+    /// (ranks, counters, version/date strings) retain the stored values.
+    mutating func applyCNProfile(
+        iconId: Int? = nil,
+        nameplateId: Int? = nil,
+        trophyId: Int? = nil,
+        frameId: Int? = nil,
+        partnerId: Int? = nil,
+        courseRank: Int? = nil,
+        classRank: Int? = nil,
+        highestRating: Int? = nil,
+        playCount: Int? = nil,
+        totalAwake: Int? = nil,
+        lastDataVersion: String? = nil,
+        lastPlayDate: String? = nil
+    ) {
+        func positive(_ value: Int?) -> Int? { value.flatMap { $0 > 0 ? $0 : nil } }
+        func cleaned(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let iconId = positive(iconId) { self.iconId = iconId }
+        if let nameplateId = positive(nameplateId) { self.nameplateId = nameplateId }
+        if let frameId = positive(frameId) { self.frameId = frameId }
+        if let partnerId = positive(partnerId) { self.partnerId = partnerId }
+        if let newTrophyId = positive(trophyId) {
+            if positive(self.trophyId) != newTrophyId {
+                self.trophyName = nil
+                self.trophyColor = nil
+            }
+            self.trophyId = newTrophyId
+        }
+        if let courseRank { self.courseRank = courseRank }
+        if let classRank { self.classRank = classRank }
+        if let highestRating { self.highestRating = highestRating }
+        if let playCount { self.playCount = playCount }
+        if let totalAwake { self.totalAwake = totalAwake }
+        if let lastDataVersion = cleaned(lastDataVersion) { self.lastDataVersion = lastDataVersion }
+        if let lastPlayDate = cleaned(lastPlayDate) { self.lastPlayDate = lastPlayDate }
+    }
+
+    var decoration: PlayerDecoration {
+        PlayerDecoration(
+            iconId: iconId,
+            nameplateId: nameplateId,
+            trophyId: trophyId,
+            courseRank: courseRank,
+            classRank: classRank,
+            trophyName: trophyName,
+            trophyColor: trophyColor,
+            frameId: frameId,
+            partnerId: partnerId,
+            totalAwake: totalAwake
+        )
     }
 }
 
@@ -127,9 +299,20 @@ struct LXNSBinding: Codable, Equatable, Hashable {
     var hasWriteScope: Bool
     var boundAtEpochMs: Int64
     var iconId: Int? = nil
+    var nameplateId: Int? = nil
+    var trophyId: Int? = nil
+    var courseRank: Int? = nil
+    var classRank: Int? = nil
+    var trophyName: String? = nil
+    var trophyColor: String? = nil
+    /// LXNS `frame.id` / `star` from the player payload; optional for legacy compatibility.
+    var frameId: Int? = nil
+    var star: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case authMethod, accountKey, displayName, friendCode, hasWriteScope, boundAtEpochMs, iconId
+        case nameplateId, trophyId, courseRank, classRank, trophyName, trophyColor
+        case frameId, star
     }
 
     init(
@@ -139,7 +322,15 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         friendCode: Int64?,
         hasWriteScope: Bool,
         boundAtEpochMs: Int64,
-        iconId: Int? = nil
+        iconId: Int? = nil,
+        nameplateId: Int? = nil,
+        trophyId: Int? = nil,
+        courseRank: Int? = nil,
+        classRank: Int? = nil,
+        trophyName: String? = nil,
+        trophyColor: String? = nil,
+        frameId: Int? = nil,
+        star: Int? = nil
     ) {
         self.authMethod = authMethod
         self.accountKey = accountKey
@@ -148,6 +339,14 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         self.hasWriteScope = hasWriteScope
         self.boundAtEpochMs = boundAtEpochMs
         self.iconId = iconId
+        self.nameplateId = nameplateId
+        self.trophyId = trophyId
+        self.courseRank = courseRank
+        self.classRank = classRank
+        self.trophyName = trophyName
+        self.trophyColor = trophyColor
+        self.frameId = frameId
+        self.star = star
     }
 
     init(from decoder: Decoder) throws {
@@ -159,6 +358,59 @@ struct LXNSBinding: Codable, Equatable, Hashable {
         self.hasWriteScope = try c.decodeIfPresent(Bool.self, forKey: .hasWriteScope) ?? false
         self.boundAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .boundAtEpochMs) ?? 0
         self.iconId = try c.decodeIfPresent(Int.self, forKey: .iconId)
+        self.nameplateId = try c.decodeIfPresent(Int.self, forKey: .nameplateId)
+        self.trophyId = try c.decodeIfPresent(Int.self, forKey: .trophyId)
+        self.courseRank = try c.decodeIfPresent(Int.self, forKey: .courseRank)
+        self.classRank = try c.decodeIfPresent(Int.self, forKey: .classRank)
+        self.trophyName = try c.decodeIfPresent(String.self, forKey: .trophyName)
+        self.trophyColor = try c.decodeIfPresent(String.self, forKey: .trophyColor)
+        self.frameId = try c.decodeIfPresent(Int.self, forKey: .frameId)
+        self.star = try c.decodeIfPresent(Int.self, forKey: .star)
+    }
+
+    /// Applies a freshly fetched LXNS decoration. Absent fields retain the
+    /// current values; a new trophy id replaces the trio as a group.
+    mutating func applyLXNSDecoration(_ decoration: PlayerDecoration) {
+        func positive(_ value: Int?) -> Int? { value.flatMap { $0 > 0 ? $0 : nil } }
+        func cleaned(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let iconId = decoration.positiveIconId { self.iconId = iconId }
+        if let nameplateId = decoration.positiveNameplateId { self.nameplateId = nameplateId }
+        if let frameId = decoration.positiveFrameId { self.frameId = frameId }
+        if let trophyId = decoration.positiveTrophyId {
+            let isSameTrophy = positive(self.trophyId) == trophyId
+            self.trophyId = trophyId
+            if let trophyName = cleaned(decoration.trophyName) {
+                self.trophyName = trophyName
+            } else if !isSameTrophy {
+                self.trophyName = nil
+            }
+            if let trophyColor = cleaned(decoration.trophyColor) {
+                self.trophyColor = trophyColor
+            } else if !isSameTrophy {
+                self.trophyColor = nil
+            }
+        }
+        if let courseRank = decoration.courseRank { self.courseRank = courseRank }
+        if let classRank = decoration.classRank { self.classRank = classRank }
+        if let star = decoration.totalAwake { self.star = star }
+    }
+
+    var decoration: PlayerDecoration {
+        PlayerDecoration(
+            iconId: iconId,
+            nameplateId: nameplateId,
+            trophyId: trophyId,
+            courseRank: courseRank,
+            classRank: classRank,
+            trophyName: trophyName,
+            trophyColor: trophyColor,
+            frameId: frameId,
+            totalAwake: star
+        )
     }
 }
 
@@ -299,6 +551,81 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
         return nil
     }
 
+    /// Resolved decoration for this archive only (never another archive's bindings).
+    ///
+    /// Resolution is per-field with CN Direct taking precedence over LXNS, except
+    /// that the trophy trio (`trophyId` / `trophyName` / `trophyColor`) is resolved
+    /// as a group matched on the chosen trophy id: a name/color is only surfaced
+    /// when it belongs to a source whose trophy id equals the resolved trophy id,
+    /// so a CN trophy id can never be paired with another trophy's name/color.
+    /// Asset ids (icon/nameplate/trophy) are only usable when positive; course and
+    /// class ranks pass through as provided by the winning source.
+    var resolvedDecoration: PlayerDecoration {
+        let direct = selfHosted?.decoration ?? PlayerDecoration()
+        let lxnsDecoration = lxns?.decoration ?? PlayerDecoration()
+
+        func cleaned(_ value: String?) -> String? {
+            guard let value else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let trophyId = direct.positiveTrophyId ?? lxnsDecoration.positiveTrophyId
+        let trophyName: String?
+        let trophyColor: String?
+        if let trophyId {
+            // Prefer the winning source's own metadata; fall back to the other
+            // source only when its trophy id is the very same id.
+            let directMatches = direct.positiveTrophyId == trophyId
+            let lxnsMatches = lxnsDecoration.positiveTrophyId == trophyId
+            trophyName = cleaned(directMatches ? direct.trophyName : nil)
+                ?? cleaned(lxnsMatches ? lxnsDecoration.trophyName : nil)
+            trophyColor = cleaned(directMatches ? direct.trophyColor : nil)
+                ?? cleaned(lxnsMatches ? lxnsDecoration.trophyColor : nil)
+        } else {
+            trophyName = nil
+            trophyColor = nil
+        }
+
+        return PlayerDecoration(
+            iconId: direct.positiveIconId ?? lxnsDecoration.positiveIconId,
+            nameplateId: direct.positiveNameplateId ?? lxnsDecoration.positiveNameplateId,
+            trophyId: trophyId,
+            courseRank: direct.courseRank ?? lxnsDecoration.courseRank,
+            classRank: direct.classRank ?? lxnsDecoration.classRank,
+            trophyName: trophyName,
+            trophyColor: trophyColor,
+            frameId: direct.positiveFrameId ?? lxnsDecoration.positiveFrameId,
+            partnerId: direct.positivePartnerId ?? lxnsDecoration.positivePartnerId,
+            totalAwake: direct.totalAwake ?? lxnsDecoration.totalAwake
+        )
+    }
+
+    /// Backfills trophy name/color fetched for `trophyId` (e.g. from the
+    /// persistent trophy-metadata cache after a B50 render) onto whichever
+    /// bound channel currently carries that exact trophy id. A binding whose
+    /// trophy id differs is left untouched, so metadata can never be paired
+    /// with a different trophy. Returns whether anything changed.
+    mutating func applyTrophyMetadata(trophyId: Int, name: String, color: String) -> Bool {
+        guard trophyId > 0 else { return false }
+        let cleanedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanedName.isEmpty else { return false }
+        let cleanedColor = color.trimmingCharacters(in: .whitespacesAndNewlines)
+        var changed = false
+        if var hosted = selfHosted, hosted.trophyId == trophyId {
+            if hosted.trophyName != cleanedName { hosted.trophyName = cleanedName; changed = true }
+            if hosted.trophyColor != cleanedColor { hosted.trophyColor = cleanedColor.isEmpty ? nil : cleanedColor; changed = true }
+            if changed { selfHosted = hosted }
+        }
+        if var lxnsBinding = lxns, lxnsBinding.trophyId == trophyId {
+            let before = lxnsBinding
+            if lxnsBinding.trophyName != cleanedName { lxnsBinding.trophyName = cleanedName }
+            if lxnsBinding.trophyColor != cleanedColor { lxnsBinding.trophyColor = cleanedColor.isEmpty ? nil : cleanedColor }
+            if lxnsBinding != before { lxns = lxnsBinding; changed = true }
+        }
+        return changed
+    }
+
     /// First grapheme of `primaryDisplayName` for the avatar fallback; ASCII letters are uppercased.
     var avatarInitial: String? {
         Self.avatarInitial(for: primaryDisplayName)
@@ -435,8 +762,53 @@ struct SyncBackendProfileDTO: Codable, Equatable {
     let iconId: Int?
     let nameplateId: Int?
     let trophyId: Int?
+    // Full-profile fields (`GetUserDataApi` on the CN-direct path). The
+    // explicit initializer defaults them to `nil` so older payloads/call
+    // sites that omit them still decode/compile (a defaulted `let` would
+    // drop out of the synthesized memberwise initializer entirely).
+    let frameId: Int?
+    let partnerId: Int?
+    let courseRank: Int?
+    let classRank: Int?
+    let highestRating: Int?
+    let playCount: Int?
+    let totalAwake: Int?
     let lastDataVersion: String?
     let lastPlayDate: String?
+
+    init(
+        userId: Int64,
+        userName: String?,
+        playerRating: Int?,
+        iconId: Int?,
+        nameplateId: Int?,
+        trophyId: Int?,
+        frameId: Int? = nil,
+        partnerId: Int? = nil,
+        courseRank: Int? = nil,
+        classRank: Int? = nil,
+        highestRating: Int? = nil,
+        playCount: Int? = nil,
+        totalAwake: Int? = nil,
+        lastDataVersion: String?,
+        lastPlayDate: String?
+    ) {
+        self.userId = userId
+        self.userName = userName
+        self.playerRating = playerRating
+        self.iconId = iconId
+        self.nameplateId = nameplateId
+        self.trophyId = trophyId
+        self.frameId = frameId
+        self.partnerId = partnerId
+        self.courseRank = courseRank
+        self.classRank = classRank
+        self.highestRating = highestRating
+        self.playCount = playCount
+        self.totalAwake = totalAwake
+        self.lastDataVersion = lastDataVersion
+        self.lastPlayDate = lastPlayDate
+    }
 }
 
 struct SyncBackendRecordDTO: Codable, Equatable {

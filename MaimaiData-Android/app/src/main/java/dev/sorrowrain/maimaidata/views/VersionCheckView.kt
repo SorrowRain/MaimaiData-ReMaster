@@ -18,7 +18,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Sync
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +38,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppLoadingState
@@ -224,7 +224,7 @@ fun VersionCheckScreen(
                                     onClick = { showPlateMenu = true }
                                 )
 
-                                DropdownMenu(
+                                AppDropdownMenu(
                                     expanded = showPlateMenu,
                                     onDismissRequest = { showPlateMenu = false },
                                     modifier = Modifier.heightIn(max = 380.dp)
@@ -379,7 +379,7 @@ fun VersionCheckScreen(
                                     onClick = { showDifficultyMenu = true }
                                 )
 
-                                DropdownMenu(
+                                AppDropdownMenu(
                                     expanded = showDifficultyMenu,
                                     onDismissRequest = { showDifficultyMenu = false }
                                 ) {

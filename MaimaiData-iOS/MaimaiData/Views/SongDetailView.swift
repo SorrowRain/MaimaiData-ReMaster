@@ -87,6 +87,14 @@ struct SongDetailView: View {
                 .sensoryFeedback(.impact(weight: .light), trigger: isFav)
                 .accessibilityLabel(isFav ? "取消收藏" : "收藏歌曲")
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                if !currentSong.isUtage, !chartsDesc.isEmpty {
+                    let chart = chartsDesc[min(selectedChartIndex, chartsDesc.count - 1)]
+                    if currentSong.numericId > 0 {
+                        chartPlanMenu(chart: chart)
+                    }
+                }
+            }
         }
         .sensoryFeedback(.selection, trigger: selectedChartIndex)
         .sensoryFeedback(.selection, trigger: currentSong.id)
@@ -105,6 +113,146 @@ struct SongDetailView: View {
             }) {
                 currentSong = refreshed
             }
+        }
+    }
+
+    // MARK: - Chart Plan Menu (wishlist / excluded list)
+
+    private func chartPlanMenu(chart currentChart: ResolvedChart) -> some View {
+        let keySongId = currentSong.numericId
+        let eligibleDifficulties: Set<DifficultyType> = [.expert, .master, .remaster]
+        let eligibleCharts = currentSong.resolvedCharts.filter {
+            $0.ds > 0 && eligibleDifficulties.contains($0.difficulty)
+        }
+
+        let pushable: [ResolvedChart] = store.isLoggedIn
+            ? ScoreRecommender.pushableCharts(
+                for: currentSong,
+                records: store.records,
+                best50: store.best50Summary,
+                region: store.serverRegion
+            )
+            : eligibleCharts.sorted { lhs, rhs in
+                if lhs.index == currentChart.index { return true }
+                if rhs.index == currentChart.index { return false }
+                return lhs.ds < rhs.ds
+            }
+
+        let managedOnlyCharts = eligibleCharts.filter { chart in
+            store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index) != .none
+                && !pushable.contains(where: { $0.index == chart.index })
+        }
+
+        return Menu {
+            if let primary = pushable.first {
+                let primaryStatus = store.recommendPlanStatus(songId: keySongId, difficultyIndex: primary.index)
+                let primaryShort = "\(primary.difficulty.shortName) \(String(format: "%.1f", primary.ds))"
+                let primaryLong = "\(difficultyLongName(primary.difficulty)) \(String(format: "%.1f", primary.ds))"
+                let otherCharts = Array(pushable.dropFirst()) + managedOnlyCharts
+
+                Section(primary.index == currentChart.index ? "当前 · \(primaryShort)" : "推荐 · \(primaryShort)") {
+                    Button {
+                        store.toggleRecommendPinned(songId: keySongId, difficultyIndex: primary.index)
+                        toast.show(primaryStatus == .pinned ? "已将 \(primaryLong) 移出规划清单" : "已将 \(primaryLong) 加入规划清单")
+                    } label: {
+                        Label(
+                            primaryStatus == .pinned ? "移出规划清单" : "加入规划清单",
+                            systemImage: primaryStatus == .pinned ? "bookmark.slash" : "bookmark.fill"
+                        )
+                    }
+
+                    Button(role: primaryStatus == .excluded ? nil : .destructive) {
+                        store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: primary.index)
+                        toast.show(primaryStatus == .excluded ? "已恢复 \(primaryLong) 的推荐" : "已将 \(primaryLong) 移入排除列表")
+                    } label: {
+                        Label(
+                            primaryStatus == .excluded ? "恢复推荐" : "不再推荐",
+                            systemImage: primaryStatus == .excluded ? "eye" : "eye.slash"
+                        )
+                    }
+                }
+
+                if !otherCharts.isEmpty {
+                    Menu {
+                        ForEach(otherCharts, id: \.index) { chart in
+                            let status = store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index)
+                            let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
+                            let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
+                            Section(shortLabel) {
+                                Button {
+                                    store.toggleRecommendPinned(songId: keySongId, difficultyIndex: chart.index)
+                                    toast.show(status == .pinned ? "已将 \(longLabel) 移出规划清单" : "已将 \(longLabel) 加入规划清单")
+                                } label: {
+                                    Label(
+                                        status == .pinned ? "移出规划清单" : "加入规划清单",
+                                        systemImage: status == .pinned ? "bookmark.slash" : "bookmark.fill"
+                                    )
+                                }
+
+                                Button(role: status == .excluded ? nil : .destructive) {
+                                    store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: chart.index)
+                                    toast.show(status == .excluded ? "已恢复 \(longLabel) 的推荐" : "已将 \(longLabel) 移入排除列表")
+                                } label: {
+                                    Label(
+                                        status == .excluded ? "恢复推荐" : "不再推荐",
+                                        systemImage: status == .excluded ? "eye" : "eye.slash"
+                                    )
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("其他难度", systemImage: "slider.horizontal.3")
+                    }
+                }
+            } else {
+                Section("推分规划") {
+                    Button {} label: {
+                        Label("该曲目已无推分空间", systemImage: "checkmark.circle")
+                    }
+                    .disabled(true)
+                }
+
+                if !managedOnlyCharts.isEmpty {
+                    Section("已标记谱面") {
+                        ForEach(managedOnlyCharts, id: \.index) { chart in
+                            let status = store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index)
+                            let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
+                            let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
+                            if status == .pinned {
+                                Button {
+                                    store.toggleRecommendPinned(songId: keySongId, difficultyIndex: chart.index)
+                                    toast.show("已将 \(longLabel) 移出规划清单")
+                                } label: {
+                                    Label("移出规划清单（\(shortLabel)）", systemImage: "bookmark.slash")
+                                }
+                            } else if status == .excluded {
+                                Button {
+                                    store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: chart.index)
+                                    toast.show("已恢复 \(longLabel) 的推荐")
+                                } label: {
+                                    Label("恢复推荐（\(shortLabel)）", systemImage: "eye")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("更多")
+    }
+
+    private func difficultyLongName(_ difficulty: DifficultyType) -> String {
+        switch difficulty {
+        case .basic: return "BASIC"
+        case .advanced: return "ADVANCED"
+        case .expert: return "EXPERT"
+        case .master: return "MASTER"
+        case .remaster: return "RE:MASTER"
+        case .utage: return "宴会場"
+        case .utagePlayer2: return "宴会場 2P"
+        case .unknown: return "?"
         }
     }
 
@@ -350,8 +498,7 @@ struct SongDetailView: View {
         )
         let dsTileTitle: String = {
             guard let old = chart.oldDs else { return "谱面定数" }
-            let prefix = store.serverRegion == .cn ? "旧" : "国服"
-            return String(format: "定数 (\(prefix)%.1f)", old)
+            return String(format: "定数 (旧%.1f)", old)
         }()
         let titleKey = currentSong.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let aliases = store.enableShowAlias
@@ -430,6 +577,7 @@ struct SongDetailView: View {
                             }
                         }
                     }
+
                 }
             }
 

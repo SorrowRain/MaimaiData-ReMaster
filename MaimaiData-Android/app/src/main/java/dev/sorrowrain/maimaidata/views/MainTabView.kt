@@ -105,6 +105,15 @@ data object RouteLevelCheck
 data object RouteCalculator
 
 @Serializable
+data object RouteCourseCheck
+
+@Serializable
+data object RouteScoreRecommend
+
+@Serializable
+data object RouteScoreRecommendDiscovery
+
+@Serializable
 data object RouteFinaleToDx
 
 @Serializable
@@ -199,9 +208,9 @@ private fun AppBottomTabBar(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = {
-                                    if (!isSelected) {
-                                        onSelect(tab.route)
-                                    }
+                                    // Always notify: re-tapping the current tab pops
+                                    // back to that tab's root destination.
+                                    onSelect(tab.route)
                                 }
                             ),
                         contentAlignment = Alignment.Center
@@ -284,6 +293,9 @@ fun MainTabView() {
         navController.popBackIfResumed()
     }
 
+    // Shared bucket/target session for 推分规划 (Level 1) + 系统推荐 (Level 2).
+    val scoreRecommendSession = rememberScoreRecommendSessionState()
+
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
@@ -293,9 +305,16 @@ fun MainTabView() {
                     tabs = rootTabs,
                     currentDestination = currentDestination,
                     onSelect = { route ->
+                        val isReselectingCurrentTab = rootTabs.any { spec ->
+                            spec.route == route && spec.matches(currentDestination)
+                        }
                         navController.navigate(route) {
-                            popUpTo(navController.graph.findStartDestination().id) {
-                                saveState = true
+                            if (isReselectingCurrentTab) {
+                                popUpTo(route) { inclusive = false }
+                            } else {
+                                popUpTo(navController.graph.findStartDestination().id) {
+                                    saveState = true
+                                }
                             }
                             launchSingleTop = true
                             restoreState = true
@@ -342,6 +361,8 @@ fun MainTabView() {
                     onNavigateVersionCheck = { navController.navigate(RouteVersionCheck) },
                     onNavigateLevelCheck = { navController.navigate(RouteLevelCheck) },
                     onNavigateCalculator = { navController.navigate(RouteCalculator) },
+                    onNavigateCourseCheck = { navController.navigate(RouteCourseCheck) },
+                    onNavigateScoreRecommend = { navController.navigate(RouteScoreRecommend) },
                     onNavigateAccountManagement = { navController.navigate(RouteAccounts) },
                     onNavigateIdentityDetail = { id -> navController.navigate(RouteIdentityDetail(id)) },
                     onOpenSong = navigateToSong
@@ -384,6 +405,30 @@ fun MainTabView() {
 
             composable<RouteCalculator> {
                 RatingCalculatorScreen(onBack = navigateBack)
+            }
+
+            composable<RouteCourseCheck> {
+                CourseCheckScreen(
+                    onBack = navigateBack,
+                    onOpenSong = navigateToSong
+                )
+            }
+
+            composable<RouteScoreRecommend> {
+                ScoreRecommendScreen(
+                    session = scoreRecommendSession,
+                    onBack = navigateBack,
+                    onNavigateDiscovery = { navController.navigate(RouteScoreRecommendDiscovery) },
+                    onOpenSong = navigateToSong
+                )
+            }
+
+            composable<RouteScoreRecommendDiscovery> {
+                ScoreRecommendDiscoveryScreen(
+                    session = scoreRecommendSession,
+                    onBack = navigateBack,
+                    onOpenSong = navigateToSong
+                )
             }
 
             composable<RouteFinaleToDx> {

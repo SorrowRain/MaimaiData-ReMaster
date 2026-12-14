@@ -350,6 +350,38 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertFalse(CNDirectSyncEngine.isTLSError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
     }
 
+    func testCN160LogoutPayloadAlwaysCarriesLoginTokenAndLoginLogoutDecoding() throws {
+        // CN 1.60 (舞萌 DX 2027): UserLogoutApi fixed to carry this session's login token, type 4.
+        let session: [String: any Sendable] = [
+            "userId": Int64(12345), "accessCode": "", "regionId": 1, "placeId": 2,
+            "clientId": "12345678ABCD", "loginDateTime": Int64(1_700_000_000), "token": "stale-token"
+        ]
+        let body = CNDirectSyncEngine.logoutRequestPayload(session: session, loginToken: "login-token-xyz")
+        XCTAssertEqual(body["token"] as? String, "login-token-xyz")
+        XCTAssertEqual(body["type"] as? Int, 4)
+        XCTAssertEqual(body["userId"] as? Int64, 12345)
+        XCTAssertEqual(body["accessCode"] as? String, "")
+        XCTAssertEqual(body["regionId"] as? Int, 1)
+        XCTAssertEqual(body["placeId"] as? Int, 2)
+        XCTAssertEqual(body["clientId"] as? String, "12345678ABCD")
+        XCTAssertEqual(body["loginDateTime"] as? Int64, 1_700_000_000)
+        // The token passed in is the one written (overwrites any stale session value).
+        let refreshed = CNDirectSyncEngine.logoutRequestPayload(session: session, loginToken: "fresh-token")
+        XCTAssertEqual(refreshed["token"] as? String, "fresh-token")
+        XCTAssertEqual(refreshed["type"] as? Int, 4)
+
+        // CN 1.60 UserLoginApi response has no `token` field.
+        let login = try JSONDecoder().decode(CNDirectSyncEngine.LoginResponse.self, from: Data(#"{"returnCode":1}"#.utf8))
+        XCTAssertEqual(login.returnCode, 1)
+        // CN 1.60 UserLogoutApi response adds `token` (ignored); returnCode may be omitted.
+        let logout = try JSONDecoder().decode(CNDirectSyncEngine.LogoutResponse.self, from: Data(#"{"returnCode":1,"token":"logout-token"}"#.utf8))
+        XCTAssertEqual(logout.returnCode, 1)
+        let logoutWithoutCode = try JSONDecoder().decode(CNDirectSyncEngine.LogoutResponse.self, from: Data(#"{"token":"logout-token"}"#.utf8))
+        XCTAssertNil(logoutWithoutCode.returnCode)
+        let emptyLogout = try JSONDecoder().decode(CNDirectSyncEngine.LogoutResponse.self, from: Data(#"{}"#.utf8))
+        XCTAssertNil(emptyLogout.returnCode)
+    }
+
     func testSignedEnvelopeVerificationVectors() throws {
         let vectors = try loadInfraSecurityVectors()
         for vector in vectors.envelopeCases {
@@ -423,7 +455,11 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             XCTAssertEqual(actual.fc, exp.fc)
             XCTAssertEqual(actual.fs, exp.fs)
             XCTAssertEqual(actual.dxScore, exp.dxScore)
-            XCTAssertEqual(actual.computedRating, exp.ra)
+            // Shared vectors encode the pre-2027 CN rule (no AP bonus); iOS CN
+            // grants AP+1 from 2027, so each non-Utage AP/AP+ record is +1
+            // until Android migrates (see SHARED_SPEC stage note).
+            let expectedRa = exp.ra + ((exp.ra > 0 && (exp.fc == "ap" || exp.fc == "app")) ? 1 : 0)
+            XCTAssertEqual(actual.computedRating, expectedRa)
             XCTAssertEqual(actual.rate, exp.rate)
         }
 
@@ -443,7 +479,9 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             XCTAssertEqual(actual.fc, exp.fc)
             XCTAssertEqual(actual.fs, exp.fs)
             XCTAssertEqual(actual.dxScore, exp.dxScore)
-            XCTAssertEqual(actual.computedRating, exp.ra)
+            // CN 2027 AP+1 adjustment over the shared vector (see above).
+            let expectedRa = exp.ra + ((exp.ra > 0 && (exp.fc == "ap" || exp.fc == "app")) ? 1 : 0)
+            XCTAssertEqual(actual.computedRating, expectedRa)
             XCTAssertEqual(actual.rate, exp.rate)
         }
     }
@@ -490,9 +528,11 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             records: bundle.cnRatingSnapshot.records,
             songsById: songsById
         )
-        XCTAssertEqual(snapshot.cnRating, bundle.cnRatingSnapshot.expected.cnRating)
-        XCTAssertEqual(snapshot.b35Rating, bundle.cnRatingSnapshot.expected.b35Rating)
-        XCTAssertEqual(snapshot.b15Rating, bundle.cnRatingSnapshot.expected.b15Rating)
+        // Vector totals predate CN AP+1: its three non-Utage AP records gain
+        // +1 each on iOS (two in B35, one in B15) from CN 2027 onward.
+        XCTAssertEqual(snapshot.cnRating, bundle.cnRatingSnapshot.expected.cnRating + 3)
+        XCTAssertEqual(snapshot.b35Rating, bundle.cnRatingSnapshot.expected.b35Rating + 2)
+        XCTAssertEqual(snapshot.b15Rating, bundle.cnRatingSnapshot.expected.b15Rating + 1)
     }
 
     func testMechanicalLegacyProfileUpgradeAndHistoryStore() throws {
@@ -600,7 +640,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertFalse(entries[0].isBadgeBaseline)
         XCTAssertTrue(entries[1].isBadgeBaseline)
         XCTAssertFalse(entries[2].isBadgeBaseline)
-        XCTAssertEqual(entries[1].cnRating, 911)
+        XCTAssertEqual(entries[1].cnRating, 914) // 911 vector total + 3 CN AP+1 bonuses (2027)
         XCTAssertEqual(entries[1].playedSongsCount, 4)
 
         try store.deleteHistory(for: targetId)
@@ -625,7 +665,8 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             title: "True Love Song",
             type: "SD"
         )
-        XCTAssertEqual(apRec.projected(onto: stdSong, region: .cn).computedRating, 279)
+        // All regions grant AP+1 from CN 2027 / CiRCLE onward.
+        XCTAssertEqual(apRec.projected(onto: stdSong, region: .cn).computedRating, 280)
         XCTAssertEqual(apRec.projected(onto: stdSong, region: .jp).computedRating, 280)
 
         let utageSong = try XCTUnwrap(songsById[110281])
@@ -705,7 +746,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(normalized[0].fs, "fsd")
         XCTAssertEqual(normalized[0].dxScore, 1800)
 
-        // 3. INTL projection preserves no-AP-bonus rule without mutating base record
+        // 3. INTL projection applies the AP bonus without mutating the base record
         let bundle = try loadVectors()
         let songsById = Dictionary(uniqueKeysWithValues: bundle.songs.map { ($0.numericId, $0) })
         let stdSong = try XCTUnwrap(songsById[8])
@@ -1144,7 +1185,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         let entries = store.loadHistory(for: targetId)
         XCTAssertEqual(entries.count, 1)
         XCTAssertEqual(entries[0].timestampEpochMs, 500)
-        XCTAssertEqual(entries[0].cnRating, 911)
+        XCTAssertEqual(entries[0].cnRating, 914) // 911 vector total + 3 CN AP+1 bonuses (2027)
     }
 
     func testSyncDiagnosticsRedactsSensitiveTokens() {

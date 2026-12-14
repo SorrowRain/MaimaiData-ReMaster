@@ -64,6 +64,14 @@ data class LXNSCollectionRef(
     val id: Int = 0
 )
 
+/** Trophy reference embedded in the LXNS player payload (`trophy` object). Also the shape of the public trophy metadata endpoint's `data` object. */
+@Serializable
+data class LXNSTrophy(
+    val id: Int = 0,
+    val name: String? = null,
+    val color: String? = null
+)
+
 @Serializable
 data class LXNSPlayer(
     val name: String,
@@ -72,8 +80,56 @@ data class LXNSPlayer(
     @SerialName("course_rank") val courseRank: Int? = null,
     @SerialName("class_rank") val classRank: Int? = null,
     @SerialName("upload_time") val uploadTime: String? = null,
-    val icon: LXNSCollectionRef? = null
-)
+    val icon: LXNSCollectionRef? = null,
+    @SerialName("name_plate") val namePlate: LXNSCollectionRef? = null,
+    val trophy: LXNSTrophy? = null,
+    val frame: LXNSCollectionRef? = null,
+    val star: Int? = null
+) {
+    /**
+     * Decoration carried by this player payload. Non-positive asset ids and
+     * blank trophy name/color are treated as absent (callers retain prior
+     * same-account values for absent fields); ranks pass through as-is.
+     */
+    val decoration: PlayerDecoration
+        get() {
+            fun positiveId(value: Int?): Int? = value?.takeIf { it > 0 }
+            fun cleaned(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
+            val trophyId = positiveId(trophy?.id)
+            return PlayerDecoration(
+                iconId = positiveId(icon?.id),
+                nameplateId = positiveId(namePlate?.id),
+                trophyId = trophyId,
+                courseRank = courseRank,
+                classRank = classRank,
+                trophyName = if (trophyId == null) null else cleaned(trophy?.name),
+                trophyColor = if (trophyId == null) null else cleaned(trophy?.color),
+                frameId = positiveId(frame?.id),
+                totalAwake = star
+            )
+        }
+}
+
+/**
+ * `POST /api/v0/user/maimai/player` body. Every field is optional and
+ * omitted when `null`, so a partial local profile never clears cloud fields.
+ */
+@Serializable
+data class LXNSPlayerProfilePayload(
+    val name: String? = null,
+    val rating: Int? = null,
+    @SerialName("course_rank") val courseRank: Int? = null,
+    @SerialName("class_rank") val classRank: Int? = null,
+    val star: Int? = null,
+    val icon: LXNSCollectionRef? = null,
+    @SerialName("name_plate") val namePlate: LXNSCollectionRef? = null,
+    val frame: LXNSCollectionRef? = null,
+    val trophy: LXNSCollectionRef? = null
+) {
+    val isEmpty: Boolean
+        get() = name == null && rating == null && courseRank == null && classRank == null &&
+            star == null && icon == null && namePlate == null && frame == null && trophy == null
+}
 
 @Serializable
 data class LXNSScore(

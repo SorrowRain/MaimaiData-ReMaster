@@ -5,6 +5,8 @@
 - **Android 端 (Jetpack Compose)**：`./MaimaiData-Android/`（详见 `./MaimaiData-Android/AGENTS.md`）
 - **共享业务与接口契约**：`./SHARED_SPEC.md`
 
+业务硬契约以 `SHARED_SPEC.md` 为准，平台规范以两端 `AGENTS.md` 为准；页面现状以双端源码为准，不在此复述页面结构。
+
 ---
 
 ## 防偏移铁律（任何新需求或 Bug 修复必读）
@@ -21,9 +23,3 @@
      - iOS：`xcodebuild test` 零警告通过
      - Android：`./gradlew testDebugUnitTest assembleDebug` 零警告通过
    - 若涉及数据源、节流阈值、算分公式或牌子规则变更，同步更新 `./SHARED_SPEC.md` 与双端对等的单元测试用例。
-
-## 当前双端同步边界
-
-设置页顶部采用成绩档案卡，下面为「偏好与数据」「支持与关于」两组五行结构，二级页对应「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」和「关于 Re:MaiData」。直连、引导配置、隐私清单、反馈、崩溃摘要与边缘服务代码分别维护在两端对应的 `Services` / `services`、`PrivacyInfo.xcprivacy` 与 `cloudflare-edge` 中。
-
-Rating 首页依次展示公告、档案卡、生成 B50 / 牌子进度 / 等级进度 / Ra 计算器 2×2 功能卡及旧版本 B35、现行版本 B15 两张分区卡（卡内双列成绩），支持同步、下拉刷新与 B50 图片预览。曲库标题显示当前区服并提供三区服原生下拉菜单，区服切换调用现有 DataStore 入口。

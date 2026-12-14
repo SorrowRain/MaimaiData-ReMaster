@@ -59,25 +59,21 @@ struct RatingCalculatorView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                AppSegmentedControl(
-                    options: CalculatorMode.allCases.map(\.title),
-                    selectedIndex: mode.rawValue
-                ) { index in
-                    withAnimation(.snappy(duration: 0.22)) {
-                        mode = CalculatorMode.allCases[index]
+                AppSegmentedPager(
+                    pages: CalculatorMode.allCases,
+                    selection: $mode,
+                    accessibilityTitle: "计算模式",
+                    horizontalPadding: AppTheme.pagePadding,
+                    title: \.title
+                ) { page in
+                    switch page {
+                    case .singleSong:
+                        singleSongSection
+                    case .targetReverse:
+                        reverseTargetSection
                     }
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("计算模式")
-
-                switch mode {
-                case .singleSong:
-                    singleSongSection
-                case .targetReverse:
-                    reverseTargetSection
-                }
             }
-            .padding(.horizontal, AppTheme.pagePadding)
             .padding(.vertical, AppTheme.Space.m)
             .dismissKeyboardOnTap()
         }
@@ -85,9 +81,11 @@ struct RatingCalculatorView: View {
         .appPageBackground()
         .navigationTitle("Rating 计算器")
         .navigationBarTitleDisplayMode(.inline)
-        .sensoryFeedback(.selection, trigger: mode)
         .sensoryFeedback(.selection, trigger: intPart)
         .sensoryFeedback(.selection, trigger: decPart)
+        .onChange(of: mode) { _, _ in
+            KeyboardDismiss.hide()
+        }
     }
 
     // MARK: - Mode 1: Dual-Slider Constant Picker + Tier Reference Table

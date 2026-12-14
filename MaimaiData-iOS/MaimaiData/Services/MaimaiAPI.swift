@@ -629,6 +629,87 @@ enum MaimaiAPI {
         }
     }
 
+    // MARK: - 6b. LXNS Player Profile Upload (best-effort)
+
+    /// Builds the `POST /user/maimai/player` payload, keeping only fields
+    /// that carry real data: a trimmed non-empty `name` and positive-integer
+    /// `rating` / ranks / `star` / collection ids. Zero or blank values are
+    /// omitted entirely so uploading a profile can never clear cloud data
+    /// the local archive simply does not know about.
+    static func makeLXNSPlayerProfilePayload(
+        name: String?,
+        rating: Int?,
+        courseRank: Int?,
+        classRank: Int?,
+        star: Int?,
+        iconId: Int?,
+        nameplateId: Int?,
+        frameId: Int?,
+        trophyId: Int?
+    ) -> LXNSPlayerProfilePayload {
+        func positive(_ value: Int?) -> Int? { value.flatMap { $0 > 0 ? $0 : nil } }
+        func ref(_ value: Int?) -> LXNSCollectionRef? { positive(value).map(LXNSCollectionRef.init(id:)) }
+        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LXNSPlayerProfilePayload(
+            name: (trimmedName?.isEmpty == false) ? trimmedName : nil,
+            rating: positive(rating),
+            courseRank: positive(courseRank),
+            classRank: positive(classRank),
+            star: positive(star),
+            icon: ref(iconId),
+            namePlate: ref(nameplateId),
+            frame: ref(frameId),
+            trophy: ref(trophyId)
+        )
+    }
+
+    static func uploadLXNSPlayerProfile(_ payload: LXNSPlayerProfilePayload, bearerToken: String) async throws {
+        try await uploadLXNSPlayerProfile(payload, headerField: "Authorization", headerValue: "Bearer \(bearerToken)")
+    }
+
+    static func uploadLXNSPlayerProfile(_ payload: LXNSPlayerProfilePayload, personalToken: String) async throws {
+        try await uploadLXNSPlayerProfile(
+            payload,
+            headerField: "X-User-Token",
+            headerValue: personalToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+    }
+
+    private static func uploadLXNSPlayerProfile(
+        _ payload: LXNSPlayerProfilePayload,
+        headerField: String,
+        headerValue: String
+    ) async throws {
+        guard !payload.isEmpty else { return }
+        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player") else {
+            throw MaimaiAPIError.invalidURL
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(headerValue, forHTTPHeaderField: headerField)
+        req.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
+        req.httpBody = try JSONEncoder().encode(payload)
+
+        let (data, resp) = try await session.data(for: req)
+        guard let httpResp = resp as? HTTPURLResponse else {
+            throw MaimaiAPIError.httpError(-1, "无效响应")
+        }
+        if httpResp.statusCode == 401 {
+            let msg = extractErrorMessage(from: data) ?? "落雪凭据已过期，请重新授权"
+            throw MaimaiAPIError.unauthorized(msg)
+        }
+        if httpResp.statusCode == 403 {
+            let msg = extractErrorMessage(from: data) ?? "落雪账号缺少玩家资料写入权限，请重新授权"
+            throw MaimaiAPIError.httpError(403, msg)
+        }
+        try validateHTTP(resp, data: data)
+        if let env = try? JSONDecoder().decode(LXNSAPIEnvelope<String>.self, from: data),
+           !env.success, env.code != 0 {
+            throw MaimaiAPIError.httpError(env.code, env.message)
+        }
+    }
+
     // MARK: - 7. Self-Hosted Sync Backend Client
 
     private static let backendClientVersion = "2.0.0"
@@ -770,5 +851,79 @@ enum MaimaiAPI {
             }
             throw MaimaiAPIError.httpError(httpResp.statusCode, extractErrorMessage(from: data))
         }
+    }
+
+    /// Fetches public trophy metadata over the shared session and persists
+    /// a successful result into `TrophyMetadataCache`. Returns `nil` on any
+    /// failure (invalid id, non-2xx, timeout, undecodable payload, or a
+    /// payload for a different trophy id); callers fall back to cache/defaults.
+    static func fetchLXNSTrophy(id: Int) async -> (name: String, color: String)? {
+        guard id > 0, let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/trophy/\(id)") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 8)
+        request.httpMethod = "GET"
+        request.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  !data.isEmpty else { return nil }
+            let trophy: LXNSTrophy?
+            if let envelope = try? JSONDecoder().decode(LXNSAPIEnvelope<LXNSTrophy>.self, from: data),
+               envelope.success {
+                trophy = envelope.data
+            } else {
+                trophy = try? JSONDecoder().decode(LXNSTrophy.self, from: data)
+            }
+            guard let trophy, trophy.id == id else { return nil }
+            let name = trophy.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !name.isEmpty else { return nil }
+            let color = trophy.color?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            TrophyMetadataCache.shared.store(name: name, color: color, for: id)
+            return (name: name, color: color)
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// `POST /api/v0/user/maimai/player` body. Every field is optional and
+/// omitted when `nil`, so a partial local profile never clears cloud fields.
+struct LXNSPlayerProfilePayload: Encodable, Equatable {
+    let name: String?
+    let rating: Int?
+    let courseRank: Int?
+    let classRank: Int?
+    let star: Int?
+    let icon: LXNSCollectionRef?
+    let namePlate: LXNSCollectionRef?
+    let frame: LXNSCollectionRef?
+    let trophy: LXNSCollectionRef?
+
+    enum CodingKeys: String, CodingKey {
+        case name, rating, star, icon, frame, trophy
+        case courseRank = "course_rank"
+        case classRank = "class_rank"
+        case namePlate = "name_plate"
+    }
+
+    var isEmpty: Bool {
+        name == nil && rating == nil && courseRank == nil && classRank == nil
+            && star == nil && icon == nil && namePlate == nil && frame == nil && trophy == nil
+    }
+}
+
+// MARK: - Player Decoration Trophy Metadata (persistent cache)
+
+extension PlayerDecoration {
+    /// Fetches public trophy metadata (`name` / `color`) for a trophy id from the
+    /// LXNS public endpoint over the shared `MaimaiAPI` session (no throwaway
+    /// ephemeral session, no credential header). A successful fetch is written
+    /// to `TrophyMetadataCache` so later renders/backfills reuse it offline.
+    /// Cache-first lookup is the caller's job (`Best50Renderer`); this
+    /// function always attempts the network fetch and falls back to `nil`
+    /// on invalid id, non-2xx, timeout, undecodable payload, or a payload
+    /// for a different trophy id.
+    static func fetchTrophy(id: Int) async -> (name: String, color: String)? {
+        await MaimaiAPI.fetchLXNSTrophy(id: id)
     }
 }

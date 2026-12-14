@@ -1,104 +1,42 @@
-# MaimaiData-Android 架构与开发规范 (Agent & Developer Guide)
+# MaimaiData-Android 架构与开发规范
 
-本文档定义 `MaimaiData-Android`（Kotlin + Jetpack Compose + Material 3）的分层职责、设计令牌、公共组件选型及核心业务不变量。所有功能与业务规则与同级目录 `../MaimaiData-iOS` 及 `../SHARED_SPEC.md` 保持 1:1 严格对齐，同时在交互细节上遵循原生 Material Design 3 极简规范。
+本文件只记录 Android 平台分层、Compose/M3 规范与防回归不变量，与 iOS `AGENTS.md` 同构。共享业务/算分/同步契约见 `../SHARED_SPEC.md`；字阶与组件以源码为准（`theme/AppTheme.kt`、`components/`），不在此抄表。改 UI 前按根 `AGENTS.md` 与 iOS 对端源码逐块对照。
 
----
+## 1. 分层边界
 
-## 1. 目录结构与分层边界
+顶层仅分层、不逐文件注释：
 
-```text
-app/src/main/java/dev/sorrowrain/maimaidata/
-├── MaimaiDataApplication.kt         # Application 入口（初始化全局 DataStore 单例与 Coil ImageLoader）
-├── MainActivity.kt                  # Edge-to-Edge Activity 入口 + 落雪 OAuth Deep Link onNewIntent 分发
-├── theme/
-│   └── AppTheme.kt                  # Material 3 主题封装、锁定街机色板 Palette、间距 Space、圆角 Radius、字阶 AppTypography
-├── components/                      # 跨页面复用的标准 Compose 组件（严禁在 views/ 内重复编写野生通用组件）
-│   ├── Badges.kt                    # 胶囊标签、统计砖块、难度定数徽章、分类胶囊、谱面类型角标、封面框、筛选 Chip
-│   ├── Buttons.kt                   # 主/次操作按钮、行内胶囊按钮 AppInlineButton、菜单触发胶囊 AppMenuCapsule、圆形图标按钮、共用底槽与滑动选中块 AppSegmentedTrack、单行分段选择器 AppSegmentedControl
-│   ├── Checklist.kt                 # 进度表顶部完成度统计头 ChecklistStatsHeader（复用 AppSegmentedTrack 承载两行彩色统计分段）、自适应网格 ChecklistSongGrid 与曲绘网格单元 ChecklistSongTile
-│   ├── Containers.kt                # AppCard / AppSectionCard、共用工具图标底块 AppIconTile、内嵌分组与行、AppExternalLinkRow
-│   ├── RatingTierTable.kt           # 分段达成率与单曲分 / B50 净涨分三列对照表（详情页与计算器共用）
-│   ├── Feedback.kt                    # 底部弹窗标题头 AppSheetHeader、底部轻提示 ToastState / StatusToastHost、同步横幅、弹窗 AppErrorDialog / AppConfirmDialog、加载与空状态
-│   └── Forms.kt                       # 标准输入框 AppTextField / AppSecureField、带可选扫码与粘贴图标按钮输入框 AppPasteField、无刻度极简离散滑条 AppSlider、带标签滑条行 AppLabeledSliderRow
-├── bridges/
-│   └── SystemBridges.kt             # MediaStore 保存相册、FileProvider 系统分享、外部链接打开器 ExternalLinkLauncher、双指/双击缩放图片容器 ZoomableImageBox 与全屏预览弹窗 PhotoPreviewDialog 与二维码扫码弹窗 QRScannerDialog
-├── models/
-│   ├── SongData.kt                  # 曲目与谱面模型、物量解析 ResolvedChart、多源封面候选地址与同曲别名融合
-│   ├── DifficultyType.kt            # 谱面难度枚举及浅色/深色对比度适配色
-│   ├── MaimaiConstants.kt           # 分类、等级、三区服版本常量与 PRiSM / CiRCLE 评级贴图资源映射
-│   ├── RatingCalculator.kt          # 单曲算分（含外服 AP +1）、目标总分二分反推、全曲库最大物量统计
-│   ├── RecordModels.kt              # 成绩记录、进度统计、筛选条件模型及旧版 ScoreProfile（升级用）
-│   ├── SyncModels.kt                # v3 PlayerIdentity 多渠道绑定模型（含 B50 玩家图片名称）、同步规划 SyncPlan、国服直连 DTO、上传摘要与历史快照模型
-│   ├── LXNSModels.kt                # 落雪 OAuth / 成绩 / 曲库模型与三区服通用牌子范围模型 PlateCheckScope
-│   └── Extensions.kt                # 颜色提亮扩展、版本号按段数值比较 VersionString
-├── services/
-│   ├── DataStore.kt                 # 全局状态中心（单飞同步任务追踪、双查分器并发最优合并、已删除国服曲目解析层、三级防刷、多区服与多渠道身份管理、B50 拆表）
-│   ├── SyncDiagnostics.kt           # 脱敏同步/上传异步磁盘诊断日志
-│   ├── BootstrapService.kt          # 已签名引导配置、公告与功能停用开关
-│   ├── DirectSyncConfigService.kt   # 已签名国服直连配置与版本缓存
-│   ├── SignedEnvelopeVerifier.kt    # P-256 信封验签
-│   ├── FeedbackService.kt           # 主动反馈提交与附件脱敏
-│   ├── CrashReportStore.kt          # 本机崩溃摘要
-│   ├── SyncServiceConfig.kt         # 编译期注入的可选自定义同步服务配置解析（BuildConfig <- local.properties，不落盘、无 UI 入口）
-│   ├── MaimaiAPI.kt                 # 无状态 OkHttp 网络层（国服直连后端、落雪公共/OAuth/上传、水鱼读写/拟合定数、Zetaraku & DXRating）
-│   ├── ScoreSyncEngine.kt           # 纯函数成绩合并引擎（快速/完整/双端合并、水鱼/落雪纯净国服增量写回、CN Rating 快照、v2->v3 升级）
-│   ├── SyncHistoryStore.kt          # 追加写 JSONL (`history_identity_<uuid>.jsonl`) 趋势快照存储
-│   ├── LXNSCatalogConverter.kt      # 落雪公共曲库/双人宴谱转换、三区服牌子规则构建与落雪成绩转换纯函数
-│   ├── ZetarakuCatalogConverter.kt  # 日服/国际服曲库转换器与已打过国服删除曲解析还原层 (`resolveDeletedCNSongs`)
-│   ├── AccountCredentialStore.kt    # AndroidKeyStore (AES-256-GCM) v3 多渠道身份与分槽位凭据加密存储（含 loadFailed 写保护与 1:1 升级）
-│   ├── ImageLoader.kt               # Coil 3 多源降级曲绘加载组件 CoverImageView 与磁盘缓存体积管理
-│   ├── Best50Renderer.kt            # Best 50 成绩图原生 Bitmap + Canvas 离屏渲染引擎
-│   ├── SongFilter.kt                # 纯函数曲库多维筛选与排序（支持 playedSongIds 过滤未打过的删除曲）
-│   └── PreferenceKeys.kt            # SharedPreferences 键名常量
-└── views/                           # 业务页面（仅负责页面级状态连接与标准组件组装）
-    ├── MainTabView.kt               # Material 3 NavigationBar 底部三栏与全局 NavigationHost
-    ├── SongListView.kt              # 曲库区服标题菜单、曲目列表（隐藏行内 BPM、标注国服已删除曲）、胶囊搜索栏、最近搜索与已筛选摘要
-    ├── SearchFilterSheet.kt         # ModalBottomSheet 多维筛选弹窗
-    ├── SongDetailView.kt            # 曲目详情、难度切换、拟合定数、物量条、宴谱说明与三列分段算分表
-    ├── CoverZoomView.kt             # 高清封面全屏缩放预览、保存相册与系统分享弹窗
-    ├── RatingToolsView.kt           # Rating 与查分主页（档案卡、2×2 功能卡、B35 / B15 分区卡内双列成绩、下拉同步与 B50 图片生成预览）
-    ├── RatingCalculatorView.kt      # 定数双滑块分段算分 + 目标总分反推二级页
-    ├── VersionCheckView.kt          # 国服 / 国际服 / 日服统一牌子进度表（右上切换牌子、完成度栏切换难度）
-    ├── LevelCheckView.kt            # 1～15 级定数分组全难度进度表
-    ├── FinaleToDxView.kt            # 旧框判定换算 DX 达成率工具（保留实现，待后续重构挂载）
-    ├── SettingsView.kt              # 顶部成绩档案卡 + 2 组 5 行设置页（检索与显示、数据与缓存、隐私与统计、反馈与交流、关于 Re:MaiData 二级页）
-    ├── AccountManagementView.kt     # L1 成绩档案列表（单行名称/当前标识/绑定摘要 + 添加档案与切换激活档案）
-    ├── IdentityDetailView.kt        # L2 成绩档案详情页（ID、B50 玩家图片名称开关、上次同步时间、SyncPlan 动态同步区、上传查分器与渠道管理）
-    └── LoginSheet.kt                # L3 ModalBottomSheet 弹窗（AddIdentitySheet 新增档案、主/次分层 ChannelBindSheet 渠道绑定、FullSyncSheet 完整同步）
-```
+| 目录 | 职责 |
+| :--- | :--- |
+| `theme/`（`AppTheme.kt`） | 唯一设计令牌源：M3 色板/锁定街机色、间距、圆角、字阶 |
+| `components/` | 跨页面标准组件；严禁在 `views/` 手写野生通用组件 |
+| `bridges/`（`SystemBridges.kt`） | 相册、分享、外链、图片缩放/预览、扫码桥接 |
+| `models/` | 曲目/成绩/身份模型、算分纯函数、R8-safe 资源映射 |
+| `services/` | `DataStore`（单飞同步/合并/三级防刷/B50 拆表）、网络、凭据存储、图片加载、B50 渲染、引导/直连配置 |
+| `views/` | 仅页面状态连接与标准组件组装 |
 
----
+依赖单向：`views/` → `components/`、`theme/`、`models/`、`services/`；`components/` 不得依赖页面状态。跨 2+ 页面复用的 UI 单元沉淀到 `components/`；复杂计算/排序/解析放 `models/`/`services/` 纯函数并补单元测试，禁埋入 Composable。
 
-## 2. 核心设计规范与不变量
+## 2. 设计规范（查阅源码，不抄表）
 
-1. **禁止野生通用组件 & 实色收敛卡片**：凡在 2 个及以上页面复用的 UI 单元，一律沉淀在 `components/`；禁止在 `views/` 中散落手写 `Color(0xFF...)` 字面量，统一使用 `AppTheme` 与 `MaterialTheme.colorScheme`。主次按钮使用实色语义填充，去掉多余外描边。
-2. **内嵌列表几何规范**：`AppInsetGroup` 采用无描边柔和实底填充并统一裁切 `Radius.inset`（`12.dp`），行间统一使用通栏 `HorizontalDivider`（禁止左侧缩进留白），选中态统一使用 `Modifier.appInsetRowHighlight` 绘制显式矩形底色。
-3. **中文输入法与并发不变量**：
-   - `SongFilterCriteria.isActive` 严禁包含 `keyword.isNotEmpty()`，防止中文输入法上屏瞬间筛选摘要卡片闪动。
-   - 落雪 OAuth `refresh_token` 严格使用按档案 UUID 隔离的 `Mutex` 单飞刷新并立即落盘。
-   - 下拉刷新网络请求运行在独立的 `SupervisorJob` 作用域中，防止界面重绘取消请求；异步加载本地成绩缓存受 `recordsEpoch` 保护。
-4. **组合过程不重算全量派生数据**：B35 / B15 拆表由 `DataStore.best50Summary`（`derivedStateOf`）缓存，仅在成绩、曲库或区服变化时重算；Composable 直接读取，禁止在组合过程中对全量成绩排序或遍历。
+- **令牌与实色收敛**：禁在 `views/` 散写 `Color(0xFF...)`，颜色走 `AppTheme` 与 `MaterialTheme.colorScheme`；主次按钮用实色语义填充、去多余外描边。字号走 `AppTypography`，层级查 `theme/AppTheme.kt`，禁业务处裸字面量魔数。
+- **内嵌列表**：`AppInsetGroup` 无描边柔和实底、统一裁切 `Radius.inset`，行间用通栏 `HorizontalDivider`（禁左缩进留白），选中态统一用 `Modifier.appInsetRowHighlight` 绘显式矩形底色，禁对行裸叠圆角背景。
+- **组件先查后写**：先查 `components/`（容器/插入行、按钮与分段、徽章与曲绘、工具表格、进度表、表单含 `AppSlider`、反馈弹窗/Toast）与 `bridges/` 既有件，优先复用。`AppSegmentedTrack` 为详情/计算器/进度表共用底槽与滑动块，`AppSegmentedPager` 契约见第 3 节。
+- **R8-safe 资源映射**：版本/贴图资源名到 `R.drawable` 的查找必须经编译期显式 `drawableMap`（`models/MaimaiConstants.kt`，零反射），禁反射或按名动态查资源（R8 下不安全）。
+- **无障碍**：图标按钮、状态贴图与分段控件须提供内容描述/选中语义，不得只靠视觉提示。
 
-设置页当前由顶部成绩档案卡、两组五行目录与「检索与显示」「数据与缓存」「隐私与统计」「反馈与交流」「关于 Re:MaiData」二级页组成。直连配置、引导停用开关、反馈与崩溃摘要分别由 `services/DirectSyncConfigService.kt`、`services/BootstrapService.kt`、`services/FeedbackService.kt` 与 `services/CrashReportStore.kt` 维护。
+## 3. Android 防回归不变量
 
-## 3. 语义字阶与页面组件约定
+1. **中文输入法**：`SongFilterCriteria.isActive` 严禁包含 `keyword.isNotEmpty()`，防 IME 上屏瞬间筛选摘要闪动（与 iOS 同理）。
+2. **落雪单飞刷新**：`refresh_token` 按档案 UUID 用独立 `Mutex`（`tokenRefreshMutexes`）单飞轮换，拿到新令牌立即落盘，严禁并发刷新；规则细节见 `SHARED_SPEC.md`。
+3. **下拉刷新与竞态**：同步网络跑独立 `SupervisorJob` 作用域（`storeScope`），防重组取消请求；异步本地缓存回填受 `recordsEpoch` 保护，不得覆写网络新鲜成绩。
+4. **组合期零全量重算**：B35/B15 由 `DataStore.best50Summary`（`derivedStateOf`）缓存，仅成绩/曲库/区服变化重算；Composable 禁在组合过程全量排序遍历。
+5. **`AppSegmentedPager` 受控契约**：提供受控（`selectedIndex`/`onSelect`，首帧落在初始页、`settledPage` 防乒乓回写）与非受控两种形态；水平边距由组件自身 `horizontalPadding` 管理，调用方外层禁再加横向 padding。
+6. **凭据安全**：档案与三渠道密钥经 AndroidKeyStore AES-256-GCM 隔离存储，读取失败触发 `loadFailed` 写保护禁覆写。旧后端配置为编译期 `SyncServiceConfig`（`BuildConfig` ← `local.properties`，不落盘、无 UI），遗留端点槽位仅启动清理。
 
-字阶遵循 **34sp Rating > 20sp Hero > 17sp Card Title > 15sp Row / Input > 13sp Cell > 12sp Caption / Inline Action > 11sp Badge**，所有业务视图使用 `AppTheme.AppTypography`。
+## 4. 提交前自检（DoD）
 
-| 令牌 | 定义 | 用途 |
-| :--- | :--- | :--- |
-| `ratingDisplay` | 34sp Bold，等宽数字 | Rating 首页总分 |
-| `heroTitle` / `metricDisplay` | 20sp Bold | 核心标题与指标 |
-| `cardTitle` / `sectionMetric` | 17sp SemiBold / Bold | 档案与分区标题、统计 |
-| `songTitle` / `rowTitle` / `rowMetric` | 15sp SemiBold / Medium / Bold | 常规列表与行内数值 |
-| `cellTitle` | 13sp SemiBold | B35 / B15 成绩格曲名 |
-| `cellMetric` | 13sp Medium，等宽数字 | B35 / B15 成绩格达成率 |
-| `caption` / `inlineAction` / `captionMetaBold` | 12sp Normal / SemiBold / Bold | 辅助说明与单曲 Rating |
-| `badge` / `caption2Bold` | 11sp Bold | 紧凑徽章 |
-
-- `AppIconTile` 在 `Containers.kt` 中统一工具行与首页功能卡的图标底块，功能卡尺寸为 36dp。
-- `AppSectionCard` 承载 B35 / B15 分区标题及最低 / 平均副标题。卡内双列成绩格列间距 16dp、行间距 24dp，封面 56dp。三行文字的 3dp 与 5dp 间距为已确认的光学间距例外。
-- `AppTopBar` 的可选 `titleMenu` 为曲库标题提供下拉箭头与原生 DropdownMenu，菜单仅含三个区服选项并勾选当前项。
-- Rating 首页使用 PullToRefreshBox、AppEmptyState、PhotoPreviewDialog 与既有同步 / 图片渲染入口。设置页档案卡整卡进入成绩档案管理。
-- `AppSegmentedTrack` 统一详情页 Tab、计算器模式与进度表统计分段，复用 `AppInsetGroup(padding = 2.dp)` 底槽，整条仅有一个 `Radius.tile` 圆角、1dp 阴影的滑动选中块，浅色使用 `surface`、深色使用 `raisedDark`。外部连续位置直接跟随分页偏移，内部切换使用 200ms 动画，各等宽分段提供 Tab 角色与选中语义。
-- `AppSegmentedControl` 使用 `inlineAction` 单行文本和 36dp 最小高度，文字随选中位置在 `onSurfaceVariant` 与 `onSurface` 间插值。`ChecklistStatsHeader` 保留 44dp 最小高度、彩色标题与统计数值、字号缩放和无障碍进度文案，CLEAR 目标使用 `AppStatTile`。
+- [ ] 标准组件复用/已下沉，无野生通用件；无散写颜色/字号字面量，实色收敛合规。
+- [ ] 内嵌组分割通栏、高亮走 `appInsetRowHighlight`；浅/深色对比度已查。
+- [ ] 图标与状态均有无障碍描述/语义；分页分段无乒乓、边距不双加。
+- [ ] 核心逻辑有单元测试，`./gradlew testDebugUnitTest assembleDebug` 零警告通过。

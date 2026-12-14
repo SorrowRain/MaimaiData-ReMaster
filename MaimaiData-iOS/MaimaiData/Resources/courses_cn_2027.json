@@ -1,0 +1,753 @@
+{
+  "version": "舞萌DX 2027 (Ver.CN1.60)",
+  "courses": [
+    {
+      "id": 601001,
+      "courseRank": 1,
+      "name": "初段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_01",
+      "life": 350,
+      "recover": 20,
+      "greatDamage": 0,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 10256,
+          "title": "いーあるふぁんくらぶ",
+          "difficulty": 0
+        },
+        {
+          "songId": 10706,
+          "title": "シャルル",
+          "difficulty": 0
+        },
+        {
+          "songId": 11202,
+          "title": "物凄いヴァイブスで魔理沙が物凄いラップ",
+          "difficulty": 0
+        },
+        {
+          "songId": 617,
+          "title": "オトヒメモリー☆ウタゲーション",
+          "difficulty": 0
+        }
+      ]
+    },
+    {
+      "id": 601002,
+      "courseRank": 2,
+      "name": "二段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_02",
+      "life": 350,
+      "recover": 20,
+      "greatDamage": 0,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11764,
+          "title": "唱",
+          "difficulty": 1
+        },
+        {
+          "songId": 11776,
+          "title": "ゆけむり魂温泉 II",
+          "difficulty": 1
+        },
+        {
+          "songId": 11695,
+          "title": "寝起きヤシの木",
+          "difficulty": 1
+        },
+        {
+          "songId": 11726,
+          "title": "Trust",
+          "difficulty": 1
+        }
+      ]
+    },
+    {
+      "id": 601003,
+      "courseRank": 3,
+      "name": "三段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_03",
+      "life": 600,
+      "recover": 50,
+      "greatDamage": 1,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11701,
+          "title": "さよならヒストリー",
+          "difficulty": 1
+        },
+        {
+          "songId": 11831,
+          "title": "きゅびずむ",
+          "difficulty": 1
+        },
+        {
+          "songId": 535,
+          "title": "色は匂へど散りぬるを",
+          "difficulty": 1
+        },
+        {
+          "songId": 647,
+          "title": "エイリアンエイリアン",
+          "difficulty": 1
+        }
+      ]
+    },
+    {
+      "id": 601004,
+      "courseRank": 4,
+      "name": "四段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_04",
+      "life": 700,
+      "recover": 50,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11698,
+          "title": "酔いどれ知らず",
+          "difficulty": 2
+        },
+        {
+          "songId": 311,
+          "title": "シアワセうさぎ",
+          "difficulty": 2
+        },
+        {
+          "songId": 11765,
+          "title": "愛包ダンスホール",
+          "difficulty": 2
+        },
+        {
+          "songId": 417,
+          "title": "ウミユリ海底譚",
+          "difficulty": 2
+        }
+      ]
+    },
+    {
+      "id": 601005,
+      "courseRank": 5,
+      "name": "五段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_05",
+      "life": 700,
+      "recover": 50,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 599,
+          "title": "踊れオーケストラ",
+          "difficulty": 2
+        },
+        {
+          "songId": 11003,
+          "title": "でらっくmaimai♪てんてこまい!",
+          "difficulty": 2
+        },
+        {
+          "songId": 11688,
+          "title": "まっすぐ→→→ストリーム！",
+          "difficulty": 2
+        },
+        {
+          "songId": 11583,
+          "title": "インターネットサバイバー",
+          "difficulty": 2
+        }
+      ]
+    },
+    {
+      "id": 601006,
+      "courseRank": 6,
+      "name": "六段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_06",
+      "life": 700,
+      "recover": 50,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11591,
+          "title": "ULTRA SYNERGY MATRIX",
+          "difficulty": 2
+        },
+        {
+          "songId": 750,
+          "title": "初音ミクの激唱",
+          "difficulty": 2
+        },
+        {
+          "songId": 572,
+          "title": "Scream out! -maimai SONIC WASHER Edit-",
+          "difficulty": 2
+        },
+        {
+          "songId": 11272,
+          "title": "約束",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601007,
+      "courseRank": 7,
+      "name": "七段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_07",
+      "life": 700,
+      "recover": 50,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11271,
+          "title": "再会",
+          "difficulty": 3
+        },
+        {
+          "songId": 11261,
+          "title": "雨とペトラ",
+          "difficulty": 3
+        },
+        {
+          "songId": 732,
+          "title": "LOVE EAST",
+          "difficulty": 3
+        },
+        {
+          "songId": 11727,
+          "title": "ラヴィ",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601008,
+      "courseRank": 8,
+      "name": "八段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_08",
+      "life": 700,
+      "recover": 20,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11365,
+          "title": "アンビバレンス",
+          "difficulty": 3
+        },
+        {
+          "songId": 10204,
+          "title": "ナイト・オブ・ナイツ",
+          "difficulty": 3
+        },
+        {
+          "songId": 11545,
+          "title": "隠密あんみつDX",
+          "difficulty": 3
+        },
+        {
+          "songId": 11512,
+          "title": "きゅうくらりん",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601009,
+      "courseRank": 9,
+      "name": "九段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_09",
+      "life": 800,
+      "recover": 30,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11796,
+          "title": "ウルトラトレーラー",
+          "difficulty": 3
+        },
+        {
+          "songId": 11141,
+          "title": "energy trixxx",
+          "difficulty": 3
+        },
+        {
+          "songId": 11776,
+          "title": "ゆけむり魂温泉 II",
+          "difficulty": 3
+        },
+        {
+          "songId": 446,
+          "title": "GEMINI -M-",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601010,
+      "courseRank": 10,
+      "name": "十段",
+      "category": "normal",
+      "plateAsset": "b50_ui_dnm_daniplate_10",
+      "life": 900,
+      "recover": 30,
+      "greatDamage": 2,
+      "goodDamage": 2,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 682,
+          "title": "人生リセットボタン",
+          "difficulty": 3
+        },
+        {
+          "songId": 11536,
+          "title": "Ether Second",
+          "difficulty": 3
+        },
+        {
+          "songId": 10602,
+          "title": "taboo tears you up",
+          "difficulty": 3
+        },
+        {
+          "songId": 379,
+          "title": "Caliburne ～Story of the Legendary sword～",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601101,
+      "courseRank": 11,
+      "name": "真初段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_12",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11010,
+          "title": "STARTLINER",
+          "difficulty": 3
+        },
+        {
+          "songId": 11603,
+          "title": "つるぺったん",
+          "difficulty": 3
+        },
+        {
+          "songId": 11839,
+          "title": "ももいろの鍵",
+          "difficulty": 3
+        },
+        {
+          "songId": 136,
+          "title": "Streak",
+          "difficulty": 2
+        }
+      ]
+    },
+    {
+      "id": 601102,
+      "courseRank": 12,
+      "name": "真二段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_13",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 791,
+          "title": "ロールプレイングゲーム",
+          "difficulty": 3
+        },
+        {
+          "songId": 11362,
+          "title": "響け！CHIREI MY WAY!",
+          "difficulty": 3
+        },
+        {
+          "songId": 191,
+          "title": "脳漿炸裂ガール",
+          "difficulty": 2
+        },
+        {
+          "songId": 11198,
+          "title": "アスノヨゾラ哨戒班",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601103,
+      "courseRank": 13,
+      "name": "真三段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_14",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11260,
+          "title": "ネガティブ進化論",
+          "difficulty": 3
+        },
+        {
+          "songId": 794,
+          "title": "Money Money",
+          "difficulty": 3
+        },
+        {
+          "songId": 239,
+          "title": "System “Z”",
+          "difficulty": 2
+        },
+        {
+          "songId": 726,
+          "title": "アンノウン・マザーグース",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601104,
+      "courseRank": 14,
+      "name": "真四段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_15",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 764,
+          "title": "フィクサー",
+          "difficulty": 3
+        },
+        {
+          "songId": 11341,
+          "title": "紅星ミゼラブル～廃憶編",
+          "difficulty": 3
+        },
+        {
+          "songId": 581,
+          "title": "ねぇ、壊れタ人形ハ何処へ棄テらレるノ？",
+          "difficulty": 2
+        },
+        {
+          "songId": 453,
+          "title": "Garden Of The Dragon",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601105,
+      "courseRank": 15,
+      "name": "真五段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_16",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 10404,
+          "title": "響縁",
+          "difficulty": 3
+        },
+        {
+          "songId": 11653,
+          "title": "ULTRA POWER",
+          "difficulty": 3
+        },
+        {
+          "songId": 448,
+          "title": "ありふれたせかいせいふく",
+          "difficulty": 3
+        },
+        {
+          "songId": 11724,
+          "title": "Everybody Say HARDCORE TANO*C",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601106,
+      "courseRank": 16,
+      "name": "真六段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_17",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11763,
+          "title": "ダーリンダンス",
+          "difficulty": 4
+        },
+        {
+          "songId": 11770,
+          "title": "Ultimate taste",
+          "difficulty": 3
+        },
+        {
+          "songId": 11177,
+          "title": "レーイレーイ",
+          "difficulty": 4
+        },
+        {
+          "songId": 154,
+          "title": "DO RORO DERODERO ON DO RORO",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601107,
+      "courseRank": 17,
+      "name": "真七段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_18",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11232,
+          "title": "Never Give Up!",
+          "difficulty": 4
+        },
+        {
+          "songId": 223,
+          "title": "夜咄ディセイブ",
+          "difficulty": 3
+        },
+        {
+          "songId": 11807,
+          "title": "ウタヒメナイトストーム",
+          "difficulty": 3
+        },
+        {
+          "songId": 11413,
+          "title": "Armageddon",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601108,
+      "courseRank": 18,
+      "name": "真八段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_19",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 766,
+          "title": "アマノジャクリバース feat. ｙｔｒ",
+          "difficulty": 3
+        },
+        {
+          "songId": 592,
+          "title": "Sakura Fubuki",
+          "difficulty": 3
+        },
+        {
+          "songId": 24,
+          "title": "Sun Dance",
+          "difficulty": 4
+        },
+        {
+          "songId": 191,
+          "title": "脳漿炸裂ガール",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601109,
+      "courseRank": 19,
+      "name": "真九段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_20",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11299,
+          "title": "NAGAREBOSHI☆ROCKET",
+          "difficulty": 3
+        },
+        {
+          "songId": 11618,
+          "title": "Energizing Flame",
+          "difficulty": 3
+        },
+        {
+          "songId": 589,
+          "title": "Panopticon",
+          "difficulty": 4
+        },
+        {
+          "songId": 11315,
+          "title": "Falsum Atlantis.",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601110,
+      "courseRank": 20,
+      "name": "真十段",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_21",
+      "life": 50,
+      "recover": 10,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 11307,
+          "title": "Yorugao",
+          "difficulty": 3
+        },
+        {
+          "songId": 365,
+          "title": "ガラテアの螺旋",
+          "difficulty": 4
+        },
+        {
+          "songId": 11470,
+          "title": "康莊大道",
+          "difficulty": 3
+        },
+        {
+          "songId": 746,
+          "title": "larva",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601111,
+      "courseRank": 21,
+      "name": "真皆传",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_22",
+      "life": 50,
+      "recover": 5,
+      "greatDamage": 2,
+      "goodDamage": 3,
+      "missDamage": 5,
+      "tracks": [
+        {
+          "songId": 773,
+          "title": "SILENT BLUE",
+          "difficulty": 3
+        },
+        {
+          "songId": 11745,
+          "title": "氷滅の135小節",
+          "difficulty": 3
+        },
+        {
+          "songId": 11311,
+          "title": "躯樹の墓守",
+          "difficulty": 3
+        },
+        {
+          "songId": 11753,
+          "title": "宙天",
+          "difficulty": 3
+        }
+      ]
+    },
+    {
+      "id": 601112,
+      "courseRank": 22,
+      "name": "里皆传",
+      "category": "shin",
+      "plateAsset": "b50_ui_dnm_daniplate_23",
+      "life": 10,
+      "recover": 0,
+      "greatDamage": 1,
+      "goodDamage": 3,
+      "missDamage": 10,
+      "tracks": [
+        {
+          "songId": 834,
+          "title": "PANDORA PARADOXXX",
+          "difficulty": 4
+        },
+        {
+          "songId": 11818,
+          "title": "World's end BLACKBOX",
+          "difficulty": 3
+        },
+        {
+          "songId": 11662,
+          "title": "raputa",
+          "difficulty": 3
+        },
+        {
+          "songId": 11663,
+          "title": "系ぎて",
+          "difficulty": 4
+        }
+      ]
+    }
+  ]
+}

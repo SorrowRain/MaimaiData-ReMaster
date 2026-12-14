@@ -13,7 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -31,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
@@ -41,6 +41,7 @@ import dev.sorrowrain.maimaidata.components.AppSecondaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
+import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
 import dev.sorrowrain.maimaidata.models.SongSortOption
@@ -188,7 +189,7 @@ fun SearchFilterSheet(
                                     title = draft.sortOption.label,
                                     onClick = { sortMenuExpanded = true }
                                 )
-                                DropdownMenu(
+                                AppDropdownMenu(
                                     expanded = sortMenuExpanded,
                                     onDismissRequest = { sortMenuExpanded = false }
                                 ) {
@@ -311,6 +312,45 @@ fun SearchFilterSheet(
                                     onClick = {
                                         val next = if (selected) draft.selectedVersions - ver else draft.selectedVersions + ver
                                         draft = draft.copy(selectedVersions = next)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
+                    AppSectionCard(
+                        title = "定数调整",
+                        subtitle = if (draft.constantChangeFilters.isEmpty()) null else "已选 ${draft.constantChangeFilters.size} 项",
+                        trailing = if (draft.constantChangeFilters.isNotEmpty()) {
+                            {
+                                AppInlineButton(
+                                    title = "清空",
+                                    isNeutral = true,
+                                    onClick = { draft = draft.copy(constantChangeFilters = emptySet()) }
+                                )
+                            }
+                        } else {
+                            null
+                        }
+                    ) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        ) {
+                            ConstantChangeFilter.entries.forEach { filter ->
+                                val selected = filter in draft.constantChangeFilters
+                                FilterCapsuleChip(
+                                    title = filter.title,
+                                    isSelected = selected,
+                                    tint = filter.difficulty.color,
+                                    onClick = {
+                                        val next = if (selected) {
+                                            draft.constantChangeFilters - filter
+                                        } else {
+                                            draft.constantChangeFilters + filter
+                                        }
+                                        draft = draft.copy(constantChangeFilters = next)
                                     }
                                 )
                             }

@@ -10,6 +10,7 @@ import dev.sorrowrain.maimaidata.models.LXNSOAuthErrorResponse
 import dev.sorrowrain.maimaidata.models.LXNSOAuthTokenResponse
 import dev.sorrowrain.maimaidata.models.LXNSPlateListResponse
 import dev.sorrowrain.maimaidata.models.LXNSPlayer
+import dev.sorrowrain.maimaidata.models.LXNSPlayerProfilePayload
 import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSSongListResponse
 import dev.sorrowrain.maimaidata.models.LXNSUploadScoreDTO
@@ -747,6 +748,127 @@ object MaimaiAPI {
         }.getOrNull()
         if (env != null && !env.success && env.code != 0) {
             throw MaimaiAPIException.HttpError(env.code, env.message)
+        }
+    }
+
+    // 6b. LXNS Player Profile Upload (best-effort)
+
+    /**
+     * Builds the `POST /user/maimai/player` payload, keeping only fields
+     * that carry real data: a trimmed non-empty `name` and positive-integer
+     * `rating` / ranks / `star` / collection ids. Zero or blank values are
+     * omitted entirely so uploading a profile can never clear cloud data
+     * the local archive simply does not know about.
+     */
+    fun makeLXNSPlayerProfilePayload(
+        name: String?,
+        rating: Int?,
+        courseRank: Int?,
+        classRank: Int?,
+        star: Int?,
+        iconId: Int?,
+        nameplateId: Int?,
+        frameId: Int?,
+        trophyId: Int?
+    ): LXNSPlayerProfilePayload {
+        fun positive(value: Int?): Int? = value?.takeIf { it > 0 }
+        fun ref(value: Int?): dev.sorrowrain.maimaidata.models.LXNSCollectionRef? =
+            positive(value)?.let { dev.sorrowrain.maimaidata.models.LXNSCollectionRef(it) }
+        val trimmedName = name?.trim()
+        return LXNSPlayerProfilePayload(
+            name = if (!trimmedName.isNullOrEmpty()) trimmedName else null,
+            rating = positive(rating),
+            courseRank = positive(courseRank),
+            classRank = positive(classRank),
+            star = positive(star),
+            icon = ref(iconId),
+            namePlate = ref(nameplateId),
+            frame = ref(frameId),
+            trophy = ref(trophyId)
+        )
+    }
+
+    suspend fun uploadLXNSPlayerProfileByBearer(payload: LXNSPlayerProfilePayload, bearerToken: String) {
+        uploadLXNSPlayerProfile(payload, headerField = "Authorization", headerValue = "Bearer $bearerToken")
+    }
+
+    suspend fun uploadLXNSPlayerProfileByPersonalToken(payload: LXNSPlayerProfilePayload, personalToken: String) {
+        uploadLXNSPlayerProfile(
+            payload,
+            headerField = "X-User-Token",
+            headerValue = personalToken.trim()
+        )
+    }
+
+    private suspend fun uploadLXNSPlayerProfile(
+        payload: LXNSPlayerProfilePayload,
+        headerField: String,
+        headerValue: String
+    ) {
+        if (payload.isEmpty) return
+        val body = json.encodeToString(payload)
+        val request = Request.Builder()
+            .url("${LXNSConfiguration.API_BASE}/user/maimai/player")
+            .header("Content-Type", "application/json")
+            .header(headerField, headerValue)
+            .header("User-Agent", APP_USER_AGENT)
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+
+        val (code, bytes) = executeAndRead(request, validate2xx = false)
+        if (code == 401) {
+            throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "落雪凭据已过期，请重新授权")
+        }
+        if (code == 403) {
+            throw MaimaiAPIException.HttpError(
+                403,
+                extractErrorMessage(bytes) ?: "落雪账号缺少玩家资料写入权限，请重新授权"
+            )
+        }
+        if (code !in 200..299) {
+            throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
+        }
+        val env = runCatching {
+            json.decodeFromString<LXNSAPIEnvelope<String>>(bytes.toString(Charsets.UTF_8))
+        }.getOrNull()
+        if (env != null && !env.success && env.code != 0) {
+            throw MaimaiAPIException.HttpError(env.code, env.message)
+        }
+    }
+
+    /**
+     * Fetches public trophy metadata over the shared session and persists
+     * a successful result into `TrophyMetadataCache`. Returns `null` on any
+     * failure (invalid id, non-2xx, timeout, undecodable payload, or a
+     * payload for a different trophy id); callers fall back to cache/defaults.
+     */
+    suspend fun fetchLXNSTrophy(context: android.content.Context, id: Int): Pair<String, String>? {
+        if (id <= 0) return null
+        val request = Request.Builder()
+            .url("${LXNSConfiguration.API_BASE}/maimai/trophy/$id")
+            .header("User-Agent", APP_USER_AGENT)
+            .get()
+            .build()
+        return try {
+            val (code, bytes) = executeAndRead(request, validate2xx = false)
+            if (code !in 200..299 || bytes.isEmpty()) return null
+            val text = bytes.toString(Charsets.UTF_8)
+            val trophy: dev.sorrowrain.maimaidata.models.LXNSTrophy? = run {
+                val envelope = runCatching { json.decodeFromString<LXNSAPIEnvelope<dev.sorrowrain.maimaidata.models.LXNSTrophy>>(text) }.getOrNull()
+                if (envelope != null && envelope.success) {
+                    envelope.data
+                } else {
+                    runCatching { json.decodeFromString<dev.sorrowrain.maimaidata.models.LXNSTrophy>(text) }.getOrNull()
+                }
+            }
+            if (trophy == null || trophy.id != id) return null
+            val name = trophy.name?.trim().orEmpty()
+            if (name.isEmpty()) return null
+            val color = trophy.color?.trim().orEmpty()
+            TrophyMetadataCache.shared(context).store(name, color, id)
+            name to color
+        } catch (_: Exception) {
+            null
         }
     }
 

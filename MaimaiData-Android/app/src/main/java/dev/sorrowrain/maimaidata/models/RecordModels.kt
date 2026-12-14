@@ -1,5 +1,6 @@
 package dev.sorrowrain.maimaidata.models
 
+import dev.sorrowrain.maimaidata.services.LXNSCatalogConverter
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.Transient
@@ -17,13 +18,49 @@ fun bestRatingStatistics(records: List<ProberRecord>): Pair<Int, Double>? {
 
 @Serializable
 data class ChartStatsResponse(
-    val charts: Map<String, List<ChartStatEntry>> = emptyMap()
+    val charts: Map<String, List<ChartStatEntry>> = emptyMap(),
+    @SerialName("diff_data") val diffData: Map<String, ChartDiffStat>? = null
 )
+
+/**
+ * Per-level (`diff_data`) aggregate stats from Diving-Fish `chart_stats`:
+ * the whole-server baseline for one big level bucket.
+ */
+@Serializable
+data class ChartDiffStat(
+    val achievements: Double? = null,
+    val dist: List<Double>? = null
+) {
+    fun passRate(fromRankBucketIndex: Int): Double? {
+        val distribution = dist ?: return null
+        if (distribution.size != 14 || fromRankBucketIndex !in 0 until 14) return null
+        val total = distribution.sum()
+        if (total <= 0.0) return null
+        return distribution.subList(fromRankBucketIndex, distribution.size).sum() / total
+    }
+}
 
 @Serializable
 data class ChartStatEntry(
-    @SerialName("fit_diff") val fitDiff: Double? = null
-)
+    @SerialName("fit_diff") val fitDiff: Double? = null,
+    val cnt: Double? = null,
+    val avg: Double? = null,
+    val dist: List<Double>? = null,
+    @SerialName("std_dev") val stdDev: Double? = null
+) {
+    /**
+     * Fraction of recorded plays reaching at least the given rank bucket
+     * (`11` = SS+, `12` = SSS, `13` = SSS+).
+     */
+    fun passRate(fromRankBucketIndex: Int): Double? {
+        val distribution = dist ?: return null
+        if (distribution.size != 14 || fromRankBucketIndex !in 0 until 14) return null
+        val total = distribution.sum()
+        if (total <= 0.0) return null
+        val passed = distribution.subList(fromRankBucketIndex, distribution.size).sum()
+        return passed / total
+    }
+}
 
 @Serializable
 data class ProberRecordsResponse(
@@ -73,40 +110,28 @@ data class ProberRecord(
             )
         }
 
+    /**
+     * Re-projects a player's record onto the active server's chart constants and AP+1 rule.
+     *
+     * The current catalog is the sole authority for `ds`/`level`/`title` in
+     * every region (CN included): a cached record's stale constants (e.g. a
+     * pre-2027 `ds` left by an older sync) must never leak over the live
+     * catalog — in particular the bundled CN 2027 fallback constants.
+     * Stored values are only fallbacks when the catalog lacks that chart.
+     * `rate` is likewise never trusted from storage; it is re-derived
+     * locally from `achievements`.
+     */
     fun projected(onto: SongData, region: MaimaiConstants.ServerRegion): ProberRecord {
         val chartIdx = onto.chartArrayIndex(levelIndex)
-        val targetDs: Double
-        val targetLevel: String
-        val targetTitle: String
-
-        if (region == MaimaiConstants.ServerRegion.CN) {
-            targetDs = if (isUtage) {
-                0.0
-            } else if (ds > 0.0) {
-                ds
-            } else {
-                chartIdx?.let { onto.ds.getOrNull(it) } ?: 0.0
-            }
-            targetLevel = if (level != "-" && level.isNotEmpty()) {
-                level
-            } else {
-                chartIdx?.let { onto.level.getOrNull(it) } ?: level
-            }
-            targetTitle = if (title.isNotEmpty() && !title.startsWith("Song #")) {
-                title
-            } else {
-                onto.title.ifEmpty { title }
-            }
-        } else {
-            targetDs = if (isUtage) 0.0 else (chartIdx?.let { onto.ds.getOrNull(it) } ?: ds)
-            targetLevel = chartIdx?.let { onto.level.getOrNull(it) } ?: level
-            targetTitle = onto.title.ifEmpty { title }
-        }
+        val targetDs: Double = if (isUtage) 0.0 else (chartIdx?.let { onto.ds.getOrNull(it) } ?: ds)
+        val targetLevel: String = chartIdx?.let { onto.level.getOrNull(it) } ?: level
+        val targetTitle: String = onto.title.ifEmpty { title }
 
         return copy(
             ds = targetDs,
             level = targetLevel,
             title = targetTitle,
+            rate = LXNSCatalogConverter.fallbackRateString(achievements),
             apBonusEnabled = region.usesAPBonus
         )
     }
@@ -153,30 +178,6 @@ data class ProberRecord(
             return "同步状态 $display"
         }
 
-    val typeAssetName: String
-        get() = if (type == MaimaiConstants.CHART_TYPE_DX) {
-            "mmd_player_rtsong_icon_dx"
-        } else {
-            "mmd_player_rtsong_icon_standard"
-        }
-
-    val ratingBoardAssetName: String
-        get() = when (levelIndex) {
-            0 -> "mmd_rating_board_bsc"
-            1 -> "mmd_rating_board_adv"
-            2 -> "mmd_rating_board_exp"
-            3 -> "mmd_rating_board_mas"
-            else -> "mmd_rating_board_rem"
-        }
-
-    val ratingDiffAssetName: String
-        get() = when (levelIndex) {
-            0 -> "mmd_rating_diff_basic"
-            1 -> "mmd_rating_diff_advanced"
-            2 -> "mmd_rating_diff_expert"
-            3 -> "mmd_rating_diff_master"
-            else -> "mmd_rating_diff_remaster"
-        }
 }
 
 @Serializable
@@ -296,6 +297,20 @@ enum class SongSortOption(val label: String) {
         }
 }
 
+/**
+ * One difficulty selectable in the 「定数调整」filter card. Basic (0) and
+ * Advanced (1) are deliberately absent: green/yellow constant changes are
+ * always ignored.
+ */
+enum class ConstantChangeFilter(val title: String, val difficulty: DifficultyType) {
+    EXPERT("Expert", DifficultyType.EXPERT),
+    MASTER("Master", DifficultyType.MASTER),
+    REMASTER("Re:MASTER", DifficultyType.REMASTER);
+
+    /** Chart indices this filter inspects (Expert `2`, Master `3`, Re:MASTER `4`); Basic `0` / Advanced `1` are never included. */
+    val difficultyIndices: Set<Int> get() = setOf(difficulty.rawValue)
+}
+
 data class SongFilterCriteria(
     val keyword: String = "",
     val selectedGenres: Set<String> = emptySet(),
@@ -304,6 +319,7 @@ data class SongFilterCriteria(
     val useExactDS: Boolean = false,
     val exactDS: Double = 1.0,
     val onlyFavorites: Boolean = false,
+    val constantChangeFilters: Set<ConstantChangeFilter> = emptySet(),
     val sortOption: SongSortOption = SongSortOption.DEFAULT_DESC
 ) {
     /** Never include `keyword` here — prevents CJK IME composition flicker on the active-filter bar. */
@@ -313,6 +329,7 @@ data class SongFilterCriteria(
             selectedLevel != "ALL" ||
             useExactDS ||
             onlyFavorites ||
+            constantChangeFilters.isNotEmpty() ||
             sortOption != SongSortOption.DEFAULT_DESC
 }
 

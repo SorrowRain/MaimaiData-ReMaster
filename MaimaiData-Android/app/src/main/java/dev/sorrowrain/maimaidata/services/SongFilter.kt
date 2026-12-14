@@ -70,9 +70,19 @@ object SongFilter {
                 return@filter false
             }
 
-            // 3. Favorites
+            // 3. Favorites & constant changes
             if (criteria.onlyFavorites && song.id !in favoriteIds) {
                 return@filter false
+            }
+            if (criteria.constantChangeFilters.isNotEmpty()) {
+                // OR semantics: a song matches when any selected difficulty
+                // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
+                val targetIndices = criteria.constantChangeFilters
+                    .flatMap { it.difficultyIndices }
+                    .toSet()
+                if (!song.hasConstantChange(targetIndices)) {
+                    return@filter false
+                }
             }
 
             // 4. Keyword (title, alias, charter, or exact ID / numericId)

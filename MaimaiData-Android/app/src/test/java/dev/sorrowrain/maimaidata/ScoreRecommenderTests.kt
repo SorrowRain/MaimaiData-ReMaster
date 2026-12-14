@@ -1,0 +1,884 @@
+package dev.sorrowrain.maimaidata
+
+import dev.sorrowrain.maimaidata.models.ChartDiffStat
+import dev.sorrowrain.maimaidata.models.ChartStatEntry
+import dev.sorrowrain.maimaidata.models.ChartStatsResponse
+import dev.sorrowrain.maimaidata.models.DifficultyType
+import dev.sorrowrain.maimaidata.models.MaimaiConstants
+import dev.sorrowrain.maimaidata.models.ProberRecord
+import dev.sorrowrain.maimaidata.models.SongData
+import dev.sorrowrain.maimaidata.services.Best50Summary
+import dev.sorrowrain.maimaidata.services.MaimaiAPI
+import dev.sorrowrain.maimaidata.services.RecommendBucket
+import dev.sorrowrain.maimaidata.services.RecommendPlanStatus
+import dev.sorrowrain.maimaidata.services.RecommendPlayFilter
+import dev.sorrowrain.maimaidata.services.RecommendTarget
+import dev.sorrowrain.maimaidata.services.RecommendTier
+import dev.sorrowrain.maimaidata.services.ScoreRecommendation
+import dev.sorrowrain.maimaidata.services.ScoreRecommender
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.math.floor
+
+class ScoreRecommenderTests {
+
+    // MARK: - Fixture helpers
+
+    private fun makeSong(
+        id: Int,
+        title: String? = null,
+        isNew: Boolean = false,
+        ds: List<Double> = listOf(4.0, 6.0, 11.0, 12.0, 13.0),
+        type: String? = null,
+        levels: List<String>? = null,
+        genre: String = "舞萌"
+    ): SongData {
+        val resolvedTitle = title ?: "Song $id"
+        return SongData(
+            basicInfo = SongData.BasicInfo(
+                artist = "Tester", bpm = 180, from = "maimaiでらっくす", genre = genre,
+                isNew = isNew, title = resolvedTitle, version = "20000"
+            ),
+            charts = ds.map { SongData.RawChart(charter = "-", notes = listOf(100, 10, 10, 10, 5)) },
+            ds = ds,
+            oldDs = null,
+            id = "$id",
+            level = levels ?: ds.map { floor(it).toInt().toString() },
+            title = resolvedTitle,
+            type = type ?: if (id >= 10_000) "DX" else "SD",
+            alias = null
+        )
+    }
+
+    private fun makeRecord(
+        songId: Int,
+        levelIndex: Int,
+        ds: Double,
+        achievements: Double,
+        type: String = "DX"
+    ): ProberRecord = ProberRecord(
+        achievements = achievements, ds = ds, levelIndex = levelIndex,
+        songId = songId, title = "Song $songId", type = type
+    )
+
+    private fun recommend(
+        songs: List<SongData>,
+        records: List<ProberRecord>,
+        best50: Best50Summary,
+        bucket: RecommendBucket = RecommendBucket.B35,
+        target: RecommendTarget = RecommendTarget.SSS,
+        chartStats: Map<Int, List<ChartStatEntry>> = emptyMap(),
+        diffStats: Map<String, ChartDiffStat> = emptyMap(),
+        playFilter: RecommendPlayFilter = RecommendPlayFilter.ALL,
+        excludedKeys: Set<String> = emptySet(),
+        limit: Int = 30
+    ): List<ScoreRecommendation> = ScoreRecommender.recommend(
+        songs = songs,
+        records = records,
+        best50 = best50,
+        chartStats = chartStats,
+        diffStats = diffStats,
+        region = MaimaiConstants.ServerRegion.CN,
+        bucket = bucket,
+        targetAchievement = target,
+        playFilter = playFilter,
+        excludedKeys = excludedKeys,
+        limit = limit
+    )
+
+    private fun makeRecommendation(songId: Int, tier: RecommendTier): ScoreRecommendation = ScoreRecommendation(
+        song = makeSong(id = songId, ds = listOf(4.0, 6.0, 11.0, 13.0, 13.5)),
+        difficulty = DifficultyType.MASTER,
+        difficultyIndex = 3,
+        ds = 13.0,
+        projectedRa = 280,
+        baselineRa = 278,
+        deltaRa = 2,
+        record = null,
+        fitDiff = null,
+        targetPassRate = null,
+        levelBaselinePassRate = null,
+        sampleCount = null,
+        stdDev = null,
+        score = 50.0,
+        fitScore = 0.0,
+        excessPassScore = 0.0,
+        stabilityScore = 0.0,
+        progressBonus = 0.0,
+        tier = tier
+    )
+
+    /// 14-bucket Diving-Fish distribution with counts in the SS+ (11),
+    /// SSS (12) and SSS+ (13) buckets plus a filler remainder bucket (0).
+    private fun makeDist(
+        ssPlusBucket: Double = 0.0,
+        sssBucket: Double = 0.0,
+        sssPlusBucket: Double = 0.0,
+        otherBucket: Double = 0.0
+    ): List<Double> {
+        val buckets = MutableList(14) { 0.0 }
+        buckets[0] = otherBucket
+        buckets[11] = ssPlusBucket
+        buckets[12] = sssBucket
+        buckets[13] = sssPlusBucket
+        return buckets
+    }
+
+    private fun makeStat(
+        fitDiff: Double?,
+        cnt: Double? = 40_000.0,
+        stdDev: Double? = null,
+        ssPlusBucket: Double = 0.0,
+        sssBucket: Double = 0.0,
+        sssPlusBucket: Double = 0.0,
+        otherBucket: Double = 0.0
+    ): ChartStatEntry {
+        val hasDist = ssPlusBucket > 0.0 || sssBucket > 0.0 || sssPlusBucket > 0.0 || otherBucket > 0.0
+        return ChartStatEntry(
+            fitDiff = fitDiff,
+            cnt = cnt,
+            avg = null,
+            dist = if (hasDist) {
+                makeDist(ssPlusBucket, sssBucket, sssPlusBucket, otherBucket)
+            } else {
+                null
+            },
+            stdDev = stdDev
+        )
+    }
+
+    /// Stat array with `stat` placed at `index` (earlier charts have no fit).
+    private fun stats(index: Int, stat: ChartStatEntry): List<ChartStatEntry> =
+        List(index) { ChartStatEntry(fitDiff = null) } + stat
+
+    private fun bucketRecords(
+        count: Int,
+        ds: Double,
+        achievements: Double,
+        idBase: Int
+    ): List<ProberRecord> = (0 until count).map { offset ->
+        makeRecord(songId = idBase + offset, levelIndex = 3, ds = ds, achievements = achievements)
+    }
+
+    private fun masterResult(results: List<ScoreRecommendation>, songId: Int): ScoreRecommendation? =
+        results.firstOrNull { it.song.numericId == songId && it.difficultyIndex == 3 }
+
+    // MARK: - Default target
+
+    @Test
+    fun testDefaultTargetFollowsB50AverageAchievement() {
+        fun summary(achievements: List<Double>): Best50Summary = Best50Summary(
+            b35 = achievements.mapIndexed { offset, achi ->
+                makeRecord(songId = 40_000 + offset, levelIndex = 3, ds = 13.0, achievements = achi)
+            },
+            b15 = emptyList()
+        )
+        assertEquals(RecommendTarget.SSP, ScoreRecommender.defaultTarget(summary(emptyList())))
+        assertEquals(RecommendTarget.SSP, ScoreRecommender.defaultTarget(summary(listOf(99.6))))
+        assertEquals(RecommendTarget.SSS, ScoreRecommender.defaultTarget(summary(listOf(100.0))))
+        assertEquals(RecommendTarget.SSSP, ScoreRecommender.defaultTarget(summary(listOf(100.5))))
+
+        assertEquals(11, RecommendTarget.SSP.rankBucketIndex)
+        assertEquals(12, RecommendTarget.SSS.rankBucketIndex)
+        assertEquals(13, RecommendTarget.SSSP.rankBucketIndex)
+    }
+
+    // MARK: - Full bucket: strict +1...+5 delta lock
+
+    @Test
+    fun testFullBucketLocksDeltaRaToOneThroughFiveAndExcludesBoss() {
+        // 35 records at ds 13.0 / SSS -> every rating is 280, floorRa = 280.
+        // ds 13.1 @ SSS = 282 (delta +2), ds 13.2 @ SSS = 285 (delta +5),
+        // ds 14.7 @ SSS = 317 (delta +37) must never be recommended.
+        val records = bucketRecords(count = 35, ds = 13.0, achievements = 100.0, idBase = 60_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        val steadyPlusFive = makeSong(id = 61_001, ds = listOf(4.0, 6.0, 11.0, 13.2, 13.7))
+        val steadyPlusTwo = makeSong(id = 61_002, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val boss = makeSong(id = 61_003, ds = listOf(4.0, 6.0, 11.0, 14.7, 15.0))
+        val sameAsFloor = makeSong(id = 61_004, ds = listOf(4.0, 6.0, 11.0, 13.0, 13.5))
+        val alreadyReached = makeSong(id = 61_005, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val newSong = makeSong(id = 61_006, isNew = true, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val reachedRecord = makeRecord(songId = 61_005, levelIndex = 3, ds = 13.1, achievements = 100.0)
+        val songs = listOf(steadyPlusFive, steadyPlusTwo, boss, sameAsFloor, alreadyReached, newSong)
+
+        val results = recommend(
+            songs = songs,
+            records = records + reachedRecord,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS
+        )
+
+        assertTrue(
+            "a full bucket must only recommend steady +1...+5 pushes",
+            results.all { it.deltaRa in 1..5 }
+        )
+        assertEquals(5, masterResult(results, 61_001)?.deltaRa)
+        assertEquals(2, masterResult(results, 61_002)?.deltaRa)
+        assertNull("14.7 boss (+37) must be locked out", masterResult(results, 61_003))
+        assertFalse(results.any { it.ds >= 14.5 })
+        assertNull("delta 0 must not be recommended", masterResult(results, 61_004))
+        assertNull("already at target must be skipped", masterResult(results, 61_005))
+        assertFalse("B35 bucket excludes new songs", results.any { it.song.basicInfo.isNew })
+    }
+
+    // MARK: - Unfilled bucket: median constant band fallback
+
+    @Test
+    fun testUnfilledBucketFallsBackToMedianBandAndReturnsResults() {
+        val records = bucketRecords(count = 3, ds = 13.0, achievements = 99.9, idBase = 62_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        val inBand = makeSong(id = 62_010, ds = listOf(4.0, 6.0, 11.0, 13.4, 13.9))
+        val overCap = makeSong(id = 62_011, ds = listOf(4.0, 6.0, 11.0, 13.8, 14.2))
+        val boss = makeSong(id = 62_012, ds = listOf(4.0, 6.0, 11.0, 14.7, 15.0))
+        val songs = listOf(inBand, overCap, boss)
+
+        val results = recommend(
+            songs = songs,
+            records = records,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS
+        )
+
+        // Median ds 13.0 -> cap min(15.0, 13.0 + 0.5) = 13.5; deltaRa >= 1
+        // against the zero floor (no +5 lock while the bucket is unfilled).
+        assertTrue("unfilled bucket must still return recommendations", results.isNotEmpty())
+        assertTrue(results.all { it.ds <= 13.5 })
+        assertTrue(results.all { it.deltaRa >= 1 })
+        assertNotNull(masterResult(results, 62_010))
+        assertNull("13.8 is above the median + 0.5 cap", masterResult(results, 62_011))
+        assertNull(masterResult(results, 62_012))
+    }
+
+    @Test
+    fun testNoviceMedianAllowsAdvancedChartsWithinBand() {
+        val records = bucketRecords(count = 3, ds = 9.0, achievements = 99.9, idBase = 66_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        // Advanced (index 1) at 9.5 is inside the 9.0 + 0.5 band for a
+        // sub-10.0 median player; Expert 11.0+ is over the cap.
+        val novice = makeSong(id = 66_010, ds = listOf(4.0, 9.5, 11.0, 12.0, 13.0))
+        val results = recommend(
+            songs = listOf(novice),
+            records = records,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS
+        )
+
+        assertTrue(
+            "median < 10.0 must allow Advanced charts",
+            results.any { it.song.numericId == 66_010 && it.difficultyIndex == 1 }
+        )
+        assertTrue(results.all { it.ds <= 9.5 })
+    }
+
+    // MARK: - Objective scoring (fit / excess pass rate / stability)
+
+    @Test
+    fun testSameConstantEasyChartOutranksHardChartOnObjectiveScores() {
+        // Full B35 at ds 13.6 / SSS (floor 293); both candidates are ds 13.7
+        // @ SSS (295, delta +2), so only the objective stats separate them.
+        // Bucket ids are kept clear of the candidate ids (63010/63011) so no
+        // bucket record masquerades as an already-reached candidate record.
+        val records = bucketRecords(count = 35, ds = 13.6, achievements = 100.0, idBase = 63_100)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        val easy = makeSong(id = 63_010, ds = listOf(4.0, 6.0, 12.0, 13.7, 14.2))
+        val hard = makeSong(id = 63_011, ds = listOf(4.0, 6.0, 12.0, 13.7, 14.2))
+        val songs = listOf(easy, hard)
+
+        // Easy: fit 13.2 (gap +0.5), SSS rate 70%, stdDev 1.5, cnt 10000.
+        // Hard: fit 13.9 (gap -0.2), SSS rate 40%, stdDev 2.4, cnt 200.
+        val chartStats: Map<Int, List<ChartStatEntry>> = mapOf(
+            63_010 to stats(
+                3, makeStat(
+                    fitDiff = 13.2, cnt = 10_000.0, stdDev = 1.5,
+                    sssBucket = 6_000.0, sssPlusBucket = 1_000.0, otherBucket = 3_000.0
+                )
+            ),
+            63_011 to stats(
+                3, makeStat(
+                    fitDiff = 13.9, cnt = 200.0, stdDev = 2.4,
+                    sssBucket = 3_000.0, sssPlusBucket = 1_000.0, otherBucket = 6_000.0
+                )
+            )
+        )
+        // Level-13 whole-server SSS baseline: (3800 + 1000) / 10000 = 0.48.
+        val diffStats: Map<String, ChartDiffStat> = mapOf(
+            "13" to ChartDiffStat(
+                achievements = null, dist = makeDist(
+                    sssBucket = 3_800.0, sssPlusBucket = 1_000.0, otherBucket = 5_200.0
+                )
+            )
+        )
+
+        val results = recommend(
+            songs = songs,
+            records = records,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS,
+            chartStats = chartStats,
+            diffStats = diffStats
+        )
+
+        val easyResult = masterResult(results, 63_010)
+        val hardResult = masterResult(results, 63_011)
+        assertEquals(2, easyResult?.deltaRa)
+        assertEquals(2, hardResult?.deltaRa)
+
+        // fitScore: 25 + gap * 45 (easy 47.5, hard 16.0).
+        assertEquals(47.5, easyResult?.fitScore ?: 0.0, 0.001)
+        assertEquals(16.0, hardResult?.fitScore ?: 0.0, 0.001)
+        // excessPassScore: 15 + (passRate - 0.48) * 60.
+        assertEquals(0.7, easyResult?.targetPassRate ?: 0.0, 0.001)
+        assertEquals(0.48, easyResult?.levelBaselinePassRate ?: 0.0, 0.001)
+        assertEquals(28.2, easyResult?.excessPassScore ?: 0.0, 0.001)
+        assertEquals(10.2, hardResult?.excessPassScore ?: 0.0, 0.001)
+        // stabilityScore: stdDev term + sample heat.
+        assertEquals(8.4, easyResult?.stabilityScore ?: 0.0, 0.001)
+        assertEquals(1.8, hardResult?.stabilityScore ?: 0.0, 0.001)
+        assertEquals(10_000, easyResult?.sampleCount)
+        assertEquals(1.5, easyResult?.stdDev ?: 0.0, 0.001)
+        assertEquals(13.2, easyResult?.fitDiff ?: 0.0, 0.001)
+
+        val easyIndex = results.indexOfFirst { it.song.numericId == 63_010 && it.difficultyIndex == 3 }
+        val hardIndex = results.indexOfFirst { it.song.numericId == 63_011 && it.difficultyIndex == 3 }
+        assertTrue(easyIndex >= 0)
+        assertTrue(hardIndex >= 0)
+        assertTrue("low-fit / high-excess / low-variance chart must rank first", easyIndex < hardIndex)
+        assertTrue((easyResult?.score ?: 0.0) > (hardResult?.score ?: 0.0))
+    }
+
+    @Test
+    fun testDiffStatsExcessRewardsPassRateAboveLowBaselineLevel() {
+        // Unfilled bucket (median 14.2 -> cap 14.7). Both candidates have the
+        // same absolute SSS rate (55%) and identical fit/stability stats; the
+        // ds 14.x chart wins only because its level baseline (37%) is lower
+        // than the level-13 baseline (48%).
+        val records = bucketRecords(count = 3, ds = 14.2, achievements = 99.9, idBase = 64_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        val level13 = makeSong(id = 64_010, ds = listOf(4.0, 6.0, 12.0, 13.7, 14.2))
+        val level14 = makeSong(id = 64_011, ds = listOf(4.0, 6.0, 12.0, 14.7, 15.0))
+        val songs = listOf(level13, level14)
+
+        val chartStats: Map<Int, List<ChartStatEntry>> = mapOf(
+            64_010 to stats(
+                3, makeStat(
+                    fitDiff = 13.7, cnt = 10_000.0, stdDev = 1.8,
+                    sssBucket = 4_500.0, sssPlusBucket = 1_000.0, otherBucket = 4_500.0
+                )
+            ),
+            64_011 to stats(
+                3, makeStat(
+                    fitDiff = 14.7, cnt = 10_000.0, stdDev = 1.8,
+                    sssBucket = 4_500.0, sssPlusBucket = 1_000.0, otherBucket = 4_500.0
+                )
+            )
+        )
+        val diffStats: Map<String, ChartDiffStat> = mapOf(
+            "13" to ChartDiffStat(
+                achievements = null, dist = makeDist(
+                    sssBucket = 3_800.0, sssPlusBucket = 1_000.0, otherBucket = 5_200.0
+                )
+            ), // SSS baseline 0.48
+            "14" to ChartDiffStat(
+                achievements = null, dist = makeDist(
+                    sssBucket = 2_700.0, sssPlusBucket = 1_000.0, otherBucket = 6_300.0
+                )
+            ) // SSS baseline 0.37
+        )
+
+        val results = recommend(
+            songs = songs,
+            records = records,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS,
+            chartStats = chartStats,
+            diffStats = diffStats
+        )
+
+        val level13Result = masterResult(results, 64_010)
+        val level14Result = masterResult(results, 64_011)
+        assertNotNull(level13Result)
+        assertNotNull(level14Result)
+        assertEquals(0.55, level13Result?.targetPassRate ?: 0.0, 0.001)
+        assertEquals(0.55, level14Result?.targetPassRate ?: 0.0, 0.001)
+        assertEquals(0.48, level13Result?.levelBaselinePassRate ?: 0.0, 0.001)
+        assertEquals(0.37, level14Result?.levelBaselinePassRate ?: 0.0, 0.001)
+        // 15 + (0.55 - baseline) * 60: 19.2 vs 25.8.
+        assertEquals(19.2, level13Result?.excessPassScore ?: 0.0, 0.001)
+        assertEquals(25.8, level14Result?.excessPassScore ?: 0.0, 0.001)
+        assertTrue((level14Result?.excessPassScore ?: 0.0) > (level13Result?.excessPassScore ?: 0.0))
+        assertTrue((level14Result?.score ?: 0.0) > (level13Result?.score ?: 0.0))
+    }
+
+    // MARK: - Play-state filter
+
+    @Test
+    fun testPlayFilterSeparatesPlayedAndUnplayedCharts() {
+        val bucket = bucketRecords(count = 2, ds = 13.0, achievements = 99.9, idBase = 65_000)
+        val summary = Best50Summary(b35 = bucket, b15 = emptyList())
+        val played = makeSong(id = 65_010, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val unplayed = makeSong(id = 65_011, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val songs = listOf(played, unplayed)
+        val playedRecord = makeRecord(songId = 65_010, levelIndex = 3, ds = 13.1, achievements = 99.0)
+        val records = bucket + playedRecord
+
+        val all = recommend(
+            songs = songs, records = records, best50 = summary,
+            bucket = RecommendBucket.B35, target = RecommendTarget.SSS, playFilter = RecommendPlayFilter.ALL
+        )
+        assertNotNull(masterResult(all, 65_010))
+        assertNotNull(masterResult(all, 65_011))
+        // Within 1.0% of the SSS target -> +6 progress bonus.
+        assertEquals(6.0, masterResult(all, 65_010)?.progressBonus ?: 0.0, 0.001)
+        assertEquals(99.0, masterResult(all, 65_010)?.currentAchievement ?: 0.0, 0.001)
+        assertNull(masterResult(all, 65_011)?.currentAchievement)
+
+        val unplayedOnly = recommend(
+            songs = songs, records = records, best50 = summary,
+            bucket = RecommendBucket.B35, target = RecommendTarget.SSS, playFilter = RecommendPlayFilter.UNPLAYED
+        )
+        assertNotNull(masterResult(unplayedOnly, 65_011))
+        assertNull(masterResult(unplayedOnly, 65_010))
+        assertTrue(unplayedOnly.all { it.currentAchievement == null })
+
+        val playedOnly = recommend(
+            songs = songs, records = records, best50 = summary,
+            bucket = RecommendBucket.B35, target = RecommendTarget.SSS, playFilter = RecommendPlayFilter.PLAYED
+        )
+        assertNotNull(masterResult(playedOnly, 65_010))
+        assertNull(masterResult(playedOnly, 65_011))
+        assertTrue(playedOnly.all { it.currentAchievement != null })
+    }
+
+    // MARK: - Pyramid tiers (20% / 30% / 50%) & grouping
+
+    @Test
+    fun testTierPyramidDistributesThirtyHighScoresAsSixNineFifteen() {
+        val tiers = (0 until 30).map { ScoreRecommender.tier(it, 30, 90.0) }
+        assertEquals(6, tiers.count { it == RecommendTier.TIER1 })
+        assertEquals(9, tiers.count { it == RecommendTier.TIER2 })
+        assertEquals(15, tiers.count { it == RecommendTier.TIER3 })
+        assertEquals(RecommendTier.TIER1, tiers[5])
+        assertEquals(RecommendTier.TIER2, tiers[6])
+        assertEquals(RecommendTier.TIER2, tiers[14])
+        assertEquals(RecommendTier.TIER3, tiers[15])
+        assertEquals(RecommendTier.TIER3, tiers[29])
+
+        assertEquals("Tier 1", RecommendTier.TIER1.title)
+        assertEquals("优先推荐", RecommendTier.TIER1.subtitle)
+        assertEquals("常规推荐", RecommendTier.TIER2.subtitle)
+        assertEquals("备选", RecommendTier.TIER3.subtitle)
+        assertEquals(listOf(1, 2, 3), RecommendTier.entries.map { it.tierValue })
+    }
+
+    @Test
+    fun testTierPyramidLowScoreProtection() {
+        // score >= 60 inside the top 20% still earns Tier 1.
+        assertEquals(RecommendTier.TIER1, ScoreRecommender.tier(0, 30, 60.0))
+        assertEquals(RecommendTier.TIER1, ScoreRecommender.tier(5, 30, 60.0))
+        // score < 60 never enters Tier 1, even at rank 0; >= 45 keeps
+        // it in Tier 2 while inside the top 50%.
+        assertEquals(RecommendTier.TIER2, ScoreRecommender.tier(0, 30, 59.9))
+        assertEquals(RecommendTier.TIER2, ScoreRecommender.tier(5, 30, 59.9))
+        // score < 45 always falls to Tier 3, whatever the rank.
+        assertEquals(RecommendTier.TIER3, ScoreRecommender.tier(0, 30, 44.9))
+        assertEquals(RecommendTier.TIER2, ScoreRecommender.tier(0, 30, 45.0))
+        // Past the top 50% even a perfect score stays Tier 3.
+        assertEquals(RecommendTier.TIER3, ScoreRecommender.tier(15, 30, 100.0))
+        assertEquals(
+            RecommendTier.TIER2,
+            ScoreRecommender.tier(6, 30, 100.0)
+        )
+        // Empty list degrades to Tier 3 instead of trapping.
+        assertEquals(RecommendTier.TIER3, ScoreRecommender.tier(0, 0, 100.0))
+    }
+
+    @Test
+    fun testRecommendAssignsPyramidTiersSixNineFifteenForThirtyHighScores() {
+        // Unfilled bucket (median 13.0 -> cap 13.5) so only each song's
+        // Master 13.1 chart qualifies (Expert 13.9 / Re:MASTER 14.0 sit
+        // above the cap, Advanced is below the allowed difficulties).
+        val records = bucketRecords(count = 3, ds = 13.0, achievements = 99.9, idBase = 67_300)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+        val songs = (67_200..67_229).map { makeSong(id = it, ds = listOf(4.0, 6.0, 13.9, 13.1, 14.0)) }
+        // Every Master chart: fit gap +0.5 (fitScore 47.5) + SSS rate
+        // 70% against the 0.45 fallback baseline (excessPassScore
+        // capped at 30) + stability 8.4 = 85.9 points, so all 30
+        // clear the Tier 1 / Tier 2 score floors and only their
+        // ranks decide the pyramid split.
+        val highStat = makeStat(
+            fitDiff = 12.6, cnt = 10_000.0, stdDev = 1.5,
+            sssBucket = 7_000.0, otherBucket = 3_000.0
+        )
+        val chartStats: Map<Int, List<ChartStatEntry>> = songs.associate { it.numericId to stats(3, highStat) }
+
+        val results = recommend(
+            songs = songs,
+            records = records,
+            best50 = summary,
+            bucket = RecommendBucket.B35,
+            target = RecommendTarget.SSS,
+            chartStats = chartStats
+        )
+
+        assertEquals(30, results.size)
+        assertTrue(results.all { it.score >= 60.0 })
+        assertEquals(6, results.count { it.tier == RecommendTier.TIER1 })
+        assertEquals(9, results.count { it.tier == RecommendTier.TIER2 })
+        assertEquals(15, results.count { it.tier == RecommendTier.TIER3 })
+        assertEquals(List(6) { RecommendTier.TIER1 }, results.take(6).map { it.tier })
+        assertEquals(List(9) { RecommendTier.TIER2 }, results.subList(6, 15).map { it.tier })
+        assertEquals(List(15) { RecommendTier.TIER3 }, results.takeLast(15).map { it.tier })
+    }
+
+    @Test
+    fun testGroupedByTierKeepsOrderAndHidesEmptyGroups() {
+        val items = listOf(
+            makeRecommendation(songId = 69_001, tier = RecommendTier.TIER3),
+            makeRecommendation(songId = 69_002, tier = RecommendTier.TIER1),
+            makeRecommendation(songId = 69_003, tier = RecommendTier.TIER2),
+            makeRecommendation(songId = 69_004, tier = RecommendTier.TIER1)
+        )
+        val groups = ScoreRecommender.groupedByTier(items)
+        assertEquals(
+            listOf(RecommendTier.TIER1, RecommendTier.TIER2, RecommendTier.TIER3),
+            groups.map { it.first }
+        )
+        assertEquals(listOf(2, 1, 1), groups.map { it.second.size })
+        assertEquals(listOf(69_002, 69_004), groups.first().second.map { it.song.numericId })
+
+        assertTrue(ScoreRecommender.groupedByTier(emptyList()).isEmpty())
+        val onlyTier2 = ScoreRecommender.groupedByTier(
+            listOf(makeRecommendation(songId = 69_005, tier = RecommendTier.TIER2))
+        )
+        assertEquals(1, onlyTier2.size)
+        assertEquals(RecommendTier.TIER2, onlyTier2.first().first)
+    }
+
+    @Test
+    fun testRecommendAssignsTierByPyramidRankAndScoreFloor() {
+        // No stats at all: fit 20 (neutral) + excess 12 (neutral) +
+        // stability 4 = 36 points. The single result is rank 0 of 1
+        // (inside the top-20% slice) but 36 < 45, so the low-score
+        // floor demotes it to Tier 3.
+        val records = bucketRecords(count = 3, ds = 13.0, achievements = 99.9, idBase = 67_500)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+        val song = makeSong(id = 67_510, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val results = recommend(songs = listOf(song), records = records, best50 = summary, bucket = RecommendBucket.B35, target = RecommendTarget.SSS)
+        assertEquals(36.0, masterResult(results, 67_510)?.score ?: 0.0, 0.001)
+        assertEquals(RecommendTier.TIER3, masterResult(results, 67_510)?.tier)
+    }
+
+    // MARK: - Black list (excludedKeys) refill before limit
+
+    @Test
+    fun testExcludedKeysAreFilteredBeforeLimitAndRefilled() {
+        val records = bucketRecords(count = 3, ds = 13.0, achievements = 99.9, idBase = 67_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+        // Identical Master constants/stats -> deterministic order by song
+        // id. Expert/Re:MASTER constants sit above the median + 0.5 cap
+        // (13.5) so only the Master chart of each song can qualify.
+        val songs = (67_010..67_013).map { makeSong(id = it, ds = listOf(4.0, 6.0, 13.9, 13.1, 14.0)) }
+        val excluded: Set<String> = setOf(ScoreRecommender.chartPlanKey(67_010, 3))
+
+        val results = recommend(
+            songs = songs, records = records, best50 = summary,
+            bucket = RecommendBucket.B35, target = RecommendTarget.SSS, excludedKeys = excluded, limit = 2
+        )
+        assertEquals(2, results.size.toLong())
+        assertEquals(listOf(67_011, 67_012), results.map { it.song.numericId })
+        assertFalse(results.any { it.song.numericId == 67_010 })
+
+        // Default empty exclusion keeps the head of the list (back-compat).
+        val unfiltered = recommend(
+            songs = songs, records = records, best50 = summary,
+            bucket = RecommendBucket.B35, target = RecommendTarget.SSS, limit = 2
+        )
+        assertEquals(listOf(67_010, 67_011), unfiltered.map { it.song.numericId })
+    }
+
+    // MARK: - Red list (pinned entries)
+
+    @Test
+    fun testResolvePinnedEntriesFiltersBucketSortsAndComputesDelta() {
+        // Full B35 at ds 13.0 / SSS -> floor 280. Bucket ids (68500+) are
+        // kept clear of the candidate ids below (68010+) so their records
+        // never collide in the lookup map.
+        val records = bucketRecords(count = 35, ds = 13.0, achievements = 100.0, idBase = 68_500)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        // A: unreached, 13.2 @ SSS = 285 over the 280 floor -> +5.
+        // E: unreached, unplayed twin of A -> also +5 (loses the id tie-break).
+        // C: unreached, 13.0 @ SSS = 280 -> delta 0.
+        // B: already at SSS -> reached, sinks to the end.
+        // D: isNew -> belongs to B15, filtered out of the B35 wishlist.
+        val songA = makeSong(id = 68_010, ds = listOf(4.0, 6.0, 11.0, 13.2, 13.7))
+        val songB = makeSong(id = 68_011, ds = listOf(4.0, 6.0, 11.0, 13.1, 13.6))
+        val songC = makeSong(id = 68_012, ds = listOf(4.0, 6.0, 11.0, 13.0, 13.5))
+        val songD = makeSong(id = 68_013, isNew = true, ds = listOf(4.0, 6.0, 11.0, 13.2, 13.7))
+        val songE = makeSong(id = 68_014, ds = listOf(4.0, 6.0, 11.0, 13.2, 13.7))
+        val songs = listOf(songA, songB, songC, songD, songE)
+        val played = listOf(
+            makeRecord(songId = 68_010, levelIndex = 3, ds = 13.2, achievements = 99.0),
+            makeRecord(songId = 68_011, levelIndex = 3, ds = 13.1, achievements = 100.0),
+            makeRecord(songId = 68_012, levelIndex = 3, ds = 13.0, achievements = 99.5)
+        )
+        val pinnedKeys: Set<String> = listOf(68_010, 68_011, 68_012, 68_013, 68_014)
+            .map { ScoreRecommender.chartPlanKey(it, 3) }
+            .toSet()
+        val entries = ScoreRecommender.resolvePinnedEntries(
+            pinnedKeys = pinnedKeys,
+            songs = songs,
+            records = records + played,
+            best50 = summary,
+            region = MaimaiConstants.ServerRegion.CN,
+            bucket = RecommendBucket.B35,
+            targetAchievement = RecommendTarget.SSS
+        )
+        assertEquals(listOf(68_010, 68_014, 68_012, 68_011), entries.map { it.song.numericId })
+        assertEquals(listOf(false, false, false, true), entries.map { it.isReachedTarget })
+        assertEquals(5, entries.first().deltaRa)
+        assertEquals(280, entries.first().baselineRa)
+        assertEquals(285, entries.first().projectedRa)
+        assertEquals(68_010, entries.first().record?.songId)
+        assertEquals(99.0, entries.first().currentAchievement ?: 0.0, 0.001)
+        assertNull("unplayed pinned chart has no record", entries[1].record)
+        assertNull("unplayed pinned chart has no achievement", entries[1].currentAchievement)
+        assertTrue(entries.all { !it.isInBucket })
+
+        // The new song surfaces in the B15 bucket instead.
+        val b15Entries = ScoreRecommender.resolvePinnedEntries(
+            pinnedKeys = pinnedKeys,
+            songs = songs,
+            records = records + played,
+            best50 = summary,
+            region = MaimaiConstants.ServerRegion.CN,
+            bucket = RecommendBucket.B15,
+            targetAchievement = RecommendTarget.SSS
+        )
+        assertEquals(listOf(68_013), b15Entries.map { it.song.numericId })
+    }
+
+    // MARK: - Plan status keys
+
+    @Test
+    fun testChartPlanKeyAndPlanStatusRawValues() {
+        assertEquals("123_3", ScoreRecommender.chartPlanKey(123, 3))
+        assertEquals("0_0", ScoreRecommender.chartPlanKey(0, 0))
+        assertEquals("NONE", RecommendPlanStatus.NONE.name)
+        assertEquals("PINNED", RecommendPlanStatus.PINNED.name)
+        assertEquals("EXCLUDED", RecommendPlanStatus.EXCLUDED.name)
+        assertNotEquals(RecommendPlanStatus.PINNED, RecommendPlanStatus.EXCLUDED)
+        // Both lists key on the same chart identity in records lookups.
+        assertEquals(
+            3,
+            setOf(RecommendPlanStatus.PINNED, RecommendPlanStatus.EXCLUDED, RecommendPlanStatus.NONE).size
+        )
+    }
+
+    // MARK: - diffStat exact-level priority (regression)
+
+    @Test
+    fun testDiffStatPrefersExactPlusLevelOverPlainBigLevel() {
+        // Median 14.2 -> cap 14.7, so both Master charts qualify.
+        // The 14.7 chart carries level "14+" and must resolve the
+        // "14+" whole-server baseline (SSS 70%), never the plain "14"
+        // baseline (SSS 37%); the plain 14.2 chart keeps "14".
+        val records = bucketRecords(count = 3, ds = 14.2, achievements = 99.9, idBase = 70_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        val plusChart = makeSong(
+            id = 70_010,
+            ds = listOf(4.0, 6.0, 12.0, 14.7, 15.0),
+            levels = listOf("4", "6", "12", "14+", "15")
+        )
+        val plainChart = makeSong(
+            id = 70_011,
+            ds = listOf(4.0, 6.0, 12.0, 14.2, 15.0),
+            levels = listOf("4", "6", "12", "14", "15")
+        )
+        val stat = makeStat(
+            fitDiff = 14.2, cnt = 10_000.0, stdDev = 1.8,
+            sssBucket = 4_500.0, sssPlusBucket = 1_000.0, otherBucket = 4_500.0
+        )
+        val chartStats: Map<Int, List<ChartStatEntry>> = mapOf(
+            70_010 to stats(3, stat),
+            70_011 to stats(3, stat)
+        )
+        val diffStats: Map<String, ChartDiffStat> = mapOf(
+            "14" to ChartDiffStat(
+                achievements = null, dist = makeDist(
+                    sssBucket = 2_700.0, sssPlusBucket = 1_000.0, otherBucket = 6_300.0
+                )
+            ), // SSS baseline 0.37
+            "14+" to ChartDiffStat(
+                achievements = null, dist = makeDist(
+                    sssBucket = 6_000.0, sssPlusBucket = 1_000.0, otherBucket = 3_000.0
+                )
+            ) // SSS baseline 0.70
+        )
+
+        val results = recommend(
+            songs = listOf(plusChart, plainChart),
+            records = records,
+            best50 = summary,
+            target = RecommendTarget.SSS,
+            chartStats = chartStats,
+            diffStats = diffStats
+        )
+
+        val plusResult = masterResult(results, 70_010)
+        val plainResult = masterResult(results, 70_011)
+        assertNotNull(plusResult)
+        assertNotNull(plainResult)
+        assertEquals(
+            0.70, plusResult?.levelBaselinePassRate ?: 0.0, 0.001,
+        )
+        assertEquals(
+            0.37, plainResult?.levelBaselinePassRate ?: 0.0, 0.001,
+        )
+    }
+
+    // MARK: - pushableCharts & preferredChart (regression)
+
+    @Test
+    fun testPushableChartsEliminatesZeroGainRedAndPicksGentlestGainChart() {
+        // Player with full B35 floor at ds 14.0 / SSS (Ra 302).
+        val records = bucketRecords(count = 35, ds = 14.0, achievements = 100.0, idBase = 71_000)
+        val summary = Best50Summary(b35 = records, b15 = emptyList())
+
+        // 1. Cryptarithm-like song: EXP 13.0 (max SSS+ Ra 292 <= floor 302 -> 0 gain)
+        //    vs MAS 14.6 (already 100.0% SSS, still has SSS+ gain).
+        //    EXP 13.0 must be eliminated; MAS 14.6 is the sole pushable chart.
+        val crypt = makeSong(id = 71_010, ds = listOf(5.0, 8.5, 13.0, 14.6))
+        val cryptPlayed = makeRecord(songId = 71_010, levelIndex = 3, ds = 14.6, achievements = 100.0)
+        val cryptPushable = ScoreRecommender.pushableCharts(
+            song = crypt,
+            records = records + cryptPlayed,
+            best50 = summary,
+            region = MaimaiConstants.ServerRegion.CN
+        )
+        assertEquals(listOf(DifficultyType.MASTER), cryptPushable.map { it.difficulty })
+        assertEquals(14.6, cryptPushable.first().ds, 0.001)
+
+        // 2. Both MAS 14.5 and Re:MAS 14.6 can gain Rating -> pick gentlest (MAS 14.5) first.
+        val dualHigh = makeSong(id = 71_011, ds = listOf(5.0, 8.0, 12.5, 14.5, 14.6))
+        val dualPushable = ScoreRecommender.pushableCharts(
+            song = dualHigh,
+            records = records,
+            best50 = summary,
+            region = MaimaiConstants.ServerRegion.CN
+        )
+        assertEquals(
+            listOf(DifficultyType.MASTER, DifficultyType.REMASTER),
+            dualPushable.map { it.difficulty }
+        )
+        assertEquals(
+            DifficultyType.MASTER,
+            ScoreRecommender.preferredChart(dualHigh, records, summary, MaimaiConstants.ServerRegion.CN)?.difficulty
+        )
+
+        // 3. Re:MASTER 14.5 lower than MASTER 14.8 -> pick Re:MASTER 14.5 first.
+        val lowerWhite = makeSong(id = 71_012, ds = listOf(5.0, 8.0, 12.0, 14.8, 14.5))
+        assertEquals(
+            DifficultyType.REMASTER,
+            ScoreRecommender.preferredChart(lowerWhite, records, summary, MaimaiConstants.ServerRegion.CN)?.difficulty
+        )
+
+        // 4. Low-level song where even MAS 12.8 at SSS+ cannot beat floor 302 -> empty / nil.
+        val noGainSong = makeSong(id = 71_013, ds = listOf(4.0, 7.0, 10.5, 12.8))
+        assertTrue(
+            ScoreRecommender.pushableCharts(noGainSong, records, summary, MaimaiConstants.ServerRegion.CN).isEmpty()
+        )
+        assertNull(
+            ScoreRecommender.preferredChart(noGainSong, records, summary, MaimaiConstants.ServerRegion.CN)
+        )
+
+        // 5. Basic & Advanced are never returned even on an unfilled bucket.
+        val emptySummary = Best50Summary(b35 = emptyList(), b15 = emptyList())
+        val basAdvOnly = makeSong(id = 71_014, ds = listOf(4.0, 8.0))
+        assertTrue(
+            ScoreRecommender.pushableCharts(basAdvOnly, emptyList(), emptySummary, MaimaiConstants.ServerRegion.CN).isEmpty()
+        )
+
+        // 6. Utage & zero-constant songs return empty / nil.
+        val utage = makeSong(id = 71_015, ds = listOf(14.5), type = "UTAGE", genre = MaimaiConstants.GENRE_UTAGE)
+        assertNull(ScoreRecommender.preferredChart(utage, records, summary, MaimaiConstants.ServerRegion.CN))
+        val empty = makeSong(id = 71_016, ds = listOf(0.0, 0.0, 0.0, 0.0, 0.0))
+        assertNull(ScoreRecommender.preferredChart(empty, records, summary, MaimaiConstants.ServerRegion.CN))
+    }
+
+    // MARK: - ChartStatsResponse decoding
+
+    @Test
+    fun testChartStatsResponseDecodesDiffDataStdDevCntAndDist() {
+        val dist = "[4000,1000,1000,500,500,500,500,500,250,250,500,500,3000,1000]"
+        val json = """
+        {
+          "charts": {
+            "123": [
+              {"fit_diff": 13.31, "cnt": 40000, "avg": 99.12, "std_dev": 1.42, "dist": $dist},
+              {}
+            ]
+          },
+          "diff_data": {
+            "13": {"achievements": 98.75, "dist": $dist},
+            "14": {"dist": $dist}
+          }
+        }
+        """.trimIndent()
+        val response = MaimaiAPI.json.decodeFromString<ChartStatsResponse>(json)
+
+        val entry = response.charts["123"]!!.first()
+        assertEquals(13.31, entry.fitDiff ?: 0.0, 0.001)
+        assertEquals(40_000.0, entry.cnt ?: 0.0, 0.001)
+        assertEquals(99.12, entry.avg ?: 0.0, 0.001)
+        assertEquals(1.42, entry.stdDev ?: 0.0, 0.001)
+        assertEquals(14, entry.dist?.size)
+        // SSS bucket (12) = 3000, SSS+ bucket (13) = 1000, total 14000.
+        assertEquals(4_000.0 / 14_000.0, entry.passRate(12) ?: 0.0, 0.001)
+        assertEquals(4_500.0 / 14_000.0, entry.passRate(11) ?: 0.0, 0.001)
+
+        val empty = response.charts["123"]!![1]
+        assertNull(empty.fitDiff)
+        assertNull(empty.cnt)
+        assertNull(empty.stdDev)
+        assertNull(empty.passRate(12))
+
+        val level13 = response.diffData!!["13"]!!
+        assertEquals(98.75, level13.achievements ?: 0.0, 0.001)
+        assertEquals(4_000.0 / 14_000.0, level13.passRate(12) ?: 0.0, 0.001)
+        val level14 = response.diffData!!["14"]!!
+        assertNull(level14.achievements)
+        assertEquals(1_000.0 / 14_000.0, level14.passRate(13) ?: 0.0, 0.001)
+        assertNull(level14.passRate(14))
+    }
+
+    @Test
+    fun testChartStatsResponseBackwardCompatibleWithoutDiffDataOrStdDev() {
+        val dist = "[4000,1000,1000,500,500,500,500,500,250,250,500,500,3000,1000]"
+        val json = """{"charts": {"7": [{"fit_diff": 12.9, "cnt": 500, "dist": $dist}]}}"""
+        val response = MaimaiAPI.json.decodeFromString<ChartStatsResponse>(json)
+
+        assertNull(response.diffData)
+        val entry = response.charts["7"]!!.first()
+        assertEquals(12.9, entry.fitDiff ?: 0.0, 0.001)
+        assertEquals(500.0, entry.cnt ?: 0.0, 0.001)
+        assertNull(entry.stdDev)
+        assertEquals(4_000.0 / 14_000.0, entry.passRate(12) ?: 0.0, 0.001)
+    }
+}

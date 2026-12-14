@@ -13,6 +13,7 @@ import dev.sorrowrain.maimaidata.components.CheckDisplayMode
 import dev.sorrowrain.maimaidata.models.AppReleaseInfo
 import dev.sorrowrain.maimaidata.models.CNPlateCatalog
 import dev.sorrowrain.maimaidata.models.CNPlateRuleGroup
+import dev.sorrowrain.maimaidata.models.ChartDiffStat
 import dev.sorrowrain.maimaidata.models.ChartStatEntry
 import dev.sorrowrain.maimaidata.models.ChartStatsResponse
 import dev.sorrowrain.maimaidata.models.DifficultyType
@@ -24,6 +25,7 @@ import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSSecret
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlateCheckScope
+import dev.sorrowrain.maimaidata.models.PlayerDecoration
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.ProberRecordsResponse
@@ -152,6 +154,9 @@ class DataStore(context: Context) {
     private var dxDataIdMap: DXDataIdMap? = null
 
     var chartStats: Map<Int, List<ChartStatEntry>> by mutableStateOf(emptyMap())
+        private set
+
+    var chartDiffStats: Map<String, ChartDiffStat> by mutableStateOf(emptyMap())
         private set
 
     private var _records: List<ProberRecord> by mutableStateOf(emptyList())
@@ -297,6 +302,28 @@ class DataStore(context: Context) {
             if (_favoriteIds != value) {
                 _favoriteIds = value
                 prefs.edit().putStringSet(PreferenceKeys.favorites, HashSet(value)).apply()
+            }
+        }
+
+    /** Plan-list （规划清单） chart keys, `"${songId}_${difficultyIndex}"`. */
+    private var _recommendPinnedKeys: Set<String> by mutableStateOf(emptySet())
+    var recommendPinnedKeys: Set<String>
+        get() = _recommendPinnedKeys
+        set(value) {
+            if (_recommendPinnedKeys != value) {
+                _recommendPinnedKeys = value
+                prefs.edit().putStringSet(PreferenceKeys.recommendPinnedCharts, HashSet(value)).apply()
+            }
+        }
+
+    /** Excluded-list （从推荐中排除） chart keys; mutually exclusive with [recommendPinnedKeys]. */
+    private var _recommendExcludedKeys: Set<String> by mutableStateOf(emptySet())
+    var recommendExcludedKeys: Set<String>
+        get() = _recommendExcludedKeys
+        set(value) {
+            if (_recommendExcludedKeys != value) {
+                _recommendExcludedKeys = value
+                prefs.edit().putStringSet(PreferenceKeys.recommendExcludedCharts, HashSet(value)).apply()
             }
         }
 
@@ -523,25 +550,11 @@ class DataStore(context: Context) {
         private set
 
     private fun rebuildPlateScopeCache() {
-        val list = plateCatalog?.groups.orEmpty().toMutableList()
         val sourceSongs = cnSongs.ifEmpty { songs }
-        val newSongs = sourceSongs.filter {
-            !it.isUtage && it.isDisabled != true && it.basicInfo.isNew && it.numericId > 0
-        }
-        if (newSongs.isNotEmpty()) {
-            val currentTitle = newSongs.first().basicInfo.from.ifEmpty { MaimaiConstants.latestCNVersion.name }
-            val alreadyCovered = list.any { it.title.contains(currentTitle) }
-            if (!alreadyCovered) {
-                list += CNPlateRuleGroup(
-                    id = "current_$currentTitle",
-                    title = currentTitle,
-                    versionAsset = MaimaiConstants.cnVersionAsset(currentTitle) ?: MaimaiConstants.latestCNVersion.asset,
-                    badges = emptyList(),
-                    basicToMasterSongIds = newSongs.map { it.numericId },
-                    remasterSongIds = emptyList()
-                )
-            }
-        }
+        val list = appendingCurrentCNPlateGroups(
+            officialGroups = plateCatalog?.groups.orEmpty(),
+            songs = sourceSongs
+        )
         cnPlateCheckGroups = list
         activePlateScopes = LXNSCatalogConverter.buildPlateScopes(
             region = serverRegion,
@@ -583,6 +596,11 @@ class DataStore(context: Context) {
         PreferenceKeys.ensureDefaultBooleans(prefs)
 
         _favoriteIds = prefs.getStringSet(PreferenceKeys.favorites, null)?.toSet() ?: emptySet()
+        // Pinned wins any corrupt overlap so the two lists stay exclusive.
+        val loadedPinned = prefs.getStringSet(PreferenceKeys.recommendPinnedCharts, null)?.toSet() ?: emptySet()
+        _recommendPinnedKeys = loadedPinned
+        _recommendExcludedKeys = (prefs.getStringSet(PreferenceKeys.recommendExcludedCharts, null)?.toSet()
+            ?: emptySet()) - loadedPinned
         _searchHistory = prefs.getString(PreferenceKeys.searchHistory, null)?.let { raw ->
             runCatching { MaimaiAPI.json.decodeFromString<List<String>>(raw) }.getOrNull()
         } ?: emptyList()
@@ -654,7 +672,9 @@ class DataStore(context: Context) {
         didBootstrap = true
         loadLocalCaches()
 
-        if (serverRegion != MaimaiConstants.ServerRegion.CN && zetarakuCatalog == null) {
+        if (serverRegion != MaimaiConstants.ServerRegion.CN &&
+            (zetarakuCatalog == null || dxDataIdMap?.versionConstantsByKey == null)
+        ) {
             syncZetarakuCatalog()
         }
 
@@ -900,13 +920,21 @@ class DataStore(context: Context) {
 
     private suspend fun storeCNBaseline(rawList: List<SongData>): SongSnapshot {
         val zCatalog = zetarakuCatalog
-        val snapshot = withContext(Dispatchers.Default) {
+        val fallback = LXNSCatalogConverter.loadCN2027DSFallback(appContext)
+        val (rawSnapshot, displaySnapshot) = withContext(Dispatchers.Default) {
             val withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(rawList, zCatalog)
-            buildSnapshotSync(withUtageMeta)
+            // `cnSongs` keeps the raw LXNS baseline (so the next LXNS sync can
+            // still promote 2026 constants into `oldDs`), while the returned
+            // CN display snapshot overlays the bundled 2027 fallback constants
+            // until LXNS itself reaches version 26000.
+            val raw = buildSnapshotSync(withUtageMeta)
+            val displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(withUtageMeta, fallback)
+            val display = buildSnapshotSync(displayList)
+            raw to display
         }
-        cnSongs = snapshot.songs
-        cnSongsById = snapshot.songsById
-        return snapshot
+        cnSongs = rawSnapshot.songs
+        cnSongsById = displaySnapshot.songsById
+        return displaySnapshot
     }
 
     private fun applySnapshot(snapshot: SongSnapshot, epoch: Int? = null) {
@@ -919,8 +947,14 @@ class DataStore(context: Context) {
     }
 
     private suspend fun applySongs(list: List<SongData>, epoch: Int? = null) {
+        // Only used to re-apply the raw CN baseline on region switch, so the
+        // same 2027 fallback overlay as `storeCNBaseline` must be applied here.
+        val displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(
+            list,
+            LXNSCatalogConverter.loadCN2027DSFallback(appContext)
+        )
         val snapshot = withContext(Dispatchers.Default) {
-            buildSnapshotSync(list)
+            buildSnapshotSync(displayList)
         }
         applySnapshot(snapshot, epoch = epoch)
     }
@@ -970,6 +1004,7 @@ class DataStore(context: Context) {
             }
         }
         chartStats = map
+        chartDiffStats = response.diffData ?: emptyMap()
     }
 
     private fun setRecordsSnapshot(list: List<ProberRecord>, ownerIdentityId: String?) {
@@ -1145,11 +1180,15 @@ class DataStore(context: Context) {
     }
 
     private suspend fun refreshZetarakuIfStale() {
+        // A cached DXDataIdMap from an older build lacks historical
+        // constants (`versionConstantsByKey == null`); switching to JP/INTL
+        // then falls through to one dxdata backfill pull + rebuild instead
+        // of serving JP/INTL songs without previous-version constants.
         val last = lastZetarakuSyncEpochMs
         if (last != null &&
             System.currentTimeMillis() - last < SyncPolicy.CATALOG_AUTO_REFRESH_MS &&
             zetarakuCatalog != null &&
-            dxDataIdMap != null
+            dxDataIdMap?.versionConstantsByKey != null
         ) {
             return
         }
@@ -1654,14 +1693,54 @@ class DataStore(context: Context) {
         val mode = if (initialFullSync) SyncMode.FULL else SyncMode.QUICK
         val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
         val displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: "UID ${resp.profile.userId}"
-        val existingIconId = identities.firstOrNull { it.id == resolvedId }?.selfHosted?.iconId
-        val bindingIconId = resp.profile.iconId?.takeIf { it > 0 } ?: existingIconId
+        // Decoration carried over from this archive's previous CN binding is
+        // only kept when it belongs to the same CN account (same user id);
+        // a changed trophy id drops stored trophy name/color as a group.
+        val existingSelfHosted = identities.firstOrNull { it.id == resolvedId }?.selfHosted
+        val isSameCNAccount = existingSelfHosted?.externalUserId == resp.profile.userId
+        fun positiveDecorationId(value: Int?): Int? = value?.takeIf { it > 0 }
+        fun cleanedDecorationText(value: String?): String? =
+            value?.trim()?.takeIf { it.isNotEmpty() }
+        val bindingIconId = positiveDecorationId(resp.profile.iconId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.iconId) else null
+        val bindingNameplateId = positiveDecorationId(resp.profile.nameplateId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.nameplateId) else null
+        val bindingTrophyId = positiveDecorationId(resp.profile.trophyId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.trophyId) else null
+        val keepExistingTrophyMetadata = isSameCNAccount && bindingTrophyId != null &&
+            positiveDecorationId(existingSelfHosted?.trophyId) == bindingTrophyId
+        // Full-profile fields: the incoming value wins when provided;
+        // quick sync (which omits them) retains the same account's stored
+        // values, and a different account never inherits them.
+        fun <T> retainedValue(incoming: T?, existing: T?): T? =
+            incoming ?: if (isSameCNAccount) existing else null
         val binding = SelfHostedBinding(
             externalUserId = resp.profile.userId,
             displayName = displayName,
             playerRating = resp.profile.playerRating,
             boundAtEpochMs = nowMs,
-            iconId = bindingIconId
+            iconId = bindingIconId,
+            nameplateId = bindingNameplateId,
+            trophyId = bindingTrophyId,
+            courseRank = retainedValue(resp.profile.courseRank, existingSelfHosted?.courseRank),
+            classRank = retainedValue(resp.profile.classRank, existingSelfHosted?.classRank),
+            trophyName = if (keepExistingTrophyMetadata) cleanedDecorationText(existingSelfHosted?.trophyName) else null,
+            trophyColor = if (keepExistingTrophyMetadata) cleanedDecorationText(existingSelfHosted?.trophyColor) else null,
+            frameId = positiveDecorationId(resp.profile.frameId)
+                ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.frameId) else null,
+            partnerId = positiveDecorationId(resp.profile.partnerId)
+                ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.partnerId) else null,
+            highestRating = retainedValue(resp.profile.highestRating, existingSelfHosted?.highestRating),
+            playCount = retainedValue(resp.profile.playCount, existingSelfHosted?.playCount),
+            totalAwake = retainedValue(resp.profile.totalAwake, existingSelfHosted?.totalAwake),
+            lastDataVersion = retainedValue(
+                cleanedDecorationText(resp.profile.lastDataVersion),
+                cleanedDecorationText(existingSelfHosted?.lastDataVersion)
+            ),
+            lastPlayDate = retainedValue(
+                cleanedDecorationText(resp.profile.lastPlayDate),
+                cleanedDecorationText(existingSelfHosted?.lastPlayDate)
+            )
         )
 
         val list = identities.toMutableList()
@@ -1760,10 +1839,12 @@ class DataStore(context: Context) {
             if (idx >= 0) {
                 val cur = list[idx]
                 val curSh = cur.selfHosted
+                // Quick sync carries empty decoration ids: positive-only apply
+                // keeps any previously known icon/nameplate/trophy intact.
                 val nextSh = curSh?.copy(
                     displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: curSh.displayName,
                     playerRating = resp.profile.playerRating ?: curSh.playerRating
-                )
+                )?.let { applyCNProfileDecoration(it, resp.profile) }
                 list[idx] = cur.copy(
                     selfHosted = nextSh,
                     lastSyncMode = SyncMode.QUICK,
@@ -1838,9 +1919,8 @@ class DataStore(context: Context) {
                 val curSh = cur.selfHosted
                 val nextSh = curSh?.copy(
                     displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: curSh.displayName,
-                    playerRating = resp.profile.playerRating ?: curSh.playerRating,
-                    iconId = resp.profile.iconId?.takeIf { it > 0 } ?: curSh.iconId
-                )
+                    playerRating = resp.profile.playerRating ?: curSh.playerRating
+                )?.let { applyCNProfileDecoration(it, resp.profile) }
                 list[idx] = cur.copy(
                     selfHosted = nextSh,
                     lastSyncMode = SyncMode.FULL,
@@ -1923,7 +2003,14 @@ class DataStore(context: Context) {
                 defaultLabel = binding.displayName
             ) { cur ->
                 val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
-                val effectiveBinding = binding.copy(iconId = binding.iconId ?: cur.lxns?.iconId)
+                // OAuth binding has no player decoration yet: carry over the
+                // previous LXNS decoration only for the same LXNS account.
+                // (When no CN binding exists, performPullLXNS below refills it.)
+                val effectiveBinding = if (isSameLXNSAccount(binding, cur.lxns)) {
+                    fillMissingLXNSDecoration(cur.lxns, binding)
+                } else {
+                    binding
+                }
                 cur.copy(lxns = effectiveBinding, hasMixedScoreSources = mixed)
             }
 
@@ -1989,6 +2076,7 @@ class DataStore(context: Context) {
             ?: trimmedRemark.ifEmpty { "落雪用户" }
         val nowMs = System.currentTimeMillis()
 
+        val playerDecoration = playerAndScores.player?.decoration ?: PlayerDecoration()
         val binding = LXNSBinding(
             authMethod = ScoreAuthMethod.LXNS_PERSONAL_TOKEN,
             accountKey = accountKey,
@@ -1996,7 +2084,15 @@ class DataStore(context: Context) {
             friendCode = playerAndScores.player?.friendCode,
             hasWriteScope = true,
             boundAtEpochMs = nowMs,
-            iconId = playerAndScores.player?.icon?.id?.takeIf { it > 0 }
+            iconId = playerDecoration.positiveIconId,
+            nameplateId = playerDecoration.positiveNameplateId,
+            trophyId = playerDecoration.positiveTrophyId,
+            courseRank = playerDecoration.courseRank,
+            classRank = playerDecoration.classRank,
+            trophyName = playerDecoration.trophyName,
+            trophyColor = playerDecoration.trophyColor,
+            frameId = playerDecoration.positiveFrameId,
+            star = playerDecoration.totalAwake
         )
         val targetId = resolveOrCreateIdentity(
             targetIdentityId = targetIdentityId,
@@ -2004,7 +2100,11 @@ class DataStore(context: Context) {
             defaultLabel = nickname
         ) { cur ->
             val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
-            val effectiveBinding = binding.copy(iconId = binding.iconId ?: cur.lxns?.iconId)
+            val effectiveBinding = if (isSameLXNSAccount(binding, cur.lxns)) {
+                fillMissingLXNSDecoration(cur.lxns, binding)
+            } else {
+                binding
+            }
             if (cur.selfHosted == null) {
                 cur.copy(
                     lxns = effectiveBinding,
@@ -2294,9 +2394,8 @@ class DataStore(context: Context) {
                         val cur = list[idx]
                         val nextLx = cur.lxns?.copy(
                             displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode,
-                            iconId = lxSuccess.iconId ?: cur.lxns.iconId
-                        )
+                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                        )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
                         val nextDf = cur.divingFish?.copy(
                             username = dfSuccess.username?.takeIf { it.isNotEmpty() } ?: cur.divingFish.username,
                             nickname = dfSuccess.nickname?.takeIf { it.isNotEmpty() } ?: cur.divingFish.nickname
@@ -2331,9 +2430,8 @@ class DataStore(context: Context) {
                         val cur = list[idx]
                         val nextLx = cur.lxns?.copy(
                             displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode,
-                            iconId = lxSuccess.iconId ?: cur.lxns.iconId
-                        )
+                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                        )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
                         list[idx] = cur.copy(
                             lxns = nextLx,
                             hasMixedScoreSources = true,
@@ -2486,7 +2584,7 @@ class DataStore(context: Context) {
     private data class LXNSRawResult(
         val playerName: String?,
         val friendCode: Long?,
-        val iconId: Int?,
+        val decoration: PlayerDecoration,
         val records: List<ProberRecord>
     )
 
@@ -2604,6 +2702,128 @@ class DataStore(context: Context) {
         )
     }
 
+    // MARK: - Decoration Merge Helpers
+
+    private fun positiveDecorationId(value: Int?): Int? = value?.takeIf { it > 0 }
+
+    private fun cleanedDecorationText(value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Whether two LXNS bindings demonstrably belong to the same LXNS account
+     * (same non-empty account key, or same known friend code). Decoration is
+     * only carried over from a previous binding when this holds, so rebinding
+     * a different account never inherits the previous account's decoration.
+     */
+    private fun isSameLXNSAccount(binding: LXNSBinding, previous: LXNSBinding?): Boolean {
+        if (previous == null) return false
+        if (binding.accountKey.isNotEmpty() && binding.accountKey == previous.accountKey) return true
+        val friendCode = binding.friendCode
+        val previousFriendCode = previous.friendCode
+        if (friendCode != null && previousFriendCode != null && friendCode > 0L &&
+            previousFriendCode > 0L && friendCode == previousFriendCode
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Fills fields missing on a freshly built LXNS binding from the same
+     * account's previous binding (`previous`). The trophy trio is filled as a
+     * group matched on trophy id: name/color are only carried over when the
+     * previous trophy id is the resolved trophy id.
+     */
+    private fun fillMissingLXNSDecoration(previous: LXNSBinding?, binding: LXNSBinding): LXNSBinding {
+        if (previous == null) return binding
+        var result = binding
+        if (positiveDecorationId(result.iconId) == null) {
+            result = result.copy(iconId = positiveDecorationId(previous.iconId))
+        }
+        if (positiveDecorationId(result.nameplateId) == null) {
+            result = result.copy(nameplateId = positiveDecorationId(previous.nameplateId))
+        }
+        if (positiveDecorationId(result.frameId) == null) {
+            result = result.copy(frameId = positiveDecorationId(previous.frameId))
+        }
+        val trophyId = positiveDecorationId(result.trophyId)
+        if (trophyId != null) {
+            if (positiveDecorationId(previous.trophyId) == trophyId) {
+                if (cleanedDecorationText(result.trophyName) == null) {
+                    result = result.copy(trophyName = cleanedDecorationText(previous.trophyName))
+                }
+                if (cleanedDecorationText(result.trophyColor) == null) {
+                    result = result.copy(trophyColor = cleanedDecorationText(previous.trophyColor))
+                }
+            }
+        } else {
+            positiveDecorationId(previous.trophyId)?.let { previousTrophyId ->
+                result = result.copy(
+                    trophyId = previousTrophyId,
+                    trophyName = cleanedDecorationText(previous.trophyName),
+                    trophyColor = cleanedDecorationText(previous.trophyColor)
+                )
+            }
+        }
+        if (result.courseRank == null) result = result.copy(courseRank = previous.courseRank)
+        if (result.classRank == null) result = result.copy(classRank = previous.classRank)
+        if (result.star == null) result = result.copy(star = previous.star)
+        return result
+    }
+
+    /**
+     * Applies a freshly fetched LXNS decoration onto an existing binding.
+     * Absent fields retain the binding's current values (e.g. a player payload
+     * without a nameplate must not erase a previously known one). A new
+     * trophy id replaces the trio as a group.
+     */
+    private fun applyLXNSDecoration(decoration: PlayerDecoration, binding: LXNSBinding): LXNSBinding =
+        binding.applyLXNSDecoration(decoration)
+
+    /**
+     * Applies a CN-direct profile onto an existing binding (see
+     * `SelfHostedBinding.applyCNProfile`): positive ids overwrite, absent
+     * fields retain stored values, a changed trophy id clears trophy
+     * name/color as a group.
+     */
+    private fun applyCNProfileDecoration(
+        binding: SelfHostedBinding,
+        profile: dev.sorrowrain.maimaidata.models.SyncBackendProfileDTO
+    ): SelfHostedBinding = binding.applyCNProfile(
+        iconId = profile.iconId,
+        nameplateId = profile.nameplateId,
+        trophyId = profile.trophyId,
+        frameId = profile.frameId,
+        partnerId = profile.partnerId,
+        courseRank = profile.courseRank,
+        classRank = profile.classRank,
+        highestRating = profile.highestRating,
+        playCount = profile.playCount,
+        totalAwake = profile.totalAwake,
+        lastDataVersion = profile.lastDataVersion,
+        lastPlayDate = profile.lastPlayDate
+    )
+
+    /**
+     * Backfills trophy name/color (typically just fetched into
+     * `TrophyMetadataCache` during a B50 render) onto the bindings of one
+     * archive whose trophy id still matches. No-op when the archive or its
+     * trophy id has moved on, so stale metadata can never be reattached to
+     * a different trophy.
+     */
+    fun backfillTrophyMetadata(identityId: String, trophyId: Int, name: String, color: String) {
+        if (trophyId <= 0 || cleanedDecorationText(name) == null) return
+        val lower = identityId.lowercase(Locale.ROOT)
+        val list = identities.toMutableList()
+        val idx = list.indexOfFirst { it.id == lower }
+        if (idx < 0) return
+        list[idx].applyTrophyMetadata(trophyId, name, color)?.let { updated ->
+            list[idx] = updated
+            identities = list
+            storeScope.launch { persistIdentities(list) }
+        }
+    }
+
     private suspend fun fetchLXNSRecordsRaw(identityId: String): LXNSRawResult {
         val identity = identities.firstOrNull { it.id == identityId }
         val lxns = identity?.lxns
@@ -2644,7 +2864,7 @@ class DataStore(context: Context) {
         return LXNSRawResult(
             playerName = playerAndScores.player?.name,
             friendCode = playerAndScores.player?.friendCode,
-            iconId = playerAndScores.player?.icon?.id?.takeIf { it > 0 },
+            decoration = playerAndScores.player?.decoration ?: PlayerDecoration(),
             records = converted
         )
     }
@@ -2706,9 +2926,8 @@ class DataStore(context: Context) {
             val curLxns = cur.lxns
             val nextLxns = curLxns?.copy(
                 displayName = fetched.playerName?.takeIf { it.isNotEmpty() } ?: curLxns.displayName,
-                friendCode = fetched.friendCode ?: curLxns.friendCode,
-                iconId = fetched.iconId ?: curLxns.iconId
-            )
+                friendCode = fetched.friendCode ?: curLxns.friendCode
+            )?.let { applyLXNSDecoration(fetched.decoration, it) }
             list[idx] = cur.copy(
                 lxns = nextLxns,
                 hasMixedScoreSources = cur.hasMixedScoreSources || mergeExisting,
@@ -3009,6 +3228,7 @@ class DataStore(context: Context) {
         )
         val uploads = result.uploads
         if (uploads.isEmpty()) {
+            bestEffortUploadLXNSPlayerProfile(identityId, binding)
             return WritebackChannelOutcome(0, result.skippedDeletedCount, result.sampleSkippedSongIds)
         }
 
@@ -3049,7 +3269,68 @@ class DataStore(context: Context) {
             }
             throw err
         }
+        bestEffortUploadLXNSPlayerProfile(identityId, binding)
         return WritebackChannelOutcome(uploads.size, result.skippedDeletedCount, result.sampleSkippedSongIds)
+    }
+
+    /**
+     * Best-effort LXNS player-profile upload alongside the score writeback:
+     * when this archive has a CN-direct profile and the LXNS credential can
+     * write, the known profile fields ride along so LXNS shows the same
+     * name/rating/decoration. Failures are recorded in diagnostics only and
+     * never change the score upload's outcome (this function does not throw).
+     */
+    private suspend fun bestEffortUploadLXNSPlayerProfile(identityId: String, binding: LXNSBinding) {
+        try {
+            if (!binding.hasWriteScope) return
+            val lower = identityId.lowercase(Locale.ROOT)
+            val identity = identities.firstOrNull { it.id == lower } ?: return
+            val hosted = identity.selfHosted ?: return
+            if (identity.needsLXNSReauthForWrite) return
+            val decoration = identity.resolvedDecoration
+            val payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
+                name = hosted.displayName,
+                rating = hosted.playerRating,
+                courseRank = decoration.courseRank,
+                classRank = decoration.classRank,
+                star = hosted.totalAwake ?: decoration.totalAwake,
+                iconId = decoration.iconId,
+                nameplateId = decoration.nameplateId,
+                frameId = decoration.frameId,
+                trophyId = decoration.trophyId
+            )
+            if (payload.isEmpty) return
+            val start = startDiagnostic("writeback_profile", "开始上传落雪玩家信息", channel = "lxns")
+            try {
+                when (binding.authMethod) {
+                    ScoreAuthMethod.LXNS_OAUTH -> {
+                        val bearer = validLXNSAccessToken(identityId, forceRefresh = false)
+                        MaimaiAPI.uploadLXNSPlayerProfileByBearer(payload, bearer)
+                    }
+
+                    ScoreAuthMethod.LXNS_PERSONAL_TOKEN -> {
+                        val token = withContext(Dispatchers.IO) {
+                            AccountCredentialStore.loadLXNSSecret(appContext, identityId).personalToken
+                        }
+                        if (token.isEmpty()) throw MaimaiAPIException.Unauthorized("缺少落雪个人密钥")
+                        MaimaiAPI.uploadLXNSPlayerProfileByPersonalToken(payload, token)
+                    }
+
+                    else -> return
+                }
+                finishDiagnostic("writeback_profile", "落雪玩家信息上传成功", start, channel = "lxns")
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                recordDiagnosticFailure(
+                    operation = "writeback_profile", channel = "lxns", error = err, start = start,
+                    message = "落雪玩家信息上传失败（不影响成绩上传）"
+                )
+            }
+        } catch (err: CancellationException) {
+            throw err
+        } catch (_: Throwable) {
+            // Best-effort only: profile upload must never fail the score writeback.
+        }
     }
 
     /**
@@ -3277,6 +3558,58 @@ class DataStore(context: Context) {
         }
     }
 
+    // MARK: - Recommendation Plan (red / black list)
+
+    fun recommendPlanStatus(songId: Int, difficultyIndex: Int): RecommendPlanStatus {
+        val key = ScoreRecommender.chartPlanKey(songId, difficultyIndex)
+        if (key in recommendPinnedKeys) return RecommendPlanStatus.PINNED
+        if (key in recommendExcludedKeys) return RecommendPlanStatus.EXCLUDED
+        return RecommendPlanStatus.NONE
+    }
+
+    /** Sets one chart's plan status strictly exclusively: pinning removes any exclusion and vice versa; `NONE` removes it from both lists. */
+    fun setRecommendPlanStatus(status: RecommendPlanStatus, songId: Int, difficultyIndex: Int) {
+        val key = ScoreRecommender.chartPlanKey(songId, difficultyIndex)
+        when (status) {
+            RecommendPlanStatus.PINNED -> {
+                recommendExcludedKeys = recommendExcludedKeys - key
+                recommendPinnedKeys = recommendPinnedKeys + key
+            }
+
+            RecommendPlanStatus.EXCLUDED -> {
+                recommendPinnedKeys = recommendPinnedKeys - key
+                recommendExcludedKeys = recommendExcludedKeys + key
+            }
+
+            RecommendPlanStatus.NONE -> {
+                recommendPinnedKeys = recommendPinnedKeys - key
+                recommendExcludedKeys = recommendExcludedKeys - key
+            }
+        }
+    }
+
+    fun toggleRecommendPinned(songId: Int, difficultyIndex: Int) {
+        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.PINNED) {
+            RecommendPlanStatus.NONE
+        } else {
+            RecommendPlanStatus.PINNED
+        }
+        setRecommendPlanStatus(next, songId, difficultyIndex)
+    }
+
+    fun toggleRecommendExcluded(songId: Int, difficultyIndex: Int) {
+        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.EXCLUDED) {
+            RecommendPlanStatus.NONE
+        } else {
+            RecommendPlanStatus.EXCLUDED
+        }
+        setRecommendPlanStatus(next, songId, difficultyIndex)
+    }
+
+    fun clearRecommendExcluded() {
+        recommendExcludedKeys = emptySet()
+    }
+
     fun addSearchHistory(term: String) {
         val trimmed = term.trim()
         if (trimmed.isEmpty()) return
@@ -3433,6 +3766,51 @@ class DataStore(context: Context) {
     companion object {
         private val SYNC_TIME_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+
+        private val knownTransitionalCNPlates: Map<String, Pair<String, List<String>>> = mapOf(
+            "舞萌DX 2026" to ("彩 · 舞萌DX 2026" to listOf("彩極", "彩将", "彩神", "彩舞舞")),
+            "舞萌DX 2027" to (
+                "丸 / 廻 · 舞萌DX 2027" to listOf(
+                    "丸極", "丸将", "丸神", "丸舞舞", "廻極", "廻将", "廻神", "廻舞舞"
+                )
+                )
+        )
+
+        /**
+         * Pure transitional plate-scope builder: for every non-classic CN version
+         * present in the effective CN catalog that the official LXNS plate list
+         * does not cover yet (title/version), append an independent
+         * `current_<version>` preview group, in `cnVersionRegistry` order.
+         * Deliberately decoupled from `isNew`: since 2027 B15 spans two majors,
+         * filtering by `isNew` would merge 2026 and 2027 songs into one plate.
+         */
+        fun appendingCurrentCNPlateGroups(
+            officialGroups: List<CNPlateRuleGroup>,
+            songs: List<SongData>
+        ): List<CNPlateRuleGroup> {
+            val list = officialGroups.toMutableList()
+            val eligible = songs.filter { !it.isUtage && it.isDisabled != true && it.numericId > 0 }
+            for (spec in MaimaiConstants.cnVersionRegistry) {
+                if (spec.isClassicEra) continue
+                val ids = eligible.filter { it.basicInfo.from == spec.name }.map { it.numericId }
+                if (ids.isEmpty()) continue
+                val alreadyCovered = officialGroups.any {
+                    it.title == spec.name || it.title.contains(spec.name) ||
+                        it.resolvedVersionAsset == spec.asset
+                }
+                if (alreadyCovered) continue
+                val plateMeta = knownTransitionalCNPlates[spec.name]
+                list += CNPlateRuleGroup(
+                    id = "current_${spec.name}",
+                    title = plateMeta?.first ?: spec.name,
+                    versionAsset = MaimaiConstants.cnVersionAsset(spec.name) ?: spec.asset,
+                    badges = plateMeta?.second ?: emptyList(),
+                    basicToMasterSongIds = ids,
+                    remasterSongIds = emptyList()
+                )
+            }
+            return list
+        }
 
         fun migrateLegacyPlateScopeId(legacyIndex: Int, scopes: List<PlateCheckScope>): String? {
             val legacyOrder = scopes.filter { it.id != "覇者" }

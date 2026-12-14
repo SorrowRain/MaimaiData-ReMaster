@@ -215,12 +215,8 @@ private fun opticalLetterOffset(
     rate: String,
     region: MaimaiConstants.ServerRegion
 ): Dp = when (MaimaiConstants.rankIconTheme(region)) {
-    MaimaiConstants.RankIconTheme.PRISM -> when (rate) {
-        "sssp" -> 2.25.dp
-        "ssp" -> 2.40.dp
-        "sp" -> 2.55.dp
-        else -> 0.dp
-    }
+    // CiRCLE theme only (all regions): `+` variants shift base letters
+    // slightly left to center the trailing `+`.
     MaimaiConstants.RankIconTheme.CIRCLE -> when (rate) {
         "sssp" -> 2.55.dp
         "ssp" -> 2.25.dp

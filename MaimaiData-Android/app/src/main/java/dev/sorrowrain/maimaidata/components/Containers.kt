@@ -1,5 +1,6 @@
 package dev.sorrowrain.maimaidata.components
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -36,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -306,6 +308,40 @@ fun AppIconTile(
                 tint
             },
             modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+/**
+ * Gradient-filled asset icon tile (1:1 with iOS `AppIconTile(assetIcon:tint:size:)`):
+ * a `Radius.tile` rounded square filled with a lightly-brightened-to-base
+ * linear gradient of [tint], centered white vector glyph at `size * 0.56`.
+ */
+@Composable
+fun AppIconTile(
+    @DrawableRes drawableRes: Int,
+    tint: Color,
+    size: Dp = 38.dp
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        tint.brightened(minimumBrightness = 1.0f),
+                        tint
+                    )
+                ),
+                shape = RoundedCornerShape(AppTheme.Radius.tile)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            painter = painterResource(drawableRes),
+            contentDescription = null,
+            tint = Color.White,
+            modifier = Modifier.size(size * 0.56f)
         )
     }
 }

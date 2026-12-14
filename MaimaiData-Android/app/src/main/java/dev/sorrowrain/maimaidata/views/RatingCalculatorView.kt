@@ -41,7 +41,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppLabeledSliderRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
-import dev.sorrowrain.maimaidata.components.AppSegmentedControl
+import dev.sorrowrain.maimaidata.components.AppSegmentedPager
 import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
@@ -129,19 +129,21 @@ fun RatingCalculatorScreen(
                     .padding(innerPadding)
                     .verticalScroll(rememberScrollState())
                     .imePadding()
-                    .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                    .padding(vertical = AppTheme.Space.m),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
             ) {
-                AppSegmentedControl(
-                    options = listOf("单曲算分", "目标反推"),
+                AppSegmentedPager(
+                    pages = listOf(0, 1),
                     selectedIndex = selectedMode,
                     onSelect = { index ->
                         focusManager.clearFocus()
                         selectedMode = index
-                    }
-                )
-
-                if (selectedMode == 0) {
+                    },
+                    title = { page -> if (page == 0) "单曲算分" else "目标反推" },
+                    horizontalPadding = AppTheme.pagePadding
+                ) { page ->
+                if (page == 0) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
                     // Mode 1: Dual-Slider Constant Picker + Tier Reference Table
                     AppSectionCard(
                         title = String.format(Locale.US, "谱面定数：%.1f", selectedDS),
@@ -233,6 +235,7 @@ fun RatingCalculatorScreen(
                             showB50Column = false,
                             region = store.serverRegion
                         )
+                    }
                     }
                 } else {
                     // Mode 2: Target Total Rating Reverse Lookup
@@ -399,6 +402,7 @@ fun RatingCalculatorScreen(
                             }
                         }
                     }
+                }
                 }
             }
         }

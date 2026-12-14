@@ -82,14 +82,118 @@ enum class SyncMode {
         get() = this == FULL || this == LXNS || this == DIVING_FISH
 }
 
+/**
+ * Player decoration (avatar / nameplate / trophy / ranks) carried per bound channel.
+ * All fields are optional: a missing field means "not provided by this source",
+ * so callers can retain the same account's previously known value instead of erasing it.
+ */
+@Serializable
+data class PlayerDecoration(
+    val iconId: Int? = null,
+    val nameplateId: Int? = null,
+    val trophyId: Int? = null,
+    val courseRank: Int? = null,
+    val classRank: Int? = null,
+    val trophyName: String? = null,
+    val trophyColor: String? = null,
+    /** Player frame (background plate) asset id. CN `GetUserDataApi.frameId` or LXNS `frame.id`; only positive values address a real asset. */
+    val frameId: Int? = null,
+    /** CN partner character id (`GetUserDataApi.partnerId`); LXNS has no counterpart. */
+    val partnerId: Int? = null,
+    /** Total awakening stars: CN `totalAwake`, LXNS `star`. */
+    val totalAwake: Int? = null
+) {
+    /** Only positive ids can address a decoration asset / trophy metadata record. */
+    val positiveIconId: Int? get() = iconId?.takeIf { it > 0 }
+    val positiveNameplateId: Int? get() = nameplateId?.takeIf { it > 0 }
+    val positiveTrophyId: Int? get() = trophyId?.takeIf { it > 0 }
+    val positiveFrameId: Int? get() = frameId?.takeIf { it > 0 }
+    val positivePartnerId: Int? get() = partnerId?.takeIf { it > 0 }
+
+    /** LXNS spelling of `totalAwake`. */
+    val star: Int? get() = totalAwake
+}
+
 @Serializable
 data class SelfHostedBinding(
     val externalUserId: Long,
     val displayName: String = "",
     val playerRating: Int? = null,
     val boundAtEpochMs: Long,
-    val iconId: Int? = null
-)
+    val iconId: Int? = null,
+    val nameplateId: Int? = null,
+    val trophyId: Int? = null,
+    val courseRank: Int? = null,
+    val classRank: Int? = null,
+    val trophyName: String? = null,
+    val trophyColor: String? = null,
+    // Full CN player profile (`GetUserDataApi`), persisted when a full sync
+    // provides it. All optional so legacy JSON without these keys decodes unchanged.
+    val frameId: Int? = null,
+    val partnerId: Int? = null,
+    val highestRating: Int? = null,
+    val playCount: Int? = null,
+    val totalAwake: Int? = null,
+    val lastDataVersion: String? = null,
+    val lastPlayDate: String? = null
+) {
+    /**
+     * Applies a CN-direct profile onto this binding (returns the updated copy).
+     * Only positive asset ids overwrite (quick sync returns empty ids and must
+     * not erase known decoration); a changed trophy id clears stored trophy
+     * name/color so they can never describe a different trophy. Absent scalar
+     * fields retain the stored values.
+     */
+    fun applyCNProfile(
+        iconId: Int? = null,
+        nameplateId: Int? = null,
+        trophyId: Int? = null,
+        frameId: Int? = null,
+        partnerId: Int? = null,
+        courseRank: Int? = null,
+        classRank: Int? = null,
+        highestRating: Int? = null,
+        playCount: Int? = null,
+        totalAwake: Int? = null,
+        lastDataVersion: String? = null,
+        lastPlayDate: String? = null
+    ): SelfHostedBinding {
+        fun positive(value: Int?): Int? = value?.takeIf { it > 0 }
+        fun cleaned(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
+        var result = this
+        positive(iconId)?.let { result = result.copy(iconId = it) }
+        positive(nameplateId)?.let { result = result.copy(nameplateId = it) }
+        positive(frameId)?.let { result = result.copy(frameId = it) }
+        positive(partnerId)?.let { result = result.copy(partnerId = it) }
+        positive(trophyId)?.let { newTrophyId ->
+            val clearedName = if (positive(result.trophyId) != newTrophyId) null else result.trophyName
+            val clearedColor = if (positive(result.trophyId) != newTrophyId) null else result.trophyColor
+            result = result.copy(trophyId = newTrophyId, trophyName = clearedName, trophyColor = clearedColor)
+        }
+        courseRank?.let { result = result.copy(courseRank = it) }
+        classRank?.let { result = result.copy(classRank = it) }
+        highestRating?.let { result = result.copy(highestRating = it) }
+        playCount?.let { result = result.copy(playCount = it) }
+        totalAwake?.let { result = result.copy(totalAwake = it) }
+        cleaned(lastDataVersion)?.let { result = result.copy(lastDataVersion = it) }
+        cleaned(lastPlayDate)?.let { result = result.copy(lastPlayDate = it) }
+        return result
+    }
+
+    val decoration: PlayerDecoration
+        get() = PlayerDecoration(
+            iconId = iconId,
+            nameplateId = nameplateId,
+            trophyId = trophyId,
+            courseRank = courseRank,
+            classRank = classRank,
+            trophyName = trophyName,
+            trophyColor = trophyColor,
+            frameId = frameId,
+            partnerId = partnerId,
+            totalAwake = totalAwake
+        )
+}
 
 @Serializable
 data class LXNSBinding(
@@ -99,8 +203,55 @@ data class LXNSBinding(
     val friendCode: Long? = null,
     val hasWriteScope: Boolean = false,
     val boundAtEpochMs: Long,
-    val iconId: Int? = null
-)
+    val iconId: Int? = null,
+    val nameplateId: Int? = null,
+    val trophyId: Int? = null,
+    val courseRank: Int? = null,
+    val classRank: Int? = null,
+    val trophyName: String? = null,
+    val trophyColor: String? = null,
+    /** LXNS `frame.id` / `star` from the player payload; optional for legacy compatibility. */
+    val frameId: Int? = null,
+    val star: Int? = null
+) {
+    /**
+     * Applies a freshly fetched LXNS decoration (returns the updated copy).
+     * Absent fields retain the current values; a new trophy id replaces the
+     * trio as a group (name/color from the new trophy, or cleared when the
+     * incoming payload carries none for a changed id).
+     */
+    fun applyLXNSDecoration(decoration: PlayerDecoration): LXNSBinding {
+        fun positive(value: Int?): Int? = value?.takeIf { it > 0 }
+        fun cleaned(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
+        var result = this
+        decoration.positiveIconId?.let { result = result.copy(iconId = it) }
+        decoration.positiveNameplateId?.let { result = result.copy(nameplateId = it) }
+        decoration.positiveFrameId?.let { result = result.copy(frameId = it) }
+        decoration.positiveTrophyId?.let { trophyId ->
+            val isSameTrophy = positive(result.trophyId) == trophyId
+            val newName = cleaned(decoration.trophyName) ?: if (isSameTrophy) result.trophyName else null
+            val newColor = cleaned(decoration.trophyColor) ?: if (isSameTrophy) result.trophyColor else null
+            result = result.copy(trophyId = trophyId, trophyName = newName, trophyColor = newColor)
+        }
+        decoration.courseRank?.let { result = result.copy(courseRank = it) }
+        decoration.classRank?.let { result = result.copy(classRank = it) }
+        decoration.totalAwake?.let { result = result.copy(star = it) }
+        return result
+    }
+
+    val decoration: PlayerDecoration
+        get() = PlayerDecoration(
+            iconId = iconId,
+            nameplateId = nameplateId,
+            trophyId = trophyId,
+            courseRank = courseRank,
+            classRank = classRank,
+            trophyName = trophyName,
+            trophyColor = trophyColor,
+            frameId = frameId,
+            totalAwake = star
+        )
+}
 
 @Serializable
 data class DivingFishBinding(
@@ -153,6 +304,88 @@ data class PlayerIdentity(
     /** Player avatar icon id: CN Direct wins over LXNS; only positive ids are usable. */
     val resolvedIconId: Int?
         get() = selfHosted?.iconId?.takeIf { it > 0 } ?: lxns?.iconId?.takeIf { it > 0 }
+
+    /**
+     * Resolved decoration for this archive only (never another archive's bindings).
+     *
+     * Resolution is per-field with CN Direct taking precedence over LXNS, except
+     * that the trophy trio (`trophyId` / `trophyName` / `trophyColor`) is resolved
+     * as a group matched on the chosen trophy id: a name/color is only surfaced
+     * when it belongs to a source whose trophy id equals the resolved trophy id,
+     * so a CN trophy id can never be paired with another trophy's name/color.
+     */
+    val resolvedDecoration: PlayerDecoration
+        get() {
+            val direct = selfHosted?.decoration ?: PlayerDecoration()
+            val lxnsDecoration = lxns?.decoration ?: PlayerDecoration()
+            fun cleaned(value: String?): String? = value?.trim()?.takeIf { it.isNotEmpty() }
+            val trophyId = direct.positiveTrophyId ?: lxnsDecoration.positiveTrophyId
+            val trophyName: String?
+            val trophyColor: String?
+            if (trophyId != null) {
+                val directMatches = direct.positiveTrophyId == trophyId
+                val lxnsMatches = lxnsDecoration.positiveTrophyId == trophyId
+                trophyName = cleaned(if (directMatches) direct.trophyName else null)
+                    ?: cleaned(if (lxnsMatches) lxnsDecoration.trophyName else null)
+                trophyColor = cleaned(if (directMatches) direct.trophyColor else null)
+                    ?: cleaned(if (lxnsMatches) lxnsDecoration.trophyColor else null)
+            } else {
+                trophyName = null
+                trophyColor = null
+            }
+            return PlayerDecoration(
+                iconId = direct.positiveIconId ?: lxnsDecoration.positiveIconId,
+                nameplateId = direct.positiveNameplateId ?: lxnsDecoration.positiveNameplateId,
+                trophyId = trophyId,
+                courseRank = direct.courseRank ?: lxnsDecoration.courseRank,
+                classRank = direct.classRank ?: lxnsDecoration.classRank,
+                trophyName = trophyName,
+                trophyColor = trophyColor,
+                frameId = direct.positiveFrameId ?: lxnsDecoration.positiveFrameId,
+                partnerId = direct.positivePartnerId ?: lxnsDecoration.positivePartnerId,
+                totalAwake = direct.totalAwake ?: lxnsDecoration.totalAwake
+            )
+        }
+
+    /**
+     * Backfills trophy name/color fetched for [trophyId] onto whichever bound
+     * channel currently carries that exact trophy id. Returns the updated copy,
+     * or `null` when nothing changed (unknown id, blank name, or id mismatch),
+     * so metadata can never be paired with a different trophy.
+     */
+    fun applyTrophyMetadata(trophyId: Int, name: String, color: String): PlayerIdentity? {
+        if (trophyId <= 0) return null
+        val cleanedName = name.trim()
+        if (cleanedName.isEmpty()) return null
+        val cleanedColor = color.trim()
+        var result = this
+        var changed = false
+        result.selfHosted?.let { hosted ->
+            if (hosted.trophyId == trophyId) {
+                val updated = hosted.copy(
+                    trophyName = cleanedName,
+                    trophyColor = cleanedColor.ifEmpty { null }
+                )
+                if (updated != hosted) {
+                    result = result.copy(selfHosted = updated)
+                    changed = true
+                }
+            }
+        }
+        result.lxns?.let { lxnsBinding ->
+            if (lxnsBinding.trophyId == trophyId) {
+                val updated = lxnsBinding.copy(
+                    trophyName = cleanedName,
+                    trophyColor = cleanedColor.ifEmpty { null }
+                )
+                if (updated != lxnsBinding) {
+                    result = result.copy(lxns = updated)
+                    changed = true
+                }
+            }
+        }
+        return if (changed) result else null
+    }
 
     /** First grapheme of [primaryDisplayName] for the avatar fallback; ASCII letters are uppercased. */
     val avatarInitial: String?
@@ -334,6 +567,15 @@ data class SyncBackendProfileDTO(
     val iconId: Int? = null,
     val nameplateId: Int? = null,
     val trophyId: Int? = null,
+    // Full-profile fields (`GetUserDataApi` on the CN-direct path). All optional
+    // (default `null`) so older payloads/call sites that omit them still decode.
+    val frameId: Int? = null,
+    val partnerId: Int? = null,
+    val courseRank: Int? = null,
+    val classRank: Int? = null,
+    val highestRating: Int? = null,
+    val playCount: Int? = null,
+    val totalAwake: Int? = null,
     val lastDataVersion: String? = null,
     val lastPlayDate: String? = null
 )

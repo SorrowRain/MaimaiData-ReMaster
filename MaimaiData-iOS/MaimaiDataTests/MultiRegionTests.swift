@@ -80,9 +80,12 @@ final class MultiRegionTests: XCTestCase {
             alias: nil
         )
 
+        // Catalog constants are authoritative in every region (CN included):
+        // the stale cached `ds` 14.7 is replaced by the song's 14.8, and CN
+        // joins the AP+1 rule in 2027 (333 base + 1).
         let cnProjected = cnRecord.projected(onto: jpSong, region: .cn)
-        XCTAssertEqual(cnProjected.ds, 14.7)
-        XCTAssertEqual(cnProjected.computedRating, 330)
+        XCTAssertEqual(cnProjected.ds, 14.8)
+        XCTAssertEqual(cnProjected.computedRating, 334)
 
         let jpProjected = cnRecord.projected(onto: jpSong, region: .jp)
         XCTAssertEqual(jpProjected.ds, 14.8)
@@ -333,6 +336,194 @@ final class MultiRegionTests: XCTestCase {
         XCTAssertEqual(jpByTitle["Magical Plus Song"]?.basicInfo.isNew, true)
     }
 
+    // MARK: - dxdata historical constants -> regional `oldDs`
+
+    private var dxHistoryRawJSON: String {
+        """
+        {
+          "updatedAt": "2026-12-12T00:00:00Z",
+          "versions": [
+            { "version": "PRiSM" }, { "version": "PRiSM PLUS" },
+            { "version": "CiRCLE" }, { "version": "CiRCLE PLUS" }, { "version": "MAGiCAL" }
+          ],
+          "songs": [
+            {
+              "category": "maimai", "title": "JP Changed Song",
+              "sheets": [
+                { "type": "dx", "difficulty": "basic", "internalId": 30001, "internalLevelValue": 6.0, "version": "CiRCLE" },
+                { "type": "dx", "difficulty": "advanced", "internalId": 30001, "internalLevelValue": 8.5, "version": "CiRCLE" },
+                { "type": "dx", "difficulty": "expert", "internalId": 30001, "internalLevelValue": 13.0, "version": "CiRCLE", "multiverInternalLevelValue": { "CiRCLE": 13.0, "CiRCLE PLUS": 13.0 } },
+                { "type": "dx", "difficulty": "master", "internalId": 30001, "internalLevelValue": 12.9, "version": "CiRCLE", "multiverInternalLevelValue": { "CiRCLE": 12.7, "CiRCLE PLUS": 12.7 }, "serverOverrides": { "intl": { "level": "12+", "levelValue": 12.7 } } }
+              ]
+            },
+            {
+              "category": "maimai", "title": "Intl Changed Song",
+              "sheets": [
+                { "type": "dx", "difficulty": "basic", "internalId": 30002, "internalLevelValue": 5.0, "version": "PRiSM" },
+                { "type": "dx", "difficulty": "advanced", "internalId": 30002, "internalLevelValue": 7.0, "version": "PRiSM" },
+                { "type": "dx", "difficulty": "expert", "internalId": 30002, "internalLevelValue": 9.9, "version": "PRiSM", "multiverInternalLevelValue": { "CiRCLE": 9.8 } },
+                { "type": "dx", "difficulty": "master", "internalId": 30002, "internalLevelValue": 13.8, "version": "PRiSM", "multiverInternalLevelValue": { "CiRCLE": 13.6 } }
+              ]
+            },
+            {
+              "category": "maimai", "title": "Magical New Song",
+              "sheets": [
+                { "type": "dx", "difficulty": "basic", "internalId": 30003, "internalLevelValue": 5.0, "version": "MAGiCAL" },
+                { "type": "dx", "difficulty": "advanced", "internalId": 30003, "internalLevelValue": 8.0, "version": "MAGiCAL" },
+                { "type": "dx", "difficulty": "expert", "internalId": 30003, "internalLevelValue": 12.2, "version": "MAGiCAL" },
+                { "type": "dx", "difficulty": "master", "internalId": 30003, "internalLevelValue": 14.0, "version": "MAGiCAL" }
+              ]
+            },
+            {
+              "category": "maimai", "title": "Circle Plus Debut Song",
+              "sheets": [
+                { "type": "dx", "difficulty": "basic", "internalId": 30004, "internalLevelValue": 5.0, "version": "CiRCLE PLUS" },
+                { "type": "dx", "difficulty": "advanced", "internalId": 30004, "internalLevelValue": 8.0, "version": "CiRCLE PLUS" },
+                { "type": "dx", "difficulty": "expert", "internalId": 30004, "internalLevelValue": 12.8, "version": "CiRCLE PLUS", "multiverInternalLevelValue": { "CiRCLE PLUS": 12.8 } },
+                { "type": "dx", "difficulty": "master", "internalId": 30004, "internalLevelValue": 14.2, "version": "CiRCLE PLUS", "multiverInternalLevelValue": { "CiRCLE PLUS": 14.2 } }
+              ]
+            }
+          ]
+        }
+        """
+    }
+
+    private var dxHistoryZetarakuJSON: String {
+        func sheet(_ difficulty: String, _ level: String, _ value: Double, _ version: String, intlValue: Double? = nil, jp: Bool = true, intl: Bool = true) -> String {
+            let override = intlValue.map { ", \"regionOverrides\": { \"intl\": { \"internalLevelValue\": \($0), \"version\": \"\(version)\" } }" } ?? ""
+            return "{ \"type\": \"dx\", \"difficulty\": \"\(difficulty)\", \"level\": \"\(level)\", \"internalLevelValue\": \(value), \"regions\": { \"jp\": \(jp), \"intl\": \(intl) }, \"version\": \"\(version)\"\(override) }"
+        }
+        func song(_ id: String, _ title: String, _ version: String, _ sheets: [String]) -> String {
+            "{ \"songId\": \"\(id)\", \"category\": \"maimai\", \"title\": \"\(title)\", \"artist\": \"A\", \"bpm\": 150.0, \"imageName\": \"\(id).png\", \"version\": \"\(version)\", \"sheets\": [\(sheets.joined(separator: ", "))] }"
+        }
+        let jpChanged = song("s_jp_changed", "JP Changed Song", "CiRCLE", [
+            sheet("basic", "6", 6.0, "CiRCLE"),
+            sheet("advanced", "8+", 8.5, "CiRCLE"),
+            sheet("expert", "13", 13.0, "CiRCLE"),
+            sheet("master", "12+", 12.9, "CiRCLE", intlValue: 12.7),
+        ])
+        let intlChanged = song("s_intl_changed", "Intl Changed Song", "PRiSM", [
+            sheet("basic", "5", 5.0, "PRiSM"),
+            sheet("advanced", "7", 7.0, "PRiSM"),
+            sheet("expert", "9+", 9.9, "PRiSM", intlValue: 9.9),
+            sheet("master", "13+", 13.8, "PRiSM", intlValue: 13.8),
+        ])
+        let magicalNew = song("s_magical_new", "Magical New Song", "MAGiCAL", [
+            sheet("basic", "5", 5.0, "MAGiCAL", jp: true, intl: false),
+            sheet("advanced", "8", 8.0, "MAGiCAL", jp: true, intl: false),
+            sheet("expert", "12", 12.2, "MAGiCAL", jp: true, intl: false),
+            sheet("master", "14", 14.0, "MAGiCAL", jp: true, intl: false),
+        ])
+        let circlePlusDebut = song("s_circle_plus_debut", "Circle Plus Debut Song", "CiRCLE PLUS", [
+            sheet("basic", "5", 5.0, "CiRCLE PLUS"),
+            sheet("advanced", "8", 8.0, "CiRCLE PLUS"),
+            sheet("expert", "12+", 12.8, "CiRCLE PLUS"),
+            sheet("master", "14", 14.2, "CiRCLE PLUS"),
+        ])
+        return "{ \"songs\": [\(jpChanged), \(intlChanged), \(magicalNew), \(circlePlusDebut)] }"
+    }
+
+    func testDXDataIdMapLegacyJSONDecodesWithoutVersionConstants() throws {
+        let legacy = "{\"updatedAt\":\"2026-01-01T00:00:00Z\",\"idsByKey\":{\"曲|舞萌|DX\":10001}}".data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(DXDataIdMap.self, from: legacy)
+        XCTAssertEqual(decoded.idsByKey["曲|舞萌|DX"], 10001)
+        XCTAssertNil(decoded.versionConstantsByKey)
+
+        // Round-trip with history keeps the new field.
+        let withHistory = DXDataIdMap(
+            updatedAt: "t", idsByKey: [:],
+            versionConstantsByKey: ["曲|舞萌|DX": ["CiRCLE PLUS": [6.0, 8.5, 13.0, 12.7]]]
+        )
+        let restored = try JSONDecoder().decode(DXDataIdMap.self, from: JSONEncoder().encode(withHistory))
+        XCTAssertEqual(restored.versionConstantsByKey?["曲|舞萌|DX"]?["CiRCLE PLUS"], [6.0, 8.5, 13.0, 12.7])
+    }
+
+    func testDXDataExtractFillsRecentVersionConstants() throws {
+        let raw = try JSONDecoder().decode(DXDataRawCatalog.self, from: dxHistoryRawJSON.data(using: .utf8)!)
+        let map = DXDataIdMap.extract(from: raw)
+        let jpKey = "JP Changed Song|舞萌|DX"
+        let history = try XCTUnwrap(map.versionConstantsByKey?[jpKey])
+        // Window trimmed to the most recent 4 versions: PRiSM is dropped,
+        // and PRiSM PLUS predates this song's CiRCLE debut so it is not filled.
+        XCTAssertNil(history["PRiSM"])
+        XCTAssertNil(history["PRiSM PLUS"])
+        let intlHistory = try XCTUnwrap(map.versionConstantsByKey?["Intl Changed Song|舞萌|DX"])
+        XCTAssertNil(intlHistory["PRiSM"])
+        XCTAssertEqual(intlHistory["PRiSM PLUS"]?[3], 13.8)
+        // Explicit multiver entries win...
+        XCTAssertEqual(history["CiRCLE PLUS"]?[3], 12.7)
+        XCTAssertEqual(history["CiRCLE"]?[3], 12.7)
+        // ...and missing entries (MAGiCAL) fill with the current value.
+        XCTAssertEqual(history["MAGiCAL"]?[3], 12.9)
+        XCTAssertEqual(history["MAGiCAL"]?[2], 13.0)
+        XCTAssertEqual(history["CiRCLE PLUS"]?[2], 13.0)
+
+        // MAGiCAL debut: no CiRCLE PLUS constant, MAGiCAL filled.
+        let newHistory = try XCTUnwrap(map.versionConstantsByKey?["Magical New Song|舞萌|DX"])
+        XCTAssertEqual(newHistory["MAGiCAL"]?[3], 14.0)
+        XCTAssertEqual(newHistory["CiRCLE PLUS"]?[3] ?? 0, 0)
+    }
+
+    func testRegionalOldDsJPAndINTLFromDXDataHistory() throws {
+        let dxMap = DXDataIdMap.extract(
+            from: try JSONDecoder().decode(DXDataRawCatalog.self, from: dxHistoryRawJSON.data(using: .utf8)!)
+        )
+        let catalog = try JSONDecoder().decode(ZetarakuCatalog.self, from: dxHistoryZetarakuJSON.data(using: .utf8)!)
+
+        // JP: MAGiCAL (current) vs CiRCLE PLUS (previous).
+        let jpSongs = ZetarakuCatalogConverter.convertWithMigrations(
+            catalog, region: .jp, cnReference: [], dxIdMap: dxMap
+        ).songs
+        let jpByTitle = Dictionary(uniqueKeysWithValues: jpSongs.map { ($0.title, $0) })
+        guard let jpChanged = jpByTitle["JP Changed Song"],
+              let intlChangedJP = jpByTitle["Intl Changed Song"],
+              let magicalNew = jpByTitle["Magical New Song"],
+              let circlePlusDebutJP = jpByTitle["Circle Plus Debut Song"] else {
+            return XCTFail("missing converted JP songs: \(jpSongs.map(\.title))")
+        }
+        XCTAssertEqual(jpChanged.ds, [6.0, 8.5, 13.0, 12.9])
+        XCTAssertEqual(jpChanged.oldDs, [6.0, 8.5, 13.0, 12.7])
+        XCTAssertTrue(jpChanged.hasConstantChange(in: [3]))
+        XCTAssertFalse(jpChanged.hasConstantChange(in: [2]))
+        // CiRCLE->CiRCLE PLUS change is not a JP (MAGiCAL-era) change.
+        XCTAssertEqual(intlChangedJP.oldDs, [5.0, 7.0, 9.9, 13.8])
+        XCTAssertFalse(intlChangedJP.hasConstantChange(in: [2, 3, 4]))
+        // Debuted in the current JP version: no previous constants at all.
+        XCTAssertNil(magicalNew.oldDs)
+        XCTAssertFalse(magicalNew.hasConstantChange(in: [2, 3, 4]))
+        // Debuted in CiRCLE PLUS: JP previous version exists, unchanged.
+        XCTAssertEqual(circlePlusDebutJP.oldDs, [5.0, 8.0, 12.8, 14.2])
+
+        // INTL: CiRCLE PLUS (current) vs CiRCLE (previous).
+        let intlSongs = ZetarakuCatalogConverter.convertWithMigrations(
+            catalog, region: .intl, cnReference: [], dxIdMap: dxMap
+        ).songs
+        let intlByTitle = Dictionary(uniqueKeysWithValues: intlSongs.map { ($0.title, $0) })
+        guard let jpChangedIntl = intlByTitle["JP Changed Song"],
+              let intlChanged = intlByTitle["Intl Changed Song"],
+              let circlePlusDebutIntl = intlByTitle["Circle Plus Debut Song"] else {
+            return XCTFail("missing converted INTL songs: \(intlSongs.map(\.title))")
+        }
+        XCTAssertEqual(jpChangedIntl.ds[3], 12.7)
+        XCTAssertEqual(jpChangedIntl.oldDs, [6.0, 8.5, 13.0, 12.7])
+        XCTAssertFalse(jpChangedIntl.hasConstantChange(in: [2, 3, 4]))
+        XCTAssertEqual(intlChanged.oldDs, [5.0, 7.0, 9.8, 13.6])
+        XCTAssertTrue(intlChanged.hasConstantChange(in: [2]))
+        XCTAssertTrue(intlChanged.hasConstantChange(in: [3]))
+        XCTAssertFalse(intlChanged.hasConstantChange(in: [4]))
+        // Debuted in CiRCLE PLUS: not present in INTL's previous (CiRCLE).
+        XCTAssertNil(circlePlusDebutIntl.oldDs)
+        XCTAssertNil(intlByTitle["Magical New Song"], "JP-only song must not appear in INTL")
+
+        // Legacy map without history: oldDs stays nil rather than falling
+        // back to CN constants (DataStore backfills such caches on switch).
+        let legacySongs = ZetarakuCatalogConverter.convertWithMigrations(
+            catalog, region: .jp, cnReference: [],
+            dxIdMap: DXDataIdMap(updatedAt: nil, idsByKey: [:])
+        ).songs
+        XCTAssertTrue(legacySongs.allSatisfy { $0.oldDs == nil })
+    }
+
     func testShortGenreAndAllVersionAndRankAssetsExist() {
         XCTAssertEqual(MaimaiConstants.shortGenreDisplayName(for: "niconico & VOCALOID"), "VOCALOID")
         XCTAssertEqual(MaimaiConstants.shortGenreDisplayName(for: "流行&动漫"), "流行&动漫")
@@ -348,10 +539,11 @@ final class MultiRegionTests: XCTestCase {
             let cnAsset = MaimaiConstants.rankAssetName(for: rate, region: .cn)
             let intlAsset = MaimaiConstants.rankAssetName(for: rate, region: .intl)
             let jpAsset = MaimaiConstants.rankAssetName(for: rate, region: .jp)
-            XCTAssertTrue(cnAsset.contains("_prism_"))
+            XCTAssertTrue(cnAsset.contains("_circle_"))
             XCTAssertTrue(intlAsset.contains("_circle_"))
+            XCTAssertEqual(cnAsset, intlAsset)
             XCTAssertEqual(intlAsset, jpAsset)
-            XCTAssertNotNil(UIImage(named: cnAsset), "Missing PRiSM rank asset: \(cnAsset)")
+            XCTAssertNotNil(UIImage(named: cnAsset), "Missing CiRCLE rank asset: \(cnAsset)")
             XCTAssertNotNil(UIImage(named: jpAsset), "Missing CiRCLE rank asset: \(jpAsset)")
         }
         XCTAssertNotNil(UIImage(named: MaimaiConstants.rankAssetName(for: "ap", region: .jp)))

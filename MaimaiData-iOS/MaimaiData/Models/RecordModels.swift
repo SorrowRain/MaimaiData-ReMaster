@@ -2,14 +2,69 @@ import Foundation
 
 struct ChartStatsResponse: Codable {
     let charts: [String: [ChartStatEntry]]
+    let diffData: [String: ChartDiffStat]?
+
+    enum CodingKeys: String, CodingKey {
+        case charts
+        case diffData = "diff_data"
+    }
 }
 
-struct ChartStatEntry: Codable {
+/// Per-level (`diff_data`) aggregate stats from Diving-Fish `chart_stats`:
+/// the whole-server baseline for one big level bucket.
+struct ChartDiffStat: Codable, Sendable {
+    let achievements: Double?
+    let dist: [Double]?
+
+    func passRate(fromRankBucketIndex startIndex: Int) -> Double? {
+        guard let dist, dist.count == 14, (0..<14).contains(startIndex) else { return nil }
+        let total = dist.reduce(0, +)
+        guard total > 0 else { return nil }
+        return dist[startIndex...].reduce(0, +) / total
+    }
+}
+
+struct ChartStatEntry: Codable, Sendable {
     let fitDiff: Double?
+    let cnt: Double?
+    let avg: Double?
+    let stdDev: Double?
+    /// 14 rank distribution buckets:
+    /// `[D, C, B, BB, BBB, A, AA, AAA, S, S+, SS, SS+, SSS, SSS+]`.
+    let dist: [Double]?
+
+    init(
+        fitDiff: Double?,
+        cnt: Double? = nil,
+        avg: Double? = nil,
+        dist: [Double]? = nil,
+        stdDev: Double? = nil
+    ) {
+        self.fitDiff = fitDiff
+        self.cnt = cnt
+        self.avg = avg
+        self.dist = dist
+        self.stdDev = stdDev
+    }
 
     enum CodingKeys: String, CodingKey {
         case fitDiff = "fit_diff"
+        case cnt
+        case avg
+        case dist
+        case stdDev = "std_dev"
     }
+
+    /// Fraction of recorded plays reaching at least the given rank bucket
+    /// (`11` = SS+, `12` = SSS, `13` = SSS+).
+    func passRate(fromRankBucketIndex startIndex: Int) -> Double? {
+        guard let dist, dist.count == 14, (0..<14).contains(startIndex) else { return nil }
+        let total = dist.reduce(0, +)
+        guard total > 0 else { return nil }
+        let passed = dist[startIndex...].reduce(0, +)
+        return passed / total
+    }
+
 }
 
 struct ProberRecordsResponse: Codable {
@@ -90,21 +145,19 @@ struct ProberRecord: Identifiable, Hashable {
     }
 
     /// Re-projects a player's record onto the active server's chart constants and AP+1 rule.
+    ///
+    /// The current catalog is the sole authority for `ds`/`level`/`title` in
+    /// every region (CN included): a cached record's stale constants (e.g. a
+    /// pre-2027 `ds` left by an older sync) must never leak over the live
+    /// catalog — in particular the bundled CN 2027 fallback constants.
+    /// Stored values are only fallbacks when the catalog lacks that chart.
+    /// `rate` is likewise never trusted from storage; it is re-derived
+    /// locally from `achievements`.
     func projected(onto song: SongData, region: MaimaiConstants.ServerRegion) -> ProberRecord {
         let chartIdx = song.chartArrayIndex(forRecordLevelIndex: levelIndex)
-        let targetDS: Double
-        let targetLevel: String
-        let targetTitle: String
-
-        if region == .cn {
-            targetDS = isUtage ? 0 : (ds > 0 ? ds : (chartIdx.flatMap { song.ds[safe: $0] } ?? 0))
-            targetLevel = (level != "-" && !level.isEmpty) ? level : (chartIdx.flatMap { song.level[safe: $0] } ?? level)
-            targetTitle = (!title.isEmpty && !title.hasPrefix("Song #")) ? title : (song.title.isEmpty ? title : song.title)
-        } else {
-            targetDS = isUtage ? 0 : (chartIdx.flatMap { song.ds[safe: $0] } ?? ds)
-            targetLevel = chartIdx.flatMap { song.level[safe: $0] } ?? level
-            targetTitle = song.title.isEmpty ? title : song.title
-        }
+        let targetDS: Double = isUtage ? 0 : (chartIdx.flatMap { song.ds[safe: $0] } ?? ds)
+        let targetLevel: String = chartIdx.flatMap { song.level[safe: $0] } ?? level
+        let targetTitle: String = song.title.isEmpty ? title : song.title
 
         return ProberRecord(
             achievements: achievements,
@@ -114,7 +167,7 @@ struct ProberRecord: Identifiable, Hashable {
             level: targetLevel,
             levelIndex: levelIndex,
             ra: ra,
-            rate: rate,
+            rate: LXNSCatalogConverter.fallbackRateString(for: achievements),
             songId: songId,
             title: targetTitle,
             type: type,
@@ -174,29 +227,6 @@ struct ProberRecord: Identifiable, Hashable {
         return "同步状态 \(display)"
     }
 
-    var typeAssetName: String {
-        type == MaimaiConstants.chartTypeDX ? "mmd_player_rtsong_icon_dx" : "mmd_player_rtsong_icon_standard"
-    }
-
-    var ratingBoardAssetName: String {
-        switch levelIndex {
-        case 0: return "mmd_rating_board_bsc"
-        case 1: return "mmd_rating_board_adv"
-        case 2: return "mmd_rating_board_exp"
-        case 3: return "mmd_rating_board_mas"
-        default: return "mmd_rating_board_rem"
-        }
-    }
-
-    var ratingDiffAssetName: String {
-        switch levelIndex {
-        case 0: return "mmd_rating_diff_basic"
-        case 1: return "mmd_rating_diff_advanced"
-        case 2: return "mmd_rating_diff_expert"
-        case 3: return "mmd_rating_diff_master"
-        default: return "mmd_rating_diff_remaster"
-        }
-    }
 }
 
 func bestRatingStatistics(_ records: [ProberRecord]) -> (minimum: Int, average: Double)? {
@@ -390,6 +420,39 @@ enum SongSortOption: String, CaseIterable, Identifiable {
     }
 }
 
+/// One difficulty selectable in the 「定数调整」filter card. Basic (0) and
+/// Advanced (1) are deliberately absent: green/yellow constant changes are
+/// always ignored.
+enum ConstantChangeFilter: String, CaseIterable, Identifiable, Hashable {
+    case expert
+    case master
+    case remaster
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .expert: return "Expert"
+        case .master: return "Master"
+        case .remaster: return "Re:MASTER"
+        }
+    }
+
+    var difficulty: DifficultyType {
+        switch self {
+        case .expert: return .expert
+        case .master: return .master
+        case .remaster: return .remaster
+        }
+    }
+
+    /// Chart indices this filter inspects (Expert `2`, Master `3`,
+    /// Re:MASTER `4`); Basic `0` / Advanced `1` are never included.
+    var difficultyIndices: Set<Int> {
+        [difficulty.rawValue]
+    }
+}
+
 struct SongFilterCriteria: Equatable {
     var keyword: String = ""
     var selectedGenres: Set<String> = []
@@ -398,6 +461,7 @@ struct SongFilterCriteria: Equatable {
     var useExactDS: Bool = false
     var exactDS: Double = 1.0
     var onlyFavorites: Bool = false
+    var constantChangeFilters: Set<ConstantChangeFilter> = []
     var sortOption: SongSortOption = .defaultDesc
 
     var isActive: Bool {
@@ -406,6 +470,7 @@ struct SongFilterCriteria: Equatable {
         selectedLevel != "ALL" ||
         useExactDS ||
         onlyFavorites ||
+        !constantChangeFilters.isEmpty ||
         sortOption != .defaultDesc
     }
 }

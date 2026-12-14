@@ -20,12 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Calculate
-import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.PersonAdd
-import androidx.compose.material.icons.rounded.Photo
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -44,7 +40,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -52,6 +47,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.bridges.PhotoPreviewDialog
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
@@ -80,6 +76,7 @@ import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
+import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -90,6 +87,8 @@ fun RatingToolsScreen(
     onNavigateVersionCheck: () -> Unit,
     onNavigateLevelCheck: () -> Unit,
     onNavigateCalculator: () -> Unit,
+    onNavigateCourseCheck: () -> Unit,
+    onNavigateScoreRecommend: () -> Unit,
     onNavigateAccountManagement: () -> Unit,
     onNavigateIdentityDetail: (String) -> Unit,
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
@@ -203,12 +202,12 @@ fun RatingToolsScreen(
                             }
                         }
                         item(key = "tools") {
-                            AppCard {
-                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+                            AppCard(padding = AppTheme.Space.m) {
+                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                                         RatingToolTile(
                                             title = "生成 B50",
-                                            icon = Icons.Rounded.Photo,
+                                            drawableRes = R.drawable.tool_icon_b50,
                                             tint = AppTheme.accent,
                                             modifier = Modifier.weight(1f),
                                             isLoading = isRenderingB50,
@@ -216,15 +215,35 @@ fun RatingToolsScreen(
                                                 isRenderingB50 = true
                                                 scope.launch {
                                                     try {
+                                                        // Freeze render inputs (mirrors iOS generateBest50Image).
+                                                        val frozenDecoration = store.activeIdentity?.resolvedDecoration
+                                                            ?: dev.sorrowrain.maimaidata.models.PlayerDecoration()
+                                                        val frozenIdentityId = store.activeIdentityId
                                                         val rendered = Best50Renderer.render(
                                                             context = context,
                                                             playerName = store.activeB50PlayerName,
                                                             songsById = store.songsById,
                                                             b35 = summary.b35,
                                                             b15 = summary.b15,
-                                                            region = store.serverRegion
+                                                            region = store.serverRegion,
+                                                            decoration = frozenDecoration
                                                         )
                                                         if (rendered != null) {
+                                                            // The render may have fetched trophy metadata into the
+                                                            // persistent cache; backfill it onto the frozen archive's
+                                                            // binding (only when its trophy id is unchanged).
+                                                            val trophyId = frozenDecoration.positiveTrophyId
+                                                            if (frozenIdentityId != null && trophyId != null) {
+                                                                dev.sorrowrain.maimaidata.services.TrophyMetadataCache.shared(context)
+                                                                    .metadata(trophyId)?.let { metadata ->
+                                                                        store.backfillTrophyMetadata(
+                                                                            identityId = frozenIdentityId,
+                                                                            trophyId = trophyId,
+                                                                            name = metadata.name,
+                                                                            color = metadata.color
+                                                                        )
+                                                                    }
+                                                            }
                                                             b50PreviewBitmap = rendered
                                                         } else {
                                                             syncAlertTitle = "提示"
@@ -242,27 +261,41 @@ fun RatingToolsScreen(
                                             }
                                         )
                                         RatingToolTile(
+                                            title = "Ra 计算器",
+                                            drawableRes = R.drawable.tool_icon_calculator,
+                                            tint = AppTheme.Palette.ratingBlue,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = onNavigateCalculator
+                                        )
+                                        RatingToolTile(
+                                            title = "推分规划",
+                                            drawableRes = R.drawable.tool_icon_plan,
+                                            tint = AppTheme.Palette.noteSlide,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = onNavigateScoreRecommend
+                                        )
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                                        RatingToolTile(
                                             title = "牌子进度",
-                                            icon = Icons.Rounded.GridView,
+                                            drawableRes = R.drawable.tool_icon_plate,
                                             tint = AppTheme.Palette.ratingPurple,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateVersionCheck
                                         )
-                                    }
-                                    Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
                                         RatingToolTile(
                                             title = "等级进度",
-                                            icon = Icons.Rounded.Tune,
+                                            drawableRes = R.drawable.tool_icon_level,
                                             tint = AppTheme.Palette.ratingOrange,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateLevelCheck
                                         )
                                         RatingToolTile(
-                                            title = "Ra 计算器",
-                                            icon = Icons.Rounded.Calculate,
-                                            tint = AppTheme.Palette.ratingBlue,
+                                            title = "段位认定",
+                                            drawableRes = R.drawable.tool_icon_course,
+                                            tint = AppTheme.Palette.noteBreak,
                                             modifier = Modifier.weight(1f),
-                                            onClick = onNavigateCalculator
+                                            onClick = onNavigateCourseCheck
                                         )
                                     }
                                 }
@@ -476,21 +509,30 @@ private fun AddProfileCard(onAdd: () -> Unit) {
 @Composable
 private fun RatingToolTile(
     title: String,
-    icon: ImageVector,
+    drawableRes: Int,
     tint: Color,
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
-    Row(
+    val isDark = LocalIsDarkTheme.current
+    val shape = RoundedCornerShape(AppTheme.Radius.inset)
+    val bgColor = if (isDark) {
+        AppTheme.Palette.insetDark
+    } else {
+        Color.Black.copy(alpha = 0.04f)
+    }
+    Column(
         modifier = modifier
-            .clip(RoundedCornerShape(AppTheme.Radius.tile))
-            .clickable(enabled = !isLoading, role = Role.Button, onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+            .clip(shape)
+            .background(bgColor, shape)
+            .clickable(enabled = !isLoading, role = Role.Button, onClick = onClick)
+            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.m),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         if (isLoading) {
-            Box(modifier = Modifier.size(36.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
                     color = AppTheme.accentText,
@@ -498,13 +540,15 @@ private fun RatingToolTile(
                 )
             }
         } else {
-            AppIconTile(icon = icon, tint = tint, size = 36.dp)
+            AppIconTile(drawableRes = drawableRes, tint = tint, size = 38.dp)
         }
         Text(
             text = title,
-            style = AppTheme.AppTypography.rowTitle,
+            style = AppTheme.AppTypography.captionBold,
             color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
         )
     }
 }

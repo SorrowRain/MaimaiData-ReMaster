@@ -113,8 +113,37 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
     @Serializable private data class Rival(val userRivalData: Data? = null) {
         @Serializable data class Data(val rivalName: String? = null)
     }
-    @Serializable private data class Login(val returnCode: Int)
-    @Serializable private data class Logout(val returnCode: Int? = null)
+    @Serializable internal data class LoginResponse(val returnCode: Int)
+
+    /**
+     * `GetUserDataApi` payload (`userData` object). Every field is optional:
+     * the title server may omit fields, and a partial object must still
+     * decode so the caller can fall back to `GetUserPreviewApi` values.
+     * Internal (not private) so unit tests can exercise decoding/merging.
+     */
+    @Serializable
+    data class UserData(
+        val userName: String? = null,
+        val iconId: Int? = null,
+        val plateId: Int? = null,
+        val titleId: Int? = null,
+        val frameId: Int? = null,
+        val partnerId: Int? = null,
+        val courseRank: Int? = null,
+        val classRank: Int? = null,
+        val playerRating: Int? = null,
+        val highestRating: Int? = null,
+        val playCount: Int? = null,
+        val totalAwake: Int? = null,
+        val lastDataVersion: String? = null,
+        val lastPlayDate: String? = null
+    )
+
+    @Serializable
+    data class UserDataResponse(
+        val userData: UserData? = null
+    )
+    @Serializable internal data class LogoutResponse(val returnCode: Int? = null)
     @Serializable internal data class MusicPage(
         val nextIndex: Long = 0, val userMusicList: List<Song>? = null, val userRivalMusicList: List<Song>? = null
     ) {
@@ -175,10 +204,32 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
                     "token" to token, "clientId" to chip.clientId), ua = chip.clientId)
             }
             val name = preview.userName?.takeIf { it.isNotEmpty() } ?: rivalName(uid)
-            val profile = SyncBackendProfileDTO(uid, name, preview.playerRating, preview.iconId, preview.nameplateId,
-                preview.trophyId, preview.lastDataVersion, preview.lastPlayDate)
-            val records = if (fullSync) loginAndFetchFullMusic(uid, token, chip) else fetchMusic(uid)
-            response(profile, records, fullSync)
+            if (fullSync) {
+                // Full sync also pulls the complete player profile
+                // (`GetUserDataApi`) inside the logged-in session; on any
+                // failure it degrades to the preview-only profile.
+                val (records, userData) = loginAndFetchFullMusic(uid, token, chip)
+                val merged = mergedFullProfile(
+                    userId = uid,
+                    userName = name,
+                    previewPlayerRating = preview.playerRating,
+                    previewIconId = preview.iconId,
+                    previewNameplateId = preview.nameplateId,
+                    previewTrophyId = preview.trophyId,
+                    previewLastDataVersion = preview.lastDataVersion,
+                    previewLastPlayDate = preview.lastPlayDate,
+                    userData = userData
+                )
+                return@withContext response(merged, records, full = true)
+            }
+            val profile = SyncBackendProfileDTO(
+                userId = uid, userName = name, playerRating = preview.playerRating,
+                iconId = preview.iconId, nameplateId = preview.nameplateId,
+                trophyId = preview.trophyId,
+                lastDataVersion = preview.lastDataVersion, lastPlayDate = preview.lastPlayDate
+            )
+            val records = fetchMusic(uid)
+            response(profile, records, full = false)
         }
 
     suspend fun fullSync(expectedUserID: Long, qrContent: String): SyncBackendResponse {
@@ -245,7 +296,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         }
     }
 
-    private suspend fun loginAndFetchFullMusic(uid: Long, token: String, chip: DirectKeychipConfig): List<SyncBackendRecordDTO> {
+    private suspend fun loginAndFetchFullMusic(uid: Long, token: String, chip: DirectKeychipConfig): Pair<List<SyncBackendRecordDTO>, UserData?> {
         val ts = Instant.now().epochSecond
         val session = payload("userId" to uid, "accessCode" to "", "regionId" to chip.regionId, "placeId" to chip.placeId,
             "clientId" to chip.clientId, "loginDateTime" to ts)
@@ -253,13 +304,13 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         // Capture the cookie on the network callback, even when reading the body fails or is cancelled.
         val cookies = java.util.concurrent.atomic.AtomicReference("")
         val start = System.nanoTime()
-        val login: Login = try {
+        val login: LoginResponse = try {
             callTitle("UserLoginApi", loginPayload, ua = chip.clientId, retryable = false, onCookies = cookies::set)
         } catch (error: Exception) {
             val (status, code) = SyncDiagnostics.failureFields(error)
             breadcrumb("UserLogin 失败（$code）", start, status, code)
             if ((error as? CNDirectSyncError)?.isAmbiguousLogin == true || error is CancellationException) {
-                logout(session, chip.clientId, cookies.get())
+                logout(session, token, chip.clientId, cookies.get())
             }
             throw error
         }
@@ -276,16 +327,34 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             throw MaimaiAPIException.BackendError(409, "TITLE_LOGIN_REJECTED", "$reason（${login.returnCode}）")
         }
         breadcrumb("UserLogin 成功（returnCode=${login.returnCode}）", start, status = 200)
-        try { return fetchMusic(uid, cookies.get()) }
-        finally { logout(session, chip.clientId, cookies.get()) }
+        // Complete player profile, fetched in the same logged-in session
+        // (same cookies, ua = user id). Best-effort only: any failure is
+        // logged and degrades to the preview profile — it must never block
+        // or fail the music fetch below.
+        var userData: UserData? = null
+        val userDataStart = System.nanoTime()
+        try {
+            val userDataResponse: UserDataResponse = callTitle(
+                "GetUserDataApi", payload("userId" to uid), ua = uid.toString(),
+                cookies = cookies.get(), retryable = false)
+            userData = userDataResponse.userData
+            breadcrumb("GetUserData 成功", userDataStart, status = 200)
+        } catch (error: Exception) {
+            val (status, code) = SyncDiagnostics.failureFields(error)
+            breadcrumb("GetUserData 失败，降级使用 Preview 数据（$code）", userDataStart, status, code)
+            userData = null
+        }
+        try { return fetchMusic(uid, cookies.get()) to userData }
+        finally { logout(session, token, chip.clientId, cookies.get()) }
     }
 
-    private suspend fun logout(session: Map<String, JsonElement>, clientId: String, cookies: String) {
+    private suspend fun logout(session: Map<String, JsonElement>, loginToken: String, clientId: String, cookies: String) {
         withContext(NonCancellable) {
             val cleanup = title.newBuilder().callTimeout(10, TimeUnit.SECONDS).build()
             val start = System.nanoTime()
+            val logoutBody = logoutRequestPayload(session, loginToken)
             try {
-                val result = callTitle<Logout>("UserLogoutApi", session + ("type" to JsonPrimitive(4)), ua = clientId,
+                val result = callTitle<LogoutResponse>("UserLogoutApi", logoutBody, ua = clientId,
                     cookies = cookies, client = cleanup, retryable = false)
                 if (result.returnCode != null && result.returnCode != 1) {
                     breadcrumb("UserLogout 失败（rejected，returnCode=${result.returnCode}）", start, status = 200, code = "rejected")
@@ -509,6 +578,51 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
                 throw MaimaiAPIException.BackendError(400, "QR_EXPIRED", "二维码已过期，请在微信公众号重新生成")
             }
             return ParsedQR("SGWC$body", body.takeLast(64))
+        }
+
+        /**
+         * Merges a full-sync `GetUserDataApi` profile over the preview fallback:
+         * `UserData` fields win when present, preview values fill the gaps
+         * (`plateId` → nameplate, `titleId` → trophy). A `null` `userData`
+         * (fetch failure) yields exactly the preview profile.
+         */
+        fun mergedFullProfile(
+            userId: Long,
+            userName: String,
+            previewPlayerRating: Int?,
+            previewIconId: Int?,
+            previewNameplateId: Int?,
+            previewTrophyId: Int?,
+            previewLastDataVersion: String?,
+            previewLastPlayDate: String?,
+            userData: UserData?
+        ): SyncBackendProfileDTO = SyncBackendProfileDTO(
+            userId = userId,
+            userName = userName,
+            playerRating = userData?.playerRating ?: previewPlayerRating,
+            iconId = userData?.iconId ?: previewIconId,
+            nameplateId = userData?.plateId ?: previewNameplateId,
+            trophyId = userData?.titleId ?: previewTrophyId,
+            frameId = userData?.frameId,
+            partnerId = userData?.partnerId,
+            courseRank = userData?.courseRank,
+            classRank = userData?.classRank,
+            highestRating = userData?.highestRating,
+            playCount = userData?.playCount,
+            totalAwake = userData?.totalAwake,
+            lastDataVersion = userData?.lastDataVersion ?: previewLastDataVersion,
+            lastPlayDate = userData?.lastPlayDate ?: previewLastPlayDate
+        )
+
+        /** CN 1.60 `UserLogoutApi` always carries this session's login `token` (type 4). */
+        fun logoutRequestPayload(
+            session: Map<String, JsonElement>,
+            loginToken: String,
+            type: Int = 4
+        ): Map<String, JsonElement> = buildMap {
+            putAll(session)
+            put("type", JsonPrimitive(type))
+            put("token", JsonPrimitive(loginToken))
         }
 
         fun scaleAchievement(raw: Int) = raw / 10_000.0

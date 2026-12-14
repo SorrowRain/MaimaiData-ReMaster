@@ -67,7 +67,8 @@ object MaimaiConstants {
         CNVersionSpec("舞萌DX 2023", "maimaidx_2023", isClassicEra = false),
         CNVersionSpec("舞萌DX 2024", "maimaidx_2024", isClassicEra = false),
         CNVersionSpec("舞萌DX 2025", "maimaidx_2025", isClassicEra = false),
-        CNVersionSpec("舞萌DX 2026", "maimaidx_2026", isClassicEra = false)
+        CNVersionSpec("舞萌DX 2026", "maimaidx_2026", isClassicEra = false),
+        CNVersionSpec("舞萌DX 2027", "maimaidx_2027", isClassicEra = false)
     )
 
     /**
@@ -291,11 +292,12 @@ object MaimaiConstants {
                 JP -> "日服"
             }
 
+        /**
+         * From `CiRCLE` in JP / International and CN `舞萌DX 2027`, `AP` and `AP+`
+         * grant `+1` single-song Rating in all three regions.
+         */
         val usesAPBonus: Boolean
-            get() = when (this) {
-                CN -> false
-                INTL, JP -> true
-            }
+            get() = true
 
         companion object {
             fun fromRawValue(raw: String?): ServerRegion =
@@ -309,7 +311,6 @@ object MaimaiConstants {
     }
 
     enum class RankIconTheme(val rawValue: String) {
-        PRISM("prism"),
         CIRCLE("circle")
     }
 
@@ -317,10 +318,10 @@ object MaimaiConstants {
         "d", "c", "b", "bb", "bbb", "a", "aa", "aaa", "s", "sp", "ss", "ssp", "sss", "sssp"
     )
 
-    fun rankIconTheme(region: ServerRegion): RankIconTheme = when (region) {
-        ServerRegion.CN -> RankIconTheme.PRISM
-        ServerRegion.INTL, ServerRegion.JP -> RankIconTheme.CIRCLE
-    }
+    fun rankIconTheme(region: ServerRegion): RankIconTheme =
+        // All three regions now use the CiRCLE rank art (`mmd_rank_circle_*`);
+        // a future JP theme (e.g. `.magical`) can be added here.
+        RankIconTheme.CIRCLE
 
     fun rankAssetName(rate: String, region: ServerRegion): String {
         val lower = rate.lowercase()
@@ -371,6 +372,7 @@ object MaimaiConstants {
         "maimaidx_2024" to R.drawable.maimaidx_2024,
         "maimaidx_2025" to R.drawable.maimaidx_2025,
         "maimaidx_2026" to R.drawable.maimaidx_2026,
+        "maimaidx_2027" to R.drawable.maimaidx_2027,
         "maimaidx_buddies" to R.drawable.maimaidx_buddies,
         "maimaidx_buddies_plus" to R.drawable.maimaidx_buddies_plus,
         "maimaidx_circle" to R.drawable.maimaidx_circle,
@@ -386,8 +388,6 @@ object MaimaiConstants {
         "maimaidx_splash_plus" to R.drawable.maimaidx_splash_plus,
         "maimaidx_universe" to R.drawable.maimaidx_universe,
         "maimaidx_universe_plus" to R.drawable.maimaidx_universe_plus,
-        "mmd_player_best50" to R.drawable.mmd_player_best50,
-        "mmd_player_name_box" to R.drawable.mmd_player_name_box,
         "mmd_player_num_drating_0" to R.drawable.mmd_player_num_drating_0,
         "mmd_player_num_drating_1" to R.drawable.mmd_player_num_drating_1,
         "mmd_player_num_drating_2" to R.drawable.mmd_player_num_drating_2,
@@ -398,7 +398,6 @@ object MaimaiConstants {
         "mmd_player_num_drating_7" to R.drawable.mmd_player_num_drating_7,
         "mmd_player_num_drating_8" to R.drawable.mmd_player_num_drating_8,
         "mmd_player_num_drating_9" to R.drawable.mmd_player_num_drating_9,
-        "mmd_player_rating_box" to R.drawable.mmd_player_rating_box,
         "mmd_player_rtsong_ap" to R.drawable.mmd_player_rtsong_ap,
         "mmd_player_rtsong_app" to R.drawable.mmd_player_rtsong_app,
         "mmd_player_rtsong_fc" to R.drawable.mmd_player_rtsong_fc,
@@ -407,8 +406,6 @@ object MaimaiConstants {
         "mmd_player_rtsong_fsd" to R.drawable.mmd_player_rtsong_fsd,
         "mmd_player_rtsong_fsdp" to R.drawable.mmd_player_rtsong_fsdp,
         "mmd_player_rtsong_fsp" to R.drawable.mmd_player_rtsong_fsp,
-        "mmd_player_rtsong_icon_dx" to R.drawable.mmd_player_rtsong_icon_dx,
-        "mmd_player_rtsong_icon_standard" to R.drawable.mmd_player_rtsong_icon_standard,
         "mmd_rank_circle_a" to R.drawable.mmd_rank_circle_a,
         "mmd_rank_circle_aa" to R.drawable.mmd_rank_circle_aa,
         "mmd_rank_circle_aaa" to R.drawable.mmd_rank_circle_aaa,
@@ -423,41 +420,6 @@ object MaimaiConstants {
         "mmd_rank_circle_ssp" to R.drawable.mmd_rank_circle_ssp,
         "mmd_rank_circle_sss" to R.drawable.mmd_rank_circle_sss,
         "mmd_rank_circle_sssp" to R.drawable.mmd_rank_circle_sssp,
-        "mmd_rank_prism_a" to R.drawable.mmd_rank_prism_a,
-        "mmd_rank_prism_aa" to R.drawable.mmd_rank_prism_aa,
-        "mmd_rank_prism_aaa" to R.drawable.mmd_rank_prism_aaa,
-        "mmd_rank_prism_b" to R.drawable.mmd_rank_prism_b,
-        "mmd_rank_prism_bb" to R.drawable.mmd_rank_prism_bb,
-        "mmd_rank_prism_bbb" to R.drawable.mmd_rank_prism_bbb,
-        "mmd_rank_prism_c" to R.drawable.mmd_rank_prism_c,
-        "mmd_rank_prism_d" to R.drawable.mmd_rank_prism_d,
-        "mmd_rank_prism_s" to R.drawable.mmd_rank_prism_s,
-        "mmd_rank_prism_sp" to R.drawable.mmd_rank_prism_sp,
-        "mmd_rank_prism_ss" to R.drawable.mmd_rank_prism_ss,
-        "mmd_rank_prism_ssp" to R.drawable.mmd_rank_prism_ssp,
-        "mmd_rank_prism_sss" to R.drawable.mmd_rank_prism_sss,
-        "mmd_rank_prism_sssp" to R.drawable.mmd_rank_prism_sssp,
-        "mmd_rating_board_adv" to R.drawable.mmd_rating_board_adv,
-        "mmd_rating_board_bsc" to R.drawable.mmd_rating_board_bsc,
-        "mmd_rating_board_exp" to R.drawable.mmd_rating_board_exp,
-        "mmd_rating_board_mas" to R.drawable.mmd_rating_board_mas,
-        "mmd_rating_board_rem" to R.drawable.mmd_rating_board_rem,
-        "mmd_rating_diff_advanced" to R.drawable.mmd_rating_diff_advanced,
-        "mmd_rating_diff_basic" to R.drawable.mmd_rating_diff_basic,
-        "mmd_rating_diff_expert" to R.drawable.mmd_rating_diff_expert,
-        "mmd_rating_diff_master" to R.drawable.mmd_rating_diff_master,
-        "mmd_rating_diff_remaster" to R.drawable.mmd_rating_diff_remaster,
-        "mmd_rating_plate_blue" to R.drawable.mmd_rating_plate_blue,
-        "mmd_rating_plate_bronze" to R.drawable.mmd_rating_plate_bronze,
-        "mmd_rating_plate_gold" to R.drawable.mmd_rating_plate_gold,
-        "mmd_rating_plate_green" to R.drawable.mmd_rating_plate_green,
-        "mmd_rating_plate_normal" to R.drawable.mmd_rating_plate_normal,
-        "mmd_rating_plate_orange" to R.drawable.mmd_rating_plate_orange,
-        "mmd_rating_plate_platinum" to R.drawable.mmd_rating_plate_platinum,
-        "mmd_rating_plate_purple" to R.drawable.mmd_rating_plate_purple,
-        "mmd_rating_plate_rainbow" to R.drawable.mmd_rating_plate_rainbow,
-        "mmd_rating_plate_red" to R.drawable.mmd_rating_plate_red,
-        "mmd_rating_plate_silver" to R.drawable.mmd_rating_plate_silver,
         "mmd_song_jacket_placeholder" to R.drawable.mmd_song_jacket_placeholder
     )
 

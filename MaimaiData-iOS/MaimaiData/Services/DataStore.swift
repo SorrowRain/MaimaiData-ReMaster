@@ -18,6 +18,7 @@ final class DataStore {
     private var dxDataIdMap: DXDataIdMap?
     private var regionEpoch = 0
     private(set) var chartStats: [Int: [ChartStatEntry]] = [:]
+    private(set) var chartDiffStats: [String: ChartDiffStat] = [:]
     private(set) var records: [ProberRecord] = [] {
         didSet {
             var map: [String: ProberRecord] = [:]
@@ -108,6 +109,15 @@ final class DataStore {
     // MARK: - User Preferences & Multi-Channel Player Identities
     var favoriteIds: Set<String> {
         didSet { UserDefaults.standard.set(Array(favoriteIds), forKey: Keys.favorites) }
+    }
+    /// Plan-list (规划清单) chart keys, `"\(songId)_\(difficultyIndex)"`.
+    private(set) var recommendPinnedKeys: Set<String> = [] {
+        didSet { UserDefaults.standard.set(Array(recommendPinnedKeys), forKey: Keys.recommendPinnedCharts) }
+    }
+    /// Excluded-list (从推荐中排除) chart keys; mutually exclusive with
+    /// `recommendPinnedKeys`.
+    private(set) var recommendExcludedKeys: Set<String> = [] {
+        didSet { UserDefaults.standard.set(Array(recommendExcludedKeys), forKey: Keys.recommendExcludedCharts) }
     }
     var searchHistory: [String] {
         didSet { UserDefaults.standard.set(searchHistory, forKey: Keys.searchHistory) }
@@ -239,27 +249,51 @@ final class DataStore {
         return scopes.first?.id
     }
 
-    private func rebuildPlateScopeCache() {
-        var list = plateCatalog?.groups ?? []
-        let sourceSongs = cnSongs.isEmpty ? songs : cnSongs
-        let newSongs = sourceSongs.filter { !$0.isUtage && $0.isDisabled != true && $0.basicInfo.isNew && $0.numericId > 0 }
-        if !newSongs.isEmpty {
-            let currentTitle = newSongs.first?.basicInfo.from ?? MaimaiConstants.latestCNVersion.name
-            let alreadyCovered = list.contains { $0.title.contains(currentTitle) }
-            if !alreadyCovered {
-                let ids = newSongs.map(\.numericId)
-                list.append(
-                    CNPlateRuleGroup(
-                        id: "current_\(currentTitle)",
-                        title: currentTitle,
-                        versionAsset: MaimaiConstants.cnVersionAsset(for: currentTitle) ?? MaimaiConstants.latestCNVersion.asset,
-                        badges: [],
-                        basicToMasterSongIds: ids,
-                        remasterSongIds: []
-                    )
-                )
+    nonisolated private static let knownTransitionalCNPlates: [String: (title: String, badges: [String])] = [
+        "舞萌DX 2026": ("彩 · 舞萌DX 2026", ["彩極", "彩将", "彩神", "彩舞舞"]),
+        "舞萌DX 2027": ("丸 / 廻 · 舞萌DX 2027", ["丸極", "丸将", "丸神", "丸舞舞", "廻極", "廻将", "廻神", "廻舞舞"])
+    ]
+
+    /// Pure transitional plate-scope builder: for every non-classic CN version
+    /// present in the effective CN catalog that the official LXNS plate list
+    /// does not cover yet (title/version), append an independent
+    /// `current_<version>` preview group, in `cnVersionRegistry` order.
+    /// Deliberately decoupled from `isNew`: since 2027 B15 spans two majors,
+    /// filtering by `isNew` would merge 2026 and 2027 songs into one plate.
+    nonisolated static func appendingCurrentCNPlateGroups(
+        officialGroups: [CNPlateRuleGroup],
+        songs: [SongData]
+    ) -> [CNPlateRuleGroup] {
+        var list = officialGroups
+        let eligible = songs.filter { !$0.isUtage && $0.isDisabled != true && $0.numericId > 0 }
+        for spec in MaimaiConstants.cnVersionRegistry where !spec.isClassicEra {
+            let ids = eligible.filter { $0.basicInfo.from == spec.name }.map(\.numericId)
+            guard !ids.isEmpty else { continue }
+            let alreadyCovered = officialGroups.contains {
+                $0.title == spec.name || $0.title.contains(spec.name) || $0.resolvedVersionAsset == spec.asset
             }
+            guard !alreadyCovered else { continue }
+            let plateMeta = knownTransitionalCNPlates[spec.name]
+            list.append(
+                CNPlateRuleGroup(
+                    id: "current_\(spec.name)",
+                    title: plateMeta?.title ?? spec.name,
+                    versionAsset: MaimaiConstants.cnVersionAsset(for: spec.name) ?? spec.asset,
+                    badges: plateMeta?.badges ?? [],
+                    basicToMasterSongIds: ids,
+                    remasterSongIds: []
+                )
+            )
         }
+        return list
+    }
+
+    private func rebuildPlateScopeCache() {
+        let sourceSongs = cnSongs.isEmpty ? songs : cnSongs
+        let list = Self.appendingCurrentCNPlateGroups(
+            officialGroups: plateCatalog?.groups ?? [],
+            songs: sourceSongs
+        )
         cnPlateCheckGroups = list
         activePlateScopes = LXNSCatalogConverter.buildPlateScopes(
             for: serverRegion,
@@ -322,6 +356,10 @@ final class DataStore {
         self.bootstrapService = BootstrapService(directoryURL: supportDir)
         self.syncHistoryStore = SyncHistoryStore(directoryURL: supportDir)
         self.favoriteIds = Set(ud.stringArray(forKey: Keys.favorites) ?? [])
+        // Pinned wins any corrupt overlap so the two lists stay exclusive.
+        let loadedPinned = Set(ud.stringArray(forKey: Keys.recommendPinnedCharts) ?? [])
+        self.recommendPinnedKeys = loadedPinned
+        self.recommendExcludedKeys = Set(ud.stringArray(forKey: Keys.recommendExcludedCharts) ?? []).subtracting(loadedPinned)
         self.searchHistory = ud.stringArray(forKey: Keys.searchHistory) ?? []
 
         let loaded = AccountCredentialStore.loadOrMigrateIdentities(
@@ -480,7 +518,9 @@ final class DataStore {
         await loadLocalCaches()
 
         // If the active region is JP/INTL and has never cached Zetaraku yet, pull it once so the song list isn't empty.
-        if serverRegion != .cn && zetarakuCatalog == nil {
+        // A legacy `dxdata_id_map.json` without historical constants also
+        // triggers one backfill pull so JP/INTL `oldDs` can be rebuilt.
+        if serverRegion != .cn && (zetarakuCatalog == nil || dxDataIdMap?.versionConstantsByKey == nil) {
             await syncZetarakuCatalog()
         }
 
@@ -603,13 +643,21 @@ final class DataStore {
     @discardableResult
     private func storeCNBaseline(_ rawList: [SongData]) async -> SongSnapshot {
         let zCatalog = zetarakuCatalog
-        let snapshot = await Task.detached(priority: .userInitiated) {
+        let fallback = LXNSCatalogConverter.loadCN2027DSFallback()
+        let (rawSnapshot, displaySnapshot) = await Task.detached(priority: .userInitiated) { () -> (SongSnapshot, SongSnapshot) in
             let withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(rawList, from: zCatalog)
-            return Self.buildSnapshotSync(from: withUtageMeta)
+            // `cnSongs` keeps the raw LXNS baseline (so the next LXNS sync can
+            // still promote 2026 constants into `oldDs`), while the returned
+            // CN display snapshot overlays the bundled 2027 fallback constants
+            // until LXNS itself reaches version 26000.
+            let raw = Self.buildSnapshotSync(from: withUtageMeta)
+            let displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(to: withUtageMeta, fallback: fallback)
+            let display = Self.buildSnapshotSync(from: displayList)
+            return (raw, display)
         }.value
-        cnSongs = snapshot.songs
-        cnSongsById = snapshot.songsById
-        return snapshot
+        cnSongs = rawSnapshot.songs
+        cnSongsById = displaySnapshot.songsById
+        return displaySnapshot
     }
 
     private func applySnapshot(_ snapshot: SongSnapshot, epoch: Int? = nil) {
@@ -622,7 +670,13 @@ final class DataStore {
     }
 
     private func applySongs(_ list: [SongData], epoch: Int? = nil) async {
-        let snapshot = await Self.buildSnapshot(from: list)
+        // Only used to re-apply the raw CN baseline on region switch, so the
+        // same 2027 fallback overlay as `storeCNBaseline` must be applied here.
+        let displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(
+            to: list,
+            fallback: LXNSCatalogConverter.loadCN2027DSFallback()
+        )
+        let snapshot = await Self.buildSnapshot(from: displayList)
         applySnapshot(snapshot, epoch: epoch)
     }
 
@@ -713,6 +767,7 @@ final class DataStore {
             }
         }
         self.chartStats = map
+        self.chartDiffStats = response.diffData ?? [:]
     }
 
     // MARK: - Server Region Switching & Remote Catalog Sync
@@ -843,10 +898,14 @@ final class DataStore {
     }
 
     private func refreshZetarakuIfStale() async {
+        // A cached DXDataIdMap from an older build lacks historical
+        // constants (`versionConstantsByKey == nil`); switching to JP/INTL
+        // then falls through to one dxdata backfill pull + rebuild instead
+        // of serving JP/INTL songs without previous-version constants.
         if let last = lastZetarakuSync,
            Date().timeIntervalSince(last) < SyncPolicy.catalogAutoRefresh,
            zetarakuCatalog != nil,
-           dxDataIdMap != nil {
+           dxDataIdMap?.versionConstantsByKey != nil {
             return
         }
         await syncZetarakuCatalog()
@@ -1236,14 +1295,49 @@ final class DataStore {
                 ? resp.syncedAtUnixMs
                 : Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
             let displayName = (resp.profile.userName?.isEmpty == false) ? resp.profile.userName! : "UID \(resp.profile.userId)"
-            let existingIconId = identities.first(where: { $0.id == resolvedId })?.selfHosted?.iconId
-            let bindingIconId = (resp.profile.iconId ?? 0) > 0 ? resp.profile.iconId : existingIconId
+            // Decoration carried over from this archive's previous CN binding is
+            // only kept when it belongs to the same CN account (same user id);
+            // a changed trophy id drops stored trophy name/color as a group.
+            let existingSelfHosted = identities.first(where: { $0.id == resolvedId })?.selfHosted
+            let isSameCNAccount = existingSelfHosted?.externalUserId == resp.profile.userId
+            let bindingIconId = positiveDecorationId(resp.profile.iconId)
+                ?? (isSameCNAccount ? positiveDecorationId(existingSelfHosted?.iconId) : nil)
+            let bindingNameplateId = positiveDecorationId(resp.profile.nameplateId)
+                ?? (isSameCNAccount ? positiveDecorationId(existingSelfHosted?.nameplateId) : nil)
+            let bindingTrophyId = positiveDecorationId(resp.profile.trophyId)
+                ?? (isSameCNAccount ? positiveDecorationId(existingSelfHosted?.trophyId) : nil)
+            let keepExistingTrophyMetadata = isSameCNAccount
+                && bindingTrophyId != nil
+                && positiveDecorationId(existingSelfHosted?.trophyId) == bindingTrophyId
+            // Full-profile fields: the incoming value wins when provided;
+            // quick sync (which omits them) retains the same account's stored
+            // values, and a different account never inherits them.
+            func retainedPositive(_ incoming: Int?, _ existing: Int?) -> Int? {
+                positiveDecorationId(incoming)
+                    ?? (isSameCNAccount ? positiveDecorationId(existing) : nil)
+            }
+            func retainedValue<T>(_ incoming: T?, _ existing: T?) -> T? {
+                incoming ?? (isSameCNAccount ? existing : nil)
+            }
             let binding = SelfHostedBinding(
                 externalUserId: resp.profile.userId,
                 displayName: displayName,
                 playerRating: resp.profile.playerRating,
                 boundAtEpochMs: nowMs,
-                iconId: bindingIconId
+                iconId: bindingIconId,
+                nameplateId: bindingNameplateId,
+                trophyId: bindingTrophyId,
+                courseRank: retainedValue(resp.profile.courseRank, existingSelfHosted?.courseRank),
+                classRank: retainedValue(resp.profile.classRank, existingSelfHosted?.classRank),
+                trophyName: keepExistingTrophyMetadata ? cleanedDecorationText(existingSelfHosted?.trophyName) : nil,
+                trophyColor: keepExistingTrophyMetadata ? cleanedDecorationText(existingSelfHosted?.trophyColor) : nil,
+                frameId: retainedPositive(resp.profile.frameId, existingSelfHosted?.frameId),
+                partnerId: retainedPositive(resp.profile.partnerId, existingSelfHosted?.partnerId),
+                highestRating: retainedValue(resp.profile.highestRating, existingSelfHosted?.highestRating),
+                playCount: retainedValue(resp.profile.playCount, existingSelfHosted?.playCount),
+                totalAwake: retainedValue(resp.profile.totalAwake, existingSelfHosted?.totalAwake),
+                lastDataVersion: retainedValue(cleanedDecorationText(resp.profile.lastDataVersion), cleanedDecorationText(existingSelfHosted?.lastDataVersion)),
+                lastPlayDate: retainedValue(cleanedDecorationText(resp.profile.lastPlayDate), cleanedDecorationText(existingSelfHosted?.lastPlayDate))
             )
 
             var list = identities
@@ -1344,6 +1438,12 @@ final class DataStore {
                 if let pr = resp.profile.playerRating {
                     list[idx].selfHosted?.playerRating = pr
                 }
+                // Quick sync carries empty decoration ids: positive-only apply
+                // keeps any previously known icon/nameplate/trophy intact.
+                if var shBinding = list[idx].selfHosted {
+                    applyCNProfileDecoration(to: &shBinding, profile: resp.profile)
+                    list[idx].selfHosted = shBinding
+                }
                 list[idx].lastSyncMode = .quick
                 list[idx].lastSyncedAtEpochMs = nowMs
                 identities = list
@@ -1417,8 +1517,9 @@ final class DataStore {
                 if let pr = resp.profile.playerRating {
                     list[idx].selfHosted?.playerRating = pr
                 }
-                if let iconId = resp.profile.iconId, iconId > 0 {
-                    list[idx].selfHosted?.iconId = iconId
+                if var shBinding = list[idx].selfHosted {
+                    applyCNProfileDecoration(to: &shBinding, profile: resp.profile)
+                    list[idx].selfHosted = shBinding
                 }
                 list[idx].lastSyncMode = .full
                 list[idx].lastSyncedAtEpochMs = nowMs
@@ -1646,9 +1747,12 @@ final class DataStore {
                 if identity.selfHosted != nil || identity.divingFish != nil {
                     identity.hasMixedScoreSources = true
                 }
+                // OAuth binding has no player decoration yet: carry over the
+                // previous LXNS decoration only for the same LXNS account.
+                // (When no CN binding exists, performPullLXNS below refills it.)
                 var preservedBinding = binding
-                if preservedBinding.iconId == nil || (preservedBinding.iconId ?? 0) <= 0 {
-                    preservedBinding.iconId = identity.lxns?.iconId
+                if isSameLXNSAccount(preservedBinding, as: identity.lxns) {
+                    fillMissingLXNSDecoration(from: identity.lxns, to: &preservedBinding)
                 }
                 identity.lxns = preservedBinding
             }
@@ -1707,7 +1811,7 @@ final class DataStore {
             let nickname = (player?.name.isEmpty == false) ? player!.name : (trimmedRemark.isEmpty ? "落雪用户" : trimmedRemark)
             let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
 
-            let playerIconId = (player?.icon?.id ?? 0) > 0 ? player?.icon?.id : nil
+            let playerDecoration = player?.decoration ?? PlayerDecoration()
             let binding = LXNSBinding(
                 authMethod: .lxnsPersonalToken,
                 accountKey: accountKey,
@@ -1715,7 +1819,15 @@ final class DataStore {
                 friendCode: player?.friendCode,
                 hasWriteScope: true,
                 boundAtEpochMs: nowMs,
-                iconId: playerIconId
+                iconId: playerDecoration.positiveIconId,
+                nameplateId: playerDecoration.positiveNameplateId,
+                trophyId: playerDecoration.positiveTrophyId,
+                courseRank: playerDecoration.courseRank,
+                classRank: playerDecoration.classRank,
+                trophyName: playerDecoration.trophyName,
+                trophyColor: playerDecoration.trophyColor,
+                frameId: playerDecoration.positiveFrameId,
+                star: playerDecoration.totalAwake
             )
             let targetId = resolveOrCreateIdentity(
                 targetIdentityId: targetIdentityId,
@@ -1726,8 +1838,8 @@ final class DataStore {
                     identity.hasMixedScoreSources = true
                 }
                 var preservedBinding = binding
-                if preservedBinding.iconId == nil || (preservedBinding.iconId ?? 0) <= 0 {
-                    preservedBinding.iconId = identity.lxns?.iconId
+                if isSameLXNSAccount(preservedBinding, as: identity.lxns) {
+                    fillMissingLXNSDecoration(from: identity.lxns, to: &preservedBinding)
                 }
                 identity.lxns = preservedBinding
                 if identity.selfHosted == nil {
@@ -1825,7 +1937,7 @@ final class DataStore {
                 throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
             }
             let start = DispatchTime.now().uptimeNanoseconds
-            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, iconId: Int?, records: [ProberRecord]), Error> = {
+            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord]), Error> = {
                 do {
                     return .success(try await withTransientRetry { try await self.fetchLXNSRecordsRaw(for: targetId) })
                 } catch is CancellationError {
@@ -1854,7 +1966,10 @@ final class DataStore {
                 if let idx = list.firstIndex(where: { $0.id == targetId }) {
                     if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
                     if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
-                    if let iconId = lx.iconId { list[idx].lxns?.iconId = iconId }
+                    if var lxnsBinding = list[idx].lxns {
+                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
+                        list[idx].lxns = lxnsBinding
+                    }
                     if let uname = df.username, !uname.isEmpty { list[idx].divingFish?.username = uname }
                     if let nick = df.nickname, !nick.isEmpty { list[idx].divingFish?.nickname = nick }
                     list[idx].lastSyncMode = .lxns
@@ -1876,7 +1991,10 @@ final class DataStore {
                 if let idx = list.firstIndex(where: { $0.id == targetId }) {
                     if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
                     if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
-                    if let iconId = lx.iconId { list[idx].lxns?.iconId = iconId }
+                    if var lxnsBinding = list[idx].lxns {
+                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
+                        list[idx].lxns = lxnsBinding
+                    }
                     list[idx].lastSyncMode = .lxns
                     list[idx].lastSyncedAtEpochMs = nowMs
                     list[idx].hasMixedScoreSources = true
@@ -2110,9 +2228,129 @@ final class DataStore {
         return (resp.username, resp.nickname, resp.records ?? [])
     }
 
+    // MARK: - Decoration Merge Helpers
+
+    private nonisolated func positiveDecorationId(_ value: Int?) -> Int? {
+        value.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private nonisolated func cleanedDecorationText(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Whether two LXNS bindings demonstrably belong to the same LXNS account
+    /// (same non-empty account key, or same known friend code). Decoration is
+    /// only carried over from a previous binding when this holds, so rebinding
+    /// a different account never inherits the previous account's decoration.
+    private nonisolated func isSameLXNSAccount(_ binding: LXNSBinding, as previous: LXNSBinding?) -> Bool {
+        guard let previous else { return false }
+        if !binding.accountKey.isEmpty, binding.accountKey == previous.accountKey {
+            return true
+        }
+        if let friendCode = binding.friendCode,
+           let previousFriendCode = previous.friendCode,
+           friendCode > 0,
+           previousFriendCode > 0,
+           friendCode == previousFriendCode {
+            return true
+        }
+        return false
+    }
+
+    /// Fills fields missing on a freshly built LXNS binding from the same
+    /// account's previous binding (`previous`). The trophy trio is filled as a
+    /// group matched on trophy id: name/color are only carried over when the
+    /// previous trophy id is the resolved trophy id.
+    private nonisolated func fillMissingLXNSDecoration(from previous: LXNSBinding?, to binding: inout LXNSBinding) {
+        guard let previous else { return }
+        if positiveDecorationId(binding.iconId) == nil {
+            binding.iconId = positiveDecorationId(previous.iconId)
+        }
+        if positiveDecorationId(binding.nameplateId) == nil {
+            binding.nameplateId = positiveDecorationId(previous.nameplateId)
+        }
+        if positiveDecorationId(binding.frameId) == nil {
+            binding.frameId = positiveDecorationId(previous.frameId)
+        }
+        if let trophyId = positiveDecorationId(binding.trophyId) {
+            if positiveDecorationId(previous.trophyId) == trophyId {
+                if cleanedDecorationText(binding.trophyName) == nil {
+                    binding.trophyName = cleanedDecorationText(previous.trophyName)
+                }
+                if cleanedDecorationText(binding.trophyColor) == nil {
+                    binding.trophyColor = cleanedDecorationText(previous.trophyColor)
+                }
+            }
+        } else if let previousTrophyId = positiveDecorationId(previous.trophyId) {
+            binding.trophyId = previousTrophyId
+            binding.trophyName = cleanedDecorationText(previous.trophyName)
+            binding.trophyColor = cleanedDecorationText(previous.trophyColor)
+        }
+        if binding.courseRank == nil {
+            binding.courseRank = previous.courseRank
+        }
+        if binding.classRank == nil {
+            binding.classRank = previous.classRank
+        }
+        if binding.star == nil {
+            binding.star = previous.star
+        }
+    }
+
+    /// Applies a freshly fetched LXNS decoration onto an existing binding.
+    /// Absent fields retain the binding's current values (e.g. a player payload
+    /// without a nameplate must not erase a previously known one). A new
+    /// trophy id replaces the trio as a group: name/color come from the new
+    /// trophy, or are retained only when the id is unchanged.
+    private nonisolated func applyLXNSDecoration(_ decoration: PlayerDecoration, to binding: inout LXNSBinding) {
+        binding.applyLXNSDecoration(decoration)
+    }
+
+    /// Applies a CN-direct profile onto an existing binding (see
+    /// `SelfHostedBinding.applyCNProfile`): positive ids overwrite, absent
+    /// fields retain stored values, a changed trophy id clears trophy
+    /// name/color as a group.
+    private nonisolated func applyCNProfileDecoration(
+        to binding: inout SelfHostedBinding,
+        profile: SyncBackendProfileDTO
+    ) {
+        binding.applyCNProfile(
+            iconId: profile.iconId,
+            nameplateId: profile.nameplateId,
+            trophyId: profile.trophyId,
+            frameId: profile.frameId,
+            partnerId: profile.partnerId,
+            courseRank: profile.courseRank,
+            classRank: profile.classRank,
+            highestRating: profile.highestRating,
+            playCount: profile.playCount,
+            totalAwake: profile.totalAwake,
+            lastDataVersion: profile.lastDataVersion,
+            lastPlayDate: profile.lastPlayDate
+        )
+    }
+
+    /// Backfills trophy name/color (typically just fetched into
+    /// `TrophyMetadataCache` during a B50 render) onto the bindings of one
+    /// archive whose trophy id still matches. No-op when the archive or its
+    /// trophy id has moved on, so stale metadata can never be reattached to
+    /// a different trophy.
+    func backfillTrophyMetadata(identityId: String, trophyId: Int, name: String, color: String) {
+        guard trophyId > 0,
+              cleanedDecorationText(name) != nil else { return }
+        let lower = identityId.lowercased()
+        var list = identities
+        guard let idx = list.firstIndex(where: { $0.id == lower }) else { return }
+        if list[idx].applyTrophyMetadata(trophyId: trophyId, name: name, color: color) {
+            identities = list
+        }
+    }
+
     private func fetchLXNSRecordsRaw(
         for identityId: String
-    ) async throws -> (playerName: String?, friendCode: Int64?, iconId: Int?, records: [ProberRecord]) {
+    ) async throws -> (playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord]) {
         guard let identity = identities.first(where: { $0.id == identityId }),
               let lxns = identity.lxns else {
             throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
@@ -2157,8 +2395,8 @@ final class DataStore {
         let converted = await Task.detached(priority: .userInitiated) {
             LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
         }.value
-        let playerIconId = (player?.icon?.id ?? 0) > 0 ? player?.icon?.id : nil
-        return (player?.name, player?.friendCode, playerIconId, converted)
+        let decoration = player?.decoration ?? PlayerDecoration()
+        return (player?.name, player?.friendCode, decoration, converted)
     }
 
     private func performPullDivingFish(for identityId: String, mergeExisting: Bool, makeActive: Bool) async throws {
@@ -2207,8 +2445,9 @@ final class DataStore {
             if let fc = fetched.friendCode {
                 list[idx].lxns?.friendCode = fc
             }
-            if let iconId = fetched.iconId {
-                list[idx].lxns?.iconId = iconId
+            if var lxnsBinding = list[idx].lxns {
+                applyLXNSDecoration(fetched.decoration, to: &lxnsBinding)
+                list[idx].lxns = lxnsBinding
             }
             list[idx].lastSyncMode = .lxns
             list[idx].lastSyncedAtEpochMs = nowMs
@@ -2489,6 +2728,7 @@ final class DataStore {
         )
         let uploads = result.uploads
         guard !uploads.isEmpty else {
+            await bestEffortUploadLXNSPlayerProfile(identityId: identityId, binding: binding)
             return (0, result.skippedDeletedCount, result.sampleSkippedSongIds)
         }
 
@@ -2534,7 +2774,59 @@ final class DataStore {
             }
             throw error
         }
+        await bestEffortUploadLXNSPlayerProfile(identityId: identityId, binding: binding)
         return (uploads.count, result.skippedDeletedCount, result.sampleSkippedSongIds)
+    }
+
+    /// Best-effort LXNS player-profile upload alongside the score writeback:
+    /// when this archive has a CN-direct profile and the LXNS credential can
+    /// write, the known profile fields ride along so LXNS shows the same
+    /// name/rating/decoration. Failures are recorded in diagnostics only and
+    /// never change the score upload's outcome (this function does not throw).
+    private func bestEffortUploadLXNSPlayerProfile(identityId: String, binding: LXNSBinding) async {
+        guard binding.hasWriteScope,
+              let identity = identities.first(where: { $0.id == identityId.lowercased() }),
+              let hosted = identity.selfHosted,
+              !identity.needsLXNSReauthForWrite else {
+            return
+        }
+        let decoration = identity.resolvedDecoration
+        let payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
+            name: hosted.displayName,
+            rating: hosted.playerRating,
+            courseRank: decoration.courseRank,
+            classRank: decoration.classRank,
+            star: hosted.totalAwake ?? decoration.totalAwake,
+            iconId: decoration.iconId,
+            nameplateId: decoration.nameplateId,
+            frameId: decoration.frameId,
+            trophyId: decoration.trophyId
+        )
+        guard !payload.isEmpty else { return }
+        let start = startDiagnostic("writeback_profile", "开始上传落雪玩家信息", channel: "lxns")
+        do {
+            switch binding.authMethod {
+            case .lxnsOAuth:
+                let bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
+                try await Task {
+                    try await MaimaiAPI.uploadLXNSPlayerProfile(payload, bearerToken: bearer)
+                }.value
+            case .lxnsPersonalToken:
+                let token = AccountCredentialStore.loadLXNSSecret(for: identityId).personalToken
+                guard !token.isEmpty else {
+                    throw MaimaiAPIError.unauthorized("缺少落雪个人密钥")
+                }
+                try await Task {
+                    try await MaimaiAPI.uploadLXNSPlayerProfile(payload, personalToken: token)
+                }.value
+            default:
+                return
+            }
+            finishDiagnostic("writeback_profile", "落雪玩家信息上传成功", since: start, channel: "lxns")
+        } catch {
+            recordDiagnosticFailure(operation: "writeback_profile", channel: "lxns", error: error,
+                                    since: start, message: "落雪玩家信息上传失败（不影响成绩上传）")
+        }
     }
 
     /// Serializes LXNS refresh-token exchange per identity and persists rotated `refresh_token` immediately.
@@ -2745,6 +3037,46 @@ final class DataStore {
         } else {
             favoriteIds.insert(song.id)
         }
+    }
+
+    // MARK: - Recommendation Plan (red / black list)
+
+    func recommendPlanStatus(songId: Int, difficultyIndex: Int) -> RecommendPlanStatus {
+        let key = ScoreRecommender.chartPlanKey(songId: songId, difficultyIndex: difficultyIndex)
+        if recommendPinnedKeys.contains(key) { return .pinned }
+        if recommendExcludedKeys.contains(key) { return .excluded }
+        return .none
+    }
+
+    /// Sets one chart's plan status strictly exclusively: pinning removes
+    /// any exclusion and vice versa; `.none` removes it from both lists.
+    func setRecommendPlanStatus(_ status: RecommendPlanStatus, songId: Int, difficultyIndex: Int) {
+        let key = ScoreRecommender.chartPlanKey(songId: songId, difficultyIndex: difficultyIndex)
+        switch status {
+        case .pinned:
+            recommendExcludedKeys.remove(key)
+            recommendPinnedKeys.insert(key)
+        case .excluded:
+            recommendPinnedKeys.remove(key)
+            recommendExcludedKeys.insert(key)
+        case .none:
+            recommendPinnedKeys.remove(key)
+            recommendExcludedKeys.remove(key)
+        }
+    }
+
+    func toggleRecommendPinned(songId: Int, difficultyIndex: Int) {
+        let next: RecommendPlanStatus = recommendPlanStatus(songId: songId, difficultyIndex: difficultyIndex) == .pinned ? .none : .pinned
+        setRecommendPlanStatus(next, songId: songId, difficultyIndex: difficultyIndex)
+    }
+
+    func toggleRecommendExcluded(songId: Int, difficultyIndex: Int) {
+        let next: RecommendPlanStatus = recommendPlanStatus(songId: songId, difficultyIndex: difficultyIndex) == .excluded ? .none : .excluded
+        setRecommendPlanStatus(next, songId: songId, difficultyIndex: difficultyIndex)
+    }
+
+    func clearRecommendExcluded() {
+        recommendExcludedKeys = []
     }
 
     func addSearchHistory(_ term: String) {

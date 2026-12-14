@@ -10,11 +10,14 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,16 +48,28 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import dev.sorrowrain.maimaidata.bridges.ExternalLinkLauncher
 import dev.sorrowrain.maimaidata.services.AppAnnouncement
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlinx.coroutines.CoroutineScope
@@ -412,6 +427,101 @@ fun AppEmptyState(
 }
 
 /**
+ * The one dropdown menu used app-wide: full `Radius.card` corners, raised
+ * card surface, 1dp hairline border and a soft 8dp shadow, so every menu
+ * matches the card language instead of Material 3's default square menu.
+ *
+ * With [centerBelowAnchor] the menu is hosted in a custom [Popup] whose
+ * position provider centers it horizontally under its anchor (clamped to
+ * the window margins) — used by the centered title menu so the popup sits
+ * exactly below the title instead of drifting to the anchor's left edge.
+ */
+@Composable
+fun AppDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    centerBelowAnchor: Boolean = false,
+    offset: DpOffset = DpOffset(0.dp, 4.dp),
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
+    val shape = RoundedCornerShape(AppTheme.Radius.card)
+    val containerColor = AppTheme.cardSurfaceColor(
+        isDark = isDark,
+        surfaceLevel = AppSurfaceLevel.Page,
+        useRaisedSurface = isDark
+    )
+    val border = BorderStroke(1.dp, AppTheme.cardBorderColor(isDark))
+
+    if (!centerBelowAnchor) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismissRequest,
+            modifier = modifier,
+            offset = offset,
+            shape = shape,
+            containerColor = containerColor,
+            border = border,
+            shadowElevation = 8.dp,
+            tonalElevation = 0.dp,
+            content = content
+        )
+        return
+    }
+
+    if (!expanded) return
+
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val marginPx = with(density) { AppTheme.Space.l.roundToPx() }
+    val verticalGapPx = with(density) { AppTheme.Space.xs.roundToPx() }
+    val windowWidthPx = with(density) {
+        (configuration.screenWidthDp.dp.roundToPx())
+    }
+    val positionProvider = remember(marginPx, verticalGapPx, windowWidthPx) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize
+            ): IntOffset {
+                val effectiveWindowWidth = if (windowSize.width > 0) windowSize.width else windowWidthPx
+                val centeredX = anchorBounds.left + (anchorBounds.width - popupContentSize.width) / 2
+                val maxX = (effectiveWindowWidth - popupContentSize.width - marginPx).coerceAtLeast(marginPx)
+                val x = centeredX.coerceIn(marginPx, maxX)
+                val y = anchorBounds.bottom + verticalGapPx
+                return IntOffset(x, y)
+            }
+        }
+    }
+    Popup(
+        onDismissRequest = onDismissRequest,
+        popupPositionProvider = positionProvider,
+        properties = PopupProperties(focusable = true)
+    ) {
+        Surface(
+            modifier = modifier,
+            shape = shape,
+            color = containerColor,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 0.dp,
+            shadowElevation = 8.dp,
+            border = border
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .padding(vertical = AppTheme.Space.xs)
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+/**
  * Clean Material 3 centered top app bar with translucent surface container color and optional back button.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -429,7 +539,10 @@ fun AppTopBar(
             Box {
                 Row(
                     modifier = if (titleMenu != null) {
-                        Modifier.clickable(onClickLabel = "打开菜单") { isTitleMenuExpanded = true }
+                        Modifier
+                            .clip(RoundedCornerShape(AppTheme.Radius.chip))
+                            .clickable(onClickLabel = "打开菜单") { isTitleMenuExpanded = true }
+                            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.xs)
                     } else {
                         Modifier
                     },
@@ -447,9 +560,10 @@ fun AppTopBar(
                     }
                 }
                 if (titleMenu != null) {
-                    DropdownMenu(
+                    AppDropdownMenu(
                         expanded = isTitleMenuExpanded,
-                        onDismissRequest = { isTitleMenuExpanded = false }
+                        onDismissRequest = { isTitleMenuExpanded = false },
+                        centerBelowAnchor = true
                     ) {
                         titleMenu { isTitleMenuExpanded = false }
                     }

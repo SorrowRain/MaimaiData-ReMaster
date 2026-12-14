@@ -52,9 +52,19 @@ enum SongFilter {
                 return false
             }
 
-            // 3. Favorites
+            // 3. Favorites & constant changes
             if criteria.onlyFavorites && !favoriteIds.contains(song.id) {
                 return false
+            }
+            if !criteria.constantChangeFilters.isEmpty {
+                // OR semantics: a song matches when any selected difficulty
+                // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
+                let targetIndices = criteria.constantChangeFilters.reduce(into: Set<Int>()) {
+                    $0.formUnion($1.difficultyIndices)
+                }
+                if !song.hasConstantChange(in: targetIndices) {
+                    return false
+                }
             }
 
             // 4. Keyword (title, alias, charter, or exact ID / numericId)

@@ -98,7 +98,10 @@ final class ScoreProfileAndLXNSTests: XCTestCase {
         XCTAssertEqual(stdRec.ds, 12.4)
         XCTAssertEqual(stdRec.fc, "ap")
         XCTAssertEqual(stdRec.fs, "fsd")
-        XCTAssertEqual(stdRec.computedRating, RatingCalculator.singleSongRating(ds: 12.4, achievement: 100.5123))
+        // CN AP+1 applies from 2027: the AP record gains the +1 bonus both in
+        // the stored `ra` and in the derived `computedRating`.
+        XCTAssertEqual(stdRec.computedRating, RatingCalculator.singleSongRating(ds: 12.4, achievement: 100.5123, isAP: true, apBonusEnabled: true))
+        XCTAssertEqual(stdRec.ra, stdRec.computedRating)
 
         let dxRec = try! XCTUnwrap(bySongId[10008])
         XCTAssertEqual(dxRec.type, "DX")

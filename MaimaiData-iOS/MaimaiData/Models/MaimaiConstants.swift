@@ -71,7 +71,8 @@ enum MaimaiConstants {
         CNVersionSpec(name: "舞萌DX 2023", asset: "maimaidx_2023", isClassicEra: false),
         CNVersionSpec(name: "舞萌DX 2024", asset: "maimaidx_2024", isClassicEra: false),
         CNVersionSpec(name: "舞萌DX 2025", asset: "maimaidx_2025", isClassicEra: false),
-        CNVersionSpec(name: "舞萌DX 2026", asset: "maimaidx_2026", isClassicEra: false)
+        CNVersionSpec(name: "舞萌DX 2026", asset: "maimaidx_2026", isClassicEra: false),
+        CNVersionSpec(name: "舞萌DX 2027", asset: "maimaidx_2027", isClassicEra: false)
     ]
 
     /// Single source of truth for SEGA JP/INTL arcade versions matching Zetaraku `data.json`.
@@ -273,13 +274,9 @@ enum MaimaiConstants {
             }
         }
 
-        /// Starting from `CiRCLE` in JP / International, `AP` and `AP+` grant `+1` single-song Rating.
-        var usesAPBonus: Bool {
-            switch self {
-            case .cn: return false
-            case .intl, .jp: return true
-            }
-        }
+        /// From `CiRCLE` in JP / International and CN `舞萌DX 2027`, `AP` and `AP+`
+        /// grant `+1` single-song Rating in all three regions.
+        var usesAPBonus: Bool { true }
     }
 
     static func shortGenreDisplayName(for genre: String) -> String {
@@ -292,7 +289,6 @@ enum MaimaiConstants {
     }
 
     enum RankIconTheme: String {
-        case prism
         case circle
     }
 
@@ -301,12 +297,9 @@ enum MaimaiConstants {
     ]
 
     static func rankIconTheme(for region: ServerRegion) -> RankIconTheme {
-        switch region {
-        case .cn:
-            return .prism
-        case .intl, .jp:
-            return .circle
-        }
+        // All three regions now use the CiRCLE rank art (`mmd_rank_circle_*`);
+        // a future JP theme (e.g. `.magical`) can be added here.
+        return .circle
     }
 
     static func rankAssetName(for rate: String, region: ServerRegion) -> String {
