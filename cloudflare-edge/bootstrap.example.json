@@ -7,13 +7,13 @@
     "minSupportedVersion": "1.0.0",
     "disabledFeatures": [],
     "latestRelease": {
-      "version": "1.2.4",
-      "build": 10,
-      "notes": "修复同步问题并改进曲库体验。",
-      "androidDownloadUrl": "https://edge.example.com/releases/ReMaiData-v1.2.4-build.10-android.apk",
+      "version": "1.2.5",
+      "build": 12,
+      "notes": "适配国服 2027（Ver.CN1.60），新增 CiRCLE 风格 B50、段位认定与推分规划。",
+      "androidDownloadUrl": "https://edge.example.com/releases/ReMaiData-v1.2.5-build.12-android.apk",
       "androidSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       "iosTestFlightUrl": "https://testflight.apple.com/join/example",
-      "githubReleaseUrl": "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.4"
+      "githubReleaseUrl": "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.5"
     },
     "announcements": [{
       "id": "welcome-2026", "revision": 1, "priority": 10, "level": "info",

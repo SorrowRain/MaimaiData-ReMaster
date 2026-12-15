@@ -17,7 +17,7 @@
 | 客户端版本检查 | 已配置 Edge 时并发读取签名 `/v1/bootstrap` 与 GitHub Atom `https://github.com/SorrowRain/MaimaiData-ReMaster/releases.atom` | `PreferenceKeys.appUpdateCheck` | 冷启动即检 + 前台 2 小时节流（Android 全渠道；iOS TestFlight 与自签/开发渠道） | 「关于」页手动点击即时检测 |
 
 - 统一 Toast：节流命中 **`当前已是最新数据`**；全量曲库与规则更新成功 **`已更新至最新数据`**；拟合定数刷新成功 **`拟合定数已刷新`**。
-- 版本检查：任一源成功即可；`VersionString.compare`比版本号、同版比整数Build，全等优先Edge（Android R2镜像）。`latestRelease.build`可选正整数对应`CFBundleVersion`/`VERSION_CODE`，缺失按0，正式发布统一递增。Atom识别`vX.Y.Z`与`vX.Y.Z-build.N`。弹窗`vX.Y.Z (N)`，忽略键`version#build`（历史无Build用`version`），手动可重显。App Store渠道不显外部更新。
+- 版本检查：任一源成功即可；`VersionString.compare` 先比版本号，同版本再比整数 Build，全等时优先 Edge（Android 走 R2 镜像）。`latestRelease.build` 为可选正整数，对应 `CFBundleVersion` / `VERSION_CODE`（缺失按 0），正式发布统一递增。GitHub Atom 同时识别 `vX.Y.Z` 与 `vX.Y.Z-build.N`。弹窗展示 `vX.Y.Z (N)`，忽略键为 `version#build`（无 Build 时用 `version`），手动检测可重显。App Store 渠道不展示外部更新。
 
 ## 2. 多源玩家身份、国服直连与凭据安全
 
@@ -37,22 +37,22 @@
    - 国服读 `plate_rules.json`（`plate/list` 的 `required` 按 `req.difficulties` 归类：`{4}`→Re:MASTER，`⊆{0,1,2,3}`→Basic..Master）。
    - **预览与 `isNew` 解耦**：国服有效曲库（排除宴谱/禁用/零 ID）按 `from` 聚合非旧框版本，依 `cnVersionRegistry` 顺序对官方列表尚无对应标题/版本的每一代各追加 `current_<版本名>` 预览牌子；禁用 `isNew` 筛选，否则两代同入 B15 会把 2026/2027 混成同一牌子。
    - **`舞`/`覇者` 拆分**：`舞 · 旧框全曲`=SSS/FC/AP/FSD 目标（含旧框 Re:MASTER）；`覇者 · 旧框全曲`=Clear 目标（`>=80.0%`，Basic..Master+旧框 Re:MASTER）。`真 · maimai ~ PLUS` 无将牌（`hasJiangBadge=false`，注明「真代无「将」牌，SSS 仅作统计」）。
-   - 日/国际服含旧框真(除70)/超～紫/菫(除853)/白～輝/舞/覇者(旧框65首=国服59∪`[146,668,731,792,826,827]`)与DX每半代牌(熊華爽煌宙星祭祝双宴鏡彩丸廻)及预览。
-5. **默认排序**：三区服按上线日期倒序（国服 LXNS 谱面级 `release_date` 回退歌曲级；外服 Zetaraku `releaseDate`，新增/覆盖谱回退对应版本首日），同日按 `defaultSortKey`/`numericId` 倒序兜底；老国服缓存缺失日期时启动自动增量回填。
+   - 日/国际服含旧框真（除 70）/超～紫/菫（除 853）/白～輝/舞/覇者（旧框 65 首 = 国服 59 ∪ `[146,668,731,792,826,827]`）与 DX 每半代牌（熊華爽煌宙星祭祝双宴鏡彩丸廻）及预览。
+5. **默认排序**：三区服按上线日期倒序（国服 LXNS 谱面级 `release_date` 回退歌曲级；外服 Zetaraku `releaseDate`，新增/覆盖谱回退对应版本首日），同日按 `defaultSortKey` / `numericId` 倒序兜底；老国服缓存缺失日期时启动自动增量回填。
 6. **`oldDs` 与定数调整筛选**：
-   - 胶囊 Expert(2红)/Master(3紫)/Re:MASTER(4白)多选OR，选中显「已选 N 项」可清空；`hasConstantChange(in:)` 忽略Basic(0)/Advanced(1)，要求 `current>0&&old>0&&abs(old-current)>=0.05`。
-   - `oldDs` 按本区服当前vs上一版本、绝不跨区：国服上一大版本（兜底期2026值）；日服末位(现MAGiCAL)对前位(现CiRCLE PLUS)；国际服最新有效(现CiRCLE PLUS)对前位(现CiRCLE)。外服源DXRating `versionConstantsByKey`(仅近4版，缺失=与当前相同，以增量作用于Zetaraku生效值)。上一版无此谱`oldDs=0`、整曲新`nil`、宴谱`nil`；旧缓存缺字段兼容解码并自动补拉。
+   - 胶囊 Expert（2 红）/ Master（3 紫）/ Re:MASTER（4 白）多选 OR，选中显「已选 N 项」可清空；`hasConstantChange(in:)` 忽略 Basic（0）/ Advanced（1），要求 `current > 0 && old > 0 && abs(old - current) >= 0.05`。
+   - `oldDs` 按本区服当前 vs 上一版本、绝不跨区：国服取上一大版本（兜底期取 2026 值）；日服取末位（现 MAGiCAL）对前位（现 CiRCLE PLUS）；国际服取最新有效（现 CiRCLE PLUS）对前位（现 CiRCLE）。外服源 DXRating `versionConstantsByKey`（仅近 4 版，缺失视为与当前相同，以增量作用于 Zetaraku 生效值）。上一版无此谱记 `oldDs = 0`、整曲新记 `nil`、宴谱记 `nil`；旧缓存缺字段兼容解码并自动补拉。
 7. **段位认定、推分规划与 B50**：
-   - 段位认定内置 `courses_cn_2027.json`（CN1.60/CiRCLE，22 段×4 轨=88 轨，含难度与 LIFE 规则），普通/真分段；无段位默认十段、普通默认十段、真默认真初段，已有段位优先定位下一挑战段位。
-   - 推分规划 `ScoreRecommender` 纯函数基于水鱼客观数据。硬过滤：排除宴谱、禁用曲、非当前桶与已排除谱面（截断前排除补位）；满桶 `deltaRa∈+1...+5`，未满桶 `ds<=min(15.0,medianDs+0.5)` 且 `deltaRa>=1`。排序后按 **20/30/50 档位**切「优先/常规/备选」（Tier1 `score>=60`、Tier2 `>=45`；30 首为 6/9/15）。详情页 `pushableCharts` 仅红/紫/白有真实加分空间的谱面，按定数升序，无空间禁用提示「该曲目已无推分空间」。
-   - 首页六入口：生成 B50、Ra 计算器、推分规划、牌子进度、等级进度、段位认定；`best50Summary`仅变化时重算，无成绩显「暂无成绩数据」。
-   - CiRCLE B50：1400×1600 逻辑画布（2800×3200 输出）、B35 上 B15 下，复用 `best50Summary`。全同步`GetUserDataApi`优先、`GetUserPreviewApi`兜底抓档案（失败不阻断），快速缺失保留旧值。国服Logo`b50_logo_cn.webp`、外服`b50_logo.webp`框内等比居中；兜底图标`509506`/姓名框`550101`；称号仅同`trophyId`合并。
+   - 段位认定内置 `courses_cn_2027.json`（CN1.60 / CiRCLE，22 段 × 4 轨 = 88 轨，含难度与 LIFE 规则），普通/真分段；无段位默认十段、普通默认十段、真默认真初段，已有段位优先定位下一挑战段位。
+   - 推分规划 `ScoreRecommender` 纯函数基于水鱼客观数据。硬过滤：排除宴谱、禁用曲、非当前桶与已排除谱面（截断前排除补位）；满桶 `deltaRa ∈ +1...+5`，未满桶 `ds <= min(15.0, medianDs + 0.5)` 且 `deltaRa >= 1`。排序后按 **20 / 30 / 50 档位**切「优先 / 常规 / 备选」（Tier1 `score >= 60`、Tier2 `>= 45`；30 首为 6 / 9 / 15）。详情页 `pushableCharts` 仅含红/紫/白有真实加分空间的谱面，按定数升序，无空间时禁用并提示「该曲目已无推分空间」。
+   - 首页六入口：生成 B50、Ra 计算器、推分规划、牌子进度、等级进度、段位认定；`best50Summary` 仅变化时重算，无成绩显「暂无成绩数据」。
+   - CiRCLE B50：1400×1600 逻辑画布（2800×3200 输出）、B35 上 B15 下，复用 `best50Summary`。全同步 `GetUserDataApi` 优先、`GetUserPreviewApi` 兜底抓档案（失败不阻断），快速同步缺失保留旧值。国服 Logo `b50_logo_cn.webp`、外服 `b50_logo.webp` 框内等比居中；兜底图标 `509506` / 姓名框 `550101`；称号仅同 `trophyId` 合并。
 
 ## 4. Edge、公告统计、反馈与 Stage 3 直连热更新
 
-- **Bootstrap 安全校验**：注入`EDGE_SERVICE_BASE_URL`/`EDGE_PUBLIC_KEY_K1/K2`（仅HTTPS/本机HTTP，至少一公钥，未配置跳过）。`/v1/bootstrap`超时8秒、缓存6小时，信封存`bootstrap_envelope_v1.json`，读盘重验audience/P-256/最高`configVersion`拒回退；仅已验缓存带ETag，304复用，错误回退。
-- **公告窗口**：按位置/平台/渠道/版本/时间窗筛选，`expiresAt`须可解析，有效期截断`(startsAt??issuedAt)+30天`；优先级降、ID升每位置一条，`id:revision`记关闭；正文≤500字、仅HTTPS，App Store屏蔽下载链接。
-- **零 ID 统计**：默认开，`enableAnonymousTelemetry`可关；仅发`X-App-Platform`/`X-App-Version`/`X-OS-Major`/非空`X-Active`，无标识；按UTC日/ISO周/月仅发变化`d,w,m`，200/304后存标记。
-- **反馈限额与冷却**：`POST /v1/feedback`类别`sync/bug/suggestion/other`，消息≤4000字、联系方式≤200字、请求体≤131072字节，日志脱敏≤65536字符；超时12秒、冷却60秒，仅201后存`feedbackLastSubmittedAt`/`receiptId`。
+- **Bootstrap 安全校验**：注入 `EDGE_SERVICE_BASE_URL` / `EDGE_PUBLIC_KEY_K1/K2`（仅 HTTPS / 本机 HTTP，至少一公钥，未配置跳过）。`/v1/bootstrap` 超时 8 秒、缓存 6 小时，信封存 `bootstrap_envelope_v1.json`，读盘重验 `audience` / P-256 / 最高 `configVersion` 拒回退；仅已验缓存带 ETag，304 复用，错误回退。
+- **公告窗口**：按位置 / 平台 / 渠道 / 版本 / 时间窗筛选，`expiresAt` 须可解析，有效期截断 `(startsAt ?? issuedAt) + 30 天`；优先级降序、ID 升序每位置一条，`id:revision` 记关闭；正文 ≤500 字、仅 HTTPS，App Store 屏蔽下载链接。
+- **零 ID 统计**：默认开，`enableAnonymousTelemetry` 可关；仅发 `X-App-Platform` / `X-App-Version` / `X-OS-Major` / 非空 `X-Active`，无标识；按 UTC 日 / ISO 周 / 月仅发变化 `d,w,m`，200 / 304 后存标记。
+- **反馈限额与冷却**：`POST /v1/feedback` 类别 `sync / bug / suggestion / other`，消息 ≤4000 字、联系方式 ≤200 字、请求体 ≤131072 字节，日志脱敏 ≤65536 字符；超时 12 秒、冷却 60 秒，仅 201 后存 `feedbackLastSubmittedAt` / `receiptId`。
 - **崩溃摘要**：iOS MetricKit 写 `last_crash_summary.txt`，Android 未捕获异常摘要（API 30+ 合并异常退出原因），均 ≤16 KB 且上传前再脱敏。
-- **Stage 3 直连配置**：仅绑定/同步时加载`GET /v1/config/s1.json`（12秒，冷启不请求）；`config`验签/最高版本/`minAppVersion`，信封存`direct_sync_config_envelope_v1.json`读盘重验。周期24小时，失败复用已验配置；快速遇解密失败/4xx/5xx单飞强刷(10分钟冷却)仅更高版重试一次，绑定/完整错误时刷新；直连前15分钟TTL查停用开关。系统TLS+可选CA，参数可签名覆盖；**CN 1.60 `UserLogoutApi`固定携带登录`token`（`type=4`，含兜底登出）**。不向Edge发玩家数据/二维码/凭据/成绩。
+- **Stage 3 直连配置**：仅绑定/同步时加载 `GET /v1/config/s1.json`（12 秒，冷启不请求）；`config` 验签 / 最高版本 / `minAppVersion`，信封存 `direct_sync_config_envelope_v1.json` 读盘重验。周期 24 小时，失败复用已验配置；快速遇解密失败 / 4xx / 5xx 单飞强刷（10 分钟冷却）仅更高版重试一次，绑定/完整错误时刷新；直连前 15 分钟 TTL 查停用开关。系统 TLS + 可选 CA，参数可签名覆盖；**CN 1.60 `UserLogoutApi` 固定携带登录 `token`（`type=4`，含兜底登出）**。不向 Edge 发玩家数据 / 二维码 / 凭据 / 成绩。

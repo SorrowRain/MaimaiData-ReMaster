@@ -29,9 +29,33 @@ npx wrangler r2 object put remaidata-edge/bootstrap/s1.json --file /tmp/s1.json 
 
 ## 应用版本发布
 
-- `payload.latestRelease.version` 填写应用版本号（如 `1.2.4`），`build` 填写双端对应的整数构建号（如 `10`）。同版本继续递增 Build 时，客户端也会提示更新。
-- GitHub 首次版本发布使用 `v1.2.4`，后续构建使用 `v1.2.4-build.11` 等标签。APK 文件名包含版本号与 Build，以对应独立下载地址。
-- 先上传并核验 APK，再更新 `androidDownloadUrl`、`androidSha256`、发布说明与 GitHub / TestFlight 入口，最后递增 `configVersion`、签名并上传 `bootstrap/s1.json`。
+- `payload.latestRelease.version` 填写应用版本号（如 `1.2.5`），`build` 填写双端对应的整数构建号（如 `12`）。同版本继续递增 Build 时，客户端也会提示更新。
+- GitHub 首次版本发布使用 `v1.2.5`，同版本后续构建使用 `v1.2.5-build.13` 等标签。APK 文件名包含版本号与 Build，以对应独立下载地址。
+- 先上传并核验 APK，再更新 `androidDownloadUrl`、`androidSha256`、发布说明与 GitHub / TestFlight 入口，最后递增 `configVersion`、签名并上传 `bootstrap/s1.json`：
+
+```sh
+npx wrangler r2 object put remaidata-edge/releases/ReMaiData-v1.2.5-build.12-android.apk \
+  --file /tmp/ReMaiData-v1.2.5-build.12-android.apk \
+  --content-type "application/vnd.android.package-archive"
+node scripts/sign-envelope.mjs sign /tmp/bootstrap.json /secure/keys/private.pem k1 /tmp/bootstrap-s1.json
+node scripts/sign-envelope.mjs verify /tmp/bootstrap-s1.json "$(cat /secure/keys/public_spki_b64.txt)" bootstrap
+npx wrangler r2 object put remaidata-edge/bootstrap/s1.json \
+  --file /tmp/bootstrap-s1.json \
+  --content-type "application/json; charset=utf-8"
+```
+
+## 直连配置换钥（`config/s1.json`）
+
+国服协议换代或轮换直连密钥时，保留现网已验证的 `aimeDBUrl`、`aimeDBCommonKey`、`aimeCaCertPem`、`titleApiEndpoint` 与 `keychips`，仅更新目标字段（如 `titleAesKey`、`titleAesIv`、`titleObfuscateParam`、`titleMaiEncoding` 及必要时的 `minAppVersion`），严格递增 `configVersion`，离线签名验签后上传，并清理本地临时明文文件（**严禁将生产密钥写入仓库**）：
+
+```sh
+node scripts/sign-envelope.mjs sign /tmp/config.json /secure/keys/private.pem k1 /tmp/config-s1.json
+node scripts/sign-envelope.mjs verify /tmp/config-s1.json "$(cat /secure/keys/public_spki_b64.txt)" config
+npx wrangler r2 object put remaidata-edge/config/s1.json \
+  --file /tmp/config-s1.json \
+  --content-type "application/json; charset=utf-8"
+rm -f /tmp/config.json /tmp/config-s1.json
+```
 
 ## Analytics Engine 查询
 
