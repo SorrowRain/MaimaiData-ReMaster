@@ -1,6 +1,8 @@
 package dev.sorrowrain.maimaidata.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -41,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -48,6 +51,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -65,6 +70,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -470,7 +477,8 @@ fun AppDropdownMenu(
         return
     }
 
-    if (!expanded) return
+    val reveal = remember { Animatable(0f) }
+    if (!expanded && reveal.value == 0f) return
 
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
@@ -501,13 +509,33 @@ fun AppDropdownMenu(
         popupPositionProvider = positionProvider,
         properties = PopupProperties(focusable = true)
     ) {
+        var positioned by remember { mutableStateOf(false) }
+        LaunchedEffect(positioned, expanded) {
+            if (!positioned) return@LaunchedEffect
+            if (expanded) {
+                // Start after the popup window has been placed below the title.
+                withFrameNanos { }
+                reveal.animateTo(1f, tween(220))
+            } else {
+                reveal.animateTo(0f, tween(140))
+            }
+        }
         Surface(
-            modifier = modifier,
+            modifier = modifier
+                .onGloballyPositioned { positioned = true }
+                .graphicsLayer {
+                    // Raise the animated layer itself so fading never clips the shadow.
+                    this.shape = shape
+                    shadowElevation = 8.dp.toPx() * reveal.value
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    alpha = reveal.value
+                    scaleX = 0.8f + 0.2f * reveal.value
+                    scaleY = scaleX
+                },
             shape = shape,
             color = containerColor,
             contentColor = MaterialTheme.colorScheme.onSurface,
             tonalElevation = 0.dp,
-            shadowElevation = 8.dp,
             border = border
         ) {
             Column(
