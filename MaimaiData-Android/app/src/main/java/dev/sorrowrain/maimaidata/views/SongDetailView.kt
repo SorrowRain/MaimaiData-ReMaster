@@ -42,8 +42,6 @@ import androidx.compose.material.icons.rounded.BookmarkRemove
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.SwapHoriz
@@ -90,6 +88,7 @@ import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
+import dev.sorrowrain.maimaidata.components.AppFavoriteButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppLoadingState
@@ -231,13 +230,10 @@ fun SongDetailScreen(
                         title = "曲目详情",
                         onBack = onBack,
                         actions = {
-                            IconButton(onClick = { store.toggleFavorite(song) }) {
-                                Icon(
-                                    imageVector = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                    contentDescription = if (isFav) "取消收藏" else "收藏歌曲",
-                                    tint = if (isFav) AppTheme.favoritePink else MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+                            AppFavoriteButton(
+                                checked = isFav,
+                                contentDescription = if (isFav) "取消收藏" else "收藏歌曲"
+                            ) { store.toggleFavorite(song) }
                             if (!song.isUtage && chartsDesc.isNotEmpty() && song.numericId > 0) {
                                 activeChart?.let { chart ->
                                     ChartPlanMenuButton(

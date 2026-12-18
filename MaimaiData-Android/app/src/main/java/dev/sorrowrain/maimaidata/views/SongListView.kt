@@ -1,10 +1,13 @@
 package dev.sorrowrain.maimaidata.views
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -69,6 +72,7 @@ import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppFavoriteButton
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppTopBar
@@ -139,16 +143,9 @@ fun SongListScreen(
     val store = LocalDataStore.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
-    val listState = rememberLazyListState()
 
     var criteria by rememberSaveable(stateSaver = SongFilterCriteriaSaver) {
         mutableStateOf(SongFilterCriteria())
-    }
-    var lastScrollCriteria by rememberSaveable(stateSaver = SongFilterCriteriaSaver) {
-        mutableStateOf(criteria)
-    }
-    var lastScrollRegionName by rememberSaveable {
-        mutableStateOf(store.serverRegion.name)
     }
     var searchFieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(criteria.keyword))
@@ -170,32 +167,6 @@ fun SongListScreen(
         if (pruned != criteria) {
             criteria = pruned
         }
-    }
-
-    LaunchedEffect(criteria, store.serverRegion) {
-        if (criteria != lastScrollCriteria || store.serverRegion.name != lastScrollRegionName) {
-            lastScrollCriteria = criteria
-            lastScrollRegionName = store.serverRegion.name
-            listState.scrollToItem(0)
-        }
-    }
-
-    LaunchedEffect(listState.isScrollInProgress) {
-        if (listState.isScrollInProgress && isSearchFocused) {
-            focusManager.clearFocus()
-        }
-    }
-
-    val displayedSongs = remember(
-        criteria,
-        store.catalogRevision,
-        store.songs,
-        store.serverRegion,
-        if (criteria.onlyFavorites) store.favoriteIds else emptySet(),
-        store.enableAliasSearch,
-        store.enableCharterSearch
-    ) {
-        store.filteredSongs(criteria)
     }
 
     AppPageBackground {
@@ -222,29 +193,12 @@ fun SongListScreen(
                         }
                     },
                     actions = {
-                        IconButton(
-                            onClick = {
-                                focusManager.clearFocus()
-                                criteria = criteria.copy(onlyFavorites = !criteria.onlyFavorites)
-                            }
-                        ) {
-                            Icon(
-                                imageVector = if (criteria.onlyFavorites) {
-                                    Icons.Rounded.Favorite
-                                } else {
-                                    Icons.Rounded.FavoriteBorder
-                                },
-                                contentDescription = if (criteria.onlyFavorites) {
-                                    "取消收藏筛选"
-                                } else {
-                                    "仅显示收藏歌曲"
-                                },
-                                tint = if (criteria.onlyFavorites) {
-                                    AppTheme.favoritePink
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                }
-                            )
+                        AppFavoriteButton(
+                            checked = criteria.onlyFavorites,
+                            contentDescription = if (criteria.onlyFavorites) "取消收藏筛选" else "仅显示收藏歌曲"
+                        ) { checked ->
+                            focusManager.clearFocus()
+                            criteria = criteria.copy(onlyFavorites = checked)
                         }
 
                         IconButton(
@@ -294,119 +248,31 @@ fun SongListScreen(
                 )
 
                 Box(modifier = Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        state = listState,
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(
-                            start = AppTheme.pagePadding,
-                            end = AppTheme.pagePadding,
-                            top = AppTheme.itemSpacing,
-                            bottom = AppTheme.Space.m
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
-                    ) {
-                        store.globalAnnouncement?.let { announcement ->
-                            item(key = "global_announcement") {
-                                AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
-                            }
-                        }
-                        if (store.isLoadingLocalData || store.isSyncingSongs || store.syncNotice != null) {
-                            item(key = "sync_status_banner") {
-                                val notice = store.syncNotice
-                                if (store.isLoadingLocalData || store.isSyncingSongs) {
-                                    SyncStatusBanner(
-                                        message = if (store.isLoadingLocalData) {
-                                            "正在读取本地曲库…"
-                                        } else {
-                                            "正在同步曲库与规则…"
-                                        },
-                                        isLoading = true
-                                    )
-                                } else if (notice != null) {
-                                    SyncStatusBanner(
-                                        message = notice.message,
-                                        isLoading = false,
-                                        onDismiss = { store.syncNotice = null },
-                                        onRetry = {
-                                            store.syncNotice = null
-                                            scope.launch {
-                                                when (notice.kind) {
-                                                    DataSyncNotice.Kind.SONGS ->
-                                                        store.syncAllCatalogsAndRules(force = true)
-                                                    DataSyncNotice.Kind.STATS ->
-                                                        store.refreshChartStatsIfStale(force = true)
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-
-                        if (criteria.isActive) {
-                            item(key = "active_filter_summary") {
-                                ActiveFilterSummaryCard(
-                                    criteria = criteria,
-                                    count = displayedSongs.size,
-                                    onUpdate = { updated -> criteria = updated },
-                                    onReset = {
-                                        criteria = SongFilterCriteria(keyword = criteria.keyword)
+                    AnimatedContent(
+                        targetState = criteria,
+                        contentKey = { it.onlyFavorites },
+                        transitionSpec = {
+                            val enter = fadeIn(tween(180)) +
+                                slideInVertically(tween(220)) { it / 60 }
+                            enter togetherWith fadeOut(tween(180))
+                        },
+                        label = "Favorites filter"
+                    ) { filters ->
+                        SongListResults(
+                            criteria = filters,
+                            isSearchFocused = isSearchFocused,
+                            onUpdate = { criteria = it },
+                            onRetry = { kind ->
+                                store.syncNotice = null
+                                scope.launch {
+                                    when (kind) {
+                                        DataSyncNotice.Kind.SONGS -> store.syncAllCatalogsAndRules(force = true)
+                                        DataSyncNotice.Kind.STATS -> store.refreshChartStatsIfStale(force = true)
                                     }
-                                )
-                            }
-                        }
-
-                        when {
-                            (store.isLoadingLocalData || store.isSyncingSongs) && store.songs.isEmpty() -> {
-                                item(key = "loading_placeholder") {
-                                    AppLoadingState(
-                                        message = if (store.isLoadingLocalData) {
-                                            "正在读取曲库…"
-                                        } else {
-                                            "正在同步${store.serverRegion.shortName}曲库…"
-                                        }
-                                    )
                                 }
-                            }
-
-                            displayedSongs.isEmpty() -> {
-                                item(key = "empty_placeholder") {
-                                    val emptyFavorites = criteria.onlyFavorites && store.favoriteIds.isEmpty()
-                                    AppEmptyState(
-                                        icon = if (emptyFavorites) {
-                                            Icons.Rounded.FavoriteBorder
-                                        } else {
-                                            Icons.Rounded.SearchOff
-                                        },
-                                        title = if (emptyFavorites) "还没有收藏歌曲" else "未找到匹配曲目",
-                                        description = if (emptyFavorites) {
-                                            "在曲目详情页点击右上角心形按钮即可收藏"
-                                        } else {
-                                            "试试修改关键词或重置筛选条件"
-                                        }
-                                    )
-                                }
-                            }
-
-                            else -> {
-                                items(
-                                    items = displayedSongs,
-                                    key = { it.id }
-                                ) { song ->
-                                    SongRowCard(
-                                        song = song,
-                                        isFavorite = store.isFavorite(song),
-                                        onClick = {
-                                            if (criteria.keyword.isNotBlank()) {
-                                                store.addSearchHistory(criteria.keyword)
-                                            }
-                                            focusManager.clearFocus()
-                                            onOpenSong(song.id, null)
-                                        }
-                                    )
-                                }
-                            }
-                        }
+                            },
+                            onOpenSong = onOpenSong
+                        )
                     }
 
                     androidx.compose.animation.AnimatedVisibility(
@@ -454,6 +320,156 @@ fun SongListScreen(
                 showFilterSheet = false
             }
         )
+    }
+}
+
+@Composable
+private fun SongListResults(
+    criteria: SongFilterCriteria,
+    isSearchFocused: Boolean,
+    onUpdate: (SongFilterCriteria) -> Unit,
+    onRetry: (DataSyncNotice.Kind) -> Unit,
+    onOpenSong: (String, Int?) -> Unit
+) {
+    val store = LocalDataStore.current
+    val focusManager = LocalFocusManager.current
+    val listState = rememberLazyListState()
+    var lastScrollCriteria by rememberSaveable(stateSaver = SongFilterCriteriaSaver) {
+        mutableStateOf(criteria)
+    }
+    var lastScrollRegionName by rememberSaveable {
+        mutableStateOf(store.serverRegion.name)
+    }
+
+    LaunchedEffect(criteria, store.serverRegion) {
+        if (criteria != lastScrollCriteria || store.serverRegion.name != lastScrollRegionName) {
+            lastScrollCriteria = criteria
+            lastScrollRegionName = store.serverRegion.name
+            listState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && isSearchFocused) {
+            focusManager.clearFocus()
+        }
+    }
+
+    val displayedSongs = remember(
+        criteria,
+        store.catalogRevision,
+        store.songs,
+        store.serverRegion,
+        if (criteria.onlyFavorites) store.favoriteIds else emptySet(),
+        store.enableAliasSearch,
+        store.enableCharterSearch
+    ) {
+        store.filteredSongs(criteria)
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = AppTheme.pagePadding,
+            end = AppTheme.pagePadding,
+            top = AppTheme.itemSpacing,
+            bottom = AppTheme.Space.m
+        ),
+        verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
+    ) {
+        store.globalAnnouncement?.let { announcement ->
+            item(key = "global_announcement") {
+                AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
+            }
+        }
+        if (store.isLoadingLocalData || store.isSyncingSongs || store.syncNotice != null) {
+            item(key = "sync_status_banner") {
+                val notice = store.syncNotice
+                if (store.isLoadingLocalData || store.isSyncingSongs) {
+                    SyncStatusBanner(
+                        message = if (store.isLoadingLocalData) {
+                            "正在读取本地曲库…"
+                        } else {
+                            "正在同步曲库与规则…"
+                        },
+                        isLoading = true
+                    )
+                } else if (notice != null) {
+                    SyncStatusBanner(
+                        message = notice.message,
+                        isLoading = false,
+                        onDismiss = { store.syncNotice = null },
+                        onRetry = { onRetry(notice.kind) }
+                    )
+                }
+            }
+        }
+
+        if (criteria.isActive) {
+            item(key = "active_filter_summary") {
+                ActiveFilterSummaryCard(
+                    criteria = criteria,
+                    count = displayedSongs.size,
+                    onUpdate = onUpdate,
+                    onReset = {
+                        onUpdate(SongFilterCriteria(keyword = criteria.keyword))
+                    }
+                )
+            }
+        }
+
+        when {
+            (store.isLoadingLocalData || store.isSyncingSongs) && store.songs.isEmpty() -> {
+                item(key = "loading_placeholder") {
+                    AppLoadingState(
+                        message = if (store.isLoadingLocalData) {
+                            "正在读取曲库…"
+                        } else {
+                            "正在同步${store.serverRegion.shortName}曲库…"
+                        }
+                    )
+                }
+            }
+
+            displayedSongs.isEmpty() -> {
+                item(key = "empty_placeholder") {
+                    val emptyFavorites = criteria.onlyFavorites && store.favoriteIds.isEmpty()
+                    AppEmptyState(
+                        icon = if (emptyFavorites) {
+                            Icons.Rounded.FavoriteBorder
+                        } else {
+                            Icons.Rounded.SearchOff
+                        },
+                        title = if (emptyFavorites) "还没有收藏歌曲" else "未找到匹配曲目",
+                        description = if (emptyFavorites) {
+                            "在曲目详情页点击右上角心形按钮即可收藏"
+                        } else {
+                            "试试修改关键词或重置筛选条件"
+                        }
+                    )
+                }
+            }
+
+            else -> {
+                items(
+                    items = displayedSongs,
+                    key = { it.id }
+                ) { song ->
+                    SongRowCard(
+                        song = song,
+                        isFavorite = store.isFavorite(song),
+                        onClick = {
+                            if (criteria.keyword.isNotBlank()) {
+                                store.addSearchHistory(criteria.keyword)
+                            }
+                            focusManager.clearFocus()
+                            onOpenSong(song.id, null)
+                        }
+                    )
+                }
+            }
+        }
     }
 }
 
