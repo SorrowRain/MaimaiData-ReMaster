@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -49,6 +50,7 @@ import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 /**
@@ -67,6 +69,7 @@ fun SearchFilterSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
     val initialPruned = remember(criteria, region) { SongFilter.prunedCriteria(criteria, region) }
     var draft by remember(initialPruned) { mutableStateOf(initialPruned) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
@@ -156,6 +159,13 @@ fun SearchFilterSheet(
         MaimaiConstants.searchVersionChips(region)
     }
 
+    fun hideSheet(onHidden: () -> Unit) {
+        scope.launch {
+            sheetState.hide()
+            if (!sheetState.isVisible) onHidden()
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -166,7 +176,7 @@ fun SearchFilterSheet(
             Column(modifier = Modifier.fillMaxWidth()) {
                 AppSheetHeader(
                     title = "筛选与排序",
-                    onClose = onDismiss,
+                    onClose = { hideSheet(onDismiss) },
                     modifier = Modifier.padding(horizontal = AppTheme.Space.s)
                 )
 
@@ -369,7 +379,8 @@ fun SearchFilterSheet(
                     preferredDecIdx = 0
                 }
                 val applyAction = {
-                    onApply(SongFilter.prunedCriteria(draft, region))
+                    val updated = SongFilter.prunedCriteria(draft, region)
+                    hideSheet { onApply(updated) }
                 }
 
                 if (isLargeFont) {
