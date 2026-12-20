@@ -1,10 +1,11 @@
 import AuthenticationServices
 import CryptoKit
 import Photos
+import PhotosUI
 import Security
 import SwiftUI
 import UIKit
-import VisionKit
+import Vision
 
 enum PhotoLibrarySaver {
     static func save(_ image: UIImage) async throws {
@@ -288,53 +289,16 @@ enum PKCEHelper {
     }
 }
 
-struct QRScannerView: UIViewControllerRepresentable {
-    let onScan: (String) -> Void
-    let onUnavailable: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onScan: onScan)
-    }
-
-    func makeUIViewController(context: Context) -> DataScannerViewController {
-        let scanner = DataScannerViewController(
-            recognizedDataTypes: [.barcode(symbologies: [.qr])],
-            recognizesMultipleItems: false,
-            isHighlightingEnabled: true
-        )
-        scanner.delegate = context.coordinator
-        do {
-            try scanner.startScanning()
-        } catch {
-            DispatchQueue.main.async { onUnavailable() }
+enum QRPhotoReader {
+    static func read(_ photo: PhotosPickerItem) async throws -> String? {
+        guard let data = try await photo.loadTransferable(type: Data.self) else {
+            throw CocoaError(.fileReadCorruptFile)
         }
-        return scanner
-    }
-
-    func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {}
-
-    static func dismantleUIViewController(_ scanner: DataScannerViewController, coordinator: Coordinator) {
-        scanner.stopScanning()
-    }
-
-    final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        let onScan: (String) -> Void
-        private var didScan = false
-
-        init(onScan: @escaping (String) -> Void) {
-            self.onScan = onScan
-        }
-
-        func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
-            guard !didScan else { return }
-            for item in addedItems {
-                if case .barcode(let barcode) = item, let value = barcode.payloadStringValue {
-                    didScan = true
-                    dataScanner.stopScanning()
-                    onScan(value)
-                    return
-                }
-            }
-        }
+        try Task.checkCancellation()
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(data: data, options: [:]).perform([request])
+        return request.results?.compactMap { $0.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
     }
 }

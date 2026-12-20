@@ -2,6 +2,10 @@ package dev.sorrowrain.maimaidata.components
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -23,7 +27,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -52,6 +57,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,9 +68,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.bridges.QRPhotoReader
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -266,7 +274,8 @@ fun AppPasteField(
         imeAction = ImeAction.Done
     ),
     keyboardActions: KeyboardActions = KeyboardActions.Default,
-    onScan: (() -> Unit)? = null
+    enabled: Boolean = true,
+    onPickPhoto: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val shape = RoundedCornerShape(AppTheme.Radius.input)
@@ -275,6 +284,7 @@ fun AppPasteField(
     val fieldContent: @Composable (Modifier) -> Unit = { fieldModifier ->
         OutlinedTextField(
             value = value,
+            enabled = enabled,
             onValueChange = onValueChange,
             modifier = fieldModifier
                 .fillMaxWidth()
@@ -290,17 +300,18 @@ fun AppPasteField(
             },
             trailingIcon = {
                 Row {
-                    if (onScan != null) {
-                        IconButton(onClick = onScan) {
+                    if (onPickPhoto != null) {
+                        IconButton(onClick = onPickPhoto, enabled = enabled) {
                             Icon(
-                                imageVector = Icons.Rounded.QrCodeScanner,
-                                contentDescription = "扫描二维码",
+                                imageVector = Icons.Rounded.PhotoLibrary,
+                                contentDescription = "从相册识别二维码",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                     IconButton(
+                        enabled = enabled,
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             val clip = clipboard?.primaryClip
@@ -348,6 +359,64 @@ fun AppPasteField(
     } else {
         fieldContent(modifier)
     }
+}
+
+@Composable
+fun AppQRInputForm(
+    value: String,
+    onValueChange: (String) -> Unit,
+    submitTitle: String,
+    isSubmitting: Boolean,
+    enabled: Boolean = true,
+    onSubmit: () -> Unit
+) {
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    var photo by remember { mutableStateOf<Uri?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) { photo = it }
+    val isReading = photo != null
+    val canSubmit = enabled && !isReading && !isSubmitting && value.isNotBlank()
+
+    LaunchedEffect(photo) {
+        val uri = photo ?: return@LaunchedEffect
+        try {
+            val result = QRPhotoReader.read(context, uri)
+            if (result != null) {
+                onValueChange(result)
+            } else {
+                errorMessage = "未在图片中识别到二维码，请选择清晰、完整的二维码图片。"
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            errorMessage = "无法读取这张图片，请重新选择。"
+        } finally {
+            photo = null
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+        AppPasteField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = "粘贴链接或 SGWCMAID 开头的文本",
+            enabled = !isReading && !isSubmitting,
+            keyboardActions = KeyboardActions(onDone = { if (canSubmit) onSubmit() }),
+            onPickPhoto = {
+                focusManager.clearFocus()
+                picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+            }
+        )
+        AppPrimaryButton(
+            title = if (isReading) "正在识别二维码…" else submitTitle,
+            icon = Icons.Rounded.QrCode2,
+            isLoading = isReading || isSubmitting,
+            enabled = canSubmit,
+            onClick = onSubmit
+        )
+    }
+    AppErrorDialog(title = "识别二维码", message = errorMessage, onDismiss = { errorMessage = null })
 }
 
 @Composable

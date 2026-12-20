@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UIKit
 
@@ -141,7 +142,7 @@ struct AppPasteField: View {
     @Binding var text: String
     var keyboardType: UIKeyboardType = .URL
     var onSubmit: (() -> Void)? = nil
-    var onScan: (() -> Void)? = nil
+    var onPickPhoto: (() -> Void)? = nil
 
     @FocusState private var isFocused: Bool
 
@@ -159,15 +160,15 @@ struct AppPasteField: View {
                         onSubmit?()
                     }
 
-                if let onScan {
-                    Button(action: onScan) {
-                        Image(systemName: "qrcode.viewfinder")
+                if let onPickPhoto {
+                    Button(action: onPickPhoto) {
+                        Image(systemName: "photo.on.rectangle")
                             .font(AppTheme.Typography.body)
                             .foregroundStyle(.secondary)
                             .frame(width: 32, height: 32)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("扫描二维码")
+                    .accessibilityLabel("从相册识别二维码")
                 }
 
                 Button {
@@ -184,6 +185,60 @@ struct AppPasteField: View {
                 .accessibilityLabel("粘贴剪贴板内容")
             }
         }
+    }
+}
+
+struct AppQRInputForm: View {
+    @Binding var text: String
+    let submitTitle: String
+    let isSubmitting: Bool
+    let onSubmit: () -> Void
+
+    @State private var showPhotoPicker = false
+    @State private var photo: PhotosPickerItem?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        let isReading = photo != nil
+        let canSubmit = !isReading && !isSubmitting && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(spacing: AppTheme.Space.m) {
+            AppPasteField(
+                placeholder: "粘贴链接或 SGWCMAID 开头的文本",
+                text: $text,
+                onSubmit: { if canSubmit { onSubmit() } },
+                onPickPhoto: {
+                    KeyboardDismiss.hide()
+                    showPhotoPicker = true
+                }
+            )
+            .disabled(isReading || isSubmitting)
+
+            AppPrimaryButton(
+                title: isReading ? "正在识别二维码…" : submitTitle,
+                icon: "qrcode",
+                isLoading: isReading || isSubmitting,
+                isDisabled: !canSubmit,
+                action: onSubmit
+            )
+        }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photo, matching: .images)
+        .task(id: photo) {
+            guard let selectedPhoto = photo else { return }
+            do {
+                let result = try await QRPhotoReader.read(selectedPhoto)
+                try Task.checkCancellation()
+                if let result {
+                    text = result
+                } else {
+                    errorMessage = "未在图片中识别到二维码，请选择清晰、完整的二维码图片。"
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = "无法读取这张图片，请重新选择。"
+            }
+            photo = nil
+        }
+        .errorAlert("识别二维码", message: $errorMessage)
     }
 }
 
