@@ -47,13 +47,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import dev.sorrowrain.maimaidata.bridges.CustomTabOAuthLauncher
-import dev.sorrowrain.maimaidata.bridges.QRScannerDialog
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
-import dev.sorrowrain.maimaidata.components.AppPasteField
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
+import dev.sorrowrain.maimaidata.components.AppQRInputForm
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSecureField
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
@@ -426,26 +425,16 @@ private fun ChannelBindFormContent(
             SyncChannelKind.SELF_HOSTED -> {
                 AppSectionCard(
                     title = "玩家二维码",
-                    subtitle = "用相机扫描，或在微信里长按识别后粘贴文本"
+                    subtitle = "从相册选择二维码图片，或在微信里长按识别后粘贴文本"
                 ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                    ) {
-                        QRPasteInputRow(
-                            text = qrContent,
-                            onValueChange = { qrContent = it },
-                            onDone = { submitCNDirectBind() }
-                        )
-
-                        AppPrimaryButton(
-                            title = if (isSubmitting) "正在绑定并同步…" else "绑定并同步成绩",
-                            icon = Icons.Rounded.QrCode2,
-                            isLoading = isSubmitting,
-                            enabled = !isSubmitting && !store.isLoadingLocalData && qrContent.isNotBlank(),
-                            onClick = { submitCNDirectBind() }
-                        )
-                    }
+                    AppQRInputForm(
+                        value = qrContent,
+                        onValueChange = { qrContent = it },
+                        submitTitle = if (isSubmitting) "正在绑定并同步…" else "绑定并同步成绩",
+                        isSubmitting = isSubmitting,
+                        enabled = !store.isLoadingLocalData,
+                        onSubmit = { submitCNDirectBind() }
+                    )
                 }
             }
 
@@ -695,9 +684,9 @@ fun FullSyncSheet(
     )
 
     val subtitle = if (store.identities.size > 1) {
-        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；用相机扫描，或在微信里长按识别后粘贴文本"
+        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；从相册选择二维码图片，或在微信里长按识别后粘贴文本"
     } else {
-        "用相机扫描，或在微信里长按识别后粘贴文本"
+        "从相册选择二维码图片，或在微信里长按识别后粘贴文本"
     }
 
     fun runFullSync() {
@@ -758,24 +747,13 @@ fun FullSyncSheet(
                     title = "玩家二维码",
                     subtitle = subtitle
                 ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                    ) {
-                        QRPasteInputRow(
-                            text = qrContent,
-                            onValueChange = { qrContent = it },
-                            onDone = { runFullSync() }
-                        )
-
-                        AppPrimaryButton(
-                            title = if (isSubmitting) "正在完整同步…" else "开始完整同步",
-                            icon = Icons.Rounded.QrCode2,
-                            isLoading = isSubmitting,
-                            enabled = !isSubmitting && qrContent.isNotBlank(),
-                            onClick = { runFullSync() }
-                        )
-                    }
+                    AppQRInputForm(
+                        value = qrContent,
+                        onValueChange = { qrContent = it },
+                        submitTitle = if (isSubmitting) "正在完整同步…" else "开始完整同步",
+                        isSubmitting = isSubmitting,
+                        onSubmit = { runFullSync() }
+                    )
                 }
             }
         }
@@ -786,35 +764,6 @@ fun FullSyncSheet(
         message = errorMessage,
         onDismiss = { errorMessage = null }
     )
-}
-
-@Composable
-private fun QRPasteInputRow(
-    text: String,
-    onValueChange: (String) -> Unit,
-    onDone: () -> Unit
-) {
-    var showScanner by remember { mutableStateOf(false) }
-    AppPasteField(
-        value = text,
-        onValueChange = onValueChange,
-        placeholder = "粘贴链接或 SGWCMAID 开头的文本",
-        keyboardOptions = KeyboardOptions(
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Done
-        ),
-        keyboardActions = KeyboardActions(onDone = { onDone() }),
-        onScan = { showScanner = true }
-    )
-    if (showScanner) {
-        QRScannerDialog(
-            onDismiss = { showScanner = false },
-            onScan = {
-                onValueChange(it.trim())
-                showScanner = false
-            }
-        )
-    }
 }
 
 private fun SyncChannelKind.sourceIcon(): ImageVector =
