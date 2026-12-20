@@ -279,7 +279,9 @@ final class ScoreRecommenderTests: XCTestCase {
     func testSameConstantEasyChartOutranksHardChartOnObjectiveScores() {
         // Full B35 at ds 13.6 / SSS (floor 293); both candidates are ds 13.7
         // @ SSS (295, delta +2), so only the objective stats separate them.
-        let records = bucketRecords(count: 35, ds: 13.6, achievements: 100.0, idBase: 63_000)
+        // Bucket ids are kept clear of the candidate ids (63010/63011) so no
+        // bucket record masquerades as an already-reached candidate record.
+        let records = bucketRecords(count: 35, ds: 13.6, achievements: 100.0, idBase: 63_100)
         let summary = Best50Summary(b35: records, b15: [])
 
         let easy = makeSong(id: 63010, ds: [4, 6, 12.0, 13.7, 14.2])

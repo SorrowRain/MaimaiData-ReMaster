@@ -239,6 +239,23 @@ class CN2027Tests {
         assertEquals(true, newByVersion["25500"])
     }
 
+    @Test
+    fun testStaleCachedCNCatalogRebuildsB15Flags() {
+        // Pre-1.60 builds cached 2026 songs with isNew=false once LXNS listed 26000.
+        val stale = listOf(
+            makeSong(id = "11001", version = "25000", isNew = false, ds = listOf(14.0), level = listOf("14")),
+            makeSong(id = "11002", version = "25500", isNew = false, ds = listOf(14.5), level = listOf("14+")),
+            makeSong(id = "11003", version = "26000", isNew = true, ds = listOf(14.7), level = listOf("14+")),
+            makeSong(id = "110121", version = "25500", isNew = false, ds = listOf(14.0), level = listOf("14"), genre = "宴会場")
+        )
+        val normalized = LXNSCatalogConverter.normalizedCNB15Flags(stale)
+        val flags = normalized.associate { it.id to it.basicInfo.isNew }
+        assertEquals(false, flags["11001"])
+        assertEquals(true, flags["11002"])
+        assertEquals(true, flags["11003"])
+        assertEquals(false, flags["110121"])
+    }
+
     // MARK: - Plate metadata & transitional current groups
 
     @Test

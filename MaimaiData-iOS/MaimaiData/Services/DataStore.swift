@@ -644,8 +644,12 @@ final class DataStore {
     private func storeCNBaseline(_ rawList: [SongData]) async -> SongSnapshot {
         let zCatalog = zetarakuCatalog
         let fallback = LXNSCatalogConverter.loadCN2027DSFallback()
+        // Cached CN catalogs may carry `isNew` computed by a pre-1.60 build
+        // (which cleared 2026 out of B15 once LXNS listed 26000). Normalize
+        // from song versions on every load so stale caches self-heal.
+        let normalizedList = LXNSCatalogConverter.normalizedCNB15Flags(rawList)
         let (rawSnapshot, displaySnapshot) = await Task.detached(priority: .userInitiated) { () -> (SongSnapshot, SongSnapshot) in
-            let withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(rawList, from: zCatalog)
+            let withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(normalizedList, from: zCatalog)
             // `cnSongs` keeps the raw LXNS baseline (so the next LXNS sync can
             // still promote 2026 constants into `oldDs`), while the returned
             // CN display snapshot overlays the bundled 2027 fallback constants

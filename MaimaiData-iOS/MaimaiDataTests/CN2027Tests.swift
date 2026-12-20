@@ -199,6 +199,22 @@ final class CN2027Tests: XCTestCase {
         XCTAssertEqual(newByVersion["25500"], true)
     }
 
+    func testStaleCachedCNCatalogRebuildsB15Flags() {
+        // Pre-1.60 builds cached 2026 songs with isNew=false once LXNS listed 26000.
+        let stale = [
+            makeSong(id: "11001", version: "25000", isNew: false, ds: [14.0], level: ["14"]),
+            makeSong(id: "11002", version: "25500", isNew: false, ds: [14.5], level: ["14+"]),
+            makeSong(id: "11003", version: "26000", isNew: true, ds: [14.7], level: ["14+"]),
+            makeSong(id: "110121", version: "25500", isNew: false, ds: [14.0], level: ["14"], genre: "宴会場")
+        ]
+        let normalized = LXNSCatalogConverter.normalizedCNB15Flags(stale)
+        let flags = Dictionary(uniqueKeysWithValues: normalized.map { ($0.id, $0.basicInfo.isNew) })
+        XCTAssertEqual(flags["11001"], false)
+        XCTAssertEqual(flags["11002"], true)
+        XCTAssertEqual(flags["11003"], true)
+        XCTAssertEqual(flags["110121"], false)
+    }
+
     // MARK: - Plate metadata & transitional current groups
 
     func testPlateExtractionCovers2026And2027Metadata() throws {

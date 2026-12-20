@@ -470,11 +470,19 @@ struct SongDetailView: View {
             ratingSection(chart: chart)
         case .tolerance:
             if let metrics = chart.toleranceMetrics {
-                ChartToleranceCard(
-                    metrics: metrics,
-                    finaleTheoreticalMax: chart.finaleTheoreticalMax(isDX: currentSong.isDX),
-                    tintColor: MaimaiConstants.genreTextColor(for: currentSong.basicInfo.genre)
-                )
+                VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                    ChartToleranceCard(
+                        metrics: metrics,
+                        finaleTheoreticalMax: chart.finaleTheoreticalMax(isDX: currentSong.isDX),
+                        tintColor: MaimaiConstants.genreTextColor(for: currentSong.basicInfo.genre)
+                    )
+
+                    Text("Tap 包含 Tap 与 Touch，Hold 包含 Hold 与 Touch Hold")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, AppTheme.Space.m)
+                }
             } else {
                 AppSectionCard(title: "容错扣分参考") {
                     Text("当前谱面暂无物量数据")

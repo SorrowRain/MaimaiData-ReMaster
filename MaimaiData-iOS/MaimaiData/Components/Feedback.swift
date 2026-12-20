@@ -202,16 +202,23 @@ struct AppNoticeBanner: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                }
-                if announcement.actionUrl != nil || announcement.dismissible {
-                    HStack(spacing: AppTheme.itemSpacing) {
-                        if let action = announcement.actionUrl, let url = URL(string: action) {
-                            AppInlineButton(title: "查看详情") { openURL(url) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if announcement.dismissible {
+                        Button(action: onDismiss) {
+                            Image(systemName: "xmark")
+                                .font(AppTheme.Typography.caption2Bold)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
-                        if announcement.dismissible {
-                            AppInlineButton(title: "关闭", tint: .secondary, action: onDismiss)
-                        }
+                        .buttonStyle(.plain)
+                        .frame(width: 44, height: 44, alignment: .topTrailing)
+                        .contentShape(Rectangle())
+                        .accessibilityLabel("关闭公告")
                     }
+                }
+                if let action = announcement.actionUrl, let url = URL(string: action) {
+                    AppInlineButton(title: "查看详情") { openURL(url) }
                 }
             }
         }

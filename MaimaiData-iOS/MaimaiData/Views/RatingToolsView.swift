@@ -9,6 +9,7 @@ struct RatingToolsView: View {
     @Environment(DataStore.self) private var store
 
     @State private var path = NavigationPath()
+    @State private var scoreRecommendSession = ScoreRecommendSessionState()
     @State private var toast = ToastState()
     @State private var syncAlertTitle = "同步失败"
     @State private var syncErrorMessage: String?
@@ -99,10 +100,13 @@ struct RatingToolsView: View {
                 case .courseCheck:
                     CourseCheckView()
                 case .scoreRecommend:
-                    ScoreRecommendView()
+                    ScoreRecommendView(session: scoreRecommendSession)
                 case .accountManagement:
                     AccountManagementView()
                 }
+            }
+            .navigationDestination(for: ScoreRecommendDiscoveryRoute.self) { _ in
+                ScoreRecommendDiscoveryView(session: scoreRecommendSession)
             }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
                 IdentityDetailView(identityId: route.identityId)

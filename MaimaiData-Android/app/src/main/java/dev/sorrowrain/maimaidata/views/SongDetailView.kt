@@ -318,14 +318,24 @@ fun SongDetailScreen(
                                         DetailTab.TOLERANCE -> {
                                             val metrics = activeChart.toleranceMetrics
                                             if (metrics != null) {
-                                                ChartToleranceCard(
-                                                    metrics = metrics,
-                                                    finaleTheoreticalMax = activeChart.finaleTheoreticalMax(isDX = song.isDX),
-                                                    tintColor = MaimaiConstants.genreTextColor(
-                                                        genre = song.basicInfo.genre,
-                                                        isDark = LocalIsDarkTheme.current
+                                                Column(
+                                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                                ) {
+                                                    ChartToleranceCard(
+                                                        metrics = metrics,
+                                                        finaleTheoreticalMax = activeChart.finaleTheoreticalMax(isDX = song.isDX),
+                                                        tintColor = MaimaiConstants.genreTextColor(
+                                                            genre = song.basicInfo.genre,
+                                                            isDark = LocalIsDarkTheme.current
+                                                        )
                                                     )
-                                                )
+                                                    Text(
+                                                        text = "Tap 包含 Tap 与 Touch，Hold 包含 Hold 与 Touch Hold",
+                                                        style = AppTheme.AppTypography.caption,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.padding(horizontal = AppTheme.Space.m)
+                                                    )
+                                                }
                                             } else {
                                                 AppSectionCard(title = "容错扣分参考") {
                                                     Text(

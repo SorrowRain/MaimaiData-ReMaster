@@ -1,13 +1,29 @@
+import Observation
 import SwiftUI
+
+/// Shared value route from Level 1 (规划清单) into Level 2 (系统推荐).
+/// Registered on the root `RatingToolsView` navigation stack so pushes and
+/// pops stay pure value navigation instead of mixing closure links with
+/// `NavigationStack(path:)`.
+struct ScoreRecommendDiscoveryRoute: Hashable {}
+
+/// Shared bucket/target session between Level 1 (规划清单) and Level 2
+/// (系统推荐) so switching screens (and pushing a song detail on top)
+/// never resets the player's selection. Hoisted in `RatingToolsView`.
+@Observable
+final class ScoreRecommendSessionState {
+    var bucket: RecommendBucket = .b35
+    var target: RecommendTarget = .sss
+    var didResolveDefaultTarget = false
+}
 
 /// Level 1 of the score-pushing workbench: the player's own plan list
 /// (规划清单), paired with a top entry card into Level 2 (系统推荐).
 struct ScoreRecommendView: View {
     @Environment(DataStore.self) private var store
 
-    @State private var bucket: RecommendBucket = .b35
-    @State private var target: RecommendTarget = .sss
-    @State private var didResolveDefaultTarget = false
+    @Bindable var session: ScoreRecommendSessionState
+
     @State private var showExcludedSheet = false
     @State private var toast = ToastState()
 
@@ -19,7 +35,7 @@ struct ScoreRecommendView: View {
             best50: store.best50Summary,
             region: store.serverRegion,
             bucket: pageBucket,
-            targetAchievement: target
+            targetAchievement: session.target
         )
     }
 
@@ -48,7 +64,7 @@ struct ScoreRecommendView: View {
                 ScrollView {
                     AppSegmentedPager(
                         pages: RecommendBucket.allCases,
-                        selection: $bucket,
+                        selection: $session.bucket,
                         accessibilityTitle: "版本分区",
                         horizontalPadding: AppTheme.pagePadding,
                         title: \.title
@@ -66,7 +82,7 @@ struct ScoreRecommendView: View {
         .navigationTitle("推分规划")
         .navigationBarTitleDisplayMode(.inline)
         .statusToast(toast)
-        .sensoryFeedback(.selection, trigger: target.rawValue)
+        .sensoryFeedback(.selection, trigger: session.target.rawValue)
         .toolbar {
             if !store.recommendExcludedKeys.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -83,17 +99,15 @@ struct ScoreRecommendView: View {
             ScoreRecommendExcludedSheet(toast: toast)
         }
         .onAppear {
-            guard !didResolveDefaultTarget else { return }
-            target = ScoreRecommender.defaultTarget(for: store.best50Summary)
-            didResolveDefaultTarget = true
+            guard !session.didResolveDefaultTarget else { return }
+            session.target = ScoreRecommender.defaultTarget(for: store.best50Summary)
+            session.didResolveDefaultTarget = true
         }
     }
 
     private var browseRecommendationsCard: some View {
         AppCard(padding: 0) {
-            NavigationLink {
-                ScoreRecommendDiscoveryView(bucket: $bucket, target: $target)
-            } label: {
+            NavigationLink(value: ScoreRecommendDiscoveryRoute()) {
                 HStack(spacing: AppTheme.Space.m) {
                     Image(systemName: "sparkles")
                         .font(AppTheme.Typography.rowTitle)
@@ -123,7 +137,7 @@ struct ScoreRecommendView: View {
             title: "规划清单",
             subtitle: pinnedSubtitle(for: pageBucket, entries: entries)
         ) {
-            RecommendTargetMenu(target: $target)
+            RecommendTargetMenu(target: $session.target)
         } content: {
             if entries.isEmpty {
                 AppInsetGroup {
@@ -188,8 +202,7 @@ struct ScoreRecommendView: View {
 struct ScoreRecommendDiscoveryView: View {
     @Environment(DataStore.self) private var store
 
-    @Binding var bucket: RecommendBucket
-    @Binding var target: RecommendTarget
+    @Bindable var session: ScoreRecommendSessionState
 
     @State private var playFilter: RecommendPlayFilter = .all
     @State private var showExcludedSheet = false
@@ -204,7 +217,7 @@ struct ScoreRecommendDiscoveryView: View {
             diffStats: store.chartDiffStats,
             region: store.serverRegion,
             bucket: pageBucket,
-            targetAchievement: target,
+            targetAchievement: session.target,
             playFilter: playFilter,
             excludedKeys: store.recommendExcludedKeys
         )
@@ -214,7 +227,7 @@ struct ScoreRecommendDiscoveryView: View {
         ScrollView {
             AppSegmentedPager(
                 pages: RecommendBucket.allCases,
-                selection: $bucket,
+                selection: $session.bucket,
                 accessibilityTitle: "版本分区",
                 horizontalPadding: AppTheme.pagePadding,
                 title: \.title
@@ -246,7 +259,7 @@ struct ScoreRecommendDiscoveryView: View {
         .navigationTitle("系统推荐")
         .navigationBarTitleDisplayMode(.inline)
         .statusToast(toast)
-        .sensoryFeedback(.selection, trigger: target.rawValue)
+        .sensoryFeedback(.selection, trigger: session.target.rawValue)
         .sensoryFeedback(.selection, trigger: playFilter.rawValue)
         .sheet(isPresented: $showExcludedSheet) {
             ScoreRecommendExcludedSheet(toast: toast)
@@ -258,7 +271,7 @@ struct ScoreRecommendDiscoveryView: View {
             title: "筛选条件",
             subtitle: recommendBucketSummary(bucket: pageBucket, best50: store.best50Summary)
         ) {
-            RecommendTargetMenu(target: $target)
+            RecommendTargetMenu(target: $session.target)
         } content: {
             VStack(alignment: .trailing, spacing: AppTheme.Space.s) {
                 AppSegmentedControl(

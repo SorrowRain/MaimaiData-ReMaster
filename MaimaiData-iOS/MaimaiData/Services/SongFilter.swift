@@ -1,5 +1,13 @@
 import Foundation
 
+/// Relevance score used only by the default descending sort when a keyword is active.
+/// `matchedLength` is a UTF-16 code-unit count to match Android `String.length` exactly,
+/// so both platforms break same-bucket ties identically for every Unicode input.
+struct KeywordMatchRank: Equatable {
+    let tier: Int
+    let matchedLength: Int
+}
+
 /// Pure filtering/sorting logic for the song list (no store state), so it can be unit tested.
 enum SongFilter {
     static func prunedCriteria(
@@ -25,6 +33,7 @@ enum SongFilter {
         enableCharterSearch: Bool,
         region: MaimaiConstants.ServerRegion = .cn
     ) -> [SongData] {
+        let rawQuery = criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let query = normalizeSearchText(criteria.keyword)
         let queryNumericId = Int(query).flatMap { $0 > 0 ? $0 : nil }
         let expandedVersions = MaimaiConstants.expandVersionFilter(
@@ -35,26 +44,26 @@ enum SongFilter {
         let levelFilter = criteria.useExactDS ? nil : criteria.selectedLevel
         let seqDiff = criteria.sortOption.filterDifficulty
 
-        let filtered = songs.filter { song in
+        let matched: [(song: SongData, rank: KeywordMatchRank)] = songs.compactMap { song in
             if song.isDisabled == true {
-                return false
+                return nil
             }
 
             // 1. Genre (default excludes 宴会場 when no genre selected, matching Android DAO)
             if criteria.selectedGenres.isEmpty {
-                if song.isUtage { return false }
+                if song.isUtage { return nil }
             } else if !criteria.selectedGenres.contains(song.basicInfo.genre) {
-                return false
+                return nil
             }
 
             // 2. Version
             if !expandedVersions.isEmpty && !expandedVersions.contains(song.basicInfo.from) {
-                return false
+                return nil
             }
 
             // 3. Favorites & constant changes
             if criteria.onlyFavorites && !favoriteIds.contains(song.id) {
-                return false
+                return nil
             }
             if !criteria.constantChangeFilters.isEmpty {
                 // OR semantics: a song matches when any selected difficulty
@@ -63,43 +72,55 @@ enum SongFilter {
                     $0.formUnion($1.difficultyIndices)
                 }
                 if !song.hasConstantChange(in: targetIndices) {
-                    return false
+                    return nil
                 }
             }
 
-            // 4. Keyword (title, alias, charter, or exact ID / numericId)
-            if !query.isEmpty {
-                let titleMatch = normalizeSearchText(song.title).contains(query)
-                let aliasMatch = enableAliasSearch && (song.alias?.contains { normalizeSearchText($0).contains(query) } ?? false)
-                let charterMatch = enableCharterSearch && song.charts.contains { normalizeSearchText($0.charter).contains(query) }
-                let idMatch = normalizeSearchText(song.id) == query
-                    || (queryNumericId != nil && song.numericId == queryNumericId)
-                if !(titleMatch || aliasMatch || charterMatch || idMatch) {
-                    return false
+            // 4. Keyword (title, alias, artist/charter, or exact ID / numericId)
+            let rank: KeywordMatchRank
+            if query.isEmpty {
+                rank = KeywordMatchRank(tier: 0, matchedLength: 0)
+            } else {
+                guard let found = Self.keywordMatchRank(song, query: query, rawQuery: rawQuery,
+                                                        queryNumericId: queryNumericId,
+                                                        enableAliasSearch: enableAliasSearch,
+                                                        enableCharterSearch: enableCharterSearch) else {
+                    return nil
                 }
+                rank = found
             }
 
             // 5. Level or DS
             if let targetDS {
                 if !song.ds.contains(where: { abs($0 - targetDS) < 0.001 }) {
-                    return false
+                    return nil
                 }
             } else if let levelFilter, levelFilter != "ALL" {
                 if let seqDiff {
                     let idx = seqDiff.rawValue
                     guard song.level.indices.contains(idx), song.level[idx] == levelFilter else {
-                        return false
+                        return nil
                     }
                 } else if !song.level.contains(levelFilter) {
-                    return false
+                    return nil
                 }
             }
 
-            return true
+            return (song, rank)
         }
 
+        let filtered = matched.map(\.song)
         switch criteria.sortOption {
         case .defaultDesc:
+            if !query.isEmpty {
+                return matched.sorted { lhs, rhs in
+                    if lhs.rank.tier != rhs.rank.tier { return lhs.rank.tier < rhs.rank.tier }
+                    if lhs.rank.matchedLength != rhs.rank.matchedLength {
+                        return lhs.rank.matchedLength < rhs.rank.matchedLength
+                    }
+                    return SongData.isOrderedBeforeInDefaultSort(lhs.song, rhs.song)
+                }.map(\.song)
+            }
             return filtered.sorted { SongData.isOrderedBeforeInDefaultSort($0, $1) }
         case .expertAsc:
             return filtered.sorted { ($0.ds[safe: 2] ?? 0) < ($1.ds[safe: 2] ?? 0) }
@@ -114,6 +135,111 @@ enum SongFilter {
         case .remasterDesc:
             return filtered.sorted { Self.compareRemaster($0, $1, ascending: false) }
         }
+    }
+
+    /// Keyword relevance rank for default-sort results. Lower `tier` ranks first;
+    /// within the same tier, a shorter `matchedLength` (higher coverage) ranks first:
+    /// 1. exact raw title / exact song ID or numeric ID
+    /// 2. normalized title or any alias equals the query
+    /// 3. normalized title starts with the query
+    /// 4. pure-ASCII query matches an ASCII alphanumeric word prefix in the title
+    /// 5. normalized title contains the query
+    /// 6. alias match (ASCII <=2: whole token; ASCII >=3: token prefix; else substring)
+    /// 7. exact artist or charter match (full name)
+    private static func keywordMatchRank(
+        _ song: SongData,
+        query: String,
+        rawQuery: String,
+        queryNumericId: Int?,
+        enableAliasSearch: Bool,
+        enableCharterSearch: Bool
+    ) -> KeywordMatchRank? {
+        let normalizedTitle = normalizeSearchText(song.title)
+        let titleLength = normalizedTitle.utf16.count
+        if song.title == rawQuery
+            || normalizeSearchText(song.id) == query
+            || (queryNumericId != nil && song.numericId == queryNumericId) {
+            return KeywordMatchRank(tier: 1, matchedLength: titleLength)
+        }
+
+        let normalizedAliases = enableAliasSearch
+            ? (song.alias ?? []).map { normalizeSearchText($0) }
+            : []
+        if normalizedTitle == query || normalizedAliases.contains(query) {
+            return KeywordMatchRank(tier: 2, matchedLength: query.utf16.count)
+        }
+        if normalizedTitle.starts(with: query) {
+            return KeywordMatchRank(tier: 3, matchedLength: titleLength)
+        }
+
+        let asciiQuery = isPureAsciiAlnum(query)
+        if asciiQuery,
+           asciiAlnumTokens(normalizedTitle).contains(where: { $0.starts(with: query) }) {
+            return KeywordMatchRank(tier: 4, matchedLength: titleLength)
+        }
+        if normalizedTitle.contains(query) {
+            return KeywordMatchRank(tier: 5, matchedLength: titleLength)
+        }
+
+        if enableAliasSearch {
+            var bestAliasLength: Int?
+            for alias in normalizedAliases {
+                let isMatch: Bool
+                if asciiQuery && query.utf16.count <= 2 {
+                    isMatch = asciiAlnumTokens(alias).contains(query)
+                } else if asciiQuery && query.utf16.count >= 3 {
+                    isMatch = asciiAlnumTokens(alias).contains(where: { $0.starts(with: query) })
+                } else {
+                    isMatch = alias.contains(query)
+                }
+                guard isMatch else { continue }
+                let aliasLength = alias.utf16.count
+                if bestAliasLength == nil || aliasLength < bestAliasLength! {
+                    bestAliasLength = aliasLength
+                }
+            }
+            if let bestAliasLength {
+                return KeywordMatchRank(tier: 6, matchedLength: bestAliasLength)
+            }
+        }
+
+        if enableCharterSearch {
+            if normalizeSearchText(song.basicInfo.artist) == query
+                || song.charts.contains(where: { normalizeSearchText($0.charter) == query }) {
+                return KeywordMatchRank(tier: 7, matchedLength: query.utf16.count)
+            }
+        }
+        return nil
+    }
+
+    /// ASCII lowercase letter or digit check for already-normalized search text.
+    static func isAsciiAlnum(_ character: Character) -> Bool {
+        guard let ascii = character.asciiValue else { return false }
+        return (ascii >= 97 && ascii <= 122) || (ascii >= 48 && ascii <= 57)
+    }
+
+    /// Non-empty string made up exclusively of ASCII lowercase letters / digits.
+    static func isPureAsciiAlnum(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return text.allSatisfy { isAsciiAlnum($0) }
+    }
+
+    /// Splits already-normalized text into contiguous ASCII alphanumeric tokens in one pass.
+    static func asciiAlnumTokens(_ text: String) -> [String] {
+        var tokens: [String] = []
+        var current = ""
+        for character in text {
+            if isAsciiAlnum(character) {
+                current.append(character)
+            } else if !current.isEmpty {
+                tokens.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            tokens.append(current)
+        }
+        return tokens
     }
 
     private static func compareRemaster(_ a: SongData, _ b: SongData, ascending: Bool) -> Bool {

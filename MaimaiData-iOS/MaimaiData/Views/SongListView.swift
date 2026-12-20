@@ -141,20 +141,41 @@ struct SongListView: View {
                     .frame(width: 0, height: 0)
             )
             .navigationTitle("\(store.serverRegion.shortName)曲库")
-            .toolbarTitleMenu {
-                Picker("游戏区服", selection: Binding(
-                    get: { store.serverRegion },
-                    set: { region in
-                        Task { await store.switchServerRegion(region) }
-                    }
-                )) {
-                    ForEach(MaimaiConstants.ServerRegion.allCases) { region in
-                        Text(region.displayName).tag(region)
-                    }
-                }
-            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Menu {
+                        Picker("游戏区服", selection: Binding(
+                            get: { store.serverRegion },
+                            set: { region in
+                                Task { await store.switchServerRegion(region) }
+                            }
+                        )) {
+                            ForEach(MaimaiConstants.ServerRegion.allCases) { region in
+                                Text(region.displayName).tag(region)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: AppTheme.Space.xs) {
+                            Text("\(store.serverRegion.shortName)曲库")
+                                .font(AppTheme.Typography.songTitle)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: "chevron.down")
+                                .font(AppTheme.Typography.caption2Bold)
+                                .foregroundStyle(.secondary)
+                        }
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, AppTheme.Space.s)
+                        .padding(.vertical, AppTheme.Space.xs)
+                        .contentShape(Rectangle())
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .buttonStyle(.plain)
+                    .tint(.primary)
+                    .accessibilityLabel("游戏区服，当前为\(store.serverRegion.shortName)，点按切换")
+                }
+
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         isSearchFocused = false

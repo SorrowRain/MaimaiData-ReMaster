@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Info
@@ -579,7 +580,11 @@ fun AppTopBar(
                 ) {
                     Text(
                         text = title,
-                        style = AppTheme.AppTypography.cardTitle,
+                        style = if (titleMenu != null) {
+                            AppTheme.AppTypography.songTitle
+                        } else {
+                            AppTheme.AppTypography.cardTitle
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -678,27 +683,39 @@ fun AppNoticeBanner(announcement: AppAnnouncement, onDismiss: () -> Unit) {
     }
     AppCard(padding = AppTheme.compactCardPadding) {
         Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing),
+                verticalAlignment = Alignment.Top
+            ) {
                 Icon(
                     imageVector = if (announcement.level == "info") Icons.Rounded.Info else Icons.Rounded.Warning,
                     contentDescription = null,
                     tint = tint
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                ) {
                     Text(announcement.title, style = AppTheme.AppTypography.captionBold)
                     Text(announcement.body, style = AppTheme.AppTypography.caption,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-            if (announcement.actionUrl != null || announcement.dismissible) {
-                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
-                    announcement.actionUrl?.let { url ->
-                        AppInlineButton(title = "查看详情", onClick = { ExternalLinkLauncher.open(context, url) })
-                    }
-                    if (announcement.dismissible) {
-                        AppInlineButton(title = "关闭", isNeutral = true, onClick = onDismiss)
+                if (announcement.dismissible) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭公告",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
+            }
+            announcement.actionUrl?.let { url ->
+                AppInlineButton(title = "查看详情", onClick = { ExternalLinkLauncher.open(context, url) })
             }
         }
     }

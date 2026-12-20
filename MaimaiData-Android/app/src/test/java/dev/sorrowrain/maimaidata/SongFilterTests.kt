@@ -22,10 +22,11 @@ class SongFilterTests {
         ds: List<Double>,
         level: List<String>,
         alias: List<String>? = null,
-        charter: String = "-"
+        charter: String = "-",
+        artist: String = "A"
     ): SongData = SongData(
         basicInfo = SongData.BasicInfo(
-            artist = "A",
+            artist = artist,
             bpm = 150,
             from = from,
             genre = genre,
@@ -64,6 +65,19 @@ class SongFilterTests {
         criteria = criteria,
         region = MaimaiConstants.ServerRegion.CN,
         favoriteIds = favorites,
+        enableAliasSearch = alias,
+        enableCharterSearch = charter
+    ).map { it.id }
+
+    private fun ranked(
+        keyword: String,
+        songs: List<SongData>,
+        alias: Boolean = true,
+        charter: Boolean = false
+    ): List<String> = SongFilter.apply(
+        songs = songs,
+        criteria = SongFilterCriteria(keyword = keyword),
+        favoriteIds = emptySet(),
         enableAliasSearch = alias,
         enableCharterSearch = charter
     ).map { it.id }
@@ -149,6 +163,165 @@ class SongFilterTests {
         ).map { it.id }
 
         assertEquals(listOf("11500", "10030", "11999", "99999"), sorted)
+    }
+
+    @Test
+    fun testKeywordRelevanceRanksExactThenAliasThenTitle() {
+        val songs = listOf(
+            makeSong(id = "100", title = "OW Song", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12")),
+            makeSong(id = "90", title = "Something", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), alias = listOf("OW")),
+            makeSong(id = "80", title = "Something Else", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), alias = listOf("ow")),
+            makeSong(id = "70", title = "OW", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12")),
+            makeSong(id = "50", title = "Unrelated", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), alias = listOf("pow"))
+        )
+        val ranked = SongFilter.apply(
+            songs = songs,
+            criteria = SongFilterCriteria(keyword = "OW"),
+            favoriteIds = emptySet(),
+            enableAliasSearch = true,
+            enableCharterSearch = false
+        ).map { it.id }
+        // "pow" (an infix `ow` inside a longer ASCII word) must not match a
+        // 2-char ASCII query; only whole-token aliases ("OW"/"ow") qualify.
+        assertEquals(listOf("70", "90", "80", "100"), ranked)
+
+        // Full-width query normalizes for alias matching too.
+        val fullWidth = SongFilter.apply(
+            songs = songs,
+            criteria = SongFilterCriteria(keyword = "ＯＷ"),
+            favoriteIds = emptySet(),
+            enableAliasSearch = true,
+            enableCharterSearch = false
+        ).map { it.id }
+        assertEquals(listOf("90", "80", "70", "100"), fullWidth)
+    }
+
+    @Test
+    fun testAsciiAlnumHelpersSplitTokensInOnePass() {
+        assertTrue(SongFilter.isAsciiAlnum('a'))
+        assertTrue(SongFilter.isAsciiAlnum('7'))
+        assertFalse(SongFilter.isAsciiAlnum('A'))
+        assertFalse(SongFilter.isAsciiAlnum('超'))
+        assertTrue(SongFilter.isPureAsciiAlnum("abc123"))
+        assertFalse(SongFilter.isPureAsciiAlnum(""))
+        assertFalse(SongFilter.isPureAsciiAlnum("ab c"))
+        assertEquals(
+            listOf("you", "know", "what", "to", "do"),
+            SongFilter.asciiAlnumTokens("you know what to do")
+        )
+        assertEquals(listOf("bk"), SongFilter.asciiAlnumTokens("超级bk"))
+        assertEquals(listOf("14"), SongFilter.asciiAlnumTokens("潘盒唯一14"))
+        assertEquals(listOf("world", "s", "end"), SongFilter.asciiAlnumTokens("world's end"))
+    }
+
+    @Test
+    fun testTwoCharAsciiQueryUsesWholeTokenAliasAndShorterTitleFirst() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Our Wrenally", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("ow")),
+            makeSong(id = "20", title = "ULTRA POWER", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level),
+            makeSong(id = "30", title = "ARROW", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level),
+            makeSong(id = "40", title = "Carrier One", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("you know what to do")),
+            makeSong(id = "50", title = "Carrier Two", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("flower of life")),
+            makeSong(id = "60", title = "Carrier Three", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("showtime"))
+        )
+        assertEquals(listOf("10", "30", "20"), ranked("OW", songs))
+    }
+
+    @Test
+    fun testTwoCharAsciiAliasMatchesWholeTokenNotSubstring() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Carrier One", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("超级bk")),
+            makeSong(id = "20", title = "Carrier Two", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("book")),
+            makeSong(id = "30", title = "Carrier Three", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("潘盒唯一14")),
+            makeSong(id = "40", title = "Carrier Four", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("2014"))
+        )
+        assertEquals(listOf("10"), ranked("bk", songs))
+        assertEquals(listOf("30"), ranked("14", songs))
+    }
+
+    @Test
+    fun testAsciiTitleWordPrefixOutranksLongerTitleSubstringMatch() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Overflow", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level),
+            makeSong(id = "20", title = "My Flow Long Song", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level)
+        )
+        assertEquals(listOf("20", "10"), ranked("flow", songs))
+    }
+
+    @Test
+    fun testThreePlusAsciiAliasMatchesTokenPrefixNotInfix() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Carrier One", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("flower of life")),
+            makeSong(id = "20", title = "Carrier Two", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("slow motion")),
+            makeSong(id = "30", title = "Carrier Three", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("you know what to do"))
+        )
+        assertEquals(listOf("10"), ranked("flow", songs))
+        assertEquals(listOf("30"), ranked("know", songs))
+        assertEquals(emptyList<String>(), ranked("low", songs))
+    }
+
+    @Test
+    fun testBadAppleOriginalOutranksLongRemixByShortTitleCoverage() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Bad Apple!! (Tieff Remix)", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level),
+            makeSong(id = "5", title = "Bad Apple!!", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level)
+        )
+        assertEquals(listOf("5", "10"), ranked("bad apple", songs))
+    }
+
+    @Test
+    fun testChineseAliasRanksExactThenShortestThenLonger() {
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "10", title = "Carrier Exact", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("潘")),
+            makeSong(id = "20", title = "Carrier Short", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("后潘")),
+            makeSong(id = "15", title = "Carrier Multi", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("潘盒唯一14", "后潘")),
+            makeSong(id = "30", title = "Carrier Long", ds = listOf(3.0, 5.0, 8.0, 12.0), level = level, alias = listOf("潘盒唯一14"))
+        )
+        assertEquals(listOf("10", "20", "15", "30"), ranked("潘", songs))
+    }
+
+    @Test
+    fun testArtistAndCharterRequireExactFullName() {
+        val songs = listOf(
+            makeSong(id = "10", title = "Song A", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), artist = "Composer X"),
+            makeSong(id = "20", title = "Song B", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), charter = "Charter Y"),
+            makeSong(id = "30", title = "Song C", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), artist = "Composer Extra")
+        )
+        fun matched(keyword: String, charter: Boolean = true): List<String> = SongFilter.apply(
+            songs = songs,
+            criteria = SongFilterCriteria(keyword = keyword),
+            favoriteIds = emptySet(),
+            enableAliasSearch = true,
+            enableCharterSearch = charter
+        ).map { it.id }
+        assertEquals(listOf("10"), matched("Composer X"))
+        assertEquals(listOf("10"), matched("composer x"))
+        assertEquals(emptyList<String>(), matched("Composer"))
+        assertEquals(listOf("20"), matched("Charter Y"))
+        assertEquals(emptyList<String>(), matched("Charter"))
+        assertEquals(emptyList<String>(), matched("Composer X", charter = false))
+    }
+
+    @Test
+    fun testExplicitSortIgnoresKeywordRelevanceRanking() {
+        val songs = listOf(
+            makeSong(id = "100", title = "OW Song", ds = listOf(3.0, 5.0, 8.0, 14.0), level = listOf("3", "5", "8", "14")),
+            makeSong(id = "90", title = "Something", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), alias = listOf("OW"))
+        )
+        val ranked = SongFilter.apply(
+            songs = songs,
+            criteria = SongFilterCriteria(keyword = "OW", sortOption = dev.sorrowrain.maimaidata.models.SongSortOption.MASTER_DESC),
+            favoriteIds = emptySet(),
+            enableAliasSearch = true,
+            enableCharterSearch = false
+        ).map { it.id }
+        assertEquals(listOf("100", "90"), ranked)
     }
 
     @Test

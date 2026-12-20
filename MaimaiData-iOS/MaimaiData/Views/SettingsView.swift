@@ -166,7 +166,7 @@ private struct PreferencesSettingsView: View {
                             )
                             AppInsetDivider()
                             AppInsetToggleRow(
-                                title: "搜索时匹配谱师名称",
+                                title: "搜索时匹配曲师与谱师名称",
                                 isOn: $storeBindable.enableCharterSearch
                             )
                         }

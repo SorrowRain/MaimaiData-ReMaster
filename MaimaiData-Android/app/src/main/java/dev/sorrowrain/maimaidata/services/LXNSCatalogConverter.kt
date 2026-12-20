@@ -143,6 +143,28 @@ object LXNSCatalogConverter {
         }
     }
 
+    /**
+     * Recomputes CN `isNew` (B15 two-generation rule) from each song's chart
+     * version. Cached catalogs written by pre-1.60 builds (which used
+     * `cver >= latestMajor`, so 2026 songs became `isNew = false` once LXNS
+     * listed version 26000) would otherwise keep that stale flag forever
+     * and push the 2026 generation into B35, emptying B15.
+     */
+    fun normalizedCNB15Flags(songs: List<SongData>): List<SongData> {
+        val maxVersion = songs.mapNotNull { it.basicInfo.version.toIntOrNull() }.maxOrNull() ?: 0
+        if (maxVersion <= 0) return songs
+        // CN major versions step by 500 (…, 25000, 25500, 26000).
+        val currentMajor = maxVersion / 500 * 500
+        val threshold = if (currentMajor >= 26_000) currentMajor - 500 else currentMajor
+        return songs.map { song ->
+            val version = song.basicInfo.version.toIntOrNull()
+            if (song.isUtage || version == null) return@map song
+            val isNew = version >= threshold
+            if (isNew == song.basicInfo.isNew) return@map song
+            song.copy(basicInfo = song.basicInfo.copy(isNew = isNew))
+        }
+    }
+
     // 1. CN Song & Alias Catalog Conversion
 
     fun convertCatalog(

@@ -265,7 +265,7 @@ fun PreferencesSettingsScreen(onBack: () -> Unit) {
                         )
                         AppInsetDivider()
                         AppInsetToggleRow(
-                            title = "搜索时匹配谱师名称",
+                            title = "搜索时匹配曲师与谱师名称",
                             checked = store.enableCharterSearch,
                             onCheckedChange = { store.enableCharterSearch = it }
                         )

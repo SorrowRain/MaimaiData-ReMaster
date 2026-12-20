@@ -4,11 +4,12 @@ import XCTest
 final class SongFilterTests: XCTestCase {
     private func makeSong(
         id: String, title: String, genre: String = "舞萌", from: String = "舞萌DX",
-        ds: [Double], level: [String], alias: [String]? = nil, charter: String = "-"
+        ds: [Double], level: [String], alias: [String]? = nil, charter: String = "-",
+        artist: String = "A"
     ) throws -> SongData {
         let dict: [String: Any] = [
             "basic_info": [
-                "artist": "A", "bpm": 150, "from": from, "genre": genre,
+                "artist": artist, "bpm": 150, "from": from, "genre": genre,
                 "is_new": false, "title": title, "version": "1"
             ],
             "charts": ds.map { _ in ["charter": charter, "notes": [10, 10, 10, 10]] },
@@ -29,6 +30,21 @@ final class SongFilterTests: XCTestCase {
 
     private func run(_ c: SongFilterCriteria, favorites: Set<String> = [], alias: Bool = true, charter: Bool = false) throws -> [String] {
         SongFilter.apply(c, to: try fixtures(), favoriteIds: favorites, enableAliasSearch: alias, enableCharterSearch: charter).map(\.id)
+    }
+
+    private func ranked(
+        _ keyword: String,
+        songs: [SongData],
+        alias: Bool = true,
+        charter: Bool = false
+    ) -> [String] {
+        SongFilter.apply(
+            SongFilterCriteria(keyword: keyword),
+            to: songs,
+            favoriteIds: [],
+            enableAliasSearch: alias,
+            enableCharterSearch: charter
+        ).map(\.id)
     }
 
     func testDefaultExcludesUtageAndSortsByIdDescending() throws {
@@ -138,6 +154,156 @@ final class SongFilterTests: XCTestCase {
         ).map(\.id)
 
         XCTAssertEqual(sorted, ["11500", "10030", "11999", "99999"])
+    }
+
+    func testKeywordRelevanceRanksExactThenAliasThenTitle() throws {
+        let songs = [
+            try makeSong(id: "100", title: "OW Song", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"]),
+            try makeSong(id: "90", title: "Something", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], alias: ["OW"]),
+            try makeSong(id: "80", title: "Something Else", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], alias: ["ow"]),
+            try makeSong(id: "70", title: "OW", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"]),
+            try makeSong(id: "50", title: "Unrelated", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], alias: ["pow"])
+        ]
+        let ranked = SongFilter.apply(
+            SongFilterCriteria(keyword: "OW"),
+            to: songs,
+            favoriteIds: [],
+            enableAliasSearch: true,
+            enableCharterSearch: false
+        ).map(\.id)
+        // "pow" (an infix `ow` inside a longer ASCII word) must not match a
+        // 2-char ASCII query; only whole-token aliases ("OW"/"ow") qualify.
+        XCTAssertEqual(ranked, ["70", "90", "80", "100"])
+
+        // Full-width query normalizes for alias matching too.
+        let fullWidth = SongFilter.apply(
+            SongFilterCriteria(keyword: "ＯＷ"),
+            to: songs,
+            favoriteIds: [],
+            enableAliasSearch: true,
+            enableCharterSearch: false
+        ).map(\.id)
+        XCTAssertEqual(fullWidth, ["90", "80", "70", "100"])
+    }
+
+    func testAsciiAlnumHelpersSplitTokensInOnePass() {
+        XCTAssertTrue(SongFilter.isAsciiAlnum("a"))
+        XCTAssertTrue(SongFilter.isAsciiAlnum("7"))
+        XCTAssertFalse(SongFilter.isAsciiAlnum("A"))
+        XCTAssertFalse(SongFilter.isAsciiAlnum("超"))
+        XCTAssertTrue(SongFilter.isPureAsciiAlnum("abc123"))
+        XCTAssertFalse(SongFilter.isPureAsciiAlnum(""))
+        XCTAssertFalse(SongFilter.isPureAsciiAlnum("ab c"))
+        XCTAssertEqual(SongFilter.asciiAlnumTokens("you know what to do"), ["you", "know", "what", "to", "do"])
+        XCTAssertEqual(SongFilter.asciiAlnumTokens("超级bk"), ["bk"])
+        XCTAssertEqual(SongFilter.asciiAlnumTokens("潘盒唯一14"), ["14"])
+        XCTAssertEqual(SongFilter.asciiAlnumTokens("world's end"), ["world", "s", "end"])
+    }
+
+    func testTwoCharAsciiQueryUsesWholeTokenAliasAndShorterTitleFirst() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Our Wrenally", ds: [3, 5, 8, 12], level: level, alias: ["ow"]),
+            try makeSong(id: "20", title: "ULTRA POWER", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "30", title: "ARROW", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "40", title: "Carrier One", ds: [3, 5, 8, 12], level: level, alias: ["you know what to do"]),
+            try makeSong(id: "50", title: "Carrier Two", ds: [3, 5, 8, 12], level: level, alias: ["flower of life"]),
+            try makeSong(id: "60", title: "Carrier Three", ds: [3, 5, 8, 12], level: level, alias: ["showtime"])
+        ]
+        XCTAssertEqual(ranked("OW", songs: songs), ["10", "30", "20"])
+    }
+
+    func testTwoCharAsciiAliasMatchesWholeTokenNotSubstring() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Carrier One", ds: [3, 5, 8, 12], level: level, alias: ["超级bk"]),
+            try makeSong(id: "20", title: "Carrier Two", ds: [3, 5, 8, 12], level: level, alias: ["book"]),
+            try makeSong(id: "30", title: "Carrier Three", ds: [3, 5, 8, 12], level: level, alias: ["潘盒唯一14"]),
+            try makeSong(id: "40", title: "Carrier Four", ds: [3, 5, 8, 12], level: level, alias: ["2014"])
+        ]
+        XCTAssertEqual(ranked("bk", songs: songs), ["10"])
+        XCTAssertEqual(ranked("14", songs: songs), ["30"])
+    }
+
+    func testAsciiTitleWordPrefixOutranksLongerTitleSubstringMatch() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Overflow", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "20", title: "My Flow Long Song", ds: [3, 5, 8, 12], level: level)
+        ]
+        XCTAssertEqual(ranked("flow", songs: songs), ["20", "10"])
+    }
+
+    func testThreePlusAsciiAliasMatchesTokenPrefixNotInfix() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Carrier One", ds: [3, 5, 8, 12], level: level, alias: ["flower of life"]),
+            try makeSong(id: "20", title: "Carrier Two", ds: [3, 5, 8, 12], level: level, alias: ["slow motion"]),
+            try makeSong(id: "30", title: "Carrier Three", ds: [3, 5, 8, 12], level: level, alias: ["you know what to do"])
+        ]
+        XCTAssertEqual(ranked("flow", songs: songs), ["10"])
+        XCTAssertEqual(ranked("know", songs: songs), ["30"])
+        XCTAssertEqual(ranked("low", songs: songs), [])
+    }
+
+    func testBadAppleOriginalOutranksLongRemixByShortTitleCoverage() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Bad Apple!! (Tieff Remix)", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "5", title: "Bad Apple!!", ds: [3, 5, 8, 12], level: level)
+        ]
+        XCTAssertEqual(ranked("bad apple", songs: songs), ["5", "10"])
+    }
+
+    func testChineseAliasRanksExactThenShortestThenLonger() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "10", title: "Carrier Exact", ds: [3, 5, 8, 12], level: level, alias: ["潘"]),
+            try makeSong(id: "20", title: "Carrier Short", ds: [3, 5, 8, 12], level: level, alias: ["后潘"]),
+            try makeSong(id: "15", title: "Carrier Multi", ds: [3, 5, 8, 12], level: level, alias: ["潘盒唯一14", "后潘"]),
+            try makeSong(id: "30", title: "Carrier Long", ds: [3, 5, 8, 12], level: level, alias: ["潘盒唯一14"])
+        ]
+        XCTAssertEqual(ranked("潘", songs: songs), ["10", "20", "15", "30"])
+    }
+
+    func testArtistAndCharterRequireExactFullName() throws {
+        let songs = [
+            try makeSong(id: "10", title: "Song A", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], artist: "Composer X"),
+            try makeSong(id: "20", title: "Song B", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], charter: "Charter Y"),
+            try makeSong(id: "30", title: "Song C", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], artist: "Composer Extra")
+        ]
+        func matched(_ keyword: String, charter: Bool = true) -> [String] {
+            SongFilter.apply(
+                SongFilterCriteria(keyword: keyword),
+                to: songs,
+                favoriteIds: [],
+                enableAliasSearch: true,
+                enableCharterSearch: charter
+            ).map(\.id)
+        }
+        XCTAssertEqual(matched("Composer X"), ["10"])
+        XCTAssertEqual(matched("composer x"), ["10"])
+        XCTAssertEqual(matched("Composer"), [])
+        XCTAssertEqual(matched("Charter Y"), ["20"])
+        XCTAssertEqual(matched("Charter"), [])
+        XCTAssertEqual(matched("Composer X", charter: false), [])
+    }
+
+    func testExplicitSortIgnoresKeywordRelevanceRanking() throws {
+        let songs = [
+            try makeSong(id: "100", title: "OW Song", ds: [3, 5, 8, 14.0], level: ["3", "5", "8", "14"]),
+            try makeSong(id: "90", title: "Something", ds: [3, 5, 8, 12.0], level: ["3", "5", "8", "12"], alias: ["OW"])
+        ]
+        var criteria = SongFilterCriteria(keyword: "OW")
+        criteria.sortOption = .masterDesc
+        let ranked = SongFilter.apply(
+            criteria,
+            to: songs,
+            favoriteIds: [],
+            enableAliasSearch: true,
+            enableCharterSearch: false
+        ).map(\.id)
+        XCTAssertEqual(ranked, ["100", "90"])
     }
 
     func testCounterpartAliasSyncSharesSongNicknamesWhileKeepingTypeSpecificOnes() throws {

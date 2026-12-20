@@ -104,6 +104,49 @@ enum LXNSCatalogConverter {
         }
     }
 
+    /// Recomputes CN `isNew` (B15 two-generation rule) from each song's chart
+    /// version. Cached catalogs written by pre-1.60 builds (which used
+    /// `cver >= latestMajor`, so 2026 songs became `isNew = false` once LXNS
+    /// listed version 26000) would otherwise keep that stale flag forever
+    /// and push the 2026 generation into B35, emptying B15.
+    static func normalizedCNB15Flags(_ songs: [SongData]) -> [SongData] {
+        let maxVersion = songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+        guard maxVersion > 0 else { return songs }
+        // CN major versions step by 500 (…, 25000, 25500, 26000).
+        let currentMajor = maxVersion / 500 * 500
+        let threshold = currentMajor >= 26_000 ? currentMajor - 500 : currentMajor
+        return songs.map { song in
+            guard !song.isUtage, let version = Int(song.basicInfo.version) else { return song }
+            let isNew = version >= threshold
+            guard isNew != song.basicInfo.isNew else { return song }
+            return SongData(
+                basicInfo: SongData.BasicInfo(
+                    artist: song.basicInfo.artist,
+                    bpm: song.basicInfo.bpm,
+                    from: song.basicInfo.from,
+                    genre: song.basicInfo.genre,
+                    isNew: isNew,
+                    title: song.basicInfo.title,
+                    version: song.basicInfo.version
+                ),
+                charts: song.charts,
+                ds: song.ds,
+                oldDs: song.oldDs,
+                id: song.id,
+                level: song.level,
+                title: song.title,
+                type: song.type,
+                alias: song.alias,
+                comment: song.comment,
+                remoteCoverName: song.remoteCoverName,
+                preferRemoteCover: song.preferRemoteCover,
+                sortOrder: song.sortOrder,
+                releaseDate: song.releaseDate,
+                isDisabled: song.isDisabled
+            )
+        }
+    }
+
     // MARK: - 1. CN Song & Alias Catalog Conversion
 
     static func convertCatalog(

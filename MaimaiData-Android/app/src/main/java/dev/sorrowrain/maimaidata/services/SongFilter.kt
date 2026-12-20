@@ -9,6 +9,15 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
+ * Relevance score used only by the default descending sort when a keyword is active.
+ * `matchedLength` is a UTF-16 code-unit count for exact parity with iOS.
+ */
+data class KeywordMatchRank(
+    val tier: Int,
+    val matchedLength: Int
+)
+
+/**
  * Pure stateless filtering and sorting logic for the song catalog (1:1 parity with iOS `SongFilter.swift`).
  */
 object SongFilter {
@@ -42,6 +51,7 @@ object SongFilter {
         enableAliasSearch: Boolean = true,
         enableCharterSearch: Boolean = false
     ): List<SongData> {
+        val rawQuery = criteria.keyword.trim()
         val query = normalizeSearchText(criteria.keyword)
         val queryNumericId = query.toIntOrNull()?.takeIf { it > 0 }
         val expandedVersions = MaimaiConstants.expandVersionFilter(criteria.selectedVersions, region)
@@ -53,26 +63,26 @@ object SongFilter {
         val levelFilter = if (criteria.useExactDS) null else criteria.selectedLevel
         val seqDiff = criteria.sortOption.filterDifficulty
 
-        val filtered = songs.filter { song ->
+        val matched: List<Pair<SongData, KeywordMatchRank>> = songs.mapNotNull { song ->
             if (song.isDisabled == true) {
-                return@filter false
+                return@mapNotNull null
             }
 
             // 1. Genre (default excludes 宴会場 when no genre is selected)
             if (criteria.selectedGenres.isEmpty()) {
-                if (song.isUtage) return@filter false
+                if (song.isUtage) return@mapNotNull null
             } else if (song.basicInfo.genre !in criteria.selectedGenres) {
-                return@filter false
+                return@mapNotNull null
             }
 
             // 2. Version
             if (expandedVersions.isNotEmpty() && song.basicInfo.from !in expandedVersions) {
-                return@filter false
+                return@mapNotNull null
             }
 
             // 3. Favorites & constant changes
             if (criteria.onlyFavorites && song.id !in favoriteIds) {
-                return@filter false
+                return@mapNotNull null
             }
             if (criteria.constantChangeFilters.isNotEmpty()) {
                 // OR semantics: a song matches when any selected difficulty
@@ -81,46 +91,54 @@ object SongFilter {
                     .flatMap { it.difficultyIndices }
                     .toSet()
                 if (!song.hasConstantChange(targetIndices)) {
-                    return@filter false
+                    return@mapNotNull null
                 }
             }
 
-            // 4. Keyword (title, alias, charter, or exact ID / numericId)
-            if (query.isNotEmpty()) {
-                val titleMatch = normalizeSearchText(song.title).contains(query)
-                val aliasMatch = enableAliasSearch &&
-                    (song.alias?.any { normalizeSearchText(it).contains(query) } == true)
-                val charterMatch = enableCharterSearch &&
-                    song.charts.any { normalizeSearchText(it.charter).contains(query) }
-                val idMatch = normalizeSearchText(song.id) == query ||
-                    (queryNumericId != null && song.numericId == queryNumericId)
-                if (!(titleMatch || aliasMatch || charterMatch || idMatch)) {
-                    return@filter false
-                }
+            // 4. Keyword (title, alias, artist/charter, or exact ID / numericId)
+            val rank = if (query.isEmpty()) {
+                KeywordMatchRank(tier = 0, matchedLength = 0)
+            } else {
+                keywordMatchRank(
+                    song, query, rawQuery, queryNumericId, enableAliasSearch, enableCharterSearch
+                ) ?: return@mapNotNull null
             }
 
             // 5. Level or Exact DS
             if (targetDS != null) {
                 if (song.ds.none { abs(it - targetDS) < 0.001 }) {
-                    return@filter false
+                    return@mapNotNull null
                 }
             } else if (levelFilter != null && levelFilter != "ALL") {
                 if (seqDiff != null) {
                     val idx = seqDiff.rawValue
                     if (idx !in song.level.indices || song.level[idx] != levelFilter) {
-                        return@filter false
+                        return@mapNotNull null
                     }
                 } else if (!song.level.contains(levelFilter)) {
-                    return@filter false
+                    return@mapNotNull null
                 }
             }
 
-            true
+            song to rank
         }
 
+        val filtered = matched.map { it.first }
         return when (criteria.sortOption) {
             SongSortOption.DEFAULT_DESC ->
-                filtered.sortedWith(SongData.defaultSortComparator)
+                if (query.isNotEmpty()) {
+                    matched.sortedWith { a, b ->
+                        if (a.second.tier != b.second.tier) {
+                            return@sortedWith a.second.tier.compareTo(b.second.tier)
+                        }
+                        if (a.second.matchedLength != b.second.matchedLength) {
+                            return@sortedWith a.second.matchedLength.compareTo(b.second.matchedLength)
+                        }
+                        SongData.defaultSortComparator.compare(a.first, b.first)
+                    }.map { it.first }
+                } else {
+                    filtered.sortedWith(SongData.defaultSortComparator)
+                }
             SongSortOption.EXPERT_ASC ->
                 filtered.sortedBy { it.ds.getOrElse(2) { 0.0 } }
             SongSortOption.EXPERT_DESC ->
@@ -134,6 +152,113 @@ object SongFilter {
             SongSortOption.REMASTER_DESC ->
                 filtered.sortedWith { a, b -> compareRemaster(a, b, ascending = false) }
         }
+    }
+
+    /**
+     * Keyword relevance rank for default-sort results. Lower [KeywordMatchRank.tier] ranks first;
+     * within the same tier, a shorter [KeywordMatchRank.matchedLength] (higher coverage) ranks first:
+     * 1. exact raw title / exact song ID or numeric ID
+     * 2. normalized title or any alias equals the query
+     * 3. normalized title starts with the query
+     * 4. pure-ASCII query matches an ASCII alphanumeric word prefix in the title
+     * 5. normalized title contains the query
+     * 6. alias match (ASCII <=2: whole token; ASCII >=3: token prefix; else substring)
+     * 7. exact artist or charter match (full name)
+     */
+    private fun keywordMatchRank(
+        song: SongData,
+        query: String,
+        rawQuery: String,
+        queryNumericId: Int?,
+        enableAliasSearch: Boolean,
+        enableCharterSearch: Boolean
+    ): KeywordMatchRank? {
+        val normalizedTitle = normalizeSearchText(song.title)
+        if (song.title == rawQuery ||
+            normalizeSearchText(song.id) == query ||
+            (queryNumericId != null && song.numericId == queryNumericId)
+        ) {
+            return KeywordMatchRank(tier = 1, matchedLength = normalizedTitle.length)
+        }
+
+        val normalizedAliases = if (enableAliasSearch) {
+            song.alias?.map { normalizeSearchText(it) }.orEmpty()
+        } else {
+            emptyList()
+        }
+        if (normalizedTitle == query || normalizedAliases.contains(query)) {
+            return KeywordMatchRank(tier = 2, matchedLength = query.length)
+        }
+        if (normalizedTitle.startsWith(query)) {
+            return KeywordMatchRank(tier = 3, matchedLength = normalizedTitle.length)
+        }
+
+        val asciiQuery = isPureAsciiAlnum(query)
+        if (asciiQuery && asciiAlnumTokens(normalizedTitle).any { it.startsWith(query) }) {
+            return KeywordMatchRank(tier = 4, matchedLength = normalizedTitle.length)
+        }
+        if (normalizedTitle.contains(query)) {
+            return KeywordMatchRank(tier = 5, matchedLength = normalizedTitle.length)
+        }
+
+        if (enableAliasSearch) {
+            var bestAliasLength: Int? = null
+            for (alias in normalizedAliases) {
+                val isMatch = when {
+                    asciiQuery && query.length <= 2 ->
+                        asciiAlnumTokens(alias).contains(query)
+                    asciiQuery && query.length >= 3 ->
+                        asciiAlnumTokens(alias).any { it.startsWith(query) }
+                    else ->
+                        alias.contains(query)
+                }
+                if (isMatch) {
+                    val aliasLength = alias.length
+                    if (bestAliasLength == null || aliasLength < bestAliasLength) {
+                        bestAliasLength = aliasLength
+                    }
+                }
+            }
+            val shortestAliasLength = bestAliasLength
+            if (shortestAliasLength != null) {
+                return KeywordMatchRank(tier = 6, matchedLength = shortestAliasLength)
+            }
+        }
+
+        if (enableCharterSearch) {
+            if (normalizeSearchText(song.basicInfo.artist) == query ||
+                song.charts.any { normalizeSearchText(it.charter) == query }
+            ) {
+                return KeywordMatchRank(tier = 7, matchedLength = query.length)
+            }
+        }
+        return null
+    }
+
+    /** ASCII lowercase letter or digit check for already-normalized search text. */
+    internal fun isAsciiAlnum(character: Char): Boolean =
+        character in 'a'..'z' || character in '0'..'9'
+
+    /** Non-empty string made up exclusively of ASCII lowercase letters / digits. */
+    internal fun isPureAsciiAlnum(text: String): Boolean =
+        text.isNotEmpty() && text.all { isAsciiAlnum(it) }
+
+    /** Splits already-normalized text into contiguous ASCII alphanumeric tokens in one pass. */
+    internal fun asciiAlnumTokens(text: String): List<String> {
+        val tokens = ArrayList<String>()
+        val current = StringBuilder()
+        for (character in text) {
+            if (isAsciiAlnum(character)) {
+                current.append(character)
+            } else if (current.isNotEmpty()) {
+                tokens.add(current.toString())
+                current.clear()
+            }
+        }
+        if (current.isNotEmpty()) {
+            tokens.add(current.toString())
+        }
+        return tokens
     }
 
     private fun compareRemaster(a: SongData, b: SongData, ascending: Boolean): Int {
