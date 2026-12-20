@@ -46,7 +46,7 @@ android {
         applicationId = "dev.sorrowrain.maimaidata"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
+        versionCode = 13
         versionName = "1.2.5"
 
         buildConfigField("String", "SYNC_SERVICE_HOST", "\"${escapeBuildConfigLiteral(syncServiceHost)}\"")
