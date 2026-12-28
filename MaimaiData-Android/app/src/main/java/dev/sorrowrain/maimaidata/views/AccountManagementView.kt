@@ -30,9 +30,10 @@ import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
+import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.StatusToastHost
@@ -109,7 +110,7 @@ fun AccountManagementScreen(
                         }
                     }
 
-                    AppSectionCard(title = "成绩档案") {
+                    AppGroupedSection(title = "成绩档案") {
                         if (store.identities.isEmpty()) {
                             AppInsetGroup(padding = AppTheme.cardPadding) {
                                 Text(
@@ -119,7 +120,7 @@ fun AccountManagementScreen(
                                 )
                             }
                         } else {
-                            AppInsetGroup {
+                            AppInsetGroup(style = if (isMultiProfile) AppInsetStyle.Filled else AppInsetStyle.Plain) {
                                 store.identities.forEachIndexed { idx, identity ->
                                     if (idx > 0) {
                                         AppInsetDivider()

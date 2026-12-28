@@ -3,6 +3,7 @@ package dev.sorrowrain.maimaidata.views
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -69,6 +71,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -84,15 +87,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppAutoShrinkText
-import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppFavoriteButton
+import dev.sorrowrain.maimaidata.components.AppInsetColumnDivider
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
+import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppLoadingState
-import dev.sorrowrain.maimaidata.components.AppMetricTile
+import dev.sorrowrain.maimaidata.components.AppMetric
+import dev.sorrowrain.maimaidata.components.AppMetricStrip
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSegmentedPager
 import dev.sorrowrain.maimaidata.components.AppTopBar
@@ -101,8 +107,10 @@ import dev.sorrowrain.maimaidata.components.GenreCapsuleTag
 import dev.sorrowrain.maimaidata.components.RatingTierTable
 import dev.sorrowrain.maimaidata.components.RecordStatusBadges
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
+import dev.sorrowrain.maimaidata.components.SongCoverSize
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.ToastState
+import dev.sorrowrain.maimaidata.components.difficultyBadgeAppearance
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
@@ -117,6 +125,7 @@ import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
+import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 import java.util.Locale
 
 /**
@@ -387,66 +396,102 @@ private fun SongHeroHeaderCard(
     onSwitchCounterpart: (SongData) -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
-    val genreColors = MaimaiConstants.genreColors(song.basicInfo.genre)
-    val cardFill = MaimaiConstants.genreCardFill(song.basicInfo.genre)
+    val genre = MaimaiConstants.genreColors(song.basicInfo.genre).bg
+    val isDark = LocalIsDarkTheme.current
+    val surface = AppTheme.cardSurfaceColor(isDark = isDark, surfaceLevel = LocalSurfaceLevel.current)
     val cardShape = RoundedCornerShape(AppTheme.Radius.card)
-    val coverShape = RoundedCornerShape(AppTheme.Radius.button)
+    val bpm = if (song.basicInfo.bpm > 0) song.basicInfo.bpm.toString() else "—"
+    val category = MaimaiConstants.shortGenreDisplayName(song.basicInfo.genre)
+    val id = song.id.takeIf { song.numericId > 0 }
+    var ambientCover by remember(song.id, song.coverCacheKey) { mutableStateOf<Bitmap?>(null) }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
-            .background(
-                brush = Brush.linearGradient(
-                    colors = listOf(cardFill, cardFill.copy(alpha = 0.84f))
-                ),
-                shape = cardShape
-            )
-            .border(1.dp, Color.White.copy(alpha = 0.22f), cardShape)
+            .background(surface)
+            .border(1.dp, AppTheme.cardBorderColor(isDark), cardShape)
     ) {
+        ambientCover?.let { bitmap ->
+            Image(
+                bitmap = remember(bitmap) { bitmap.asImageBitmap() },
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = 0.35f,
+                modifier = Modifier.matchParentSize()
+            )
+        }
+        Box(
+            Modifier.matchParentSize().background(
+                Brush.linearGradient(listOf(genre.copy(alpha = if (isDark) 0.35f else 0.22f), genre.copy(alpha = 0f)))
+            )
+        )
+        Box(
+            Modifier.matchParentSize().background(
+                Brush.horizontalGradient(listOf(surface.copy(alpha = 0f), surface.copy(alpha = 0.7f)))
+            )
+        )
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(AppTheme.cardPadding),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            modifier = Modifier.fillMaxWidth().padding(AppTheme.cardPadding),
+            verticalArrangement = Arrangement.spacedBy(AppTheme.cardPadding)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
             ) {
                 SongCoverBadgeView(
                     song = song,
-                    sizeDp = 100.dp,
-                    cornerRadius = AppTheme.Radius.button,
-                    borderColor = genreColors.stroke,
+                    size = SongCoverSize.Hero,
                     showCornerTypeBadge = true,
                     modifier = Modifier
-                        .clip(coverShape)
                         .semantics { contentDescription = "放大查看《${song.title}》封面" }
-                        .clickable(role = Role.Button, onClick = onZoomCover)
+                        .clickable(role = Role.Button, onClick = onZoomCover),
+                    onAmbientCover = { ambientCover = it }
                 )
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
                 ) {
+                    if (counterpart != null) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .clip(CircleShape)
+                                .background(AppTheme.accent.copy(alpha = 0.12f))
+                                .semantics { contentDescription = if (counterpart.isDX) "切换至 DX 谱面" else "切换至标准谱面" }
+                                .clickable(role = Role.Button, onClick = { onSwitchCounterpart(counterpart) })
+                                .padding(horizontal = AppTheme.Space.s, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = null,
+                                tint = AppTheme.accentText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (counterpart.isDX) "DX" else "标准",
+                                style = AppTheme.AppTypography.caption2Semibold,
+                                color = AppTheme.accentText,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     Text(
                         text = song.title,
-                        style = AppTheme.AppTypography.heroTitle,
-                        color = Color.White,
-                        modifier = Modifier
-                            .padding(end = if (counterpart != null) 56.dp else 0.dp)
-                            .combinedClickable(
-                                onClick = {},
-                                onLongClick = { onCopyText(song.title, "歌曲名") }
-                            )
+                        style = AppTheme.AppTypography.detailHeroTitle,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.combinedClickable(
+                            onClick = {},
+                            onLongClick = { onCopyText(song.title, "歌曲名") }
+                        )
                     )
-
                     Text(
                         text = song.basicInfo.artist,
                         style = AppTheme.AppTypography.body,
-                        color = Color.White.copy(alpha = 0.92f),
+                        color = AppTheme.heroSecondaryText,
                         modifier = Modifier.combinedClickable(
                             onClick = {},
                             onLongClick = { onCopyText(song.basicInfo.artist, "曲师") }
@@ -455,69 +500,23 @@ private fun SongHeroHeaderCard(
                 }
             }
 
-            // 3 Fact Pills matching iOS headerCard: BPM | 歌曲分类 | 歌曲 ID
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(IntrinsicSize.Min),
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                    .height(IntrinsicSize.Min)
+                    .clip(RoundedCornerShape(AppTheme.Radius.inset))
+                    .background(surface.copy(alpha = if (isDark) 0.55f else 0.58f)),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                FactPill(
-                    label = "BPM",
-                    value = if (song.basicInfo.bpm > 0) "${song.basicInfo.bpm}" else "—",
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                FactPill(
-                    label = "歌曲分类",
-                    value = MaimaiConstants.shortGenreDisplayName(song.basicInfo.genre),
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                FactPill(
-                    label = "歌曲 ID",
-                    value = if (song.numericId > 0) song.id else "—",
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                    onLongPress = if (song.numericId > 0) {
-                        { onCopyText(song.id, "歌曲 ID") }
-                    } else {
-                        null
-                    }
-                )
-            }
-        }
-
-        if (counterpart != null) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 10.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.18f), CircleShape)
-                    .clickable(
-                        role = Role.Button,
-                        onClick = { onSwitchCounterpart(counterpart) }
-                    )
-                    .padding(horizontal = AppTheme.Space.s, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.SwapHoriz,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(13.dp)
-                )
-                Text(
-                    text = if (counterpart.isDX) "DX" else "标准",
-                    style = AppTheme.AppTypography.caption2Semibold,
-                    color = Color.White.copy(alpha = 0.85f),
-                    maxLines = 1,
-                    softWrap = false
+                SongHeroMetadataColumn("BPM", bpm, Modifier.weight(1f))
+                AppInsetColumnDivider(verticalPadding = AppTheme.Space.s)
+                SongHeroMetadataColumn("歌曲分类", category, Modifier.weight(1f), isNumeric = false)
+                AppInsetColumnDivider(verticalPadding = AppTheme.Space.s)
+                SongHeroMetadataColumn(
+                    title = "歌曲 ID",
+                    value = id ?: "—",
+                    modifier = Modifier.weight(1f),
+                    onCopy = id?.let { { onCopyText(it, "歌曲 ID") } }
                 )
             }
         }
@@ -526,41 +525,33 @@ private fun SongHeroHeaderCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FactPill(
-    label: String,
+private fun SongHeroMetadataColumn(
+    title: String,
     value: String,
     modifier: Modifier = Modifier,
-    onLongPress: (() -> Unit)? = null
+    isNumeric: Boolean = true,
+    onCopy: (() -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(AppTheme.Radius.inset)
+    val interaction = if (onCopy != null) {
+        Modifier.combinedClickable(onClick = {}, onLongClickLabel = "复制歌曲 ID", onLongClick = onCopy)
+    } else {
+        Modifier
+    }
     Column(
         modifier = modifier
-            .clip(shape)
-            .background(Color.Black.copy(alpha = 0.14f), shape)
-            .border(0.8.dp, Color.White.copy(alpha = 0.16f), shape)
-            .let { base ->
-                if (onLongPress != null) {
-                    base.combinedClickable(onClick = {}, onLongClick = onLongPress)
-                } else {
-                    base
-                }
-            }
-            .padding(vertical = AppTheme.Space.s, horizontal = 6.dp),
+            .fillMaxHeight()
+            .then(interaction)
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.s),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
+        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs, Alignment.CenterVertically)
     ) {
-        Text(
-            text = label,
-            style = AppTheme.AppTypography.caption2,
-            color = Color.White.copy(alpha = 0.80f),
-            maxLines = 1
-        )
-        Text(
+        AppAutoShrinkText(title, AppTheme.AppTypography.caption2Semibold, AppTheme.heroSecondaryText, minScale = 0.75f)
+        AppAutoShrinkText(
             text = value,
-            style = AppTheme.AppTypography.rowMetric,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            style = if (isNumeric) AppTheme.AppTypography.rowMetric else AppTheme.AppTypography.rowTitle,
+            color = MaterialTheme.colorScheme.onSurface,
+            minScale = 0.75f
         )
     }
 }
@@ -572,7 +563,6 @@ private fun DifficultySelectorRow(
     selectedChartIndex: Int,
     onSelectChart: (Int) -> Unit
 ) {
-    val isDark = LocalIsDarkTheme.current
     val chipShape = RoundedCornerShape(AppTheme.Radius.chip)
 
     AppDenseFontScale {
@@ -582,48 +572,20 @@ private fun DifficultySelectorRow(
         ) {
             chartsDesc.forEach { chart ->
                 val isSelected = chart.index == selectedChartIndex
-                val isRemaster = chart.difficulty == DifficultyType.REMASTER
                 val badgeTitle = if (song.isUtage) {
                     chart.kanji ?: chart.difficulty.shortName
                 } else {
                     chart.difficulty.shortName
                 }
 
-                val bgColor = when {
-                    isRemaster && isDark && isSelected -> AppTheme.Palette.remasterDarkFill
-                    isRemaster && isDark -> AppTheme.Palette.remasterDarkSubtleFill
-                    isRemaster && isSelected -> Color.White
-                    isRemaster -> Color.White.copy(alpha = 0.65f)
-                    isSelected -> chart.difficulty.solidFill(isDark)
-                    else -> chart.difficulty.color.copy(alpha = if (isDark) 0.26f else 0.14f)
-                }
-
-                val fgColor = when {
-                    isRemaster && isDark && isSelected -> AppTheme.Palette.remasterDarkText
-                    isRemaster && isDark -> AppTheme.Palette.remasterDarkSubtleText
-                    isRemaster -> AppTheme.Palette.chartRemaster
-                    isSelected -> chart.difficulty.readableForeground
-                    isDark -> chart.difficulty.boardMainColor
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
-
-                val borderColor = when {
-                    isRemaster && isDark && !isSelected -> AppTheme.Palette.remasterDarkSubtleBorder
-                    isSelected || isRemaster -> chart.difficulty.color
-                    isDark -> chart.difficulty.color.copy(alpha = 0.75f)
-                    else -> chart.difficulty.color.copy(alpha = 0.45f)
-                }
+                val style = difficultyBadgeAppearance(chart.difficulty, isSelected = isSelected, isSwitcher = true)
 
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .clip(chipShape)
-                        .background(bgColor, chipShape)
-                        .border(
-                            width = if (isSelected) 2.dp else 1.dp,
-                            color = borderColor,
-                            shape = chipShape
-                        )
+                        .background(style.fill, chipShape)
+                        .then(if (style.border != null) Modifier.border(1.dp, style.border, chipShape) else Modifier)
                         .semantics {
                             selected = isSelected
                             contentDescription = "$badgeTitle，等级 ${chart.level}"
@@ -639,13 +601,13 @@ private fun DifficultySelectorRow(
                     AppAutoShrinkText(
                         text = badgeTitle,
                         style = AppTheme.AppTypography.captionBold,
-                        color = fgColor,
+                        color = style.foreground,
                         minScale = 0.72f
                     )
                     AppAutoShrinkText(
                         text = chart.level,
                         style = AppTheme.AppTypography.badge,
-                        color = fgColor,
+                        color = style.foreground,
                         minScale = 0.72f
                     )
                 }
@@ -948,91 +910,73 @@ private fun OverviewSection(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
     ) {
-        // 1. 谱面信息 Card (3 Metric Tiles + 2-Row Inset Group)
+        // 1. 谱面信息 Card (Metric Strip + Chart Rows)
         AppSectionCard(title = "谱面信息") {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                ) {
-                    AppMetricTile(
-                        title = dsTileTitle,
-                        valueSlotHeight = 28.dp,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        val old = chart.oldDs
-                        if (old != null) {
-                            val isUp = old < chart.ds
-                            val deltaColor = if (isUp) AppTheme.Palette.deltaUp else AppTheme.Palette.deltaDown
-                            Box(contentAlignment = Alignment.Center) {
+                AppMetricStrip(
+                    metrics = listOf(
+                        AppMetric(title = dsTileTitle, highlight = true) {
+                            val old = chart.oldDs
+                            if (old != null) {
+                                val isUp = old < chart.ds
+                                val deltaColor = if (isUp) AppTheme.Palette.deltaUp else AppTheme.Palette.deltaDown
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = String.format(Locale.US, "%.1f", chart.ds),
+                                        style = AppTheme.AppTypography.sectionMetric,
+                                        color = deltaColor,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        text = if (isUp) "↑" else "↓",
+                                        style = AppTheme.AppTypography.captionBold,
+                                        color = deltaColor,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterEnd)
+                                            .offset(x = 11.dp)
+                                    )
+                                }
+                            } else {
                                 Text(
                                     text = String.format(Locale.US, "%.1f", chart.ds),
-                                    style = AppTheme.AppTypography.metricDisplay,
-                                    color = deltaColor,
+                                    style = AppTheme.AppTypography.sectionMetric,
+                                    color = AppTheme.accentText,
                                     maxLines = 1
                                 )
-                                Text(
-                                    text = if (isUp) "↑" else "↓",
-                                    style = AppTheme.AppTypography.captionBold,
-                                    color = deltaColor,
+                            }
+                        },
+                        AppMetric(
+                            title = "水鱼拟合定数",
+                            value = fitDiff?.let { String.format(Locale.US, "%.2f", it) } ?: "—"
+                        ),
+                        AppMetric(title = "收录版本") {
+                            val resId = versionAsset?.let { MaimaiConstants.drawableResId(it) }
+                            if (resId != null) {
+                                Image(
+                                    painter = painterResource(resId),
+                                    contentDescription = versionFallback,
+                                    contentScale = ContentScale.Fit,
                                     modifier = Modifier
-                                        .align(Alignment.CenterEnd)
-                                        .offset(x = 11.dp)
+                                        .widthIn(max = 88.dp)
+                                        .height(28.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = versionFallback,
+                                    style = AppTheme.AppTypography.inlineAction,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        } else {
-                            Text(
-                                text = String.format(Locale.US, "%.1f", chart.ds),
-                                style = AppTheme.AppTypography.metricDisplay,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1
-                            )
                         }
-                    }
-
-                    AppMetricTile(
-                        title = "水鱼拟合定数",
-                        valueSlotHeight = 28.dp,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = fitDiff?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
-                            style = AppTheme.AppTypography.metricDisplay,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1
-                        )
-                    }
-
-                    AppMetricTile(
-                        title = "收录版本",
-                        valueSlotHeight = 28.dp,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        val resId = versionAsset?.let { MaimaiConstants.drawableResId(it) }
-                        if (resId != null) {
-                            Image(
-                                painter = painterResource(resId),
-                                contentDescription = versionFallback,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .widthIn(max = 88.dp)
-                                    .height(28.dp)
-                            )
-                        } else {
-                            Text(
-                                text = versionFallback,
-                                style = AppTheme.AppTypography.inlineAction,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
+                    ),
+                    valueSlotHeight = 28.dp
+                )
 
                 if (song.isUtage && !hasCharter) {
                     AppInsetGroup {
@@ -1358,7 +1302,7 @@ private fun ChartToleranceCard(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            AppInsetGroup {
+            AppInsetGroup(style = AppInsetStyle.Filled) {
                 ToleranceRow(label = "音符", values = listOf("Great", "Good", "Miss"), isHeader = true)
                 AppInsetDivider()
                 ToleranceRow(
@@ -1393,74 +1337,25 @@ private fun ChartToleranceCard(
                     modifier = Modifier.padding(top = 2.dp)
                 )
 
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                ) {
-                    // Row 1 (2 cells): Perfect -50 | Perfect -100
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        BreakLossCell(
-                            label = "Perfect",
-                            badge = "-50",
-                            value = pct(p50),
-                            tint = AppTheme.Palette.judgePerfect,
-                            modifier = Modifier.weight(1f)
-                        )
-                        BreakLossCell(
-                            label = "Perfect",
-                            badge = "-100",
-                            value = pct(p100),
-                            tint = AppTheme.Palette.judgePerfect,
-                            modifier = Modifier.weight(1f)
-                        )
+                AppInsetGroup(style = AppInsetStyle.Filled) {
+                    BreakLossRow {
+                        BreakLossCell("Perfect", pct(p50), Modifier.weight(1f), AppTheme.Palette.judgePerfect, "-50")
+                        AppInsetColumnDivider()
+                        BreakLossCell("Perfect", pct(p100), Modifier.weight(1f), AppTheme.Palette.judgePerfect, "-100")
                     }
-
-                    // Row 2 (3 cells): Great 4x | 3x | 2.5x
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        BreakLossCell(
-                            label = "Great",
-                            badge = "4x",
-                            value = pct(g4x),
-                            tint = AppTheme.Palette.judgeGreat,
-                            modifier = Modifier.weight(1f)
-                        )
-                        BreakLossCell(
-                            label = "Great",
-                            badge = "3x",
-                            value = pct(g3x),
-                            tint = AppTheme.Palette.judgeGreat,
-                            modifier = Modifier.weight(1f)
-                        )
-                        BreakLossCell(
-                            label = "Great",
-                            badge = "2.5x",
-                            value = pct(g25x),
-                            tint = AppTheme.Palette.judgeGreat,
-                            modifier = Modifier.weight(1f)
-                        )
+                    AppInsetDivider()
+                    BreakLossRow {
+                        BreakLossCell("Great", pct(g4x), Modifier.weight(1f), AppTheme.Palette.judgeGreat, "4x")
+                        AppInsetColumnDivider()
+                        BreakLossCell("Great", pct(g3x), Modifier.weight(1f), AppTheme.Palette.judgeGreat, "3x")
+                        AppInsetColumnDivider()
+                        BreakLossCell("Great", pct(g25x), Modifier.weight(1f), AppTheme.Palette.judgeGreat, "2.5x")
                     }
-
-                    // Row 3 (2 cells): Good | Miss
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        BreakLossCell(
-                            label = "Good",
-                            value = pct(bGood),
-                            modifier = Modifier.weight(1f)
-                        )
-                        BreakLossCell(
-                            label = "Miss",
-                            value = pct(bMiss),
-                            modifier = Modifier.weight(1f)
-                        )
+                    AppInsetDivider()
+                    BreakLossRow {
+                        BreakLossCell("Good", pct(bGood), Modifier.weight(1f))
+                        AppInsetColumnDivider()
+                        BreakLossCell("Miss", pct(bMiss), Modifier.weight(1f))
                     }
                 }
             }
@@ -1493,6 +1388,15 @@ private fun ChartToleranceCard(
 }
 
 @Composable
+private fun BreakLossRow(content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content
+    )
+}
+
+@Composable
 private fun BreakLossCell(
     label: String,
     value: String,
@@ -1500,39 +1404,34 @@ private fun BreakLossCell(
     tint: Color = Color.Unspecified,
     badge: String? = null
 ) {
-    AppInsetGroup(
-        modifier = modifier,
-        padding = AppTheme.itemSpacing
+    Column(
+        modifier = modifier
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.itemSpacing),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-            ) {
-                Text(
-                    text = label,
-                    style = AppTheme.AppTypography.caption2Bold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                if (badge != null) {
-                    AppCapsuleLabel(
-                        text = badge,
-                        tint = tint,
-                        style = CapsuleStyle.Compact
-                    )
-                }
-            }
-            Text(
-                text = "-$value",
-                style = AppTheme.AppTypography.captionMeta,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
+            AppAutoShrinkText(
+                text = label,
+                style = AppTheme.AppTypography.caption2Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                minScale = 0.75f,
+                modifier = Modifier.weight(1f, fill = false)
             )
+            if (badge != null) {
+                AppCapsuleLabel(text = badge, tint = tint, style = CapsuleStyle.Compact)
+            }
         }
+        AppAutoShrinkText(
+            text = "-$value",
+            style = AppTheme.AppTypography.captionMeta,
+            color = MaterialTheme.colorScheme.onSurface,
+            minScale = 0.8f
+        )
     }
 }
 

@@ -38,6 +38,7 @@ import dev.sorrowrain.maimaidata.components.AppAutoShrinkText
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
+import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppLabeledSliderRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
@@ -163,7 +164,7 @@ fun RatingCalculatorScreen(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                         ) {
-                            AppInsetGroup(padding = AppTheme.Space.m) {
+                            AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)

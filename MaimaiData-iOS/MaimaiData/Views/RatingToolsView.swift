@@ -61,7 +61,7 @@ struct RatingToolsView: View {
                 guard store.activeIdentity != nil else { return }
                 await syncRecords()
             }
-            .appPageBackground()
+            .appTabRootBackground()
             .navigationTitle("Rating 与查分")
             .navigationBarTitleDisplayMode(.inline)
             .statusToast(toast)
@@ -171,8 +171,8 @@ struct RatingToolsView: View {
                             )
                         }
                         Text(hasRecords ? "\(summary.totalRating)" : "—")
-                            .font(AppTheme.Typography.ratingDisplay)
-                            .foregroundStyle(hasRecords ? AppTheme.accentText : Color(.tertiaryLabel))
+                            .font(AppTheme.Typography.ratingHero)
+                            .foregroundStyle(.primary)
                     }
                     Spacer(minLength: 0)
                     Grid(alignment: .trailing, horizontalSpacing: AppTheme.Space.m, verticalSpacing: AppTheme.Space.xs) {
@@ -236,40 +236,40 @@ struct RatingToolsView: View {
     // MARK: - Tools & Best Records
 
     private var toolsCard: some View {
-        AppCard(padding: AppTheme.Space.m) {
-            Grid(horizontalSpacing: AppTheme.Space.s, verticalSpacing: AppTheme.Space.s) {
+        AppCard(padding: AppTheme.Space.l) {
+            Grid(horizontalSpacing: AppTheme.Space.s, verticalSpacing: AppTheme.Space.l) {
                 GridRow {
                     Button {
                         Task { await generateBest50Image() }
                     } label: {
-                        RatingToolTile(title: "生成 B50", assetIcon: "tool_icon_b50", tint: AppTheme.accent, isLoading: isRenderingB50)
+                        RatingToolTile(title: "生成 B50", assetIcon: "tool_icon_b50", isLoading: isRenderingB50)
                     }
                     .disabled(isRenderingB50)
 
                     NavigationLink(value: ToolRoute.calculator) {
-                        RatingToolTile(title: "Ra 计算器", assetIcon: "tool_icon_calculator", tint: AppTheme.Palette.ratingBlue)
+                        RatingToolTile(title: "Ra 计算器", assetIcon: "tool_icon_calculator")
                     }
 
                     NavigationLink(value: ToolRoute.scoreRecommend) {
-                        RatingToolTile(title: "推分规划", assetIcon: "tool_icon_plan", tint: AppTheme.Palette.noteSlide)
+                        RatingToolTile(title: "推分规划", assetIcon: "tool_icon_plan")
                     }
                 }
 
                 GridRow {
                     NavigationLink(value: ToolRoute.versionCheck) {
-                        RatingToolTile(title: "牌子进度", assetIcon: "tool_icon_plate", tint: AppTheme.Palette.ratingPurple)
+                        RatingToolTile(title: "牌子进度", assetIcon: "tool_icon_plate")
                     }
 
                     NavigationLink(value: ToolRoute.levelCheck) {
-                        RatingToolTile(title: "等级进度", assetIcon: "tool_icon_level", tint: AppTheme.Palette.ratingOrange)
+                        RatingToolTile(title: "等级进度", assetIcon: "tool_icon_level")
                     }
 
                     NavigationLink(value: ToolRoute.courseCheck) {
-                        RatingToolTile(title: "段位认定", assetIcon: "tool_icon_course", tint: AppTheme.Palette.noteBreak)
+                        RatingToolTile(title: "段位认定", assetIcon: "tool_icon_course")
                     }
                 }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(RatingToolButtonStyle())
         }
     }
 
@@ -365,21 +365,27 @@ struct RatingToolsView: View {
     }
 }
 
+private struct RatingToolButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(.snappy(duration: 0.16), value: configuration.isPressed)
+    }
+}
+
 private struct RatingToolTile: View {
-    @Environment(\.colorScheme) private var colorScheme
     let title: String
     let assetIcon: String
-    let tint: Color
     var isLoading = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
-        VStack(spacing: 7) {
+        VStack(spacing: 6) {
             if isLoading {
                 ProgressView()
-                    .frame(width: 38, height: 38)
+                    .frame(width: 42, height: 42)
             } else {
-                AppIconTile(assetIcon: assetIcon, tint: tint, size: 38)
+                AppIconTile(assetIcon: assetIcon, role: .brand, size: 42)
             }
             Text(title)
                 .font(AppTheme.Typography.captionBold)
@@ -388,15 +394,9 @@ private struct RatingToolTile: View {
                 .minimumScaleFactor(0.85)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, AppTheme.Space.m)
+        .padding(.vertical, AppTheme.Space.xs)
         .padding(.horizontal, AppTheme.Space.xs)
-        .background(
-            colorScheme == .dark
-                ? AppTheme.Palette.insetDark
-                : AppTheme.Palette.hairline.opacity(0.04),
-            in: shape
-        )
-        .contentShape(shape)
+        .contentShape(RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous))
     }
 }
 

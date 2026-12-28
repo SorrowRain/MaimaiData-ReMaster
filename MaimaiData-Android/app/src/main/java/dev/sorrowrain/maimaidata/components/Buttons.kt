@@ -471,7 +471,7 @@ fun AppSegmentedTrack(
         MaterialTheme.colorScheme.surface
     }
 
-    AppInsetGroup(modifier = modifier, padding = 2.dp) {
+    AppInsetGroup(modifier = modifier, style = AppInsetStyle.Filled, padding = 2.dp) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
             val segmentWidth = maxWidth / segmentCount
             Box(modifier = Modifier.matchParentSize()) {

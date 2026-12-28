@@ -370,6 +370,7 @@ fun VersionCheckScreen(
                         onlyUnfinished = store.checklistOnlyUnfinished,
                         onOnlyUnfinishedChange = { store.checklistOnlyUnfinished = it },
                         isClearGoal = activeScope.goal == PlateCheckScope.Goal.CLEAR,
+                        showsHeroProgress = true,
                         footnote = footnoteText,
                         extraTrailing = {
                             Box {

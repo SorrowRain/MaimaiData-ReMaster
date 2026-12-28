@@ -36,7 +36,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -54,7 +53,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppPasteField
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppSecureField
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.AppTextField
@@ -131,7 +130,7 @@ fun AddIdentitySheet(
                             onClose = requestClose
                         )
 
-                        AppSectionCard(
+                        AppGroupedSection(
                             title = "选择成绩来源",
                             subtitle = "添加后还可以在档案详情里继续绑定其他账号"
                         ) {
@@ -144,7 +143,6 @@ fun AddIdentitySheet(
                                         title = channel.displayName,
                                         subtitle = channel.sourceSubtitle(),
                                         icon = channel.sourceIcon(),
-                                        iconTint = channel.sourceTint(),
                                         showsChevron = true,
                                         onClick = {
                                             navController.navigate(channel.name) { launchSingleTop = true }
@@ -424,7 +422,7 @@ private fun ChannelBindFormContent(
 
         when (channel) {
             SyncChannelKind.SELF_HOSTED -> {
-                AppSectionCard(
+                AppGroupedSection(
                     title = "玩家二维码",
                     subtitle = "用相机扫描，或在微信里长按识别后粘贴文本"
                 ) {
@@ -451,7 +449,7 @@ private fun ChannelBindFormContent(
 
             SyncChannelKind.LXNS -> {
                 if (!secondaryStep) {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "连接落雪咖啡屋",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -499,7 +497,7 @@ private fun ChannelBindFormContent(
                         }
                     }
                 } else {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "连接落雪咖啡屋",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -538,7 +536,7 @@ private fun ChannelBindFormContent(
 
             SyncChannelKind.DIVING_FISH -> {
                 if (!secondaryStep) {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "连接水鱼查分器",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -588,7 +586,7 @@ private fun ChannelBindFormContent(
                         }
                     }
                 } else {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "连接水鱼查分器",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -754,7 +752,7 @@ fun FullSyncSheet(
                     enabled = !isSubmitting
                 )
 
-                AppSectionCard(
+                AppGroupedSection(
                     title = "玩家二维码",
                     subtitle = subtitle
                 ) {
@@ -822,13 +820,6 @@ private fun SyncChannelKind.sourceIcon(): ImageVector =
         SyncChannelKind.SELF_HOSTED -> Icons.Rounded.QrCode2
         SyncChannelKind.LXNS -> Icons.Rounded.PersonAdd
         SyncChannelKind.DIVING_FISH -> Icons.Rounded.BarChart
-    }
-
-private fun SyncChannelKind.sourceTint(): Color =
-    when (this) {
-        SyncChannelKind.SELF_HOSTED -> AppTheme.accent
-        SyncChannelKind.LXNS -> AppTheme.Palette.ratingPurple
-        SyncChannelKind.DIVING_FISH -> AppTheme.Palette.statFC
     }
 
 private fun SyncChannelKind.sourceSubtitle(): String =

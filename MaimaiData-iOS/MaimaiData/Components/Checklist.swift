@@ -45,6 +45,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
     @Binding var displayMode: CheckDisplayMode
     @Binding var onlyUnfinished: Bool
     var isClearGoal: Bool = false
+    var showsHeroProgress: Bool = false
     var footnote: String? = nil
     @ViewBuilder let extraTrailing: () -> ExtraTrailing
 
@@ -53,6 +54,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         displayMode: Binding<CheckDisplayMode>,
         onlyUnfinished: Binding<Bool>,
         isClearGoal: Bool = false,
+        showsHeroProgress: Bool = false,
         footnote: String? = nil,
         @ViewBuilder extraTrailing: @escaping () -> ExtraTrailing = { EmptyView() }
     ) {
@@ -60,6 +62,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         self._displayMode = displayMode
         self._onlyUnfinished = onlyUnfinished
         self.isClearGoal = isClearGoal
+        self.showsHeroProgress = showsHeroProgress
         self.footnote = footnote
         self.extraTrailing = extraTrailing
     }
@@ -83,14 +86,11 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
             }
         } content: {
             VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                if isClearGoal {
-                    AppStatTile(
-                        title: "CLEAR (≥80%)",
-                        value: "\(stats.clearCount)/\(stats.totalCount)",
-                        tint: AppTheme.accent
-                    )
-                    .accessibilityLabel("CLEAR 进度 \(stats.clearCount) / \(stats.totalCount)")
-                } else {
+                if showsHeroProgress || isClearGoal {
+                    let mode: CheckDisplayMode = isClearGoal ? .clear : displayMode
+                    completionHero(for: mode)
+                }
+                if !isClearGoal {
                     AppSegmentedTrack(
                         segmentCount: CheckDisplayMode.standardModes.count,
                         selectedIndex: CheckDisplayMode.standardModes.firstIndex(of: displayMode) ?? 0
@@ -116,26 +116,45 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         .sensoryFeedback(.selection, trigger: onlyUnfinished)
     }
 
-    private func modeSegment(for mode: CheckDisplayMode) -> some View {
-        let count: Int
-        let tint: Color
+    private func completionHero(for mode: CheckDisplayMode) -> some View {
+        let count = appearance(for: mode).count
+        let label = mode == .clear ? "CLEAR (≥80%)" : mode.title
+        let total = stats.totalCount
+        return VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+            Text(label)
+                .font(AppTheme.Typography.caption2Semibold)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text("\(count)/\(total)")
+                .font(AppTheme.Typography.metricHero)
+                .foregroundStyle(.primary)
+                .contentTransition(.numericText())
+                .accessibilityHidden(true)
+            ProgressView(value: Double(count), total: Double(max(1, total)))
+                .tint(AppTheme.accent)
+                .accessibilityLabel("\(label) 进度")
+                .accessibilityValue("\(count) / \(total)")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func appearance(for mode: CheckDisplayMode) -> (count: Int, tint: Color) {
         switch mode {
         case .sss:
-            count = stats.sssCount
-            tint = AppTheme.Palette.statSSS
+            return (stats.sssCount, AppTheme.Palette.statSSS)
         case .fc:
-            count = stats.fcCount
-            tint = AppTheme.Palette.statFC
+            return (stats.fcCount, AppTheme.Palette.statFC)
         case .ap:
-            count = stats.apCount
-            tint = AppTheme.Palette.statAP
+            return (stats.apCount, AppTheme.Palette.statAP)
         case .fsd:
-            count = stats.fsdCount
-            tint = AppTheme.Palette.statFSD
+            return (stats.fsdCount, AppTheme.Palette.statFSD)
         case .clear:
-            count = stats.clearCount
-            tint = AppTheme.accent
+            return (stats.clearCount, AppTheme.accent)
         }
+    }
+
+    private func modeSegment(for mode: CheckDisplayMode) -> some View {
+        let (count, tint) = appearance(for: mode)
         let selected = displayMode == mode
         let isDark = colorScheme == .dark
         return VStack(spacing: 2) {
@@ -207,7 +226,7 @@ struct ChecklistSongTile: View {
                                 .padding(1)
                         }
                     } else {
-                        shape.strokeBorder(difficulty.color, lineWidth: 2.5)
+                        shape.strokeBorder(difficulty.color, lineWidth: 1)
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {

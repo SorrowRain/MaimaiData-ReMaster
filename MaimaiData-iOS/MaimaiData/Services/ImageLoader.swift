@@ -8,6 +8,7 @@ final class CoverImageCache: @unchecked Sendable {
     private static let maxDiskCacheBytes: Int64 = 256 * 1024 * 1024
 
     private let memory = NSCache<NSString, UIImage>()
+    private let ambientMemory = NSCache<NSString, UIImage>()
     private let diskDir: URL
     private let session: URLSession
     private let coordinator = InFlightCoordinator()
@@ -15,6 +16,7 @@ final class CoverImageCache: @unchecked Sendable {
 
     private init() {
         memory.countLimit = 400
+        ambientMemory.countLimit = 256
         memory.totalCostLimit = Self.maxMemoryCostBytes
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         diskDir = caches.appendingPathComponent("MaimaiCovers", isDirectory: true)
@@ -29,6 +31,7 @@ final class CoverImageCache: @unchecked Sendable {
 
     func clearCache() {
         memory.removeAllObjects()
+        ambientMemory.removeAllObjects()
         try? FileManager.default.removeItem(at: diskDir)
         try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
     }
@@ -60,6 +63,26 @@ final class CoverImageCache: @unchecked Sendable {
 
     func cachedMemoryImage(for song: SongData) -> UIImage? {
         memory.object(forKey: cacheKey(for: song) as NSString)
+    }
+
+    /// A memory-only miniature of the displayed jacket, keyed by song and source identity.
+    @MainActor
+    func ambientCover(for song: SongData, from original: UIImage) -> UIImage {
+        let key = "\(song.id)|\(cacheKey(for: song))" as NSString
+        if let cached = ambientMemory.object(forKey: key) { return cached }
+
+        let size = CGSize(width: 24, height: 24)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            context.cgContext.interpolationQuality = .high
+            let scale = max(size.width / original.size.width, size.height / original.size.height)
+            let width = original.size.width * scale
+            let height = original.size.height * scale
+            original.draw(in: CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height))
+        }
+        ambientMemory.setObject(image, forKey: key)
+        return image
     }
 
     func loadCover(song: SongData) async -> UIImage? {
@@ -275,8 +298,9 @@ private actor DiskCacheMaintenance {
 
 struct CoverImageView: View {
     let song: SongData?
+    var onAmbientCover: ((UIImage) -> Void)? = nil
 
-    @State private var image: UIImage?
+    @State private var loaded: (key: String, image: UIImage)?
 
     private var taskKey: String {
         guard let song else { return "" }
@@ -284,7 +308,12 @@ struct CoverImageView: View {
     }
 
     var body: some View {
-        let displayed = image ?? song.flatMap { CoverImageCache.shared.cachedMemoryImage(for: $0) }
+        let key = taskKey
+        let displayed = if let loaded, loaded.key == key {
+            loaded.image
+        } else {
+            song.flatMap { CoverImageCache.shared.cachedMemoryImage(for: $0) }
+        }
         Group {
             if let displayed {
                 Image(uiImage: displayed)
@@ -296,19 +325,23 @@ struct CoverImageView: View {
                     .aspectRatio(contentMode: .fill)
             }
         }
-        .task(id: taskKey) {
+        .task(id: key) { @MainActor in
             guard let song else {
-                image = nil
+                loaded = nil
                 return
             }
-            if let mem = CoverImageCache.shared.cachedMemoryImage(for: song) {
-                image = mem
-                return
+            let cache = CoverImageCache.shared
+            let original: UIImage?
+            if let cached = cache.cachedMemoryImage(for: song) {
+                original = cached
+            } else {
+                original = await cache.loadCover(song: song)
             }
-            image = nil
-            if let loaded = await CoverImageCache.shared.loadCover(song: song) {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    image = loaded
+            guard !Task.isCancelled, let original else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                loaded = (key, original)
+                if let onAmbientCover {
+                    onAmbientCover(cache.ambientCover(for: song, from: original))
                 }
             }
         }

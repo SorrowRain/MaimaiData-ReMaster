@@ -9,7 +9,7 @@ struct RatingTierTable: View {
     var region: MaimaiConstants.ServerRegion = .cn
 
     var body: some View {
-        AppInsetGroup {
+        AppInsetGroup(style: .filled) {
             VStack(spacing: 0) {
                 HStack(spacing: AppTheme.Space.s) {
                     Text("达成率 / 等级")

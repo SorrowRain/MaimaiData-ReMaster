@@ -37,7 +37,7 @@ struct SearchFilterSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
                     // 1. 等级 / 定数双滑块 + 排序
-                    AppSectionCard(title: levelHeaderText) {
+                    AppGroupedSection(title: levelHeaderText) {
                         Menu {
                             Picker("排序", selection: $draft.sortOption) {
                                 ForEach(SongSortOption.allCases) { opt in
@@ -48,7 +48,7 @@ struct SearchFilterSheet: View {
                             AppMenuCapsule(title: draft.sortOption.rawValue)
                         }
                     } content: {
-                        AppInsetGroup(padding: AppTheme.Space.m) {
+                        AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
                             VStack(spacing: AppTheme.Space.m) {
                                 // 第一条：等级 / 整数
                                 AppLabeledSliderRow(
@@ -81,7 +81,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 2. 分类
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "歌曲分类",
                         subtitle: draft.selectedGenres.isEmpty ? "默认包含除宴会场外的全部分类" : "已选 \(draft.selectedGenres.count) 项"
                     ) {
@@ -105,7 +105,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 3. 版本
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "收录版本",
                         subtitle: draft.selectedVersions.isEmpty ? "全部版本" : "已选 \(draft.selectedVersions.count) 个版本"
                     ) {
@@ -129,7 +129,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "定数调整",
                         subtitle: draft.constantChangeFilters.isEmpty ? nil : "已选 \(draft.constantChangeFilters.count) 项"
                     ) {

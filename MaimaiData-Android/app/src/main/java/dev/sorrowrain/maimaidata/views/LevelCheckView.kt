@@ -400,7 +400,7 @@ fun LevelCheckScreen(
                                                     start = AppTheme.cardPadding,
                                                     top = AppTheme.cardPadding,
                                                     end = AppTheme.cardPadding,
-                                                    bottom = AppTheme.Space.m
+                                                    bottom = 14.dp
                                                 )
                                         ) {
                                             AppSectionHeader(

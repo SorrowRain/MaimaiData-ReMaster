@@ -37,7 +37,7 @@ fun RatingTierTable(
     region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
     modifier: Modifier = Modifier
 ) {
-    AppInsetGroup(modifier = modifier) {
+    AppInsetGroup(modifier = modifier, style = AppInsetStyle.Filled) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

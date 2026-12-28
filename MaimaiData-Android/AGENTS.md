@@ -19,7 +19,7 @@
 
 ## 2. 设计规范（查阅源码，不抄表）
 
-- **令牌与实色收敛**：禁在 `views/` 散写 `Color(0xFF...)`，颜色走 `AppTheme` 与 `MaterialTheme.colorScheme`；主次按钮用实色语义填充、去多余外描边。字号走 `AppTypography`，层级查 `theme/AppTheme.kt`，禁业务处裸字面量魔数。
+- **令牌与实色收敛**：中性背景与容器统一使用冷灰蓝（cool-slate）色系，街机领域色十六进制值仍锁定；禁在 `views/` 散写 `Color(0xFF...)`，颜色走 `AppTheme` 与 `MaterialTheme.colorScheme`；主次按钮用实色语义填充、去多余外描边。字号走 `AppTypography`，层级查 `theme/AppTheme.kt`，禁业务处裸字面量魔数。
 - **内嵌列表**：`AppInsetGroup` 无描边柔和实底、统一裁切 `Radius.inset`，行间用通栏 `HorizontalDivider`（禁左缩进留白），选中态统一用 `Modifier.appInsetRowHighlight` 绘显式矩形底色，禁对行裸叠圆角背景。
 - **组件先查后写**：先查 `components/`（容器/插入行、按钮与分段、徽章与曲绘、工具表格、进度表、表单含 `AppSlider`、反馈弹窗/Toast）与 `bridges/` 既有件，优先复用。`AppSegmentedTrack` 为详情/计算器/进度表共用底槽与滑动块，`AppSegmentedPager` 契约见第 3 节。
 - **R8-safe 资源映射**：版本/贴图资源名到 `R.drawable` 的查找必须经编译期显式 `drawableMap`（`models/MaimaiConstants.kt`，零反射），禁反射或按名动态查资源（R8 下不安全）。

@@ -135,7 +135,7 @@ struct SongListView: View {
                     }
                 }
             }
-            .appPageBackground()
+            .appTabRootBackground()
             .background(
                 TabCrossfadeBridge(selectedTab: selectedTab)
                     .frame(width: 0, height: 0)
@@ -390,19 +390,17 @@ private struct SongRowView: View {
     let isFavorite: Bool
 
     var body: some View {
-        let colors = MaimaiConstants.genreColors(for: song.basicInfo.genre)
         AppCard(padding: AppTheme.compactCardPadding) {
             HStack(alignment: .center, spacing: AppTheme.Space.m) {
                 SongCoverBadgeView(
                     song: song,
-                    size: .list,
-                    borderColor: colors.stroke
+                    size: .list
                 )
 
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .top, spacing: 6) {
                         Text(song.title)
-                            .font(AppTheme.Typography.songTitle)
+                            .font(AppTheme.Typography.songRowTitle)
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)

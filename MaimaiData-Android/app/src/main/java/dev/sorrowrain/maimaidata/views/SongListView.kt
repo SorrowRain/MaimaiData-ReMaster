@@ -34,6 +34,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FilterList
@@ -41,7 +42,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,12 +69,13 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
-import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppFavoriteButton
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
+import dev.sorrowrain.maimaidata.components.AppNoticeBanner
+import dev.sorrowrain.maimaidata.components.AppTabRootBackground
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.ChartTypeBadge
@@ -83,19 +84,18 @@ import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
 import dev.sorrowrain.maimaidata.components.GenreCapsuleTag
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
 import dev.sorrowrain.maimaidata.components.SyncStatusBanner
+import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
-import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
 import dev.sorrowrain.maimaidata.models.SongSortOption
 import dev.sorrowrain.maimaidata.services.DataSyncNotice
 import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.services.SongFilter
-import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
-import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 private val SongFilterCriteriaSaver = listSaver<SongFilterCriteria, Any>(
     save = { c ->
@@ -169,11 +169,12 @@ fun SongListScreen(
         }
     }
 
-    AppPageBackground {
+    AppTabRootBackground {
         Scaffold(
             topBar = {
                 AppTopBar(
                     title = "${store.serverRegion.shortName}曲库",
+                    showsTabRootBackground = true,
                     titleMenu = { dismiss ->
                         MaimaiConstants.ServerRegion.entries.forEach { region ->
                             DropdownMenuItem(
@@ -728,8 +729,6 @@ private fun SongRowCard(
     isFavorite: Boolean,
     onClick: () -> Unit
 ) {
-    val colors = MaimaiConstants.genreColors(song.basicInfo.genre)
-
     AppCard(
         padding = AppTheme.compactCardPadding,
         onClick = onClick
@@ -739,11 +738,7 @@ private fun SongRowCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            SongCoverBadgeView(
-                song = song,
-                sizeDp = 64.dp,
-                borderColor = colors.stroke
-            )
+            SongCoverBadgeView(song = song)
 
             Column(
                 modifier = Modifier.weight(1f)
@@ -761,7 +756,7 @@ private fun SongRowCard(
                     ) {
                         Text(
                             text = song.title,
-                            style = AppTheme.AppTypography.songTitle,
+                            style = AppTheme.AppTypography.songRowTitle,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
@@ -788,7 +783,6 @@ private fun SongRowCard(
 
                 Spacer(modifier = Modifier.height(5.dp))
 
-                // Line 2: GenreCapsuleTag
                 GenreCapsuleTag(genre = song.basicInfo.genre)
 
                 Spacer(modifier = Modifier.height(7.dp))

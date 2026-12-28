@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Global design tokens for MaimaiData.
 ///
@@ -6,6 +7,7 @@ import SwiftUI
 /// 1. All colors, corner radii, spacing scales, and font styles must come from `AppTheme`.
 /// 2. Game-domain colors in `Palette` (difficulty, genre, note types, judgments) match the
 ///    maimai DX visual identity and must not be altered arbitrarily.
+///    Neutral surfaces are a cool-slate family; domain hues stay locked.
 /// 3. `Typography` defines semantic text roles rather than one-off view-specific font literals.
 enum AppTheme {
     // MARK: - Brand & Accent Colors
@@ -19,12 +21,20 @@ enum AppTheme {
     static let favoritePink = Palette.noteBreak
     static let destructive = Color(.systemRed)
     static let warning = Color(.systemOrange)
+    /// Secondary text over the Song Detail hero composition (artist, metadata labels).
+    static let heroSecondaryText = Color.adaptive(light: Color(hex: 0x5F6368), dark: Color(hex: 0xC8CAD0))
+
+    static func cardSurfaceColor(isDark: Bool, surfaceLevel: AppSurfaceLevel, useRaisedSurface: Bool = false) -> Color {
+        if !isDark { return Palette.surfaceLight }
+        if useRaisedSurface { return Palette.raisedDark }
+        return surfaceLevel == .sheet ? Palette.sheetCardDark : Palette.surfaceDark
+    }
 
     static func accentText(for surfaceLevel: AppSurfaceLevel) -> Color {
         surfaceLevel == .sheet ? accentTextElevated : accentText
     }
 
-    // MARK: - Semantic Palette (game terms + shared surfaces; values are locked)
+    // MARK: - Semantic Palette (domain hues are locked; neutral surfaces are cool-slate)
     enum Palette {
         // Notes
         static let noteTap = Color(hex: 0x12B4FF)
@@ -99,18 +109,23 @@ enum AppTheme {
         static let statAP = Color(hex: 0xC85A00)
         static let statFSD = Color(hex: 0x0A6BA1)
 
-        // Neutral dark & light surfaces
-        static let pageDark = Color(hex: 0x0F0F10)
-        static let surfaceDark = Color(hex: 0x1A1A1C)
-        static let insetDark = Color(hex: 0x242427)
-        static let sheetDark = Color(hex: 0x1C1C1E)
-        static let sheetCardDark = Color(hex: 0x2A2A2D)
-        static let sheetInsetDark = Color(hex: 0x343437)
-        static let raisedDark = Color(hex: 0x2E2E32)
+        // Neutral dark & light surfaces (cool-slate)
+        static let pageDark = Color(hex: 0x0B0D12)
+        static let surfaceDark = Color(hex: 0x171A21)
+        static let insetDark = Color(hex: 0x21252E)
+        static let sheetDark = Color(hex: 0x10131A)
+        static let sheetCardDark = Color(hex: 0x181C24)
+        static let sheetInsetDark = Color(hex: 0x222731)
+        static let raisedDark = Color(hex: 0x2C313D)
 
-        static let pageLight = Color(hex: 0xF2F2F7)
-        static let sheetLight = Color(hex: 0xF2F2F7)
+        static let pageLight = Color(hex: 0xEEF0F5)
+        static let surfaceLight = Color.white
+        static let insetLight = Color(hex: 0xF4F5F9)
+        static let sheetLight = Color(hex: 0xEEF0F5)
         static let sheetBackground = Color.adaptive(light: sheetLight, dark: sheetDark)
+
+        static let cardBorderLight = Color.black.opacity(0.04)
+        static let cardBorderDark = Color.white.opacity(0.05)
 
         static let hairline = Color.black
         static let genreGameCardFill = Color(hex: 0x398428)
@@ -145,15 +160,29 @@ enum AppTheme {
     }
 
     // MARK: - Semantic Typography Hierarchy
-    // Visual hierarchy: 34pt Rating > 20pt Hero > 17pt Card Title > 15pt Row / Input > 13pt Cell > 12pt Caption / Inline Action > 11pt Badge
+    // Visual hierarchy: 44pt Rating > 34pt Metric > 24pt Detail Title > 20pt Hero > 17pt Card Title > 16pt Song Row > 15pt Row / Input > 13pt Cell > 12pt Caption / Inline Action > 11pt Badge
     enum Typography {
-        // 1. Hero & Section Headers (34pt / 20pt / 17pt)
-        static let ratingDisplay = Font.largeTitle.weight(.bold).monospacedDigit()
+        // 0. Screen Anchors (one per screen: 44pt / 34pt / 24pt / 16pt)
+        static var ratingHero: Font {
+            scaledSystem(size: 44, weight: .bold, relativeTo: .largeTitle).monospacedDigit()
+        }
+        static let metricHero = Font.largeTitle.weight(.bold).monospacedDigit()
+        static var detailHeroTitle: Font {
+            scaledSystem(size: 24, weight: .bold, relativeTo: .title2)
+        }
+        static let songRowTitle = Font.callout.weight(.semibold)
+
+        /// Point sizes without a system text style, still scaled with Dynamic Type.
+        private static func scaledSystem(size: CGFloat, weight: UIFont.Weight, relativeTo style: UIFont.TextStyle) -> Font {
+            Font(UIFontMetrics(forTextStyle: style).scaledFont(for: .systemFont(ofSize: size, weight: weight)))
+        }
+
+        // 1. Hero & Section Headers (20pt / 17pt)
         static let heroTitle = Font.title3.weight(.bold).monospacedDigit()
         /// Proportional 20pt bold for centered KPI metric tiles (avoids tabular '1' left-sidebearing shift).
         static let metricDisplay = Font.title3.weight(.bold)
         static let sectionMetric = Font.headline.weight(.bold).monospacedDigit()
-        static let cardTitle = Font.headline
+        static let cardTitle = Font.headline.weight(.bold)
 
         // 2. Row, Button & Input Content (15pt)
         static let songTitle = Font.subheadline.weight(.semibold)
@@ -163,7 +192,8 @@ enum AppTheme {
         static let rowMetric = Font.subheadline.weight(.bold).monospacedDigit()
         static let body = Font.subheadline
 
-        // 3. Compact Record Cells (13pt)
+        // 3. Compact Record Cells & Outside Section Headers (13pt)
+        static let sectionHeader = Font.footnote.weight(.semibold)
         static let cellTitle = Font.footnote.weight(.semibold)
         static let cellMetric = Font.footnote.weight(.medium).monospacedDigit()
 

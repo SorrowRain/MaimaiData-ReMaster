@@ -55,26 +55,21 @@ struct AppCard<Content: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
-        let darkFill: Color = if useRaisedSurface {
-            AppTheme.Palette.raisedDark
-        } else if surfaceLevel == .sheet {
-            AppTheme.Palette.sheetCardDark
-        } else {
-            AppTheme.Palette.surfaceDark
-        }
+        let surface = AppTheme.cardSurfaceColor(
+            isDark: colorScheme == .dark,
+            surfaceLevel: surfaceLevel,
+            useRaisedSurface: useRaisedSurface
+        )
 
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                colorScheme == .dark ? darkFill : Color.white,
-                in: shape
-            )
+            .background(surface, in: shape)
             .overlay {
                 shape.strokeBorder(
                     colorScheme == .dark
-                        ? Color.white.opacity(0.07)
-                        : Color.black.opacity(0.06),
+                        ? AppTheme.Palette.cardBorderDark
+                        : AppTheme.Palette.cardBorderLight,
                     lineWidth: 1
                 )
             }
@@ -116,20 +111,14 @@ struct AppSectionHeader<Trailing: View>: View {
     }
 
     private func titleBlock() -> some View {
-        HStack(alignment: .center, spacing: AppTheme.Space.s) {
-            Capsule()
-                .fill(AppTheme.accent.gradient)
-                .frame(width: 4, height: 16)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(AppTheme.Typography.cardTitle)
-                    .foregroundStyle(.primary)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                }
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(AppTheme.Typography.cardTitle)
+                .foregroundStyle(.primary)
+            if let subtitle {
+                Text(subtitle)
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -167,7 +156,7 @@ struct AppSectionCard<Trailing: View, Content: View>: View {
 
     var body: some View {
         AppCard(padding: padding) {
-            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
+            VStack(alignment: .leading, spacing: 14) {
                 AppSectionHeader(title: title, subtitle: subtitle) {
                     trailing()
                 }
@@ -178,27 +167,195 @@ struct AppSectionCard<Trailing: View, Content: View>: View {
     }
 }
 
+/// Settings / form grouped section: muted outside title above an `AppCard` (Apple `.insetGrouped` pattern).
+struct AppGroupedSection<Trailing: View, Content: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    var footer: String? = nil
+    var padding: CGFloat = AppTheme.cardPadding
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let content: () -> Content
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        footer: String? = nil,
+        padding: CGFloat = AppTheme.cardPadding,
+        @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.footer = footer
+        self.padding = padding
+        self.trailing = trailing
+        self.content = content
+    }
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        footer: String? = nil,
+        padding: CGFloat = AppTheme.cardPadding,
+        @ViewBuilder content: @escaping () -> Content
+    ) where Trailing == EmptyView {
+        self.init(
+            title: title,
+            subtitle: subtitle,
+            footer: footer,
+            padding: padding,
+            trailing: { EmptyView() },
+            content: content
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: AppTheme.Space.s) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(AppTheme.Typography.sectionHeader)
+                        .foregroundStyle(.secondary)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: AppTheme.Space.s)
+                trailing()
+            }
+            .padding(.horizontal, 6)
+
+            AppCard(padding: padding) {
+                content()
+            }
+
+            if let footer {
+                Text(footer)
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 6)
+            }
+        }
+        .padding(.top, AppTheme.Space.xs)
+    }
+}
+
+enum AppInsetStyle {
+    /// Transparent, unclipped list: rows align with the surrounding card content.
+    case plain
+    /// Soft inset fill + rounded clip for metric strips, segmented tracks,
+    /// form input groups and tables with highlighted rows.
+    case filled
+}
+
+private struct AppInsetRowPaddingKey: EnvironmentKey {
+    static let defaultValue: CGFloat = AppTheme.Space.m
+}
+
+extension EnvironmentValues {
+    /// Horizontal padding rows apply inside the enclosing `AppInsetGroup` (zero in `.plain` groups).
+    var appInsetRowPadding: CGFloat {
+        get { self[AppInsetRowPaddingKey.self] }
+        set { self[AppInsetRowPaddingKey.self] = newValue }
+    }
+}
+
 struct AppInsetGroup<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.appSurfaceLevel) private var surfaceLevel
+    var style: AppInsetStyle = .plain
     var padding: CGFloat = 0
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
-        let darkFill = surfaceLevel == .sheet
-            ? AppTheme.Palette.sheetInsetDark
-            : AppTheme.Palette.insetDark
-        content()
-            .padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                colorScheme == .dark
-                    ? darkFill
-                    : AppTheme.Palette.hairline.opacity(0.04),
-                in: shape
-            )
-            .clipShape(shape)
+        switch style {
+        case .plain:
+            content()
+                .padding(padding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // Reclaim 10pt top/bottom optical slack only for unpadded row lists (48pt rows).
+                .padding(.vertical, padding == 0 ? -10 : 0)
+                .environment(\.appInsetRowPadding, 0)
+        case .filled:
+            let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
+            let darkFill = surfaceLevel == .sheet
+                ? AppTheme.Palette.sheetInsetDark
+                : AppTheme.Palette.insetDark
+            content()
+                .padding(padding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    colorScheme == .dark ? darkFill : AppTheme.Palette.insetLight,
+                    in: shape
+                )
+                .clipShape(shape)
+                .environment(\.appInsetRowPadding, AppTheme.Space.m)
+        }
+    }
+}
+
+/// One column of an `AppMetricStrip`.
+struct AppMetric {
+    let title: String
+    var highlight: Bool
+    let content: AnyView
+
+    init<Content: View>(title: String, highlight: Bool = false, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.highlight = highlight
+        self.content = AnyView(content())
+    }
+
+    init(title: String, value: String, highlight: Bool = false) {
+        self.init(title: title, highlight: highlight) {
+            Text(value)
+                .font(AppTheme.Typography.sectionMetric)
+                .foregroundStyle(highlight ? AppTheme.accentText : .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+    }
+}
+
+/// Side-by-side metrics on one filled strip, separated by hairline vertical dividers.
+struct AppMetricStrip: View {
+    let metrics: [AppMetric]
+    var valueSlotHeight: CGFloat? = nil
+
+    var body: some View {
+        AppInsetGroup(style: .filled) {
+            HStack(spacing: 0) {
+                ForEach(Array(metrics.enumerated()), id: \.offset) { index, metric in
+                    if index > 0 {
+                        AppInsetColumnDivider(verticalPadding: AppTheme.Space.m)
+                    }
+                    column(metric)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func column(_ metric: AppMetric) -> some View {
+        VStack(alignment: .center, spacing: 5) {
+            Text(metric.title)
+                .font(AppTheme.Typography.caption2Semibold)
+                .foregroundStyle(metric.highlight ? AppTheme.accentText : .secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+            if let valueSlotHeight {
+                metric.content
+                    .frame(maxWidth: .infinity, minHeight: valueSlotHeight, maxHeight: valueSlotHeight, alignment: .center)
+            } else {
+                metric.content
+            }
+        }
+        .padding(.horizontal, AppTheme.Space.s)
+        .padding(.vertical, AppTheme.Space.m)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 
@@ -210,37 +367,72 @@ struct AppInsetDivider: View {
     }
 }
 
-struct AppIconTile: View {
-    let icon: String
-    let tint: Color
-    var size: CGFloat = 34
-    var assetIcon: String? = nil
+/// Hairline separator for cells in a content-height `HStack`.
+struct AppInsetColumnDivider: View {
+    var verticalPadding: CGFloat = 0
 
-    init(icon: String = "", assetIcon: String? = nil, tint: Color, size: CGFloat = 34) {
+    var body: some View {
+        Divider().padding(.vertical, verticalPadding)
+    }
+}
+
+/// Semantic tint of an `AppIconTile`; ordinary rows default to `.brand`.
+enum AppIconTileRole {
+    case brand
+    case destructive
+    case warning
+    case success
+
+    fileprivate var foreground: Color {
+        switch self {
+        case .brand: return Color.adaptive(light: AppTheme.accent, dark: AppTheme.accentBrightElevated)
+        case .destructive: return AppTheme.destructive
+        case .warning: return AppTheme.warning
+        case .success: return Color.adaptive(light: AppTheme.Palette.deltaDown, dark: AppTheme.Palette.noteSlide)
+        }
+    }
+
+    fileprivate var base: Color {
+        self == .brand ? AppTheme.accent : foreground
+    }
+}
+
+/// Soft-tinted glyph tile with a semantic role or an explicit tint.
+struct AppIconTile: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let icon: String
+    var assetIcon: String? = nil
+    var role: AppIconTileRole = .brand
+    var tint: Color? = nil
+    var size: CGFloat = 32
+
+    init(icon: String = "", assetIcon: String? = nil, role: AppIconTileRole = .brand, tint: Color? = nil, size: CGFloat = 32) {
         self.icon = icon
+        self.assetIcon = assetIcon
+        self.role = role
         self.tint = tint
         self.size = size
-        self.assetIcon = assetIcon
     }
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let foreground = tint.map { isDark ? $0.brightened(toAtLeast: 0.90, maxSaturation: 0.65) : $0 } ?? role.foreground
         Group {
             if let assetIcon {
                 Image(assetIcon)
                     .renderingMode(.template)
                     .resizable()
-                    .scaledToFit()
-                    .frame(width: size * 0.56, height: size * 0.56)
-                    .foregroundStyle(.white)
             } else {
                 Image(systemName: icon)
-                    .font(AppTheme.Typography.subheadlineBold)
-                    .foregroundStyle(.white)
+                    .resizable()
             }
         }
+        .scaledToFit()
+        .frame(width: size * 0.56, height: size * 0.56)
+        .foregroundStyle(foreground)
         .frame(width: size, height: size)
         .background(
-            tint.gradient,
+            (tint ?? role.base).opacity(isDark ? 0.22 : 0.14),
             in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
         )
         .accessibilityHidden(true)
@@ -249,6 +441,7 @@ struct AppIconTile: View {
 
 /// Standard row inside `AppInsetGroup` (leading optional icon + title/subtitle + trailing control/chevron).
 struct AppInsetRow<Leading: View, Trailing: View>: View {
+    @Environment(\.appInsetRowPadding) private var rowPadding
     let title: String
     var subtitle: String? = nil
     var monospacedSubtitle: Bool = false
@@ -291,7 +484,7 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
 
     init(
         icon: String,
-        iconColor: Color,
+        iconRole: AppIconTileRole = .brand,
         title: String,
         subtitle: String? = nil,
         showsChevron: Bool = true
@@ -302,7 +495,7 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
             showsChevron: showsChevron,
             leading: {
                 AnyView(
-                    AppIconTile(icon: icon, tint: iconColor)
+                    AppIconTile(icon: icon, role: iconRole)
                 )
             },
             trailing: { EmptyView() }
@@ -335,9 +528,9 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
                     .foregroundStyle(.tertiary)
             }
         }
-        .padding(.horizontal, AppTheme.Space.m)
+        .padding(.horizontal, rowPadding)
         .padding(.vertical, AppTheme.itemSpacing)
-        .frame(minHeight: AppTheme.rowMinHeight)
+        .frame(minHeight: rowPadding == 0 ? 48 : AppTheme.rowMinHeight)
         .contentShape(Rectangle())
     }
 }
@@ -373,6 +566,7 @@ struct AppExternalLinkRow: View {
 
 /// Standard toggle switch row inside `AppInsetGroup`.
 struct AppInsetToggleRow: View {
+    @Environment(\.appInsetRowPadding) private var rowPadding
     let title: String
     @Binding var isOn: Bool
 
@@ -380,8 +574,9 @@ struct AppInsetToggleRow: View {
         Toggle(title, isOn: $isOn)
             .font(AppTheme.Typography.rowTitle)
             .tint(AppTheme.accent)
-            .padding(.horizontal, AppTheme.Space.m)
-            .frame(minHeight: AppTheme.rowMinHeight)
+            .padding(.horizontal, rowPadding)
+            .padding(.vertical, rowPadding == 0 ? AppTheme.itemSpacing : 0)
+            .frame(minHeight: rowPadding == 0 ? 48 : AppTheme.rowMinHeight)
     }
 }
 
@@ -508,5 +703,35 @@ extension View {
     /// while `AppInsetGroup.clipShape` cleanly rounds only the outer corners of the first/last rows.
     func appInsetRowHighlight(_ isHighlighted: Bool, tint: Color = AppTheme.accent) -> some View {
         modifier(InsetRowHighlightModifier(isHighlighted: isHighlighted, tint: tint))
+    }
+}
+
+/// Page background for the three tab roots: a static, non-scrolling brand-blue wash
+/// over the top 280pt that fades into the page color.
+struct AppTabRootBackground: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            AppPageBackground()
+            LinearGradient(
+                colors: [
+                    AppTheme.accent.opacity(colorScheme == .dark ? 0.10 : 0.06),
+                    AppTheme.accent.opacity(0)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 280)
+        }
+        .ignoresSafeArea()
+    }
+}
+
+extension View {
+    func appTabRootBackground() -> some View {
+        background {
+            AppTabRootBackground()
+        }
     }
 }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SongDetailView: View {
     private enum DetailTab: Int, CaseIterable {
@@ -17,12 +18,14 @@ struct SongDetailView: View {
 
     @Environment(DataStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.appSurfaceLevel) private var surfaceLevel
 
     @State private var currentSong: SongData
     @State private var selectedChartIndex: Int
     @State private var showCoverZoom = false
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
+    @State private var ambientCover: (song: SongData, image: UIImage)?
 
     init(song: SongData, initialDifficulty: DifficultyType? = nil) {
         _currentSong = State(initialValue: song)
@@ -40,12 +43,11 @@ struct SongDetailView: View {
     }
 
     var body: some View {
-        let genreColors = MaimaiConstants.genreColors(for: currentSong.basicInfo.genre)
         let isFav = store.isFavorite(currentSong)
 
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                headerCard(genreColors: genreColors)
+                headerCard
                     .padding(.horizontal, AppTheme.pagePadding)
 
                 if !chartsDesc.isEmpty {
@@ -258,80 +260,94 @@ struct SongDetailView: View {
 
     // MARK: - Hero Header Card
 
-    private func headerCard(genreColors: (bg: Color, stroke: Color)) -> some View {
-        let cardFill = MaimaiConstants.genreCardFill(for: currentSong.basicInfo.genre)
+    private var headerCard: some View {
+        let song = currentSong
+        let counterpart = store.counterpartSong(for: song)
+        let genre = MaimaiConstants.genreColors(for: song.basicInfo.genre).bg
+        let isDark = colorScheme == .dark
+        let surface = AppTheme.cardSurfaceColor(isDark: isDark, surfaceLevel: surfaceLevel)
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
-        let counterpart = store.counterpartSong(for: currentSong)
+        let bpm = song.basicInfo.bpm > 0 ? "\(song.basicInfo.bpm)" : "—"
+        let category = MaimaiConstants.shortGenreDisplayName(for: song.basicInfo.genre)
+        let id = song.numericId > 0 ? song.id : nil
 
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 14) {
-                Button {
-                    showCoverZoom = true
-                } label: {
+        return VStack(alignment: .leading, spacing: AppTheme.cardPadding) {
+            HStack(spacing: AppTheme.Space.m) {
+                Button { showCoverZoom = true } label: {
                     SongCoverBadgeView(
-                        song: currentSong,
+                        song: song,
                         size: .hero,
-                        borderColor: genreColors.stroke,
-                        showCornerTypeBadge: true
+                        showCornerTypeBadge: true,
+                        onAmbientCover: { ambientCover = (song, $0) }
                     )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("放大查看《\(currentSong.title)》封面")
+                .accessibilityLabel("放大查看《\(song.title)》封面")
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(currentSong.title)
-                        .font(AppTheme.Typography.heroTitle)
-                        .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                    if let counterpart {
+                        counterpartSwitchBadge(to: counterpart)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    Text(song.title)
+                        .font(AppTheme.Typography.detailHeroTitle)
+                        .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.trailing, counterpart != nil ? 56 : 0)
-                        .modifier(CopyableContextModifier(value: currentSong.title, label: "歌曲名", onCopy: copyText))
-
-                    Text(currentSong.basicInfo.artist)
+                        .modifier(CopyableContextModifier(value: song.title, label: "歌曲名", onCopy: copyText))
+                    Text(song.basicInfo.artist)
                         .font(AppTheme.Typography.body)
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(AppTheme.heroSecondaryText)
                         .fixedSize(horizontal: false, vertical: true)
-                        .modifier(CopyableContextModifier(value: currentSong.basicInfo.artist, label: "曲师", onCopy: copyText))
+                        .modifier(CopyableContextModifier(value: song.basicInfo.artist, label: "曲师", onCopy: copyText))
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: AppTheme.Space.s) {
-                factPill(
-                    label: "BPM",
-                    value: currentSong.basicInfo.bpm > 0 ? "\(currentSong.basicInfo.bpm)" : "—"
-                )
-                factPill(
-                    label: "歌曲分类",
-                    value: MaimaiConstants.shortGenreDisplayName(for: currentSong.basicInfo.genre)
-                )
-                factPill(label: "歌曲 ID", value: currentSong.numericId > 0 ? currentSong.id : "—")
-                    .modifier(
-                        CopyableContextModifier(
-                            value: currentSong.numericId > 0 ? currentSong.id : nil,
-                            label: "歌曲 ID",
-                            onCopy: copyText
-                        )
-                    )
+            HStack(spacing: 0) {
+                SongHeroMetadataColumn(title: "BPM", value: bpm)
+                AppInsetColumnDivider(verticalPadding: AppTheme.Space.s)
+                SongHeroMetadataColumn(title: "歌曲分类", value: category, isNumeric: false)
+                AppInsetColumnDivider(verticalPadding: AppTheme.Space.s)
+                SongHeroMetadataColumn(title: "歌曲 ID", value: id ?? "—")
+                    .modifier(CopyableContextModifier(value: id, label: "歌曲 ID", onCopy: copyText))
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .background(
+                surface.opacity(isDark ? 0.55 : 0.58),
+                in: RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
+            )
         }
         .padding(AppTheme.cardPadding)
-        .background(
-            LinearGradient(
-                colors: [cardFill, cardFill.opacity(0.84)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: shape
-        )
-        .overlay(
-            shape.strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-        )
-        .overlay(alignment: .topTrailing) {
-            if let counterpart {
-                counterpartSwitchBadge(to: counterpart)
-                    .padding(.top, 10)
-                    .padding(.trailing, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            ZStack {
+                surface
+                if let ambientCover, ambientCover.song.id == song.id,
+                   ambientCover.song.remoteCoverName == song.remoteCoverName,
+                   ambientCover.song.preferRemoteCover == song.preferRemoteCover {
+                    GeometryReader { geometry in
+                        Image(uiImage: ambientCover.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                    }
+                    .opacity(0.35)
+                    .accessibilityHidden(true)
+                }
+                LinearGradient(
+                    colors: [genre.opacity(isDark ? 0.35 : 0.22), genre.opacity(0)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                LinearGradient(colors: [surface.opacity(0), surface.opacity(0.7)], startPoint: .leading, endPoint: .trailing)
             }
+            .clipShape(shape)
+        }
+        .overlay {
+            shape.strokeBorder(isDark ? AppTheme.Palette.cardBorderDark : AppTheme.Palette.cardBorderLight, lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 
@@ -353,37 +369,14 @@ struct SongDetailView: View {
                 Text(counterpart.isDX ? "DX" : "标准")
                     .font(AppTheme.Typography.caption2Semibold)
             }
-            .foregroundStyle(.white.opacity(0.82))
+            .foregroundStyle(AppTheme.accentText)
             .padding(.horizontal, AppTheme.Space.s)
             .padding(.vertical, 3)
-            .background(Color.black.opacity(0.18), in: Capsule())
+            .background(AppTheme.accent.opacity(0.12), in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(counterpart.isDX ? "切换至 DX 谱面" : "切换至标准谱面")
-    }
-
-    private func factPill(label: String, value: String) -> some View {
-        VStack(spacing: 3) {
-            Text(label)
-                .font(AppTheme.Typography.caption2)
-                .foregroundStyle(.white.opacity(0.8))
-            Text(value)
-                .font(AppTheme.Typography.rowMetric)
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-                .contentTransition(.numericText())
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, AppTheme.Space.s)
-        .padding(.horizontal, 6)
-        .background(Color.black.opacity(0.14), in: RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.8)
-        )
-        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Difficulty Switcher
@@ -393,6 +386,9 @@ struct SongDetailView: View {
             ForEach(Array(chartsDesc.enumerated()), id: \.element.id) { idx, chart in
                 let isSelected = idx == min(selectedChartIndex, chartsDesc.count - 1)
                 let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.chip, style: .continuous)
+                let style = DifficultyBadgeAppearance(
+                    difficulty: chart.difficulty, isDark: colorScheme == .dark, isSelected: isSelected, isSwitcher: true
+                )
                 Button {
                     withAnimation(.snappy(duration: 0.25)) {
                         selectedChartIndex = idx
@@ -411,16 +407,16 @@ struct SongDetailView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
                     }
+                    .padding(.horizontal, AppTheme.Space.xs)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background(tabBackground(isSelected: isSelected, chart: chart), in: shape)
-                    .foregroundStyle(tabForeground(isSelected: isSelected, chart: chart))
-                    .overlay(
-                        shape.strokeBorder(
-                            tabBorder(isSelected: isSelected, chart: chart),
-                            lineWidth: isSelected ? 2 : 1
-                        )
-                    )
+                    .background(style.fill, in: shape)
+                    .foregroundStyle(style.foreground)
+                    .overlay {
+                        if let border = style.border {
+                            shape.strokeBorder(border, lineWidth: 1)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(currentSong.isUtage ? (chart.kanji ?? chart.difficulty.shortName) : chart.difficulty.shortName)，等级 \(chart.level)")
@@ -428,35 +424,6 @@ struct SongDetailView: View {
             }
         }
         .appDenseDynamicType()
-    }
-
-    private func tabBackground(isSelected: Bool, chart: ResolvedChart) -> Color {
-        if chart.difficulty == .remaster {
-            if colorScheme == .dark {
-                return isSelected ? AppTheme.Palette.remasterDarkFill : AppTheme.Palette.remasterDarkSubtleFill
-            }
-            return isSelected ? Color.white : Color.white.opacity(0.65)
-        }
-        if isSelected { return chart.difficulty.solidFill(isDark: colorScheme == .dark) }
-        return chart.difficulty.color.opacity(colorScheme == .dark ? 0.26 : 0.14)
-    }
-
-    private func tabForeground(isSelected: Bool, chart: ResolvedChart) -> Color {
-        if chart.difficulty == .remaster {
-            if colorScheme == .dark {
-                return isSelected ? AppTheme.Palette.remasterDarkText : AppTheme.Palette.remasterDarkSubtleText
-            }
-            return AppTheme.Palette.chartRemaster
-        }
-        if isSelected { return chart.difficulty.readableForeground }
-        return colorScheme == .dark ? chart.difficulty.boardMainColor : .primary
-    }
-
-    private func tabBorder(isSelected: Bool, chart: ResolvedChart) -> Color {
-        if chart.difficulty == .remaster && colorScheme == .dark {
-            return isSelected ? chart.difficulty.color : AppTheme.Palette.remasterDarkSubtleBorder
-        }
-        return chart.difficulty.color.opacity(isSelected || chart.difficulty == .remaster ? 1.0 : (colorScheme == .dark ? 0.75 : 0.45))
     }
 
     // MARK: - Segmented Tab Content
@@ -518,23 +485,12 @@ struct SongDetailView: View {
         return VStack(spacing: AppTheme.cardSpacing) {
             AppSectionCard(title: "谱面信息") {
                 VStack(spacing: AppTheme.itemSpacing) {
-                    HStack(spacing: AppTheme.Space.s) {
-                        AppMetricTile(
-                            title: dsTileTitle,
-                            valueSlotHeight: 28
-                        ) {
+                    AppMetricStrip(metrics: [
+                        AppMetric(title: dsTileTitle, highlight: true) {
                             dsText(chart: chart)
-                        }
-                        AppMetricTile(title: "水鱼拟合定数", valueSlotHeight: 28) {
-                            Text(fitDiff.map { String(format: "%.2f", $0) } ?? "—")
-                                .font(AppTheme.Typography.metricDisplay)
-                                .foregroundStyle(.primary)
-                                .multilineTextAlignment(.center)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .contentTransition(.numericText())
-                        }
-                        AppMetricTile(title: "收录版本", valueSlotHeight: 28) {
+                        },
+                        AppMetric(title: "水鱼拟合定数", value: fitDiff.map { String(format: "%.2f", $0) } ?? "—"),
+                        AppMetric(title: "收录版本") {
                             if let asset = versionInfo.asset {
                                 Image(asset)
                                     .resizable()
@@ -550,7 +506,7 @@ struct SongDetailView: View {
                                     .minimumScaleFactor(0.75)
                             }
                         }
-                    }
+                    ], valueSlotHeight: 28)
 
                     let hasCharter = !chart.charter.isEmpty && chart.charter != "-"
                     if currentSong.isUtage && !hasCharter {
@@ -695,7 +651,7 @@ struct SongDetailView: View {
             let isUp = old < chart.ds
             let deltaColor: Color = isUp ? AppTheme.Palette.deltaUp : AppTheme.Palette.deltaDown
             Text(String(format: "%.1f", chart.ds))
-                .font(AppTheme.Typography.metricDisplay)
+                .font(AppTheme.Typography.sectionMetric)
                 .foregroundStyle(deltaColor)
                 .multilineTextAlignment(.center)
                 .lineLimit(1)
@@ -708,8 +664,8 @@ struct SongDetailView: View {
                 }
         } else {
             Text(String(format: "%.1f", chart.ds))
-                .font(AppTheme.Typography.metricDisplay)
-                .foregroundStyle(.primary)
+                .font(AppTheme.Typography.sectionMetric)
+                .foregroundStyle(AppTheme.accentText)
                 .multilineTextAlignment(.center)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
@@ -722,6 +678,30 @@ struct SongDetailView: View {
         UIPasteboard.general.string = value
         copyTrigger += 1
         toast.show("已复制\(label)：\(value)")
+    }
+}
+
+private struct SongHeroMetadataColumn: View {
+    let title: String
+    let value: String
+    var isNumeric = true
+
+    var body: some View {
+        VStack(spacing: AppTheme.Space.xs) {
+            Text(title)
+                .font(AppTheme.Typography.caption2Semibold)
+                .foregroundStyle(AppTheme.heroSecondaryText)
+            Text(value)
+                .font(isNumeric ? AppTheme.Typography.rowMetric : AppTheme.Typography.rowTitle)
+                .foregroundStyle(.primary)
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .padding(.horizontal, AppTheme.Space.xs)
+        .padding(.vertical, AppTheme.Space.s)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -800,7 +780,7 @@ private struct ChartToleranceCard: View {
             subtitle: "各判定单项损失达成率"
         ) {
             VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                AppInsetGroup {
+                AppInsetGroup(style: .filled) {
                     VStack(spacing: 0) {
                         toleranceRow("音符", values: ["Great", "Good", "Miss"], isHeader: true)
                         AppInsetDivider()
@@ -824,55 +804,27 @@ private struct ChartToleranceCard: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, 2)
 
-                    VStack(spacing: AppTheme.Space.s) {
-                        // Row 1 (2 cells): Perfect -50 | Perfect -100
-                        HStack(spacing: AppTheme.Space.s) {
-                            breakCell(
-                                label: "Perfect",
-                                badge: "-50",
-                                value: pct(p50),
-                                tint: AppTheme.Palette.judgePerfect
-                            )
-                            breakCell(
-                                label: "Perfect",
-                                badge: "-100",
-                                value: pct(p100),
-                                tint: AppTheme.Palette.judgePerfect
-                            )
-                        }
-
-                        // Row 2 (3 cells): Great 4x | 3x | 2.5x
-                        HStack(spacing: AppTheme.Space.s) {
-                            breakCell(
-                                label: "Great",
-                                badge: "4x",
-                                value: pct(g4x),
-                                tint: AppTheme.Palette.judgeGreat
-                            )
-                            breakCell(
-                                label: "Great",
-                                badge: "3x",
-                                value: pct(g3x),
-                                tint: AppTheme.Palette.judgeGreat
-                            )
-                            breakCell(
-                                label: "Great",
-                                badge: "2.5x",
-                                value: pct(g25x),
-                                tint: AppTheme.Palette.judgeGreat
-                            )
-                        }
-
-                        // Row 3 (2 cells): Good | Miss
-                        HStack(spacing: AppTheme.Space.s) {
-                            breakCell(
-                                label: "Good",
-                                value: pct(bGood)
-                            )
-                            breakCell(
-                                label: "Miss",
-                                value: pct(bMiss)
-                            )
+                    AppInsetGroup(style: .filled) {
+                        VStack(spacing: 0) {
+                            breakRow {
+                                breakCell(label: "Perfect", badge: "-50", value: pct(p50), tint: AppTheme.Palette.judgePerfect)
+                                AppInsetColumnDivider()
+                                breakCell(label: "Perfect", badge: "-100", value: pct(p100), tint: AppTheme.Palette.judgePerfect)
+                            }
+                            AppInsetDivider()
+                            breakRow {
+                                breakCell(label: "Great", badge: "4x", value: pct(g4x), tint: AppTheme.Palette.judgeGreat)
+                                AppInsetColumnDivider()
+                                breakCell(label: "Great", badge: "3x", value: pct(g3x), tint: AppTheme.Palette.judgeGreat)
+                                AppInsetColumnDivider()
+                                breakCell(label: "Great", badge: "2.5x", value: pct(g25x), tint: AppTheme.Palette.judgeGreat)
+                            }
+                            AppInsetDivider()
+                            breakRow {
+                                breakCell(label: "Good", value: pct(bGood))
+                                AppInsetColumnDivider()
+                                breakCell(label: "Miss", value: pct(bMiss))
+                            }
                         }
                     }
                 }
@@ -891,31 +843,38 @@ private struct ChartToleranceCard: View {
         }
     }
 
+    private func breakRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 0, content: content)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private func breakCell(
         label: String,
         badge: String? = nil,
         value: String,
         tint: Color = .secondary
     ) -> some View {
-        AppInsetGroup(padding: AppTheme.itemSpacing) {
-            VStack(alignment: .center, spacing: AppTheme.Space.xs) {
-                HStack(spacing: AppTheme.Space.xs) {
-                    Text(label)
-                        .font(AppTheme.Typography.caption2Bold)
-                        .foregroundStyle(.secondary)
-                    if let badge {
-                        AppCapsuleLabel(text: badge, tint: tint, style: .compact)
-                    }
-                }
-                Text("-\(value)")
-                    .font(AppTheme.Typography.captionMeta)
-                    .foregroundStyle(.primary)
+        VStack(spacing: AppTheme.Space.xs) {
+            HStack(spacing: AppTheme.Space.xs) {
+                Text(label)
+                    .font(AppTheme.Typography.caption2Bold)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .contentTransition(.numericText())
+                    .minimumScaleFactor(0.75)
+                if let badge {
+                    AppCapsuleLabel(text: badge, tint: tint, style: .compact)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .center)
+            Text("-\(value)")
+                .font(AppTheme.Typography.captionMeta)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .contentTransition(.numericText())
         }
+        .padding(.horizontal, AppTheme.Space.xs)
+        .padding(.vertical, AppTheme.itemSpacing)
+        .frame(maxWidth: .infinity)
         .accessibilityElement(children: .combine)
     }
 

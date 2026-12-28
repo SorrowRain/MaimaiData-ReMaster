@@ -48,8 +48,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -77,10 +77,13 @@ import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
+import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppInsetToggleRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
+import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
+import dev.sorrowrain.maimaidata.components.AppTabRootBackground
 import dev.sorrowrain.maimaidata.components.AppTextArea
 import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.components.AppTopBar
@@ -117,10 +120,10 @@ fun SettingsScreen(
     val store = LocalDataStore.current
     val toastState = rememberToastState()
 
-    AppPageBackground {
+    AppTabRootBackground {
         Scaffold(
             topBar = {
-                AppTopBar(title = "设置与数据")
+                AppTopBar(title = "设置与数据", showsTabRootBackground = true)
             },
             containerColor = Color.Transparent
         ) { innerPadding ->
@@ -139,7 +142,7 @@ fun SettingsScreen(
                     SettingsProfileCard(onClick = onNavigateAccounts)
 
                     // 2. 偏好与数据
-                    AppSectionCard(title = "偏好与数据") {
+                    AppGroupedSection(title = "偏好与数据") {
                         AppInsetGroup {
                             AppInsetRow(
                                 title = "检索与显示",
@@ -169,7 +172,7 @@ fun SettingsScreen(
                         }
                     }
 
-                    AppSectionCard(title = "支持与关于") {
+                    AppGroupedSection(title = "支持与关于") {
                         AppInsetGroup {
                             AppInsetRow(title = "反馈与交流", showsChevron = true, onClick = onNavigateFeedbackCommunity)
                             AppInsetDivider()
@@ -250,7 +253,7 @@ fun PreferencesSettingsScreen(onBack: () -> Unit) {
                     .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
             ) {
-                AppSectionCard(title = "曲库与搜索") {
+                AppGroupedSection(title = "曲库与搜索") {
                     AppInsetGroup {
                         AppInsetToggleRow(
                             title = "曲目详情页显示别名",
@@ -323,7 +326,7 @@ fun DataAndStorageSettingsScreen(onBack: () -> Unit) {
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
-                    AppSectionCard(title = "曲库数据更新") {
+                    AppGroupedSection(title = "曲库数据更新") {
                         AppInsetGroup {
                             AppInsetRow(
                                 title = "曲库与规则",
@@ -361,7 +364,7 @@ fun DataAndStorageSettingsScreen(onBack: () -> Unit) {
                         }
                     }
 
-                    AppSectionCard(title = "本地缓存") {
+                    AppGroupedSection(title = "本地缓存") {
                         AppInsetGroup {
                             AppInsetRow(
                                 title = "封面磁盘缓存",
@@ -489,13 +492,13 @@ fun FeedbackCommunityScreen(onBack: () -> Unit) {
             Box(Modifier.fillMaxSize().padding(padding)) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m), verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
                     if (EdgeServiceConfig.builtIn().isConfigured) {
-                        AppSectionCard(title = "向开发者反馈") {
+                        AppGroupedSection(title = "向开发者反馈") {
                             AppInsetGroup {
                                 AppInsetRow(title = "应用内反馈", subtitle = "提交问题或建议，可附带脱敏日志", showsChevron = true, onClick = { feedbackPresented = true })
                             }
                         }
                     }
-                    AppSectionCard(title = "社区与公开渠道") {
+                    AppGroupedSection(title = "社区与公开渠道") {
                         AppInsetGroup {
                             AppInsetRow(title = "QQ 交流群", subtitle = "点按复制群号", trailing = {
                                 Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s), verticalAlignment = Alignment.CenterVertically) {
@@ -510,7 +513,7 @@ fun FeedbackCommunityScreen(onBack: () -> Unit) {
                             AppExternalLinkRow(title = "GitHub Issues", subtitle = "提交 Bug 或功能建议", onClick = { ExternalLinkLauncher.open(context, "https://github.com/SorrowRain/MaimaiData-ReMaster/issues") })
                         }
                     }
-                    AppSectionCard(title = "排查工具") {
+                    AppGroupedSection(title = "排查工具") {
                         AppInsetGroup {
                             AppInsetRow(title = "同步诊断日志", subtitle = "已脱敏，排查问题时可复制发送", trailing = {
                                 AppInlineButton(title = "复制日志", icon = Icons.Rounded.ContentCopy, onClick = {
@@ -618,7 +621,7 @@ fun AboutScreen(onBack: () -> Unit, onNavigateAcknowledgments: () -> Unit) {
                     }
                 }
 
-                AppSectionCard(title = "版本") {
+                AppGroupedSection(title = "版本") {
                     AppInsetGroup {
                         AppInsetRow(title = "检查版本更新", trailing = {
                             AppInlineButton(title = "检查更新", icon = Icons.Rounded.Refresh,
@@ -631,7 +634,7 @@ fun AboutScreen(onBack: () -> Unit, onNavigateAcknowledgments: () -> Unit) {
                     }
                 }
 
-                AppSectionCard(title = "开源与致谢") {
+                AppGroupedSection(title = "开源与致谢") {
                     AppInsetGroup {
                         AppExternalLinkRow(title = "GitHub 开源仓库", subtitle = "github.com/SorrowRain/MaimaiData-ReMaster",
                             monospacedSubtitle = true, onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster") })
@@ -880,7 +883,7 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                             })
                         }
                     } else {
-                        AppSectionCard(title = "反馈类型") {
+                        AppGroupedSection(title = "反馈类型") {
                             FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
@@ -895,13 +898,13 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                 }
                             }
                         }
-                        AppSectionCard(title = "问题描述") {
+                        AppGroupedSection(title = "问题描述") {
                             AppTextArea(message, { message = it }, "请描述遇到的问题或建议")
                         }
-                        AppSectionCard(title = "联系方式") {
+                        AppGroupedSection(title = "联系方式") {
                             AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）")
                         }
-                        AppSectionCard(title = "诊断附件") {
+                        AppGroupedSection(title = "诊断附件") {
                             AppInsetGroup {
                                 AppInsetToggleRow(
                                     title = "附带脱敏诊断日志",
@@ -942,7 +945,7 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                 )
                             }
                             if (showPreview && attach && preview.isNotEmpty()) {
-                                AppInsetGroup(padding = AppTheme.Space.m) {
+                                AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()

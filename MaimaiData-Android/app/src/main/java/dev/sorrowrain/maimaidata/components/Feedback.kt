@@ -560,8 +560,10 @@ fun AppTopBar(
     onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     titleMenu: (@Composable (() -> Unit) -> Unit)? = null,
+    showsTabRootBackground: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
+    val containerColor = if (showsTabRootBackground) Color.Transparent else MaterialTheme.colorScheme.surface
     var isTitleMenuExpanded by remember { mutableStateOf(false) }
     CenterAlignedTopAppBar(
         title = {
@@ -615,8 +617,8 @@ fun AppTopBar(
         },
         actions = actions,
         colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.surface,
-            scrolledContainerColor = MaterialTheme.colorScheme.surface,
+            containerColor = containerColor,
+            scrolledContainerColor = containerColor,
             navigationIconContentColor = MaterialTheme.colorScheme.onSurface,
             titleContentColor = MaterialTheme.colorScheme.onSurface,
             actionIconContentColor = MaterialTheme.colorScheme.onSurface

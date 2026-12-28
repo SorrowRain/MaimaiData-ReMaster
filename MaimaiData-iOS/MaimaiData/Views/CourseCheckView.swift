@@ -161,14 +161,14 @@ struct CourseCheckView: View {
                     }
                 }
 
-                HStack(spacing: AppTheme.Space.s) {
-                    AppMetricTile(title: "初始 LIFE", value: "\(course.life)")
-                    AppMetricTile(title: "单曲回血", value: "+\(course.recover)")
-                    AppMetricTile(
+                AppMetricStrip(metrics: [
+                    AppMetric(title: "初始 LIFE", value: "\(course.life)", highlight: true),
+                    AppMetric(title: "单曲回血", value: "+\(course.recover)"),
+                    AppMetric(
                         title: "扣血 GR/GD/MS",
                         value: "-\(course.greatDamage)/-\(course.goodDamage)/-\(course.missDamage)"
                     )
-                }
+                ])
             }
         }
         .task(id: course.plateAsset) {

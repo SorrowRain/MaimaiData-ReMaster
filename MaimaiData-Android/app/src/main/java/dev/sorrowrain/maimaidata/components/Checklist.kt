@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,8 +33,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -82,6 +87,7 @@ fun ChecklistStatsHeader(
     onOnlyUnfinishedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     isClearGoal: Boolean = false,
+    showsHeroProgress: Boolean = false,
     footnote: String? = null,
     extraTrailing: (@Composable () -> Unit)? = null
 ) {
@@ -109,18 +115,11 @@ fun ChecklistStatsHeader(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            if (isClearGoal) {
-                AppStatTile(
-                    title = "CLEAR (≥80%)",
-                    value = "${stats.clearCount}/${stats.totalCount}",
-                    tint = AppTheme.accent,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics {
-                            contentDescription = "CLEAR 进度 ${stats.clearCount} / ${stats.totalCount}"
-                        }
-                )
-            } else {
+            if (showsHeroProgress || isClearGoal) {
+                val mode = if (isClearGoal) CheckDisplayMode.CLEAR else displayMode
+                ChecklistCompletionHero(mode = mode, stats = stats)
+            }
+            if (!isClearGoal) {
                 AppSegmentedTrack(
                     segmentCount = CheckDisplayMode.standardModes.size,
                     selectedIndex = CheckDisplayMode.standardModes.indexOf(displayMode),
@@ -146,6 +145,34 @@ fun ChecklistStatsHeader(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun ChecklistCompletionHero(mode: CheckDisplayMode, stats: ChecklistStats) {
+    val (count, _) = statAppearance(mode, stats)
+    val label = if (mode == CheckDisplayMode.CLEAR) "CLEAR (≥80%)" else mode.title
+    val total = stats.totalCount
+    val progress = count.toFloat() / total.coerceAtLeast(1)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics {
+                contentDescription = "$label 进度 $count / $total"
+                progressBarRangeInfo = ProgressBarRangeInfo(progress, 0f..1f)
+            },
+        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+    ) {
+        Text(label, style = AppTheme.AppTypography.caption2Semibold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text("$count/$total", style = AppTheme.AppTypography.metricHero, color = MaterialTheme.colorScheme.onSurface)
+        LinearProgressIndicator(
+            progress = { progress },
+            modifier = Modifier.fillMaxWidth().height(4.dp),
+            color = AppTheme.accent,
+            trackColor = MaterialTheme.colorScheme.outlineVariant,
+            gapSize = 0.dp,
+            drawStopIndicator = {}
+        )
     }
 }
 
@@ -377,7 +404,7 @@ fun ChecklistSongTile(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .border(2.5.dp, difficulty.color, shape)
+                    .border(1.dp, difficulty.color, shape)
             )
         }
 

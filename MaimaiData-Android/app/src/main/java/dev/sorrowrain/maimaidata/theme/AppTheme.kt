@@ -51,7 +51,8 @@ internal fun resolveAdaptiveDensityScale(smallestWidthDp: Int): Float {
 }
 
 /**
- * Global Material 3 + maimai DX domain design tokens (1:1 locked palette with iOS `AppTheme.swift`).
+ * Global Material 3 + maimai DX domain design tokens (1:1 with iOS `AppTheme.swift`).
+ * Domain hues are locked; neutral surfaces are a cool-slate family.
  */
 object AppTheme {
     // Brand & Accent Colors
@@ -82,6 +83,12 @@ object AppTheme {
         @Composable
         @ReadOnlyComposable
         get() = if (LocalIsDarkTheme.current) warningDark else warning
+
+    /** Secondary text over the Song Detail hero composition (artist, metadata labels). */
+    val heroSecondaryText: Color
+        @Composable
+        @ReadOnlyComposable
+        get() = if (LocalIsDarkTheme.current) Color(0xFFC8CAD0) else Color(0xFF5F6368)
 
     object Palette {
         // Notes
@@ -168,18 +175,18 @@ object AppTheme {
         val statAP = Color(0xFFC85A00)
         val statFSD = Color(0xFF0A6BA1)
 
-        // Neutral dark & light surfaces
-        val pageLight = Color(0xFFF2F2F7)
-        val pageDark = Color(0xFF0F0F10)
+        // Neutral dark & light surfaces (cool-slate)
+        val pageLight = Color(0xFFEEF0F5)
+        val pageDark = Color(0xFF0B0D12)
         val surfaceLight = Color(0xFFFFFFFF)
-        val surfaceDark = Color(0xFF1A1A1C)
-        val insetLight = Color(0xFFF5F5F7)
-        val insetDark = Color(0xFF242427)
-        val sheetLight = Color(0xFFF2F2F7)
-        val sheetDark = Color(0xFF1C1C1E)
-        val sheetCardDark = Color(0xFF2A2A2D)
-        val sheetInsetDark = Color(0xFF343437)
-        val raisedDark = Color(0xFF2E2E32)
+        val surfaceDark = Color(0xFF171A21)
+        val insetLight = Color(0xFFF4F5F9)
+        val insetDark = Color(0xFF21252E)
+        val sheetLight = Color(0xFFEEF0F5)
+        val sheetDark = Color(0xFF10131A)
+        val sheetCardDark = Color(0xFF181C24)
+        val sheetInsetDark = Color(0xFF222731)
+        val raisedDark = Color(0xFF2C313D)
     }
 
     /** Shared card surface color so `AppCard` and lazy-list sliced cards stay 100% consistent. */
@@ -196,9 +203,9 @@ object AppTheme {
 
     /** Shared 1dp card hairline border color. */
     fun cardBorderColor(isDark: Boolean): Color = if (isDark) {
-        Color.White.copy(alpha = 0.07f)
+        Color.White.copy(alpha = 0.05f)
     } else {
-        Color.Black.copy(alpha = 0.06f)
+        Color.Black.copy(alpha = 0.04f)
     }
 
     // Macro Layout Constants
@@ -232,12 +239,17 @@ object AppTheme {
         private val tightPlatform = PlatformTextStyle(includeFontPadding = false)
         private val cjkLocale = LocaleList("zh-CN")
 
+        // Screen Anchors (one per screen)
+        val ratingHero = TextStyle(fontSize = 44.sp, lineHeight = 52.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
+        val metricHero = TextStyle(fontSize = 34.sp, lineHeight = 41.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
+        val detailHeroTitle = TextStyle(fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
+        val songRowTitle = TextStyle(fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
+
         // L1 Hero & Section Headers
-        val ratingDisplay = TextStyle(fontSize = 34.sp, lineHeight = 41.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val heroTitle = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val metricDisplay = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
         val sectionMetric = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
-        val cardTitle = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
+        val cardTitle = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
 
         // L2 Row, Button & Input Content
         val songTitle = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
@@ -245,9 +257,10 @@ object AppTheme {
         val rowTitle = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, platformStyle = tightPlatform, localeList = cjkLocale)
         val input = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val rowMetric = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
-        val body = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
+        val body = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
 
-        // Compact Record Cells
+        // Compact Record Cells & Outside Section Headers
+        val sectionHeader = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
         val cellTitle = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
         val cellMetric = TextStyle(fontSize = 13.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
 
@@ -316,8 +329,8 @@ private val DarkColorScheme = darkColorScheme(
     surfaceContainerHigh = AppTheme.Palette.sheetCardDark,
     surfaceContainerHighest = AppTheme.Palette.raisedDark,
     surfaceTint = Color.Transparent,
-    outline = Color(0xFF3A3A3F),
-    outlineVariant = Color(0xFF2A2A2D),
+    outline = Color(0xFF3A404D),
+    outlineVariant = Color(0xFF2C313D),
     error = AppTheme.destructiveDark,
     onError = Color(0xFF450A0A)
 )

@@ -104,7 +104,7 @@ struct RatingCalculatorView: View {
                 }
             } content: {
                 VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                    AppInsetGroup(padding: AppTheme.Space.m) {
+                    AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
                         VStack(spacing: AppTheme.Space.m) {
                             AppLabeledSliderRow(
                                 label: "等级",

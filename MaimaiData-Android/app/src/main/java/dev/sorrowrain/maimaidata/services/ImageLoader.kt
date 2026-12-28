@@ -2,7 +2,11 @@ package dev.sorrowrain.maimaidata.services
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Build
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -13,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import coil3.Image as CoilImage
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.disk.DiskCache
@@ -21,6 +26,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
+import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.size.Size
 import coil3.toBitmap
@@ -41,6 +47,8 @@ import java.util.concurrent.TimeUnit
 object CoverImageManager {
     private const val DISK_CACHE_DIR = "song_covers"
     private const val MAX_DISK_CACHE_BYTES = 256L * 1024L * 1024L
+    private const val AMBIENT_SIZE = 24
+    private val ambientMemory = LruCache<Pair<String, String>, Bitmap>(256)
 
     @Volatile
     private var singletonLoader: ImageLoader? = null
@@ -101,6 +109,7 @@ object CoverImageManager {
     }
 
     fun clearCache(context: Context) {
+        ambientMemory.evictAll()
         val appContext = context.applicationContext
         val oldLoader = synchronized(this) {
             singletonLoader.also { singletonLoader = null }
@@ -111,6 +120,29 @@ object CoverImageManager {
         val dir = File(appContext.cacheDir, DISK_CACHE_DIR)
         if (dir.exists()) {
             dir.deleteRecursively()
+        }
+    }
+
+    /** Memory-only miniature of the displayed jacket, keyed by song and source identity. */
+    fun ambientCover(song: SongData, image: CoilImage): Bitmap? {
+        val key = song.id to song.coverCacheKey
+        return synchronized(ambientMemory) {
+            ambientMemory[key]?.let { return@synchronized it }
+            val original = image.toBitmap()
+            if (original.config == Bitmap.Config.HARDWARE) return@synchronized null
+
+            val side = minOf(original.width, original.height)
+            val left = (original.width - side) / 2
+            val top = (original.height - side) / 2
+            val miniature = Bitmap.createBitmap(AMBIENT_SIZE, AMBIENT_SIZE, Bitmap.Config.ARGB_8888)
+            Canvas(miniature).drawBitmap(
+                original,
+                Rect(left, top, left + side, top + side),
+                Rect(0, 0, AMBIENT_SIZE, AMBIENT_SIZE),
+                Paint(Paint.FILTER_BITMAP_FLAG)
+            )
+            ambientMemory.put(key, miniature)
+            miniature
         }
     }
 
@@ -256,7 +288,8 @@ object CoverImageManager {
 fun CoverImageView(
     song: SongData?,
     modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    onAmbientCover: ((Bitmap) -> Unit)? = null
 ) {
     val placeholder = painterResource(R.drawable.mmd_song_jacket_placeholder)
     if (song == null) {
@@ -286,11 +319,13 @@ fun CoverImageView(
 
     val context = LocalContext.current
     val currentUrl = urls[index]
-    val request = remember(context, currentUrl, song.coverCacheKey) {
+    val needsAmbientCover = onAmbientCover != null
+    val request = remember(context, currentUrl, song.coverCacheKey, needsAmbientCover) {
         ImageRequest.Builder(context)
             .data(currentUrl)
             .memoryCacheKey(song.coverCacheKey)
             .diskCacheKey(song.coverCacheKey)
+            .apply { if (needsAmbientCover) allowHardware(false) }
             .crossfade(true)
             .build()
     }
@@ -302,6 +337,11 @@ fun CoverImageView(
         placeholder = placeholder,
         error = placeholder,
         contentScale = contentScale,
+        onSuccess = { state ->
+            if (onAmbientCover != null) {
+                CoverImageManager.ambientCover(song, state.result.image)?.let(onAmbientCover)
+            }
+        },
         onError = {
             index = if (index + 1 < urls.size) index + 1 else urls.size
         },

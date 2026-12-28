@@ -35,11 +35,12 @@ import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
+import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppLabeledSliderRow
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSecondaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
 import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
@@ -191,7 +192,7 @@ fun SearchFilterSheet(
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
                     // 1. 等级 / 定数双滑块 + 排序胶囊菜单
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = levelHeaderText,
                         trailing = {
                             Box {
@@ -221,7 +222,7 @@ fun SearchFilterSheet(
                             }
                         }
                     ) {
-                        AppInsetGroup(padding = AppTheme.Space.m) {
+                        AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
@@ -249,7 +250,7 @@ fun SearchFilterSheet(
                     }
 
                     // 2. 歌曲分类
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "歌曲分类",
                         subtitle = if (draft.selectedGenres.isEmpty()) {
                             "默认包含除宴会场外的全部分类"
@@ -289,7 +290,7 @@ fun SearchFilterSheet(
                     }
 
                     // 3. 收录版本
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "收录版本",
                         subtitle = if (draft.selectedVersions.isEmpty()) {
                             "全部版本"
@@ -328,7 +329,7 @@ fun SearchFilterSheet(
                         }
                     }
                     // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
-                    AppSectionCard(
+                    AppGroupedSection(
                         title = "定数调整",
                         subtitle = if (draft.constantChangeFilters.isEmpty()) null else "已选 ${draft.constantChangeFilters.size} 项",
                         trailing = if (draft.constantChangeFilters.isNotEmpty()) {

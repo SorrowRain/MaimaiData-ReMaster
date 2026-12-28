@@ -164,7 +164,7 @@ struct IdentityDetailView: View {
     }
 
     private func syncSection(_ identity: PlayerIdentity) -> some View {
-        AppSectionCard(title: "同步成绩") {
+        AppGroupedSection(title: "同步成绩") {
             if !identity.hasAnyChannel {
                 AppInsetGroup(padding: AppTheme.cardPadding) {
                     Text("先在下方绑定一个账号")
@@ -298,7 +298,7 @@ struct IdentityDetailView: View {
     }
 
     private func channelsSection(_ identity: PlayerIdentity) -> some View {
-        AppSectionCard(title: "账号绑定") {
+        AppGroupedSection(title: "账号绑定") {
             AppInsetGroup {
                 VStack(spacing: 0) {
                     ForEach(Array(SyncChannelKind.allCases.enumerated()), id: \.element) { idx, channel in
@@ -368,7 +368,7 @@ struct IdentityDetailView: View {
     }
 
     private func b50NameSection(_ identity: PlayerIdentity) -> some View {
-        AppSectionCard(title: "B50 图片玩家名称") {
+        AppGroupedSection(title: "B50 图片玩家名称") {
             AppTextField(
                 placeholder: identity.primaryDisplayName,
                 text: $b50NameDraft

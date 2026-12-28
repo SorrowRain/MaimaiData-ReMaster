@@ -58,10 +58,12 @@ import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppTabRootBackground
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
+import dev.sorrowrain.maimaidata.components.SongCoverSize
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
@@ -74,12 +76,10 @@ import dev.sorrowrain.maimaidata.services.Best50Summary
 import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
-import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
-import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -142,9 +142,9 @@ fun RatingToolsScreen(
         }
     }
 
-    AppPageBackground {
+    AppTabRootBackground {
         Scaffold(
-            topBar = { AppTopBar(title = "Rating 与查分") },
+            topBar = { AppTopBar(title = "Rating 与查分", showsTabRootBackground = true) },
             containerColor = Color.Transparent
         ) { innerPadding ->
             Box(
@@ -202,13 +202,12 @@ fun RatingToolsScreen(
                             }
                         }
                         item(key = "tools") {
-                            AppCard(padding = AppTheme.Space.m) {
-                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                            AppCard(padding = AppTheme.Space.l) {
+                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                                         RatingToolTile(
                                             title = "生成 B50",
                                             drawableRes = R.drawable.tool_icon_b50,
-                                            tint = AppTheme.accent,
                                             modifier = Modifier.weight(1f),
                                             isLoading = isRenderingB50,
                                             onClick = {
@@ -263,14 +262,12 @@ fun RatingToolsScreen(
                                         RatingToolTile(
                                             title = "Ra 计算器",
                                             drawableRes = R.drawable.tool_icon_calculator,
-                                            tint = AppTheme.Palette.ratingBlue,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateCalculator
                                         )
                                         RatingToolTile(
                                             title = "推分规划",
                                             drawableRes = R.drawable.tool_icon_plan,
-                                            tint = AppTheme.Palette.noteSlide,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateScoreRecommend
                                         )
@@ -279,21 +276,18 @@ fun RatingToolsScreen(
                                         RatingToolTile(
                                             title = "牌子进度",
                                             drawableRes = R.drawable.tool_icon_plate,
-                                            tint = AppTheme.Palette.ratingPurple,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateVersionCheck
                                         )
                                         RatingToolTile(
                                             title = "等级进度",
                                             drawableRes = R.drawable.tool_icon_level,
-                                            tint = AppTheme.Palette.ratingOrange,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateLevelCheck
                                         )
                                         RatingToolTile(
                                             title = "段位认定",
                                             drawableRes = R.drawable.tool_icon_course,
-                                            tint = AppTheme.Palette.noteBreak,
                                             modifier = Modifier.weight(1f),
                                             onClick = onNavigateCourseCheck
                                         )
@@ -420,8 +414,8 @@ private fun RatingSummaryCard(
                     }
                     Text(
                         text = if (hasRecords) summary.totalRating.toString() else "—",
-                        style = AppTheme.AppTypography.ratingDisplay,
-                        color = if (hasRecords) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        style = AppTheme.AppTypography.ratingHero,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
                 Spacer(modifier = Modifier.weight(1f))
@@ -510,29 +504,21 @@ private fun AddProfileCard(onAdd: () -> Unit) {
 private fun RatingToolTile(
     title: String,
     drawableRes: Int,
-    tint: Color,
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
     onClick: () -> Unit
 ) {
-    val isDark = LocalIsDarkTheme.current
     val shape = RoundedCornerShape(AppTheme.Radius.inset)
-    val bgColor = if (isDark) {
-        AppTheme.Palette.insetDark
-    } else {
-        Color.Black.copy(alpha = 0.04f)
-    }
     Column(
         modifier = modifier
             .clip(shape)
-            .background(bgColor, shape)
             .clickable(enabled = !isLoading, role = Role.Button, onClick = onClick)
-            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.m),
+            .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.xs),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(7.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (isLoading) {
-            Box(modifier = Modifier.size(38.dp), contentAlignment = Alignment.Center) {
+            Box(modifier = Modifier.size(42.dp), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
                     color = AppTheme.accentText,
@@ -540,7 +526,7 @@ private fun RatingToolTile(
                 )
             }
         } else {
-            AppIconTile(drawableRes = drawableRes, tint = tint, size = 38.dp)
+            AppIconTile(drawableRes = drawableRes, size = 42.dp)
         }
         Text(
             text = title,
@@ -615,8 +601,7 @@ private fun BestRecordCell(
     ) {
         SongCoverBadgeView(
             song = song,
-            sizeDp = 56.dp,
-            cornerRadius = AppTheme.Radius.tile,
+            size = SongCoverSize.Compact,
             borderColor = record.difficulty.boardDarkColor
         )
         Column(modifier = Modifier.weight(1f)) {

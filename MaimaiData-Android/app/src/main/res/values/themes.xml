@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <color name="launch_window_background">#F2F2F7</color>
+    <color name="launch_window_background">#EEF0F5</color>
     <style name="Theme.MaimaiData" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/launch_window_background</item>
     </style>

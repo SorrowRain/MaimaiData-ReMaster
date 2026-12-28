@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Standardized tinted capsule label with semantic presets.
 ///
@@ -111,65 +112,6 @@ private extension AppCapsuleLabel.Style {
     }
 }
 
-/// Inset metric box: caption label above a metric value or custom content.
-struct AppMetricTile<Content: View>: View {
-    let title: String
-    var highlight: Bool = false
-    var valueSlotHeight: CGFloat? = nil
-    @ViewBuilder let content: () -> Content
-
-    init(
-        title: String,
-        highlight: Bool = false,
-        valueSlotHeight: CGFloat? = nil,
-        @ViewBuilder content: @escaping () -> Content
-    ) {
-        self.title = title
-        self.highlight = highlight
-        self.valueSlotHeight = valueSlotHeight
-        self.content = content
-    }
-
-    init(
-        title: String,
-        value: String,
-        highlight: Bool = false,
-        valueSlotHeight: CGFloat? = nil
-    ) where Content == AnyView {
-        self.init(title: title, highlight: highlight, valueSlotHeight: valueSlotHeight) {
-            AnyView(
-                Text(value)
-                    .font(AppTheme.Typography.sectionMetric)
-                    .foregroundStyle(highlight ? AppTheme.accentText : .primary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            )
-        }
-    }
-
-    var body: some View {
-        AppInsetGroup {
-            VStack(alignment: .center, spacing: 5) {
-                Text(title)
-                    .font(AppTheme.Typography.caption2Semibold)
-                    .foregroundStyle(highlight ? AppTheme.accentText : .secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                if let valueSlotHeight {
-                    content()
-                        .frame(maxWidth: .infinity, minHeight: valueSlotHeight, maxHeight: valueSlotHeight, alignment: .center)
-                } else {
-                    content()
-                }
-            }
-            .padding(.horizontal, AppTheme.Space.s)
-            .padding(.top, 12)
-            .padding(.bottom, valueSlotHeight != nil ? 11 : 12)
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-    }
-}
-
 /// Fixed-width value badge paired with sliders (e.g. "ALL", "13+", ".8").
 struct AppValueBadge: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -194,31 +136,39 @@ struct AppValueBadge: View {
     }
 }
 
-/// Solid tinted statistic tile: caption title above value.
-struct AppStatTile: View {
-    let title: String
-    let value: String
-    let tint: Color
+/// Shared difficulty chrome for informational badges and selectable difficulty chips.
+struct DifficultyBadgeAppearance {
+    let fill: Color
+    let foreground: Color
+    let border: Color?
 
-    var body: some View {
-        VStack(spacing: 3) {
-            Text(title)
-                .font(AppTheme.Typography.caption2Bold)
-                .foregroundStyle(.white)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            Text(value)
-                .font(AppTheme.Typography.captionMeta)
-                .foregroundStyle(.white.opacity(0.95))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .contentTransition(.numericText())
+    init(difficulty: DifficultyType, isDark: Bool, isSelected: Bool = false, isSwitcher: Bool = false) {
+        if difficulty == .remaster {
+            let subdued = isSwitcher && !isSelected
+            fill = isDark
+                ? (subdued ? AppTheme.Palette.remasterDarkSubtleFill : AppTheme.Palette.remasterDarkFill)
+                : .white
+            foreground = isDark
+                ? (subdued ? AppTheme.Palette.remasterDarkSubtleText : AppTheme.Palette.remasterDarkText)
+                : AppTheme.Palette.chartRemaster
+            border = isDark && subdued ? nil : difficulty.color.opacity(isSelected ? 0.8 : 0.45)
+        } else {
+            fill = isSelected ? difficulty.color : difficulty.color.opacity(isDark ? 0.22 : 0.18)
+            if isSelected {
+                // Black clears normal-text contrast on the locked Master purple.
+                foreground = difficulty == .master ? .black : difficulty.readableForeground
+            } else if isDark {
+                foreground = difficulty == .unknown ? .primary : difficulty.boardMainColor
+            } else {
+                switch difficulty {
+                case .advanced: foreground = AppTheme.Palette.diffAdvancedText
+                case .utage, .utagePlayer2: foreground = AppTheme.Palette.genreUtageText
+                case .unknown: foreground = .primary
+                default: foreground = difficulty.boardDarkColor
+                }
+            }
+            border = nil
         }
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.vertical, AppTheme.Space.s)
-        .padding(.horizontal, AppTheme.Space.xs)
-        .background(tint, in: RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous))
-        .appDenseDynamicType()
     }
 }
 
@@ -228,54 +178,26 @@ struct DifficultyLevelBadge: View {
     let text: String
 
     var body: some View {
-        let isRemaster = difficulty == .remaster
-        let isDark = colorScheme == .dark
+        let style = DifficultyBadgeAppearance(difficulty: difficulty, isDark: colorScheme == .dark)
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.badge, style: .continuous)
-        let fgColor: Color = if isRemaster {
-            isDark ? AppTheme.Palette.remasterDarkText : AppTheme.Palette.chartRemaster
-        } else {
-            difficulty.readableForeground
-        }
-        let bgColor: Color = if isRemaster {
-            isDark ? AppTheme.Palette.remasterDarkFill : Color.white
-        } else {
-            difficulty.solidFill(isDark: isDark)
-        }
-        let strokeColor: Color = if isRemaster {
-            isDark ? difficulty.color.opacity(0.45) : difficulty.color
-        } else {
-            Color.black.opacity(0.08)
-        }
-
         Text(text)
             .font(AppTheme.Typography.badge)
-            .foregroundStyle(fgColor)
-            .frame(minWidth: 36, minHeight: 22)
+            .foregroundStyle(style.foreground)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(bgColor, in: shape)
-            .overlay(
-                shape.strokeBorder(strokeColor, lineWidth: isRemaster ? 1.5 : 0.5)
-            )
-    }
-}
-
-/// Unified genre-tinted capsule chrome (light 15% fill / 30% border, dark 22% fill / 45% border).
-private struct GenreTagChrome: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    let genre: String
-
-    func body(content: Content) -> some View {
-        let bg = MaimaiConstants.genreColors(for: genre).bg
-        let dark = colorScheme == .dark
-        content
-            .background(bg.opacity(dark ? 0.22 : 0.15), in: Capsule())
-            .overlay(Capsule().strokeBorder(bg.opacity(dark ? 0.45 : 0.30), lineWidth: 0.8))
-            .foregroundStyle(MaimaiConstants.genreTextColor(for: genre))
+            .frame(minWidth: 36, minHeight: 22)
+            .background(style.fill, in: shape)
+            .overlay {
+                if let border = style.border {
+                    shape.strokeBorder(border, lineWidth: 1)
+                }
+            }
     }
 }
 
 struct GenreCapsuleTag: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     enum Style {
         /// Compact song-row genre label (11pt).
         case compact
@@ -289,13 +211,22 @@ struct GenreCapsuleTag: View {
 
     var body: some View {
         let isRegular = style == .regular
+        let isDark = colorScheme == .dark
+        let tint = MaimaiConstants.genreColors(for: genre).bg
+        let fillAlpha = isRegular ? (isDark ? 0.22 : 0.15) : (isDark ? 0.18 : 0.11)
         let displayText = text ?? MaimaiConstants.shortGenreDisplayName(for: genre)
         Text(displayText)
             .font(isRegular ? AppTheme.Typography.tag : AppTheme.Typography.caption2Semibold)
             .lineLimit(1)
             .padding(.horizontal, isRegular ? AppTheme.itemSpacing : AppTheme.Space.s)
             .padding(.vertical, isRegular ? 5 : 3)
-            .modifier(GenreTagChrome(genre: genre))
+            .foregroundStyle(MaimaiConstants.genreTextColor(for: genre))
+            .background(tint.opacity(fillAlpha), in: Capsule())
+            .overlay {
+                if isRegular {
+                    Capsule().strokeBorder(tint.opacity(isDark ? 0.45 : 0.30), lineWidth: 0.8)
+                }
+            }
     }
 }
 
@@ -366,16 +297,18 @@ struct ChartTypeBadge: View {
 }
 
 struct SongCoverBadgeView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
     enum Size {
         case compact // 56pt
         case list    // 64pt
-        case hero    // 100pt
+        case hero    // 112pt
 
         var dimension: CGFloat {
             switch self {
             case .compact: return 56
             case .list: return 64
-            case .hero: return 100
+            case .hero: return 112
             }
         }
 
@@ -386,29 +319,24 @@ struct SongCoverBadgeView: View {
             case .hero: return AppTheme.Radius.button
             }
         }
-
-        var strokeWidth: CGFloat {
-            switch self {
-            case .compact, .list: return 2
-            case .hero: return 3
-            }
-        }
     }
 
     let song: SongData?
     var size: Size = .list
-    var borderColor: Color = AppTheme.accent
+    var borderColor: Color? = nil
     var showCornerTypeBadge: Bool = false
+    var onAmbientCover: ((UIImage) -> Void)? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)
         ZStack(alignment: .bottomTrailing) {
-            CoverImageView(song: song)
+            CoverImageView(song: song, onAmbientCover: onAmbientCover)
                 .frame(width: size.dimension, height: size.dimension)
                 .clipShape(shape)
                 .overlay(
-                    shape.strokeBorder(borderColor, lineWidth: size.strokeWidth)
+                    shape.strokeBorder(borderColor ?? Color.primary.opacity(0.08), lineWidth: borderColor == nil ? 0.5 : 2)
                 )
+                .shadow(color: size == .hero && colorScheme == .light ? .black.opacity(0.14) : .clear, radius: 6, y: 3)
 
             if showCornerTypeBadge, let song {
                 ChartTypeBadge(isDX: song.isDX, compact: size != .hero)

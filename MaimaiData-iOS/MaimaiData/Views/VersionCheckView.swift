@@ -208,6 +208,7 @@ struct VersionCheckView: View {
                     ),
                     onlyUnfinished: $storeBindable.checklistOnlyUnfinished,
                     isClearGoal: scope.goal == .clear,
+                    showsHeroProgress: true,
                     footnote: footnoteText
                 ) {
                     Button {

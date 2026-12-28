@@ -27,7 +27,7 @@ struct AddIdentitySheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "选择成绩来源",
                         subtitle: "添加后还可以在档案详情里继续绑定其他账号"
                     ) {
@@ -40,7 +40,6 @@ struct AddIdentitySheet: View {
                                     NavigationLink(value: channel) {
                                         AppInsetRow(
                                             icon: channel.sourceIcon,
-                                            iconColor: channel.sourceTint,
                                             title: channel.displayName,
                                             subtitle: channel.sourceSubtitle,
                                             showsChevron: true
@@ -137,7 +136,7 @@ struct FullSyncSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "玩家二维码",
                         subtitle: cardSubtitle
                     ) {
@@ -272,7 +271,7 @@ private struct ChannelBindFormView: View {
     }
 
     private var cnDirectSection: some View {
-        AppSectionCard(
+        AppGroupedSection(
             title: "玩家二维码",
             subtitle: "用相机扫描，或在微信里长按识别后粘贴文本"
         ) {
@@ -298,7 +297,7 @@ private struct ChannelBindFormView: View {
     }
 
     private var lxnsSection: some View {
-        AppSectionCard(
+        AppGroupedSection(
             title: "连接落雪咖啡屋",
             subtitle: "凭据仅加密保存在本机"
         ) {
@@ -336,7 +335,7 @@ private struct ChannelBindFormView: View {
     }
 
     private var divingFishSection: some View {
-        AppSectionCard(
+        AppGroupedSection(
             title: "连接水鱼查分器",
             subtitle: "凭据仅加密保存在本机"
         ) {
@@ -487,7 +486,7 @@ private struct ChannelSecondaryAuthView: View {
             VStack(spacing: AppTheme.cardSpacing) {
                 switch route {
                 case .lxnsPersonalToken:
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "连接落雪咖啡屋",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
@@ -525,7 +524,7 @@ private struct ChannelSecondaryAuthView: View {
                     }
 
                 case .divingFishImportToken:
-                    AppSectionCard(
+                    AppGroupedSection(
                         title: "连接水鱼查分器",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
@@ -672,14 +671,6 @@ private extension SyncChannelKind {
         case .selfHosted: return "qrcode"
         case .lxns: return "person.crop.circle.badge.checkmark"
         case .divingFish: return "chart.bar.doc.horizontal"
-        }
-    }
-
-    var sourceTint: Color {
-        switch self {
-        case .selfHosted: return AppTheme.accent
-        case .lxns: return AppTheme.Palette.ratingPurple
-        case .divingFish: return AppTheme.Palette.statFC
         }
     }
 

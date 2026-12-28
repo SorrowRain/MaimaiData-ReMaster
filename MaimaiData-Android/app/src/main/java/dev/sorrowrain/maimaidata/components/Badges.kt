@@ -1,5 +1,7 @@
 package dev.sorrowrain.maimaidata.components
 
+import android.graphics.Bitmap
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -33,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
@@ -216,67 +219,6 @@ fun AppCapsuleLabel(
 }
 
 /**
- * Inset metric tile displaying a caption [title] above a string [value].
- */
-@Composable
-fun AppMetricTile(
-    title: String,
-    value: String,
-    highlight: Boolean = false,
-    modifier: Modifier = Modifier
-) {
-    AppMetricTile(
-        title = title,
-        modifier = modifier,
-        highlight = highlight
-    ) {
-        Text(
-            text = value,
-            style = AppTheme.AppTypography.sectionMetric,
-            color = if (highlight) AppTheme.accentText else MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-/**
- * Inset metric tile displaying a caption [title] above custom [content].
- */
-@Composable
-fun AppMetricTile(
-    title: String,
-    modifier: Modifier = Modifier,
-    highlight: Boolean = false,
-    valueSlotHeight: Dp? = null,
-    content: @Composable () -> Unit
-) {
-    AppInsetGroup(modifier = modifier) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = AppTheme.Space.s, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Text(
-                text = title,
-                style = AppTheme.AppTypography.caption2Semibold,
-                color = if (highlight) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Box(
-                modifier = if (valueSlotHeight != null) Modifier.height(valueSlotHeight) else Modifier,
-                contentAlignment = Alignment.Center
-            ) {
-                content()
-            }
-        }
-    }
-}
-
-/**
  * Fixed-width value badge paired with sliders (e.g. `"ALL"`, `"13+"`, `".8"`).
  */
 @Composable
@@ -350,87 +292,69 @@ fun AppAutoShrinkText(
     )
 }
 
-/**
- * Solid tinted statistic tile with caption [title] above [value].
- */
-@Composable
-fun AppStatTile(
-    title: String,
-    value: String,
-    tint: Color,
-    modifier: Modifier = Modifier
-) {
-    val shape = RoundedCornerShape(AppTheme.Radius.tile)
+/** Shared difficulty chrome for informational badges and selectable difficulty chips. */
+internal data class DifficultyBadgeAppearance(val fill: Color, val foreground: Color, val border: Color? = null)
 
-    AppDenseFontScale {
-        Column(
-            modifier = modifier
-                .defaultMinSize(minHeight = 48.dp)
-                .background(tint, shape)
-                .padding(vertical = AppTheme.Space.s, horizontal = AppTheme.Space.xs),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
-        ) {
-            AppAutoShrinkText(
-                text = title,
-                style = AppTheme.AppTypography.caption2Bold,
-                color = Color.White,
-                minScale = 0.75f
-            )
-            AppAutoShrinkText(
-                text = value,
-                style = AppTheme.AppTypography.captionMeta,
-                color = Color.White.copy(alpha = 0.95f),
-                minScale = 0.75f
-            )
-        }
+@Composable
+internal fun difficultyBadgeAppearance(
+    difficulty: DifficultyType,
+    isSelected: Boolean = false,
+    isSwitcher: Boolean = false
+): DifficultyBadgeAppearance {
+    val isDark = LocalIsDarkTheme.current
+    if (difficulty == DifficultyType.REMASTER) {
+        val subdued = isSwitcher && !isSelected
+        return DifficultyBadgeAppearance(
+            fill = when {
+                isDark && subdued -> AppTheme.Palette.remasterDarkSubtleFill
+                isDark -> AppTheme.Palette.remasterDarkFill
+                else -> Color.White
+            },
+            foreground = when {
+                isDark && subdued -> AppTheme.Palette.remasterDarkSubtleText
+                isDark -> AppTheme.Palette.remasterDarkText
+                else -> AppTheme.Palette.chartRemaster
+            },
+            border = if (isDark && subdued) null else difficulty.color.copy(alpha = if (isSelected) 0.8f else 0.45f)
+        )
     }
+    val foreground = when {
+        // Black clears normal-text contrast on the locked Master purple.
+        isSelected && difficulty == DifficultyType.MASTER -> Color.Black
+        isSelected -> difficulty.readableForeground
+        difficulty == DifficultyType.UNKNOWN -> MaterialTheme.colorScheme.onSurface
+        isDark -> difficulty.boardMainColor
+        difficulty == DifficultyType.ADVANCED -> AppTheme.Palette.diffAdvancedText
+        difficulty == DifficultyType.UTAGE || difficulty == DifficultyType.UTAGE_PLAYER2 -> AppTheme.Palette.genreUtageText
+        else -> difficulty.boardDarkColor
+    }
+    return DifficultyBadgeAppearance(
+        fill = if (isSelected) difficulty.color else difficulty.color.copy(alpha = if (isDark) 0.22f else 0.18f),
+        foreground = foreground
+    )
 }
 
-/**
- * Rounded `Radius.badge` (`6.dp`) chart level/constant badge.
- * Handles `REMASTER` white fill + purple border (`chartRemaster` text in light mode, dark-adapted in dark mode)
- * and high-contrast `readableForeground` on `BASIC` / `ADVANCED` / `EXPERT`.
- */
 @Composable
 fun DifficultyLevelBadge(
     difficulty: DifficultyType,
     text: String,
     modifier: Modifier = Modifier
 ) {
-    val isDark = LocalIsDarkTheme.current
-    val isRemaster = difficulty == DifficultyType.REMASTER
+    val style = difficultyBadgeAppearance(difficulty)
     val shape = RoundedCornerShape(AppTheme.Radius.badge)
-
-    val bgColor = when {
-        isRemaster && isDark -> AppTheme.Palette.remasterDarkFill
-        isRemaster -> Color.White
-        else -> difficulty.solidFill(isDark)
-    }
-    val textColor = when {
-        isRemaster && isDark -> AppTheme.Palette.remasterDarkText
-        isRemaster -> AppTheme.Palette.chartRemaster
-        else -> difficulty.readableForeground
-    }
-    val borderColor = when {
-        isRemaster && isDark -> difficulty.color.copy(alpha = 0.45f)
-        isRemaster -> difficulty.color
-        else -> Color.Black.copy(alpha = 0.08f)
-    }
-    val borderWidth = if (isRemaster) 1.5.dp else 0.5.dp
 
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = 36.dp, minHeight = 22.dp)
-            .background(bgColor, shape)
-            .border(borderWidth, borderColor, shape)
+            .background(style.fill, shape)
+            .then(if (style.border != null) Modifier.border(1.dp, style.border, shape) else Modifier)
             .padding(horizontal = 6.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = text,
             style = AppTheme.AppTypography.badge,
-            color = textColor,
+            color = style.foreground,
             maxLines = 1,
             softWrap = false
         )
@@ -450,11 +374,19 @@ fun GenreCapsuleTag(
     val isDark = LocalIsDarkTheme.current
     val bg = MaimaiConstants.genreColors(genre).bg
     val displayText = text ?: MaimaiConstants.shortGenreDisplayName(genre)
+    val fillAlpha = when {
+        regularSize -> if (isDark) 0.22f else 0.15f
+        isDark -> 0.18f
+        else -> 0.11f
+    }
 
     Box(
         modifier = modifier
-            .background(bg.copy(alpha = if (isDark) 0.22f else 0.15f), CircleShape)
-            .border(0.8.dp, bg.copy(alpha = if (isDark) 0.45f else 0.30f), CircleShape)
+            .background(bg.copy(alpha = fillAlpha), CircleShape)
+            .then(
+                if (regularSize) Modifier.border(0.8.dp, bg.copy(alpha = if (isDark) 0.45f else 0.30f), CircleShape)
+                else Modifier
+            )
             .padding(
                 horizontal = if (regularSize) AppTheme.itemSpacing else AppTheme.Space.s,
                 vertical = if (regularSize) 5.dp else 3.dp
@@ -548,38 +480,45 @@ fun RecordStatusBadges(
     }
 }
 
-/**
- * Framed song jacket calling [CoverImageView] with rounded border and optional bottom-end [ChartTypeBadge].
- */
+enum class SongCoverSize(val dimension: Dp, val cornerRadius: Dp) {
+    Compact(56.dp, AppTheme.Radius.tile),
+    List(64.dp, AppTheme.Radius.inset),
+    Hero(112.dp, AppTheme.Radius.button)
+}
+
+/** Framed jacket with an optional chart badge and explicit domain-color border. */
 @Composable
 fun SongCoverBadgeView(
     song: SongData?,
-    sizeDp: Dp = 64.dp,
-    cornerRadius: Dp = AppTheme.Radius.inset,
-    borderColor: Color = AppTheme.accent,
+    size: SongCoverSize = SongCoverSize.List,
+    borderColor: Color? = null,
     showCornerTypeBadge: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onAmbientCover: ((Bitmap) -> Unit)? = null
 ) {
-    val shape = RoundedCornerShape(cornerRadius)
-    val strokeWidth = if (sizeDp >= 90.dp) 3.dp else 2.dp
+    val shape = RoundedCornerShape(size.cornerRadius)
+    val hero = size == SongCoverSize.Hero
+    val shadow = if (hero && !LocalIsDarkTheme.current) Modifier.shadow(6.dp, shape, clip = false) else Modifier
+    val strokeColor = borderColor ?: MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    val strokeWidth = if (borderColor == null) 0.5.dp else 2.dp
 
-    Box(modifier = modifier.size(sizeDp)) {
+    Box(modifier = Modifier.size(size.dimension).then(shadow).clip(shape).then(modifier)) {
         CoverImageView(
             song = song,
             modifier = Modifier
                 .fillMaxSize()
-                .clip(shape)
-                .border(strokeWidth, borderColor, shape),
-            contentScale = ContentScale.Crop
+                .border(strokeWidth, strokeColor, shape),
+            contentScale = ContentScale.Crop,
+            onAmbientCover = onAmbientCover
         )
 
         if (showCornerTypeBadge && song != null) {
             ChartTypeBadge(
                 isDX = song.isDX,
-                compact = sizeDp < 90.dp,
+                compact = !hero,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(if (sizeDp >= 90.dp) 6.dp else AppTheme.Space.xs)
+                    .padding(if (hero) 6.dp else AppTheme.Space.xs)
             )
         }
     }

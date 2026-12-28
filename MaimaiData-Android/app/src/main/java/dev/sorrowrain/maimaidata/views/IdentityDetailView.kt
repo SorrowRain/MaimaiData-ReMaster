@@ -41,7 +41,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppSecondaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
@@ -56,9 +56,9 @@ import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import java.util.Locale
 
 @Composable
 fun IdentityDetailScreen(
@@ -182,7 +182,7 @@ fun IdentityDetailScreen(
                         }
 
                         // 2. Sync Section
-                        AppSectionCard(title = "同步成绩") {
+                        AppGroupedSection(title = "同步成绩") {
                             if (!identity.hasAnyChannel) {
                                 AppInsetGroup(padding = AppTheme.cardPadding) {
                                     Text(
@@ -356,7 +356,7 @@ fun IdentityDetailScreen(
                         }
 
                         // 3. Channels Section
-                        AppSectionCard(title = "账号绑定") {
+                        AppGroupedSection(title = "账号绑定") {
                             AppInsetGroup {
                                 SyncChannelKind.entries.forEachIndexed { idx, channel ->
                                     if (idx > 0) {
@@ -375,7 +375,7 @@ fun IdentityDetailScreen(
                         }
 
                         // 4. B50 Image Player Name
-                        AppSectionCard(title = "B50 图片玩家名称") {
+                        AppGroupedSection(title = "B50 图片玩家名称") {
                             AppTextField(
                                 value = b50NameDraft,
                                 onValueChange = { if (!store.credentialStoreLoadFailed) b50NameDraft = it },

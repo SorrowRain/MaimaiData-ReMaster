@@ -29,7 +29,7 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
 
                     // 2. 偏好与数据
-                    AppSectionCard(title: "偏好与数据") {
+                    AppGroupedSection(title: "偏好与数据") {
                         AppInsetGroup {
                             VStack(spacing: 0) {
                                 NavigationLink(value: SettingsRoute.preferences) {
@@ -58,7 +58,7 @@ struct SettingsView: View {
                         }
                     }
 
-                    AppSectionCard(title: "支持与关于") {
+                    AppGroupedSection(title: "支持与关于") {
                         AppInsetGroup {
                             VStack(spacing: 0) {
                                 NavigationLink(value: SettingsRoute.feedbackCommunity) {
@@ -79,7 +79,7 @@ struct SettingsView: View {
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
             }
-            .appPageBackground()
+            .appTabRootBackground()
             .navigationTitle("设置与数据")
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(for: SettingsRoute.self) { route in
@@ -152,7 +152,7 @@ private struct PreferencesSettingsView: View {
 
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                AppSectionCard(title: "曲库与搜索") {
+                AppGroupedSection(title: "曲库与搜索") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             AppInsetToggleRow(
@@ -194,7 +194,7 @@ private struct DataAndStorageSettingsView: View {
 
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                AppSectionCard(title: "曲库数据更新") {
+                AppGroupedSection(title: "曲库数据更新") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             AppInsetRow(
@@ -228,7 +228,7 @@ private struct DataAndStorageSettingsView: View {
                     }
                 }
 
-                AppSectionCard(title: "本地缓存") {
+                AppGroupedSection(title: "本地缓存") {
                     AppInsetGroup {
                         AppInsetRow(
                             title: "封面磁盘缓存",
@@ -300,7 +300,7 @@ private struct FeedbackAndCommunityView: View {
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
                 if EdgeServiceConfig.builtIn().isConfigured {
-                    AppSectionCard(title: "向开发者反馈") {
+                    AppGroupedSection(title: "向开发者反馈") {
                         AppInsetGroup {
                             Button { feedbackPresented = true } label: {
                                 AppInsetRow(title: "应用内反馈", subtitle: "提交问题或建议，可附带脱敏日志",
@@ -311,7 +311,7 @@ private struct FeedbackAndCommunityView: View {
                     }
                 }
 
-                AppSectionCard(title: "社区与公开渠道") {
+                AppGroupedSection(title: "社区与公开渠道") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             Button {
@@ -340,7 +340,7 @@ private struct FeedbackAndCommunityView: View {
                     }
                 }
 
-                AppSectionCard(title: "排查工具") {
+                AppGroupedSection(title: "排查工具") {
                     AppInsetGroup {
                         AppInsetRow(title: "同步诊断日志", subtitle: "已脱敏，排查问题时可复制发送") {
                             AppInlineButton(title: "复制日志", icon: "doc.on.doc") {
@@ -412,7 +412,7 @@ private struct AboutView: View {
                     .padding(.vertical, AppTheme.Space.xs)
                 }
 
-                AppSectionCard(title: "版本") {
+                AppGroupedSection(title: "版本") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             AppInsetRow(title: "检查版本更新") {
@@ -429,7 +429,7 @@ private struct AboutView: View {
                     }
                 }
 
-                AppSectionCard(title: "开源与致谢") {
+                AppGroupedSection(title: "开源与致谢") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             AppExternalLinkRow(title: "GitHub 开源仓库", subtitle: "github.com/SorrowRain/MaimaiData-ReMaster",
@@ -677,7 +677,7 @@ struct FeedbackSheet: View {
                             }
                         }
                     } else {
-                        AppSectionCard(title: "反馈类型") {
+                        AppGroupedSection(title: "反馈类型") {
                             FlowLayout(spacing: AppTheme.Space.s) {
                                 ForEach(FeedbackCategory.allCases) { item in
                                     FilterCapsuleChip(title: item.title, isSelected: category == item) { category = item }
@@ -685,13 +685,13 @@ struct FeedbackSheet: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        AppSectionCard(title: "问题描述") {
+                        AppGroupedSection(title: "问题描述") {
                             AppTextArea(placeholder: "请描述遇到的问题或建议", text: $message)
                         }
-                        AppSectionCard(title: "联系方式") {
+                        AppGroupedSection(title: "联系方式") {
                             AppTextField(placeholder: "QQ / 邮箱（可选，便于跟进）", text: $contact)
                         }
-                        AppSectionCard(title: "诊断附件") {
+                        AppGroupedSection(title: "诊断附件") {
                             AppInsetGroup {
                                 VStack(spacing: 0) {
                                     AppInsetToggleRow(title: "附带脱敏诊断日志", isOn: $attach)
@@ -721,7 +721,7 @@ struct FeedbackSheet: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             if showPreview && attach && !preview.isEmpty {
-                                AppInsetGroup(padding: AppTheme.Space.m) {
+                                AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
                                     ScrollView {
                                         Text(preview)
                                             .font(AppTheme.Typography.caption.monospaced())

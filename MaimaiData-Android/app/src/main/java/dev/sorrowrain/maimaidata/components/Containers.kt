@@ -7,16 +7,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -28,7 +28,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,12 +39,14 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
@@ -108,7 +113,7 @@ fun AppCard(
 }
 
 /**
- * Section header with a 3.5dp vertical brand gradient bar, title, optional caption subtitle, and trailing slot.
+ * Section header with title, optional caption subtitle, and trailing slot, flush with card content.
  */
 @Composable
 fun AppSectionHeader(
@@ -124,14 +129,7 @@ fun AppSectionHeader(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-            ) {
-                SectionAccentBar()
-                SectionHeaderTitles(title = title, subtitle = subtitle, modifier = Modifier.weight(1f))
-            }
+            SectionHeaderTitles(title = title, subtitle = subtitle, modifier = Modifier.fillMaxWidth())
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterEnd
@@ -145,7 +143,6 @@ fun AppSectionHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SectionAccentBar()
             SectionHeaderTitles(title = title, subtitle = subtitle, modifier = Modifier.weight(1f))
             if (trailing != null) {
                 Box(contentAlignment = Alignment.CenterEnd) {
@@ -154,21 +151,6 @@ fun AppSectionHeader(
             }
         }
     }
-}
-
-@Composable
-private fun SectionAccentBar() {
-    Box(
-        modifier = Modifier
-            .width(4.dp)
-            .height(16.dp)
-            .clip(CircleShape)
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(AppTheme.accent, AppTheme.accentBright)
-                )
-            )
-    )
 }
 
 @Composable
@@ -197,7 +179,7 @@ private fun SectionHeaderTitles(
 }
 
 /**
- * Titled section card combining [AppCard] and [AppSectionHeader].
+ * Titled content / data card combining [AppCard] with an internal bold [AppSectionHeader].
  */
 @Composable
 fun AppSectionCard(
@@ -214,7 +196,7 @@ fun AppSectionCard(
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             AppSectionHeader(
                 title = title,
@@ -227,32 +209,194 @@ fun AppSectionCard(
 }
 
 /**
- * Inner rounded container (`Radius.inset = 12.dp`) clipped cleanly so edge-to-edge child rows
- * and rectangular highlights round cleanly at outer corners while keeping crisp hairline borders.
+ * Settings / form grouped section: muted outside title above an [AppCard] with optional footer.
+ */
+@Composable
+fun AppGroupedSection(
+    title: String,
+    subtitle: String? = null,
+    footer: String? = null,
+    modifier: Modifier = Modifier,
+    padding: Dp = AppTheme.cardPadding,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = AppTheme.Space.xs),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = AppTheme.AppTypography.sectionHeader,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (!subtitle.isNullOrEmpty()) {
+                    Text(
+                        text = subtitle,
+                        style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (trailing != null) {
+                Box(contentAlignment = Alignment.CenterEnd) {
+                    trailing()
+                }
+            }
+        }
+        AppCard(
+            padding = padding,
+            content = content
+        )
+        if (!footer.isNullOrEmpty()) {
+            Text(
+                text = footer,
+                style = AppTheme.AppTypography.caption,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 6.dp)
+            )
+        }
+    }
+}
+
+enum class AppInsetStyle {
+    /** Transparent, unclipped list: rows align with the surrounding card content. */
+    Plain,
+
+    /**
+     * Soft inset fill + rounded clip for metric strips, segmented tracks,
+     * form input groups and tables with highlighted rows.
+     */
+    Filled
+}
+
+/** Horizontal padding rows apply inside the enclosing [AppInsetGroup] (zero in Plain groups). */
+val LocalInsetRowPadding = compositionLocalOf { AppTheme.Space.m }
+
+/**
+ * Grouping container for inset rows. [AppInsetStyle.Filled] clips to `Radius.inset` so edge-to-edge
+ * child rows and rectangular highlights round cleanly at outer corners.
  */
 @Composable
 fun AppInsetGroup(
     modifier: Modifier = Modifier,
+    style: AppInsetStyle = AppInsetStyle.Plain,
     padding: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
     val surfaceLevel = LocalSurfaceLevel.current
-    val shape = RoundedCornerShape(AppTheme.Radius.inset)
-    val bgColor = when {
-        isDark && surfaceLevel == AppSurfaceLevel.Sheet -> AppTheme.Palette.sheetInsetDark
-        isDark -> AppTheme.Palette.insetDark
-        else -> Color.Black.copy(alpha = 0.04f)
+    val surface = when (style) {
+        // Reclaim 10dp top/bottom optical slack only for unpadded row lists (48dp rows).
+        AppInsetStyle.Plain -> if (padding == 0.dp) {
+            Modifier.layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val trim = 10.dp.roundToPx()
+                val height = (placeable.height - trim * 2).coerceAtLeast(constraints.minHeight)
+                layout(placeable.width, height) { placeable.placeRelative(0, -trim) }
+            }
+        } else {
+            Modifier
+        }
+        AppInsetStyle.Filled -> {
+            val shape = RoundedCornerShape(AppTheme.Radius.inset)
+            val bgColor = when {
+                isDark && surfaceLevel == AppSurfaceLevel.Sheet -> AppTheme.Palette.sheetInsetDark
+                isDark -> AppTheme.Palette.insetDark
+                else -> AppTheme.Palette.insetLight
+            }
+            Modifier
+                .clip(shape)
+                .background(bgColor, shape)
+        }
+    }
+    val rowPadding = if (style == AppInsetStyle.Filled) AppTheme.Space.m else 0.dp
+
+    CompositionLocalProvider(LocalInsetRowPadding provides rowPadding) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .then(surface)
+                .padding(padding),
+            content = content
+        )
+    }
+}
+
+/** One column of an [AppMetricStrip]. */
+class AppMetric(
+    val title: String,
+    val highlight: Boolean = false,
+    val content: @Composable () -> Unit
+)
+
+/** String-valued [AppMetric]. */
+fun AppMetric(title: String, value: String, highlight: Boolean = false): AppMetric =
+    AppMetric(title = title, highlight = highlight) {
+        AppAutoShrinkText(
+            text = value,
+            style = AppTheme.AppTypography.sectionMetric,
+            color = if (highlight) AppTheme.accentText else MaterialTheme.colorScheme.onSurface,
+            minScale = 0.8f
+        )
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(bgColor, shape)
-            .padding(padding),
-        content = content
-    )
+/**
+ * Side-by-side metrics on one filled strip, separated by hairline vertical dividers.
+ */
+@Composable
+fun AppMetricStrip(
+    metrics: List<AppMetric>,
+    modifier: Modifier = Modifier,
+    valueSlotHeight: Dp? = null
+) {
+    AppInsetGroup(modifier = modifier, style = AppInsetStyle.Filled) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+        ) {
+            metrics.forEachIndexed { index, metric ->
+                if (index > 0) {
+                    AppInsetColumnDivider(verticalPadding = AppTheme.Space.m)
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = AppTheme.Space.s, vertical = AppTheme.Space.m),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = metric.title,
+                        style = AppTheme.AppTypography.caption2Semibold,
+                        color = if (metric.highlight) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Box(
+                        modifier = if (valueSlotHeight != null) Modifier.height(valueSlotHeight) else Modifier,
+                        contentAlignment = Alignment.Center
+                    ) {
+                        metric.content()
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -283,71 +427,93 @@ fun Modifier.appInsetRowHighlight(
     )
 }
 
+/** Hairline separator for cells in a content-height [Row]. */
+@Composable
+fun AppInsetColumnDivider(verticalPadding: Dp = 0.dp) {
+    VerticalDivider(
+        modifier = Modifier.padding(vertical = verticalPadding),
+        thickness = 0.8.dp,
+        color = MaterialTheme.colorScheme.outlineVariant
+    )
+}
+
+/** Semantic tint of an [AppIconTile]; ordinary rows default to [AppIconTileRole.Brand]. */
+enum class AppIconTileRole {
+    Brand,
+    Destructive,
+    Warning,
+    Success
+}
+
+/** Soft-tinted glyph tile with a semantic role or an explicit tint. */
 @Composable
 fun AppIconTile(
     icon: ImageVector,
-    tint: Color,
-    size: Dp = 30.dp
+    role: AppIconTileRole = AppIconTileRole.Brand,
+    tint: Color? = null,
+    size: Dp = 32.dp
 ) {
-    val isDark = LocalIsDarkTheme.current
-    Box(
-        modifier = Modifier
-            .size(size)
-            .background(
-                color = tint.copy(alpha = if (isDark) 0.22f else 0.14f),
-                shape = RoundedCornerShape(AppTheme.Radius.tile)
-            ),
-        contentAlignment = Alignment.Center
-    ) {
+    AppIconTileContainer(role = role, tint = tint, size = size) { foreground ->
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (isDark) {
-                tint.brightened(minimumBrightness = 0.90f, maxSaturation = 0.65f)
-            } else {
-                tint
-            },
-            modifier = Modifier.size(18.dp)
-        )
-    }
-}
-
-/**
- * Gradient-filled asset icon tile (1:1 with iOS `AppIconTile(assetIcon:tint:size:)`):
- * a `Radius.tile` rounded square filled with a lightly-brightened-to-base
- * linear gradient of [tint], centered white vector glyph at `size * 0.56`.
- */
-@Composable
-fun AppIconTile(
-    @DrawableRes drawableRes: Int,
-    tint: Color,
-    size: Dp = 38.dp
-) {
-    Box(
-        modifier = Modifier
-            .size(size)
-            .background(
-                brush = Brush.linearGradient(
-                    colors = listOf(
-                        tint.brightened(minimumBrightness = 1.0f),
-                        tint
-                    )
-                ),
-                shape = RoundedCornerShape(AppTheme.Radius.tile)
-            ),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            painter = painterResource(drawableRes),
-            contentDescription = null,
-            tint = Color.White,
+            tint = foreground,
             modifier = Modifier.size(size * 0.56f)
         )
     }
 }
 
+/** [AppIconTile] for a vector drawable asset. */
+@Composable
+fun AppIconTile(
+    @DrawableRes drawableRes: Int,
+    role: AppIconTileRole = AppIconTileRole.Brand,
+    tint: Color? = null,
+    size: Dp = 32.dp
+) {
+    AppIconTileContainer(role = role, tint = tint, size = size) { foreground ->
+        Icon(
+            painter = painterResource(drawableRes),
+            contentDescription = null,
+            tint = foreground,
+            modifier = Modifier.size(size * 0.56f)
+        )
+    }
+}
+
+@Composable
+private fun AppIconTileContainer(
+    role: AppIconTileRole,
+    tint: Color?,
+    size: Dp,
+    glyph: @Composable (Color) -> Unit
+) {
+    val isDark = LocalIsDarkTheme.current
+    val foreground = tint?.let {
+        if (isDark) it.brightened(minimumBrightness = 0.90f, maxSaturation = 0.65f) else it
+    } ?: when (role) {
+        AppIconTileRole.Brand -> if (isDark) AppTheme.accentBrightElevated else AppTheme.accent
+        AppIconTileRole.Destructive -> AppTheme.destructiveText
+        AppIconTileRole.Warning -> AppTheme.warningText
+        AppIconTileRole.Success -> if (isDark) AppTheme.Palette.noteSlide else AppTheme.Palette.deltaDown
+    }
+    val base = tint ?: if (role == AppIconTileRole.Brand) AppTheme.accent else foreground
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(
+                color = base.copy(alpha = if (isDark) 0.22f else 0.14f),
+                shape = RoundedCornerShape(AppTheme.Radius.tile)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        glyph(foreground)
+    }
+}
+
 /**
- * Standard 52dp min-height row inside [AppInsetGroup] with optional 30dp tinted icon tile,
+ * Standard 52dp min-height row inside [AppInsetGroup] with optional 32dp soft-tinted icon tile,
  * title/subtitle, custom trailing slot, and optional forward chevron.
  */
 @Composable
@@ -355,18 +521,19 @@ fun AppInsetRow(
     title: String,
     subtitle: String? = null,
     icon: ImageVector? = null,
-    iconTint: Color = AppTheme.accent,
+    iconRole: AppIconTileRole = AppIconTileRole.Brand,
     monospacedSubtitle: Boolean = false,
     showsChevron: Boolean = false,
     modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-
+    val rowPadding = LocalInsetRowPadding.current
+    val isPlain = rowPadding == 0.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = AppTheme.rowMinHeight)
+            .defaultMinSize(minHeight = if (isPlain) 48.dp else AppTheme.rowMinHeight)
             .then(
                 if (onClick != null) {
                     Modifier.clickable(onClick = onClick)
@@ -374,12 +541,12 @@ fun AppInsetRow(
                     Modifier
                 }
             )
-            .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.itemSpacing),
+            .padding(horizontal = rowPadding, vertical = AppTheme.itemSpacing),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {
         if (icon != null) {
-            AppIconTile(icon = icon, tint = iconTint)
+            AppIconTile(icon = icon, role = iconRole)
         }
 
         Column(
@@ -434,17 +601,19 @@ fun AppInsetToggleRow(
     modifier: Modifier = Modifier,
     enabled: Boolean = true
 ) {
+    val rowPadding = LocalInsetRowPadding.current
+    val isPlain = rowPadding == 0.dp
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = AppTheme.rowMinHeight)
+            .defaultMinSize(minHeight = if (isPlain) 48.dp else AppTheme.rowMinHeight)
             .toggleable(
                 value = checked,
                 enabled = enabled,
                 role = Role.Switch,
                 onValueChange = onCheckedChange
             )
-            .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.Space.xs),
+            .padding(horizontal = rowPadding, vertical = if (isPlain) AppTheme.itemSpacing else AppTheme.Space.xs),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {
@@ -483,4 +652,32 @@ fun AppExternalLinkRow(
                     tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
             }
         })
+}
+
+/**
+ * [AppPageBackground] for the three tab roots: a static, non-scrolling brand-blue wash
+ * over the top 280dp that fades into the page color.
+ */
+@Composable
+fun AppTabRootBackground(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val washAlpha = if (LocalIsDarkTheme.current) 0.10f else 0.06f
+    AppPageBackground(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(280.dp)
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            AppTheme.accent.copy(alpha = washAlpha),
+                            AppTheme.accent.copy(alpha = 0f)
+                        )
+                    )
+                )
+        )
+        content()
+    }
 }

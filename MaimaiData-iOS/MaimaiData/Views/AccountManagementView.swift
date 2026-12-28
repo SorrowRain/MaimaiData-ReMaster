@@ -78,7 +78,7 @@ struct AccountManagementView: View {
     }
 
     private var identitiesSection: some View {
-        AppSectionCard(title: "成绩档案") {
+        AppGroupedSection(title: "成绩档案") {
             if store.identities.isEmpty {
                 AppInsetGroup(padding: AppTheme.cardPadding) {
                     Text("还没有成绩档案，点击下方按钮添加")
@@ -86,7 +86,7 @@ struct AccountManagementView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                AppInsetGroup {
+                AppInsetGroup(style: isMultiProfile ? .filled : .plain) {
                     VStack(spacing: 0) {
                         ForEach(Array(store.identities.enumerated()), id: \.element.id) { idx, identity in
                             if idx > 0 {

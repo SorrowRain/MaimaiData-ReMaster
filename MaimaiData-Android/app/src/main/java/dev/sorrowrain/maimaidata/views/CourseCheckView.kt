@@ -51,7 +51,8 @@ import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
-import dev.sorrowrain.maimaidata.components.AppMetricTile
+import dev.sorrowrain.maimaidata.components.AppMetric
+import dev.sorrowrain.maimaidata.components.AppMetricStrip
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSegmentedPager
 import dev.sorrowrain.maimaidata.components.AppTopBar
@@ -393,23 +394,16 @@ fun CourseCheckScreen(
                                 }
                             }
 
-                            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
-                                AppMetricTile(
-                                    title = "初始 LIFE",
-                                    value = "${course.life}",
-                                    modifier = Modifier.weight(1f)
+                            AppMetricStrip(
+                                metrics = listOf(
+                                    AppMetric(title = "初始 LIFE", value = "${course.life}", highlight = true),
+                                    AppMetric(title = "单曲回血", value = "+${course.recover}"),
+                                    AppMetric(
+                                        title = "扣血 GR/GD/MS",
+                                        value = "-${course.greatDamage}/-${course.goodDamage}/-${course.missDamage}"
+                                    )
                                 )
-                                AppMetricTile(
-                                    title = "单曲回血",
-                                    value = "+${course.recover}",
-                                    modifier = Modifier.weight(1f)
-                                )
-                                AppMetricTile(
-                                    title = "扣血 GR/GD/MS",
-                                    value = "-${course.greatDamage}/-${course.goodDamage}/-${course.missDamage}",
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
+                            )
                         }
                     }
 

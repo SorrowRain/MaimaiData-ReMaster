@@ -19,7 +19,7 @@
 
 ## 2. 设计令牌与组件铁律（查阅源码，不抄表）
 
-- **令牌唯一源**：颜色、圆角、间距、字号字重一律取自 `AppTheme.swift`（含 `Palette`/`Space`/`Radius`/`Typography`）。`Palette` 街机领域色已做深浅对比度校准，严禁改十六进制值，严禁在业务视图散写 `Color(hex:)`。彩色小字上深色容器用标准组件提亮或 `accentText`，保证对比度。
+- **令牌唯一源**：颜色、圆角、间距、字号字重一律取自 `AppTheme.swift`（含 `Palette`/`Space`/`Radius`/`Typography`）。中性背景与容器统一使用冷灰蓝（cool-slate）色系；`Palette` 街机领域色已做深浅对比度校准，其十六进制值仍锁定，严禁在业务视图散写 `Color(hex:)`。彩色小字上深色容器用标准组件提亮或 `accentText`，保证对比度。
 - **字阶**：业务视图禁用裸 `.font(.system(...))` 等字面量；已绑定语义令牌的 `Text` 不再叠加 `.fontWeight` / `.monospacedDigit`，需等宽数字直接选对应语义令牌。唯一例外：`Best50Renderer` 固定像素离屏画布。禁止为单视图在 `Typography` 堆一次性令牌。具体层级查 `AppTheme.Typography`。
 - **圆角**：所有 `RoundedRectangle` 必须 `.continuous` 且取 `Radius` 语义令牌；间距优先 `Space` 阶梯，禁随意魔数（已确认光学例外见源码）。
 - **液态玻璃与背景**：根容器统一 `.appPageBackground(tint:)`；玻璃只经 `Components/Feedback.swift` 的 `appGlass` 入口（全项目唯一 `.glassEffect` 调用点，iOS 26+ 原生 Liquid Glass、iOS 17/18 回退 `.ultraThinMaterial`+品牌着色），业务视图禁散写 `#available(iOS 26.0,*)`，长滚动普通卡片禁挂实时模糊（保 120fps）。
