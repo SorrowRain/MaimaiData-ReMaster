@@ -21,16 +21,12 @@ struct SongListView: View {
     private struct FilterRefreshKey: Equatable {
         let catalogRevision: Int
         let favorites: Set<String>
-        let aliasSearch: Bool
-        let charterSearch: Bool
     }
 
     private var filterRefreshKey: FilterRefreshKey {
         FilterRefreshKey(
             catalogRevision: store.catalogRevision,
-            favorites: criteria.onlyFavorites ? store.favoriteIds : [],
-            aliasSearch: criteria.keyword.isEmpty ? false : store.enableAliasSearch,
-            charterSearch: criteria.keyword.isEmpty ? false : store.enableCharterSearch
+            favorites: criteria.onlyFavorites ? store.favoriteIds : []
         )
     }
 

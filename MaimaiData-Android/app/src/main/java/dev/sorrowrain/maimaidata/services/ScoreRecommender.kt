@@ -127,6 +127,41 @@ data class PinnedChartEntry(
     val currentAchievement: Double? get() = record?.achievements
 }
 
+/** One S...SSS+ milestone that would raise the player's Best 50 total. */
+data class RatingGainTier(
+    val rate: String,
+    val label: String,
+    val achiTenThousandths: Int,
+    val projectedRating: Int,
+    val gain: Int
+)
+
+/** Rating push potential of a single chart. [tiers] only holds positive gains, lowest tier first. */
+data class ChartRatingGain(
+    val chart: ResolvedChart,
+    val record: ProberRecord?,
+    val baselineRating: Int,
+    val tiers: List<RatingGainTier>
+) {
+    val isPushable: Boolean get() = tiers.isNotEmpty()
+    val maxGain: Int get() = tiers.maxOfOrNull { it.gain } ?: 0
+}
+
+/** Rating push potential of a whole song within its Best 50 bucket. */
+data class PushPotential(
+    val bucket: RecommendBucket,
+    val filledCount: Int,
+    /** Lowest rating in a full bucket; 0 while the bucket still has free slots. */
+    val floorRating: Int,
+    /** Every plan-eligible chart, gentlest constant first. */
+    val charts: List<ChartRatingGain>
+) {
+    val isBucketFull: Boolean get() = filledCount >= bucket.expectedCount
+    val pushable: List<ChartRatingGain> get() = charts.filter { it.isPushable }
+    val maxGain: Int get() = charts.maxOfOrNull { it.maxGain } ?: 0
+    val recommendedChartIndex: Int? get() = pushable.firstOrNull()?.chart?.index
+}
+
 /**
  * Pure-function score-pushing recommender based solely on objective
  * Diving-Fish data. A full bucket is hard-locked to a steady
@@ -495,78 +530,139 @@ object ScoreRecommender {
         return entries
     }
 
+    /** An S...SSS+ milestone evaluated by [pushPotential]. */
+    data class GainTierSpec(val rate: String, val label: String, val achiTenThousandths: Int)
+
     /**
-     * Charts on a song that genuinely have Rating push value for the
-     * player: only Expert / Master / Re:MASTER (Basic and Advanced are
-     * excluded), filtered to charts that can still raise the player's
-     * bucket Rating (at SSS+ 100.5%, or any unfinished chart when the
-     * bucket is not yet full), ordered from the gentlest constant up
-     * (Master > Re:MASTER > Expert on ties) so progression is steady.
+     * S...SSS+ milestones evaluated by [pushPotential], lowest first. The AP
+     * `+1` bonus is intentionally left to the Rating tab.
      */
-    fun pushableCharts(
-        song: SongData,
-        records: List<ProberRecord>,
-        best50: Best50Summary,
-        region: MaimaiConstants.ServerRegion
-    ): List<ResolvedChart> {
-        if (song.isUtage) return emptyList()
+    val gainTiers: List<GainTierSpec> = listOf(
+        GainTierSpec("s", "S", 970_000),
+        GainTierSpec("sp", "S+", 980_000),
+        GainTierSpec("ss", "SS", 990_000),
+        GainTierSpec("ssp", "SS+", 995_000),
+        GainTierSpec("sss", "SSS", 1_000_000),
+        GainTierSpec("sssp", "SSS+", 1_005_000)
+    )
+
+    /**
+     * Expert / Master / Re:MASTER charts that can hold plan marks and be
+     * evaluated for Rating gain. Empty for special charts, disabled songs and
+     * songs without a numeric ID.
+     */
+    fun planEligibleCharts(song: SongData): List<ResolvedChart> {
+        if (song.isUtage || song.isDisabled == true || song.numericId <= 0) return emptyList()
         val eligibleDifficulties: Set<DifficultyType> =
             setOf(DifficultyType.EXPERT, DifficultyType.MASTER, DifficultyType.REMASTER)
-        val candidates = song.resolvedCharts.filter {
+        return song.resolvedCharts.filter {
             it.ds > 0.0 && it.difficulty in eligibleDifficulties
-        }
-        if (candidates.isEmpty()) return emptyList()
-
-        val bucket: RecommendBucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
-        val bucketCtx = makeBucketContext(bucket, best50)
-        val recordsByKey = indexRecordsByKey(records + best50.b35 + best50.b15)
-
-        val pushable = candidates.filter { chart ->
-            val key = chartPlanKey(song.numericId, chart.index)
-            val record = recordsByKey[key]
-            // Already at or above SSS+ (100.5%) cannot raise Rating further
-            // except AP bonus, so treat it as no longer a regular push target.
-            if (record != null && record.achievements >= RecommendTarget.SSSP.achievement) {
-                return@filter false
-            }
-            if (!bucketCtx.isFull) {
-                return@filter true
-            }
-            val maxRaAtSSSP = RatingCalculator.singleSongRating(
-                ds = chart.ds,
-                achievement = RecommendTarget.SSSP.achievement,
-                isAP = false,
-                apBonusEnabled = region.usesAPBonus
-            )
-            val baselineRa: Int = if (record != null && key in bucketCtx.keys) {
-                record.computedRating
-            } else {
-                bucketCtx.floorRa
-            }
-            maxRaAtSSSP > baselineRa
-        }
-
-        return pushable.sortedWith { lhs, rhs ->
-            when {
-                lhs.ds != rhs.ds -> lhs.ds.compareTo(rhs.ds)
-                else -> difficultyTieBreakOrder(lhs.difficulty).compareTo(difficultyTieBreakOrder(rhs.difficulty))
-            }
         }
     }
 
     /**
-     * Primary chart automatically recommended on a song's detail page:
-     * the gentlest (lowest-constant) chart in `pushableCharts`.
-     * Returns `null` when no Expert/Master/Re:MASTER chart on this song
-     * can raise the player's Rating anymore.
+     * Single-chart rating that must be exceeded to raise the Best 50 total:
+     * the chart's own bucket entry when it already counts, otherwise the
+     * bucket floor (0 while the bucket still has free slots).
+     */
+    fun bucketBaselineRating(
+        song: SongData,
+        difficultyIndex: Int,
+        best50: Best50Summary
+    ): Int {
+        val bucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
+        val bucketRecords = bucket.records(best50)
+        if (song.numericId > 0) {
+            val existing = bucketRecords.firstOrNull {
+                it.songId == song.numericId && it.levelIndex == difficultyIndex
+            }
+            if (existing != null) return existing.computedRating
+        }
+        if (bucketRecords.size < bucket.expectedCount) return 0
+        return bucketRecords.lastOrNull()?.computedRating ?: 0
+    }
+
+    /**
+     * Rating push potential of every plan-eligible chart on a song, ordered
+     * from the gentlest constant up (Master > Re:MASTER > Expert on ties).
+     * Each chart keeps only the tiers that would raise the Best 50 total;
+     * charts without any such tier stay listed with empty `tiers`.
+     * Baselines come from [best50], whose records are already re-projected
+     * onto the active catalog. Returns `null` when no chart is eligible.
+     */
+    fun pushPotential(
+        song: SongData,
+        records: List<ProberRecord>,
+        best50: Best50Summary
+    ): PushPotential? {
+        val candidates = planEligibleCharts(song)
+        if (candidates.isEmpty()) return null
+
+        val bucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
+        val bucketCtx = makeBucketContext(bucket, best50)
+        val songRecords = (records + bucketCtx.records).filter {
+            it.songId == song.numericId && !it.isUtage
+        }
+
+        val charts = candidates.map { chart ->
+            val record = songRecords.firstOrNull { it.levelIndex == chart.index }
+            val baseline = bucketBaselineRating(song, chart.index, best50)
+            val currentAchi = record?.let { (it.achievements * 10_000.0).roundToInt() }
+            val levelTenths = (chart.ds * 10.0).roundToInt()
+            val tiers = gainTiers.mapNotNull { tier ->
+                if (currentAchi != null && currentAchi >= tier.achiTenThousandths) return@mapNotNull null
+                val projected = RatingCalculator.achievementToRating(
+                    levelTenths = levelTenths,
+                    achievementTenThousandths = tier.achiTenThousandths
+                )
+                if (projected <= baseline) return@mapNotNull null
+                RatingGainTier(
+                    rate = tier.rate,
+                    label = tier.label,
+                    achiTenThousandths = tier.achiTenThousandths,
+                    projectedRating = projected,
+                    gain = projected - baseline
+                )
+            }
+            ChartRatingGain(chart = chart, record = record, baselineRating = baseline, tiers = tiers)
+        }.sortedWith { lhs, rhs ->
+            when {
+                lhs.chart.ds != rhs.chart.ds -> lhs.chart.ds.compareTo(rhs.chart.ds)
+                else -> difficultyTieBreakOrder(lhs.chart.difficulty)
+                    .compareTo(difficultyTieBreakOrder(rhs.chart.difficulty))
+            }
+        }
+
+        return PushPotential(
+            bucket = bucket,
+            filledCount = minOf(bucketCtx.records.size, bucket.expectedCount),
+            floorRating = bucketCtx.floorRa,
+            charts = charts
+        )
+    }
+
+    /**
+     * Charts on a song that can still raise the player's Best 50 total,
+     * gentlest first. Thin view over [pushPotential] so every surface agrees.
+     */
+    fun pushableCharts(
+        song: SongData,
+        records: List<ProberRecord>,
+        best50: Best50Summary
+    ): List<ResolvedChart> =
+        pushPotential(song, records, best50)?.pushable?.map { it.chart }.orEmpty()
+
+    /**
+     * Primary chart recommended for a song: the gentlest (lowest-constant)
+     * chart in [pushableCharts]. Returns `null` when no
+     * Expert/Master/Re:MASTER chart can raise the player's Rating anymore.
      */
     fun preferredChart(
         song: SongData,
         records: List<ProberRecord>,
-        best50: Best50Summary,
-        region: MaimaiConstants.ServerRegion
+        best50: Best50Summary
     ): ResolvedChart? =
-        pushableCharts(song, records, best50, region).firstOrNull()
+        pushableCharts(song, records, best50).firstOrNull()
 
     private fun difficultyTieBreakOrder(difficulty: DifficultyType): Int = when (difficulty) {
         DifficultyType.MASTER -> 0

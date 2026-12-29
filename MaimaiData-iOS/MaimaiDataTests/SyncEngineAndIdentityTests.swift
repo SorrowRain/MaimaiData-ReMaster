@@ -1099,8 +1099,6 @@ final class SyncEngineAndIdentityTests: XCTestCase {
             SongFilterCriteria(),
             to: [activeSong, disabledSong],
             favoriteIds: [],
-            enableAliasSearch: true,
-            enableCharterSearch: false,
             region: .cn
         )
         XCTAssertEqual(filtered.map(\.numericId), [activeSong.numericId])

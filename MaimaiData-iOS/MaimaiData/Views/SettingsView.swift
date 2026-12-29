@@ -4,7 +4,6 @@ import UIKit
 private enum SettingsRoute: Hashable {
     case scoreProfiles
     case catalogData
-    case preferences
     case help
     case about
     case acknowledgments
@@ -26,8 +25,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
                     profileCard
-                    catalogCard
-                    supportCard
+                    generalCard
                 }
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
@@ -40,7 +38,6 @@ struct SettingsView: View {
                 switch route {
                 case .scoreProfiles: AccountManagementView()
                 case .catalogData: CatalogDataSettingsView()
-                case .preferences: PreferencesSettingsView()
                 case .help: HelpFeedbackView()
                 case .about: AboutView(versionText: shortVersionText, path: $path)
                 case .acknowledgments: AcknowledgmentsView()
@@ -87,7 +84,7 @@ struct SettingsView: View {
         }
     }
 
-    private var catalogCard: some View {
+    private var generalCard: some View {
         AppCard {
             AppInsetGroup {
                 VStack(spacing: 0) {
@@ -98,21 +95,6 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     AppInsetDivider()
-                    NavigationLink(value: SettingsRoute.preferences) {
-                        iconRow(assetIcon: "settings_icon_search", title: "搜索与别名") {
-                            EmptyView()
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    private var supportCard: some View {
-        AppCard {
-            AppInsetGroup {
-                VStack(spacing: 0) {
                     NavigationLink(value: SettingsRoute.help) {
                         iconRow(assetIcon: "settings_icon_feedback", title: "支持与反馈") {
                             EmptyView()
@@ -334,44 +316,6 @@ private struct HelpFeedbackView: View {
         UIPasteboard.general.string = Self.qqGroupNumber
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         toast.show("已复制 QQ 群号")
-    }
-}
-
-private struct PreferencesSettingsView: View {
-    @Environment(DataStore.self) private var store
-
-    var body: some View {
-        @Bindable var storeBindable = store
-
-        ScrollView {
-            VStack(spacing: AppTheme.cardSpacing) {
-                AppCard {
-                    AppInsetGroup {
-                        VStack(spacing: 0) {
-                            AppInsetToggleRow(
-                                title: "曲目详情页显示别名",
-                                isOn: $storeBindable.enableShowAlias
-                            )
-                            AppInsetDivider()
-                            AppInsetToggleRow(
-                                title: "搜索时匹配曲目别名",
-                                isOn: $storeBindable.enableAliasSearch
-                            )
-                            AppInsetDivider()
-                            AppInsetToggleRow(
-                                title: "搜索时匹配曲师与谱师名称",
-                                isOn: $storeBindable.enableCharterSearch
-                            )
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, AppTheme.pagePadding)
-            .padding(.vertical, AppTheme.Space.m)
-        }
-        .appPageBackground()
-        .navigationTitle("搜索与别名")
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

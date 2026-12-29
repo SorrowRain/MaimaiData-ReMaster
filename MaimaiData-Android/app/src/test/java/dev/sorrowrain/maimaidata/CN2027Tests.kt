@@ -452,9 +452,7 @@ class CN2027Tests {
             songs = listOf(changed, unchanged, noOld),
             criteria = criteria,
             region = MaimaiConstants.ServerRegion.CN,
-            favoriteIds = emptySet(),
-            enableAliasSearch = false,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         )
         assertEquals(listOf("11741"), filtered.map { it.id })
     }
@@ -515,9 +513,7 @@ class CN2027Tests {
                 songs = songs,
                 criteria = SongFilterCriteria(constantChangeFilters = filters),
                 region = MaimaiConstants.ServerRegion.CN,
-                favoriteIds = emptySet(),
-                enableAliasSearch = false,
-                enableCharterSearch = false
+                favoriteIds = emptySet()
             ).map { it.id }.toSet()
 
         // Single-select: only that difficulty's change matches.

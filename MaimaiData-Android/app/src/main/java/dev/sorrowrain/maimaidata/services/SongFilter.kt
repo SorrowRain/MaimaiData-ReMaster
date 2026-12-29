@@ -47,11 +47,9 @@ object SongFilter {
         songs: List<SongData>,
         criteria: SongFilterCriteria,
         region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
-        favoriteIds: Set<String> = emptySet(),
-        enableAliasSearch: Boolean = true,
-        enableCharterSearch: Boolean = false
+        favoriteIds: Set<String> = emptySet()
     ): List<SongData> {
-        val matched = matches(songs, criteria, region, favoriteIds, enableAliasSearch, enableCharterSearch)
+        val matched = matches(songs, criteria, region, favoriteIds)
         val filtered = matched.map { it.first }
         return when (criteria.sortOption) {
             SongSortOption.DEFAULT_DESC ->
@@ -87,18 +85,14 @@ object SongFilter {
         songs: List<SongData>,
         criteria: SongFilterCriteria,
         region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
-        favoriteIds: Set<String> = emptySet(),
-        enableAliasSearch: Boolean = true,
-        enableCharterSearch: Boolean = false
-    ): Int = matches(songs, criteria, region, favoriteIds, enableAliasSearch, enableCharterSearch).size
+        favoriteIds: Set<String> = emptySet()
+    ): Int = matches(songs, criteria, region, favoriteIds).size
 
     private fun matches(
         songs: List<SongData>,
         criteria: SongFilterCriteria,
         region: MaimaiConstants.ServerRegion,
-        favoriteIds: Set<String>,
-        enableAliasSearch: Boolean,
-        enableCharterSearch: Boolean
+        favoriteIds: Set<String>
     ): List<Pair<SongData, KeywordMatchRank>> {
         val rawQuery = criteria.keyword.trim()
         val query = normalizeSearchText(criteria.keyword)
@@ -147,9 +141,7 @@ object SongFilter {
             val rank = if (query.isEmpty()) {
                 KeywordMatchRank(tier = 0, matchedLength = 0)
             } else {
-                keywordMatchRank(
-                    song, query, rawQuery, queryNumericId, enableAliasSearch, enableCharterSearch
-                ) ?: return@mapNotNull null
+                keywordMatchRank(song, query, rawQuery, queryNumericId) ?: return@mapNotNull null
             }
 
             // 5. Level or Exact DS
@@ -187,9 +179,7 @@ object SongFilter {
         song: SongData,
         query: String,
         rawQuery: String,
-        queryNumericId: Int?,
-        enableAliasSearch: Boolean,
-        enableCharterSearch: Boolean
+        queryNumericId: Int?
     ): KeywordMatchRank? {
         val normalizedTitle = normalizeSearchText(song.title)
         if (song.title == rawQuery ||
@@ -199,11 +189,7 @@ object SongFilter {
             return KeywordMatchRank(tier = 1, matchedLength = normalizedTitle.length)
         }
 
-        val normalizedAliases = if (enableAliasSearch) {
-            song.alias?.map { normalizeSearchText(it) }.orEmpty()
-        } else {
-            emptyList()
-        }
+        val normalizedAliases = song.alias?.map { normalizeSearchText(it) }.orEmpty()
         if (normalizedTitle == query || normalizedAliases.contains(query)) {
             return KeywordMatchRank(tier = 2, matchedLength = query.length)
         }
@@ -219,36 +205,32 @@ object SongFilter {
             return KeywordMatchRank(tier = 5, matchedLength = normalizedTitle.length)
         }
 
-        if (enableAliasSearch) {
-            var bestAliasLength: Int? = null
-            for (alias in normalizedAliases) {
-                val isMatch = when {
-                    asciiQuery && query.length <= 2 ->
-                        asciiAlnumTokens(alias).contains(query)
-                    asciiQuery && query.length >= 3 ->
-                        asciiAlnumTokens(alias).any { it.startsWith(query) }
-                    else ->
-                        alias.contains(query)
-                }
-                if (isMatch) {
-                    val aliasLength = alias.length
-                    if (bestAliasLength == null || aliasLength < bestAliasLength) {
-                        bestAliasLength = aliasLength
-                    }
-                }
+        var bestAliasLength: Int? = null
+        for (alias in normalizedAliases) {
+            val isMatch = when {
+                asciiQuery && query.length <= 2 ->
+                    asciiAlnumTokens(alias).contains(query)
+                asciiQuery && query.length >= 3 ->
+                    asciiAlnumTokens(alias).any { it.startsWith(query) }
+                else ->
+                    alias.contains(query)
             }
-            val shortestAliasLength = bestAliasLength
-            if (shortestAliasLength != null) {
-                return KeywordMatchRank(tier = 6, matchedLength = shortestAliasLength)
+            if (isMatch) {
+                val aliasLength = alias.length
+                if (bestAliasLength == null || aliasLength < bestAliasLength) {
+                    bestAliasLength = aliasLength
+                }
             }
         }
+        val shortestAliasLength = bestAliasLength
+        if (shortestAliasLength != null) {
+            return KeywordMatchRank(tier = 6, matchedLength = shortestAliasLength)
+        }
 
-        if (enableCharterSearch) {
-            if (normalizeSearchText(song.basicInfo.artist) == query ||
-                song.charts.any { normalizeSearchText(it.charter) == query }
-            ) {
-                return KeywordMatchRank(tier = 7, matchedLength = query.length)
-            }
+        if (normalizeSearchText(song.basicInfo.artist) == query ||
+            song.charts.any { normalizeSearchText(it.charter) == query }
+        ) {
+            return KeywordMatchRank(tier = 7, matchedLength = query.length)
         }
         return null
     }

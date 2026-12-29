@@ -451,11 +451,13 @@ fun PhotoPreviewDialog(
     title: String,
     bitmap: Bitmap?,
     songForCover: SongData? = null,
+    fileNamePrefix: String? = null,
     onDismiss: () -> Unit,
     onRegenerate: (() -> Unit)? = null,
     renderProgress: String? = null,
     onCancelRender: (() -> Unit)? = null,
     notice: String? = null,
+    bottomAccessory: (@Composable () -> Unit)? = null,
     onSavedToast: (String) -> Unit = {},
     onError: (String) -> Unit = {}
 ) {
@@ -468,6 +470,11 @@ fun PhotoPreviewDialog(
     var isSharing by remember { mutableStateOf(false) }
 
     val effectiveBitmap = bitmap ?: fallbackBitmap
+    val resolvedFilePrefix = fileNamePrefix ?: if (songForCover != null) {
+        "MaimaiData_Cover_${songForCover.id}"
+    } else {
+        "MaimaiData_B50"
+    }
     LaunchedEffect(bitmap) { notice?.let { dialogToast.show(it, durationMs = 2200L) } }
 
     fun performSave(target: Bitmap) {
@@ -478,11 +485,7 @@ fun PhotoPreviewDialog(
                 MediaStoreSaver.saveBitmapToGallery(
                     context = context,
                     bitmap = target,
-                    displayNamePrefix = if (songForCover != null) {
-                        "MaimaiData_Cover_${songForCover.id}"
-                    } else {
-                        "MaimaiData_B50"
-                    }
+                    displayNamePrefix = resolvedFilePrefix
                 ).fold(
                     onSuccess = {
                         dialogToast.show("已保存到系统相册", durationMs = 2200L)
@@ -654,23 +657,29 @@ fun PhotoPreviewDialog(
                 }
             }
 
-            // Bottom action bar with 保存相册 & 分享 buttons
-            Row(
+            // Bottom overlay: optional accessory bar + 保存相册 & 分享 buttons
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.80f))
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))
                         )
                     )
                     .windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
                     )
                     .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
             ) {
+                bottomAccessory?.invoke()
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+                ) {
                 OutlinedButton(
                     onClick = {
                         val target = effectiveBitmap ?: return@OutlinedButton
@@ -680,11 +689,7 @@ fun PhotoPreviewDialog(
                                 ShareBridge.shareBitmapAsync(
                                     context = context,
                                     bitmap = target,
-                                    fileNamePrefix = if (songForCover != null) {
-                                        "MaimaiData_Cover_${songForCover.id}"
-                                    } else {
-                                        "MaimaiData_B50"
-                                    }
+                                    fileNamePrefix = resolvedFilePrefix
                                 ).onFailure { err ->
                                     val msg = err.message ?: "分享失败"
                                     dialogToast.show(msg, isError = true, durationMs = 2500L)
@@ -775,6 +780,7 @@ fun PhotoPreviewDialog(
                         )
                     }
                 }
+                }
             }
 
             // Internal overlay toast above the bottom action bar so feedback is visible inside the Dialog window
@@ -785,7 +791,7 @@ fun PhotoPreviewDialog(
                     .windowInsetsPadding(
                         WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
                     )
-                    .padding(bottom = 72.dp)
+                    .padding(bottom = if (bottomAccessory != null) 128.dp else 72.dp)
             )
         }
     }

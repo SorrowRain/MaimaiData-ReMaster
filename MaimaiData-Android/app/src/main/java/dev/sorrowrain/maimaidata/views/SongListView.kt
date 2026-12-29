@@ -363,9 +363,7 @@ private fun SongListResults(
         store.catalogRevision,
         store.songs,
         store.serverRegion,
-        if (criteria.onlyFavorites) store.favoriteIds else emptySet(),
-        store.enableAliasSearch,
-        store.enableCharterSearch
+        if (criteria.onlyFavorites) store.favoriteIds else emptySet()
     ) {
         store.filteredSongs(criteria)
     }

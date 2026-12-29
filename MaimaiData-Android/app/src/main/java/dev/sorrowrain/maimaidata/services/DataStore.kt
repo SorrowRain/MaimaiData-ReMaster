@@ -495,36 +495,6 @@ class DataStore(context: Context) {
             writeOptionalEpochMs(PreferenceKeys.chartStatsSync, value)
         }
 
-    private var _enableShowAlias: Boolean by mutableStateOf(true)
-    var enableShowAlias: Boolean
-        get() = _enableShowAlias
-        set(value) {
-            if (_enableShowAlias != value) {
-                _enableShowAlias = value
-                prefs.edit().putBoolean(PreferenceKeys.showAlias, value).apply()
-            }
-        }
-
-    private var _enableAliasSearch: Boolean by mutableStateOf(true)
-    var enableAliasSearch: Boolean
-        get() = _enableAliasSearch
-        set(value) {
-            if (_enableAliasSearch != value) {
-                _enableAliasSearch = value
-                prefs.edit().putBoolean(PreferenceKeys.aliasSearch, value).apply()
-            }
-        }
-
-    private var _enableCharterSearch: Boolean by mutableStateOf(false)
-    var enableCharterSearch: Boolean
-        get() = _enableCharterSearch
-        set(value) {
-            if (_enableCharterSearch != value) {
-                _enableCharterSearch = value
-                prefs.edit().putBoolean(PreferenceKeys.charterSearch, value).apply()
-            }
-        }
-
     private var _lastVersionCheckIndex: Int by mutableIntStateOf(0)
     var lastVersionCheckIndex: Int
         get() = _lastVersionCheckIndex
@@ -701,6 +671,7 @@ class DataStore(context: Context) {
     init {
         SyncDiagnostics.configure(appFilesDir)
         PreferenceKeys.ensureDefaultBooleans(prefs)
+        PreferenceKeys.removeRetiredKeys(prefs)
 
         _favoriteIds = prefs.getStringSet(PreferenceKeys.favorites, null)?.toSet() ?: emptySet()
         // Pinned wins any corrupt overlap so the two lists stay exclusive.
@@ -747,10 +718,6 @@ class DataStore(context: Context) {
         _lastCNCatalogSyncEpochMs = readOptionalEpochMs(PreferenceKeys.cnCatalogSync)
         _lastZetarakuSyncEpochMs = readOptionalEpochMs(PreferenceKeys.zetarakuSync)
         _lastChartStatsSyncEpochMs = readOptionalEpochMs(PreferenceKeys.chartStatsSync)
-
-        _enableShowAlias = prefs.getBoolean(PreferenceKeys.showAlias, true)
-        _enableAliasSearch = prefs.getBoolean(PreferenceKeys.aliasSearch, true)
-        _enableCharterSearch = prefs.getBoolean(PreferenceKeys.charterSearch, false)
 
         _lastVersionCheckIndex = prefs.getInt(PreferenceKeys.lastVersionCheck, 0)
         _lastVersionCheckIntlIndex = prefs.getInt(PreferenceKeys.lastVersionCheckIntl, 0)
@@ -3767,13 +3734,11 @@ class DataStore(context: Context) {
             songs = songs,
             criteria = criteria,
             region = serverRegion,
-            favoriteIds = favoriteIds,
-            enableAliasSearch = enableAliasSearch,
-            enableCharterSearch = enableCharterSearch
+            favoriteIds = favoriteIds
         )
 
     fun songMatchCount(criteria: SongFilterCriteria): Int =
-        SongFilter.matchCount(songs, criteria, serverRegion, favoriteIds, enableAliasSearch, enableCharterSearch)
+        SongFilter.matchCount(songs, criteria, serverRegion, favoriteIds)
 
     // Rating, Records & Counterpart Queries
 
@@ -3828,20 +3793,7 @@ class DataStore(context: Context) {
      */
     fun b50BaselineRating(song: SongData, difficultyIndex: Int): Int? {
         if (!isLoggedIn || song.isUtage || song.isDisabled == true) return null
-        val bucket = if (song.basicInfo.isNew) best50Summary.b15 else best50Summary.b35
-        val limit = if (song.basicInfo.isNew) 15 else 35
-        if (song.numericId > 0) {
-            val existing = bucket.firstOrNull {
-                it.songId == song.numericId && it.levelIndex == difficultyIndex
-            }
-            if (existing != null) {
-                return existing.computedRating
-            }
-        }
-        if (bucket.size >= limit) {
-            return bucket.lastOrNull()?.computedRating ?: 0
-        }
-        return 0
+        return ScoreRecommender.bucketBaselineRating(song, difficultyIndex, best50Summary)
     }
 
     private fun computeBest50Summary(): Best50Summary {

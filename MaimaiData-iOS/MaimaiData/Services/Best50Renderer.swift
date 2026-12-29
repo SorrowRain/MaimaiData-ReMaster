@@ -118,18 +118,23 @@ enum Best50Renderer {
                                 let color = validTrophyColorKey(decoration.trophyColor) ?? validTrophyColorKey(fetchedTrophy.color) {
             (name: name, color: color)
         } else { nil as (name: String, color: String)? }
-        let image = drawBest50Canvas(
-            playerName: playerName,
-            covers: covers,
-            songsById: songsById,
-            b35: b35,
-            b15: b15,
-            decoration: decoration,
-            iconImage: iconImage,
-            plateImage: plateImage,
-            trophy: trophy,
-            region: region
-        )
+        let frozenCovers = covers
+        let frozenIcon = iconImage
+        let frozenPlate = plateImage
+        let image = await Task.detached(priority: .userInitiated) {
+            drawBest50Canvas(
+                playerName: playerName,
+                covers: frozenCovers,
+                songsById: songsById,
+                b35: b35,
+                b15: b15,
+                decoration: decoration,
+                iconImage: frozenIcon,
+                plateImage: frozenPlate,
+                trophy: trophy,
+                region: region
+            )
+        }.value
         guard !Task.isCancelled else { return nil }
         return RenderResult(image: image, missingCoverCount: records.filter { covers[$0.songId] == nil }.count,
                             trophyBackfill: trophyBackfill)

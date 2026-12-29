@@ -426,8 +426,6 @@ final class CN2027Tests: XCTestCase {
             criteria,
             to: [changed, unchanged, noOld],
             favoriteIds: [],
-            enableAliasSearch: false,
-            enableCharterSearch: false,
             region: .cn
         )
         XCTAssertEqual(filtered.map(\.id), ["11741"])
@@ -487,8 +485,6 @@ final class CN2027Tests: XCTestCase {
                 criteria,
                 to: songs,
                 favoriteIds: [],
-                enableAliasSearch: false,
-                enableCharterSearch: false,
                 region: .cn
             ).map(\.id))
         }

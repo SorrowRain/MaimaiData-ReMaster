@@ -13,9 +13,6 @@ enum PreferenceKeys {
     static let zetarakuSync = "zetaraku_sync_ts"
     static let chartStatsSync = "chart_stats_sync_ts"
     static let unknownSongCatalogRefresh = "unknown_song_catalog_refresh_ts"
-    static let showAlias = "enable_show_alias"
-    static let aliasSearch = "enable_alias_search"
-    static let charterSearch = "enable_charter_search"
     static let useDFNickname = "use_df_nickname"
     static let customNickname = "custom_nickname"
     static let lastVersionCheck = "last_version_check"
@@ -56,10 +53,15 @@ extension PreferenceKeys {
     static func registerDefaults(in defaults: UserDefaults) {
         defaults.register(defaults: [
             enableAnonymousTelemetry: true,
-            showAlias: true,
-            aliasSearch: true,
-            charterSearch: false,
             useDFNickname: true
         ])
+    }
+
+    /// Search and alias capabilities are always on; drop the values that older
+    /// versions persisted for their removed toggles.
+    static func removeRetiredKeys(in defaults: UserDefaults) {
+        for key in ["enable_show_alias", "enable_alias_search", "enable_charter_search"] {
+            defaults.removeObject(forKey: key)
+        }
     }
 }

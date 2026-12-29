@@ -754,8 +754,7 @@ final class ScoreRecommenderTests: XCTestCase {
         let cryptPushable = ScoreRecommender.pushableCharts(
             for: crypt,
             records: records + [cryptPlayed],
-            best50: summary,
-            region: .cn
+            best50: summary
         )
         XCTAssertEqual(cryptPushable.map(\.difficulty), [.master])
         XCTAssertEqual(cryptPushable.first?.ds ?? 0, 14.6, accuracy: 0.001)
@@ -765,43 +764,172 @@ final class ScoreRecommenderTests: XCTestCase {
         let dualPushable = ScoreRecommender.pushableCharts(
             for: dualHigh,
             records: records,
-            best50: summary,
-            region: .cn
+            best50: summary
         )
         XCTAssertEqual(dualPushable.map(\.difficulty), [.master, .remaster])
         XCTAssertEqual(
-            ScoreRecommender.preferredChart(for: dualHigh, records: records, best50: summary, region: .cn)?.difficulty,
+            ScoreRecommender.preferredChart(for: dualHigh, records: records, best50: summary)?.difficulty,
             .master
         )
 
         // 3. Re:MASTER 14.5 lower than MASTER 14.8 -> pick Re:MASTER 14.5 first.
         let lowerWhite = makeSong(id: 71_012, ds: [5.0, 8.0, 12.0, 14.8, 14.5])
         XCTAssertEqual(
-            ScoreRecommender.preferredChart(for: lowerWhite, records: records, best50: summary, region: .cn)?.difficulty,
+            ScoreRecommender.preferredChart(for: lowerWhite, records: records, best50: summary)?.difficulty,
             .remaster
         )
 
         // 4. Low-level song where even MAS 12.8 at SSS+ cannot beat floor 302 -> empty / nil.
         let noGainSong = makeSong(id: 71_013, ds: [4.0, 7.0, 10.5, 12.8])
         XCTAssertTrue(
-            ScoreRecommender.pushableCharts(for: noGainSong, records: records, best50: summary, region: .cn).isEmpty
+            ScoreRecommender.pushableCharts(for: noGainSong, records: records, best50: summary).isEmpty
         )
         XCTAssertNil(
-            ScoreRecommender.preferredChart(for: noGainSong, records: records, best50: summary, region: .cn)
+            ScoreRecommender.preferredChart(for: noGainSong, records: records, best50: summary)
         )
 
         // 5. Basic & Advanced are never returned even on an unfilled bucket.
         let emptySummary = Best50Summary(b35: [], b15: [])
         let basAdvOnly = makeSong(id: 71_014, ds: [4.0, 8.0])
         XCTAssertTrue(
-            ScoreRecommender.pushableCharts(for: basAdvOnly, records: [], best50: emptySummary, region: .cn).isEmpty
+            ScoreRecommender.pushableCharts(for: basAdvOnly, records: [], best50: emptySummary).isEmpty
         )
 
         // 6. Utage & zero-constant songs return empty / nil.
         let utage = makeSong(id: 71_015, ds: [14.5], type: "UTAGE", genre: MaimaiConstants.genreUtage)
-        XCTAssertNil(ScoreRecommender.preferredChart(for: utage, records: records, best50: summary, region: .cn))
+        XCTAssertNil(ScoreRecommender.preferredChart(for: utage, records: records, best50: summary))
         let empty = makeSong(id: 71_016, ds: [0, 0, 0, 0, 0])
-        XCTAssertNil(ScoreRecommender.preferredChart(for: empty, records: records, best50: summary, region: .cn))
+        XCTAssertNil(ScoreRecommender.preferredChart(for: empty, records: records, best50: summary))
+    }
+
+    // MARK: - pushPotential
+
+    /// Full B35 whose floor is ds 14.0 at SSS (Ra 302).
+    private func fullB35(idBase: Int) -> Best50Summary {
+        Best50Summary(b35: bucketRecords(count: 35, ds: 14.0, achievements: 100.0, idBase: idBase), b15: [])
+    }
+
+    private func gains(_ potential: PushPotential?, _ difficulty: DifficultyType) -> [String: Int] {
+        let chart = potential?.charts.first { $0.chart.difficulty == difficulty }
+        return Dictionary(uniqueKeysWithValues: (chart?.tiers ?? []).map { ($0.label, $0.gain) })
+    }
+
+    func testPushPotentialKeepsOnlyPositiveTiersAgainstBucketFloor() {
+        let song = makeSong(id: 72_001, ds: [5.0, 8.0, 12.5, 14.5, 14.8])
+        let potential = ScoreRecommender.pushPotential(for: song, records: [], best50: fullB35(idBase: 72_100))
+        XCTAssertEqual(potential?.bucket, .b35)
+        XCTAssertEqual(potential?.isBucketFull, true)
+        XCTAssertEqual(potential?.floorRating, 302)
+        XCTAssertEqual(potential?.charts.map(\.chart.difficulty), [.expert, .master, .remaster])
+        XCTAssertEqual(gains(potential, .expert), [:])
+        XCTAssertEqual(gains(potential, .master), ["SS+": 2, "SSS": 11, "SSS+": 24])
+        XCTAssertEqual(gains(potential, .remaster), ["SS": 2, "SS+": 8, "SSS": 17, "SSS+": 31])
+        XCTAssertEqual(potential?.pushable.map(\.chart.difficulty), [.master, .remaster])
+        XCTAssertEqual(potential?.recommendedChartIndex, 3)
+        XCTAssertEqual(potential?.maxGain, 31)
+    }
+
+    func testPushPotentialUsesOwnBucketEntryAsBaseline() {
+        var b35 = bucketRecords(count: 34, ds: 14.0, achievements: 100.0, idBase: 72_200)
+        let song = makeSong(id: 72_002, ds: [5.0, 8.0, 12.5, 14.5])
+        // 14.5 at 99.0% -> Ra 298, counted in the bucket.
+        let own = makeRecord(songId: 72_002, levelIndex: 3, ds: 14.5, achievements: 99.0)
+        b35.append(own)
+        let potential = ScoreRecommender.pushPotential(
+            for: song, records: [own], best50: Best50Summary(b35: b35, b15: [])
+        )
+        XCTAssertEqual(potential?.charts.last?.baselineRating, 298)
+        XCTAssertEqual(gains(potential, .master), ["SS+": 6, "SSS": 15, "SSS+": 28])
+    }
+
+    func testPushPotentialUnfilledBucketCountsFullRating() {
+        let b35 = bucketRecords(count: 12, ds: 14.0, achievements: 100.0, idBase: 72_300)
+        let song = makeSong(id: 72_003, ds: [5.0, 8.0, 10.0, 13.0])
+        let potential = ScoreRecommender.pushPotential(
+            for: song, records: b35, best50: Best50Summary(b35: b35, b15: [])
+        )
+        XCTAssertEqual(potential?.isBucketFull, false)
+        XCTAssertEqual(potential?.filledCount, 12)
+        XCTAssertEqual(potential?.floorRating, 0)
+        XCTAssertEqual(gains(potential, .master),
+                       ["S": 252, "S+": 258, "SS": 267, "SS+": 272, "SSS": 280, "SSS+": 292])
+        XCTAssertEqual(potential?.recommendedChartIndex, 2)
+    }
+
+    func testPushPotentialTierBoundariesAreExact() {
+        let empty = Best50Summary(b35: [], b15: [])
+        let song = makeSong(id: 72_004, ds: [5.0, 8.0, 0, 14.5])
+        func labels(_ achievements: Double) -> [String] {
+            let record = makeRecord(songId: 72_004, levelIndex: 3, ds: 14.5, achievements: achievements)
+            let potential = ScoreRecommender.pushPotential(for: song, records: [record], best50: empty)
+            return potential?.charts.first?.tiers.map(\.label) ?? []
+        }
+        XCTAssertEqual(labels(99.4999), ["SS+", "SSS", "SSS+"])
+        XCTAssertEqual(labels(99.5), ["SSS", "SSS+"])
+        XCTAssertEqual(labels(100.4999), ["SSS+"])
+        XCTAssertEqual(labels(100.5), [])
+        XCTAssertEqual(labels(101.0), [])
+    }
+
+    func testPushPotentialSelectsBucketFromIsNew() {
+        let b15 = bucketRecords(count: 15, ds: 13.0, achievements: 100.0, idBase: 72_500)
+        let best50 = Best50Summary(b35: fullB35(idBase: 72_600).b35, b15: b15)
+        let ds = [5.0, 8.0, 11.0, 14.0]
+        let new = ScoreRecommender.pushPotential(
+            for: makeSong(id: 72_005, isNew: true, ds: ds), records: [], best50: best50
+        )
+        let old = ScoreRecommender.pushPotential(for: makeSong(id: 72_006, ds: ds), records: [], best50: best50)
+        XCTAssertEqual(new?.bucket, .b15)
+        XCTAssertEqual(new?.floorRating, 280)
+        XCTAssertEqual(gains(new, .master)["SSS+"], 35)
+        XCTAssertEqual(old?.bucket, .b35)
+        XCTAssertEqual(gains(old, .master), ["SSS+": 13])
+    }
+
+    func testPushPotentialUsesReprojectedBucketRecordOverStaleRawConstant() {
+        var b35 = bucketRecords(count: 34, ds: 14.8, achievements: 100.0, idBase: 72_700)
+        let song = makeSong(id: 72_007, ds: [5.0, 8.0, 12.0, 14.5])
+        let stale = makeRecord(songId: 72_007, levelIndex: 3, ds: 14.0, achievements: 100.0)
+        b35.append(stale.projected(onto: song, region: .cn))
+        let potential = ScoreRecommender.pushPotential(
+            for: song, records: [stale], best50: Best50Summary(b35: b35, b15: [])
+        )
+        XCTAssertEqual(potential?.charts.last?.baselineRating, 313)
+        XCTAssertEqual(gains(potential, .master), ["SSS+": 13])
+    }
+
+    func testPushPotentialExcludesDisabledSpecialAndUnidentifiedSongs() {
+        let empty = Best50Summary(b35: [], b15: [])
+        let source = makeSong(id: 72_008, ds: [5.0, 8.0, 12.0, 14.5])
+        let disabled = SongData(
+            basicInfo: source.basicInfo, charts: source.charts, ds: source.ds, oldDs: nil,
+            id: source.id, level: source.level, title: source.title, type: source.type,
+            alias: nil, isDisabled: true
+        )
+        XCTAssertNotNil(ScoreRecommender.pushPotential(for: source, records: [], best50: empty))
+        XCTAssertNil(ScoreRecommender.pushPotential(for: disabled, records: [], best50: empty))
+        XCTAssertTrue(ScoreRecommender.pushableCharts(for: disabled, records: [], best50: empty).isEmpty)
+        let special = makeSong(id: 172_009, ds: [14.5], type: "UTAGE", genre: MaimaiConstants.genreUtage)
+        XCTAssertNil(ScoreRecommender.pushPotential(for: special, records: [], best50: empty))
+        XCTAssertNil(ScoreRecommender.pushPotential(for: makeSong(id: 0), records: [], best50: empty))
+        XCTAssertNil(ScoreRecommender.pushPotential(for: makeSong(id: 72_010, ds: [4.0, 8.0]), records: [], best50: empty))
+    }
+
+    func testPushPotentialAgreesWithRatingTabTierRows() {
+        let best50 = fullB35(idBase: 72_800)
+        let song = makeSong(id: 72_011, ds: [5.0, 8.0, 12.0, 14.6])
+        let record = makeRecord(songId: 72_011, levelIndex: 3, ds: 14.6, achievements: 98.2)
+        let baseline = ScoreRecommender.bucketBaselineRating(for: song, difficultyIndex: 3, best50: best50)
+        let rows = RatingCalculator.buildTierRows(
+            ds: 14.6, currentAchievement: 98.2, b50BaselineRating: baseline, includeAPBonusRow: true
+        )
+        let potential = ScoreRecommender.pushPotential(for: song, records: [record], best50: best50)
+        let tiers = Dictionary(uniqueKeysWithValues:
+            (potential?.charts.last?.tiers ?? []).map { ($0.achiTenThousandths, $0.gain) })
+        for spec in ScoreRecommender.gainTiers {
+            let row = rows.first { $0.rate == spec.rate && $0.achiTenThousandths == spec.achiTenThousandths }
+            XCTAssertEqual(row?.b50Gain, tiers[spec.achiTenThousandths] ?? 0, spec.label)
+        }
     }
 
     // MARK: - ChartStatsResponse decoding

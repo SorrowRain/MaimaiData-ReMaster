@@ -262,15 +262,6 @@ final class DataStore {
     }
 
     // Settings
-    var enableShowAlias: Bool {
-        didSet { UserDefaults.standard.set(enableShowAlias, forKey: Keys.showAlias) }
-    }
-    var enableAliasSearch: Bool {
-        didSet { UserDefaults.standard.set(enableAliasSearch, forKey: Keys.aliasSearch) }
-    }
-    var enableCharterSearch: Bool {
-        didSet { UserDefaults.standard.set(enableCharterSearch, forKey: Keys.charterSearch) }
-    }
     var lastVersionCheckIndex: Int {
         didSet { UserDefaults.standard.set(lastVersionCheckIndex, forKey: Keys.lastVersionCheck) }
     }
@@ -445,6 +436,7 @@ final class DataStore {
     init() {
         let ud = UserDefaults.standard
         PreferenceKeys.registerDefaults(in: ud)
+        PreferenceKeys.removeRetiredKeys(in: ud)
         let supportDir = Self.resolveAppSupportDir()
         SyncDiagnostics.shared.configure(directoryURL: supportDir)
         CrashReportStore.shared.configure(directoryURL: supportDir)
@@ -508,9 +500,6 @@ final class DataStore {
             self.lastChartStatsSync = nil
         }
 
-        self.enableShowAlias = ud.bool(forKey: Keys.showAlias)
-        self.enableAliasSearch = ud.bool(forKey: Keys.aliasSearch)
-        self.enableCharterSearch = ud.bool(forKey: Keys.charterSearch)
         self.lastVersionCheckIndex = ud.integer(forKey: Keys.lastVersionCheck)
         self.lastVersionCheckIntlIndex = ud.integer(forKey: Keys.lastVersionCheckIntl)
         self.lastVersionCheckJpIndex = ud.integer(forKey: Keys.lastVersionCheckJp)
@@ -3235,15 +3224,12 @@ final class DataStore {
             criteria,
             to: songs,
             favoriteIds: favoriteIds,
-            enableAliasSearch: enableAliasSearch,
-            enableCharterSearch: enableCharterSearch,
             region: serverRegion
         )
     }
 
     func songMatchCount(criteria: SongFilterCriteria) -> Int {
-        SongFilter.matchCount(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
-                              enableCharterSearch: enableCharterSearch, region: serverRegion)
+        SongFilter.matchCount(criteria, in: songs, favoriteIds: favoriteIds, region: serverRegion)
     }
 
     // MARK: - Records & Best50 Helpers
@@ -3285,16 +3271,11 @@ final class DataStore {
     /// Returns `nil` when no score profile is logged in.
     func b50BaselineRating(forSong song: SongData, difficultyIndex: Int) -> Int? {
         guard isLoggedIn, !song.isUtage, song.isDisabled != true else { return nil }
-        let bucket = song.basicInfo.isNew ? best50Summary.b15 : best50Summary.b35
-        let limit = song.basicInfo.isNew ? 15 : 35
-        if song.numericId > 0,
-           let existing = bucket.first(where: { $0.songId == song.numericId && $0.levelIndex == difficultyIndex }) {
-            return existing.computedRating
-        }
-        if bucket.count >= limit {
-            return bucket.last?.computedRating ?? 0
-        }
-        return 0
+        return ScoreRecommender.bucketBaselineRating(
+            for: song,
+            difficultyIndex: difficultyIndex,
+            best50: best50Summary
+        )
     }
 
     func record(forSongId songId: Int, difficultyIndex: Int) -> ProberRecord? {

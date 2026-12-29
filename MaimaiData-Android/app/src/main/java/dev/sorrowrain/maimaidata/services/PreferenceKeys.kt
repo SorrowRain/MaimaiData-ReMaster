@@ -20,9 +20,6 @@ object PreferenceKeys {
     const val zetarakuSync = "zetaraku_sync_ts"
     const val chartStatsSync = "chart_stats_sync_ts"
     const val unknownSongCatalogRefresh = "unknown_song_catalog_refresh_ts"
-    const val showAlias = "enable_show_alias"
-    const val aliasSearch = "enable_alias_search"
-    const val charterSearch = "enable_charter_search"
     const val useDFNickname = "use_df_nickname"
     const val customNickname = "custom_nickname"
     const val lastVersionCheck = "last_version_check"
@@ -64,18 +61,6 @@ object PreferenceKeys {
             editor.putBoolean(enableAnonymousTelemetry, true)
             changed = true
         }
-        if (!prefs.contains(showAlias)) {
-            editor.putBoolean(showAlias, true)
-            changed = true
-        }
-        if (!prefs.contains(aliasSearch)) {
-            editor.putBoolean(aliasSearch, true)
-            changed = true
-        }
-        if (!prefs.contains(charterSearch)) {
-            editor.putBoolean(charterSearch, false)
-            changed = true
-        }
         if (!prefs.contains(useDFNickname)) {
             editor.putBoolean(useDFNickname, true)
             changed = true
@@ -83,5 +68,16 @@ object PreferenceKeys {
         if (changed) {
             editor.apply()
         }
+    }
+
+    /**
+     * Search and alias capabilities are always on; drop the values that older
+     * versions persisted for their removed toggles.
+     */
+    fun removeRetiredKeys(prefs: SharedPreferences) {
+        val retired = listOf("enable_show_alias", "enable_alias_search", "enable_charter_search")
+            .filter { prefs.contains(it) }
+        if (retired.isEmpty()) return
+        prefs.edit().apply { retired.forEach { remove(it) } }.apply()
     }
 }

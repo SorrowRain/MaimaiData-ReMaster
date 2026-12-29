@@ -12,12 +12,15 @@ final class TemporaryPNG: Identifiable, @unchecked Sendable {
 
     private init(url: URL) { self.url = url }
 
-    static func write(_ image: UIImage) async throws -> TemporaryPNG {
+    static func write(_ image: UIImage, fileNamePrefix: String = "ReMaiData") async throws -> TemporaryPNG {
         guard let data = image.pngData() else {
             throw CocoaError(.fileWriteUnknown)
         }
+        let safePrefix = fileNamePrefix
+            .replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+        let resolvedPrefix = safePrefix.isEmpty ? "ReMaiData" : safePrefix
         let export = TemporaryPNG(url: FileManager.default.temporaryDirectory
-            .appendingPathComponent("ReMaiData-\(UUID().uuidString).png"))
+            .appendingPathComponent("\(resolvedPrefix)-\(UUID().uuidString).png"))
         try data.write(to: export.url, options: .atomic)
         return export
     }
@@ -26,12 +29,12 @@ final class TemporaryPNG: Identifiable, @unchecked Sendable {
 }
 
 enum PhotoLibrarySaver {
-    static func save(_ image: UIImage) async throws {
+    static func save(_ image: UIImage, fileNamePrefix: String = "ReMaiData") async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "MaimaiData", code: 1, userInfo: [NSLocalizedDescriptionKey: "请在系统设置中允许访问相册权限"])
         }
-        let png = try await TemporaryPNG.write(image)
+        let png = try await TemporaryPNG.write(image, fileNamePrefix: fileNamePrefix)
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: png.url, options: nil)
         }
@@ -58,6 +61,10 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         Coordinator()
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func makeUIView(context: Context) -> UIScrollView {
         let scrollView = UIScrollView()
         scrollView.delegate = context.coordinator
@@ -66,11 +73,16 @@ struct ZoomableImageScrollView: UIViewRepresentable {
         scrollView.bouncesZoom = true
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.backgroundColor = .clear
 
         let imageView = UIImageView(image: image)
         imageView.contentMode = .scaleAspectFit
         imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        imageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        imageView.setContentHuggingPriority(.defaultLow, for: .vertical)
         scrollView.addSubview(imageView)
 
         NSLayoutConstraint.activate([

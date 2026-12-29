@@ -118,7 +118,6 @@ import kotlinx.coroutines.withContext
 fun SettingsScreen(
     onNavigateAccounts: () -> Unit,
     onNavigateCatalogData: () -> Unit,
-    onNavigatePreferences: () -> Unit,
     onNavigateHelp: () -> Unit,
     onNavigateAbout: () -> Unit
 ) {
@@ -146,12 +145,6 @@ fun SettingsScreen(
                             AppInsetRow(title = "曲库与数据", drawableRes = R.drawable.settings_icon_catalog, showsChevron = true,
                                 onClick = onNavigateCatalogData, trailing = { SettingsRowValue(store.serverRegion.shortName) })
                             AppInsetDivider()
-                            AppInsetRow(title = "搜索与别名", drawableRes = R.drawable.settings_icon_search, showsChevron = true,
-                                onClick = onNavigatePreferences)
-                        }
-                    }
-                    AppCard {
-                        AppInsetGroup {
                             AppInsetRow(title = "支持与反馈", drawableRes = R.drawable.settings_icon_feedback, showsChevron = true,
                                 onClick = onNavigateHelp)
                             AppInsetDivider()
@@ -371,54 +364,6 @@ private fun SettingsProfileRow(onClick: () -> Unit) {
 @Composable
 private fun SettingsRowValue(value: String) {
     Text(value, style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-}
-
-@Composable
-fun PreferencesSettingsScreen(onBack: () -> Unit) {
-    val store = LocalDataStore.current
-
-    AppPageBackground {
-        Scaffold(
-            topBar = {
-                AppTopBar(
-                    title = "搜索与别名",
-                    onBack = onBack
-                )
-            },
-            containerColor = Color.Transparent
-        ) { innerPadding ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-            ) {
-                AppCard {
-                    AppInsetGroup {
-                        AppInsetToggleRow(
-                            title = "曲目详情页显示别名",
-                            checked = store.enableShowAlias,
-                            onCheckedChange = { store.enableShowAlias = it }
-                        )
-                        AppInsetDivider()
-                        AppInsetToggleRow(
-                            title = "搜索时匹配曲目别名",
-                            checked = store.enableAliasSearch,
-                            onCheckedChange = { store.enableAliasSearch = it }
-                        )
-                        AppInsetDivider()
-                        AppInsetToggleRow(
-                            title = "搜索时匹配曲师与谱师名称",
-                            checked = store.enableCharterSearch,
-                            onCheckedChange = { store.enableCharterSearch = it }
-                        )
-                    }
-                }
-            }
-        }
-    }
 }
 
 private data class ReferenceEntry(

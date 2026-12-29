@@ -74,7 +74,7 @@ fun SearchFilterSheet(
     val scope = rememberCoroutineScope()
     val initialPruned = remember(criteria, region) { SongFilter.prunedCriteria(criteria, region) }
     var draft by remember(initialPruned) { mutableStateOf(initialPruned) }
-    val matchCount = remember(draft, region, store.catalogRevision, store.favoriteIds, store.enableAliasSearch, store.enableCharterSearch) {
+    val matchCount = remember(draft, region, store.catalogRevision, store.favoriteIds) {
         store.songMatchCount(SongFilter.prunedCriteria(draft, region))
     }
     val applyTitle = "应用筛选（$matchCount 首）"

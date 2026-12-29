@@ -129,9 +129,6 @@ data object RouteCatalogDataSettings
 data object RouteHelpFeedback
 
 @Serializable
-data object RoutePreferencesSettings
-
-@Serializable
 data object RouteAbout
 
 @Serializable
@@ -377,7 +374,6 @@ fun MainTabView() {
                 SettingsScreen(
                     onNavigateAccounts = { navController.navigate(RouteAccounts) },
                     onNavigateCatalogData = { navController.navigate(RouteCatalogDataSettings) },
-                    onNavigatePreferences = { navController.navigate(RoutePreferencesSettings) },
                     onNavigateHelp = { navController.navigate(RouteHelpFeedback) },
                     onNavigateAbout = { navController.navigate(RouteAbout) }
                 )
@@ -455,10 +451,6 @@ fun MainTabView() {
 
             composable<RouteHelpFeedback> {
                 HelpFeedbackScreen(onBack = navigateBack)
-            }
-
-            composable<RoutePreferencesSettings> {
-                PreferencesSettingsScreen(onBack = navigateBack)
             }
 
             composable<RouteAbout> {

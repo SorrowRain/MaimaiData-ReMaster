@@ -29,12 +29,9 @@ enum SongFilter {
         _ criteria: SongFilterCriteria,
         to songs: [SongData],
         favoriteIds: Set<String>,
-        enableAliasSearch: Bool,
-        enableCharterSearch: Bool,
         region: MaimaiConstants.ServerRegion = .cn
     ) -> [SongData] {
-        let matched = matches(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
-                              enableCharterSearch: enableCharterSearch, region: region)
+        let matched = matches(criteria, in: songs, favoriteIds: favoriteIds, region: region)
         let filtered = matched.map(\.song)
         switch criteria.sortOption {
         case .defaultDesc:
@@ -67,20 +64,15 @@ enum SongFilter {
         _ criteria: SongFilterCriteria,
         in songs: [SongData],
         favoriteIds: Set<String>,
-        enableAliasSearch: Bool,
-        enableCharterSearch: Bool,
         region: MaimaiConstants.ServerRegion = .cn
     ) -> Int {
-        matches(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
-                enableCharterSearch: enableCharterSearch, region: region).count
+        matches(criteria, in: songs, favoriteIds: favoriteIds, region: region).count
     }
 
     private static func matches(
         _ criteria: SongFilterCriteria,
         in songs: [SongData],
         favoriteIds: Set<String>,
-        enableAliasSearch: Bool,
-        enableCharterSearch: Bool,
         region: MaimaiConstants.ServerRegion
     ) -> [(song: SongData, rank: KeywordMatchRank)] {
         let rawQuery = criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,9 +125,7 @@ enum SongFilter {
                 rank = KeywordMatchRank(tier: 0, matchedLength: 0)
             } else {
                 guard let found = Self.keywordMatchRank(song, query: query, rawQuery: rawQuery,
-                                                        queryNumericId: queryNumericId,
-                                                        enableAliasSearch: enableAliasSearch,
-                                                        enableCharterSearch: enableCharterSearch) else {
+                                                        queryNumericId: queryNumericId) else {
                     return nil
                 }
                 rank = found
@@ -174,9 +164,7 @@ enum SongFilter {
         _ song: SongData,
         query: String,
         rawQuery: String,
-        queryNumericId: Int?,
-        enableAliasSearch: Bool,
-        enableCharterSearch: Bool
+        queryNumericId: Int?
     ) -> KeywordMatchRank? {
         let normalizedTitle = normalizeSearchText(song.title)
         let titleLength = normalizedTitle.utf16.count
@@ -186,9 +174,7 @@ enum SongFilter {
             return KeywordMatchRank(tier: 1, matchedLength: titleLength)
         }
 
-        let normalizedAliases = enableAliasSearch
-            ? (song.alias ?? []).map { normalizeSearchText($0) }
-            : []
+        let normalizedAliases = (song.alias ?? []).map { normalizeSearchText($0) }
         if normalizedTitle == query || normalizedAliases.contains(query) {
             return KeywordMatchRank(tier: 2, matchedLength: query.utf16.count)
         }
@@ -205,33 +191,29 @@ enum SongFilter {
             return KeywordMatchRank(tier: 5, matchedLength: titleLength)
         }
 
-        if enableAliasSearch {
-            var bestAliasLength: Int?
-            for alias in normalizedAliases {
-                let isMatch: Bool
-                if asciiQuery && query.utf16.count <= 2 {
-                    isMatch = asciiAlnumTokens(alias).contains(query)
-                } else if asciiQuery && query.utf16.count >= 3 {
-                    isMatch = asciiAlnumTokens(alias).contains(where: { $0.starts(with: query) })
-                } else {
-                    isMatch = alias.contains(query)
-                }
-                guard isMatch else { continue }
-                let aliasLength = alias.utf16.count
-                if bestAliasLength == nil || aliasLength < bestAliasLength! {
-                    bestAliasLength = aliasLength
-                }
+        var bestAliasLength: Int?
+        for alias in normalizedAliases {
+            let isMatch: Bool
+            if asciiQuery && query.utf16.count <= 2 {
+                isMatch = asciiAlnumTokens(alias).contains(query)
+            } else if asciiQuery && query.utf16.count >= 3 {
+                isMatch = asciiAlnumTokens(alias).contains(where: { $0.starts(with: query) })
+            } else {
+                isMatch = alias.contains(query)
             }
-            if let bestAliasLength {
-                return KeywordMatchRank(tier: 6, matchedLength: bestAliasLength)
+            guard isMatch else { continue }
+            let aliasLength = alias.utf16.count
+            if bestAliasLength == nil || aliasLength < bestAliasLength! {
+                bestAliasLength = aliasLength
             }
         }
+        if let bestAliasLength {
+            return KeywordMatchRank(tier: 6, matchedLength: bestAliasLength)
+        }
 
-        if enableCharterSearch {
-            if normalizeSearchText(song.basicInfo.artist) == query
-                || song.charts.contains(where: { normalizeSearchText($0.charter) == query }) {
-                return KeywordMatchRank(tier: 7, matchedLength: query.utf16.count)
-            }
+        if normalizeSearchText(song.basicInfo.artist) == query
+            || song.charts.contains(where: { normalizeSearchText($0.charter) == query }) {
+            return KeywordMatchRank(tier: 7, matchedLength: query.utf16.count)
         }
         return nil
     }

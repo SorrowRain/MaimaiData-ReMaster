@@ -598,7 +598,7 @@ struct AppInsetToggleRow: View {
 
 /// Shared full-screen photo preview scaffold used by `CoverZoomView` and the Rating home Best 50 preview.
 /// Owns the black backdrop, dark navigation bar, pinch-to-zoom scroll view, share sheet, and save toast.
-struct PhotoPreviewScaffold<Placeholder: View>: View {
+struct PhotoPreviewScaffold<Placeholder: View, BottomAccessory: View>: View {
     @Environment(\.dismiss) private var dismiss
 
     let title: String
@@ -607,6 +607,7 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
     var accessibilityLabel: String?
     var shareAccessibilityLabel: String = "分享图片"
     var saveAccessibilityLabel: String?
+    var fileNamePrefix: String = "ReMaiData"
 
     var onRegenerate: (() -> Void)?
     var renderProgress: String?
@@ -614,6 +615,7 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
     var notice: String?
 
     @ViewBuilder let placeholder: () -> Placeholder
+    @ViewBuilder let bottomAccessory: () -> BottomAccessory
 
     @State private var saveToast = ToastState()
     @State private var sharePNG: TemporaryPNG?
@@ -628,11 +630,13 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         accessibilityLabel: String? = nil,
         shareAccessibilityLabel: String = "分享图片",
         saveAccessibilityLabel: String? = nil,
+        fileNamePrefix: String = "ReMaiData",
         onRegenerate: (() -> Void)? = nil,
         renderProgress: String? = nil,
         onCancelRender: (() -> Void)? = nil,
         notice: String? = nil,
-        @ViewBuilder placeholder: @escaping () -> Placeholder
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder bottomAccessory: @escaping () -> BottomAccessory
     ) {
         self.title = title
         self.image = image
@@ -640,11 +644,44 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         self.accessibilityLabel = accessibilityLabel
         self.shareAccessibilityLabel = shareAccessibilityLabel
         self.saveAccessibilityLabel = saveAccessibilityLabel
+        self.fileNamePrefix = fileNamePrefix
         self.onRegenerate = onRegenerate
         self.renderProgress = renderProgress
         self.onCancelRender = onCancelRender
         self.notice = notice
         self.placeholder = placeholder
+        self.bottomAccessory = bottomAccessory
+    }
+
+    init(
+        title: String,
+        image: UIImage?,
+        imagePadding: CGFloat = AppTheme.Space.m,
+        accessibilityLabel: String? = nil,
+        shareAccessibilityLabel: String = "分享图片",
+        saveAccessibilityLabel: String? = nil,
+        fileNamePrefix: String = "ReMaiData",
+        onRegenerate: (() -> Void)? = nil,
+        renderProgress: String? = nil,
+        onCancelRender: (() -> Void)? = nil,
+        notice: String? = nil,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) where BottomAccessory == EmptyView {
+        self.init(
+            title: title,
+            image: image,
+            imagePadding: imagePadding,
+            accessibilityLabel: accessibilityLabel,
+            shareAccessibilityLabel: shareAccessibilityLabel,
+            saveAccessibilityLabel: saveAccessibilityLabel,
+            fileNamePrefix: fileNamePrefix,
+            onRegenerate: onRegenerate,
+            renderProgress: renderProgress,
+            onCancelRender: onCancelRender,
+            notice: notice,
+            placeholder: placeholder,
+            bottomAccessory: { EmptyView() }
+        )
     }
 
     var body: some View {
@@ -654,10 +691,16 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
 
                 if let image {
                     ZoomableImageScrollView(image: image)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(imagePadding)
                         .accessibilityLabel(accessibilityLabel ?? title)
                 } else {
                     placeholder()
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if BottomAccessory.self != EmptyView.self {
+                    bottomAccessory()
                 }
             }
             .overlay(alignment: .center) {
@@ -668,7 +711,7 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
                         .font(AppTheme.Typography.captionMono)
                         .padding(AppTheme.Space.m)
                         .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous))
-                        .accessibilityLabel("正在生成 Best 50，\(renderProgress)")
+                        .accessibilityLabel("正在生成图片，\(renderProgress)")
                 }
             }
             .navigationTitle(title)
@@ -726,7 +769,7 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         isPreparingShare = true
         defer { isPreparingShare = false }
         do {
-            sharePNG = try await TemporaryPNG.write(image)
+            sharePNG = try await TemporaryPNG.write(image, fileNamePrefix: fileNamePrefix)
         } catch {
             saveToast.show("分享失败：\(error.localizedDescription)", isError: true, duration: 2.5)
         }
@@ -736,7 +779,7 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         isSaving = true
         defer { isSaving = false }
         do {
-            try await PhotoLibrarySaver.save(image)
+            try await PhotoLibrarySaver.save(image, fileNamePrefix: fileNamePrefix)
             didSaveTrigger += 1
             saveToast.show("已保存到系统相册", duration: 2.2)
         } catch {

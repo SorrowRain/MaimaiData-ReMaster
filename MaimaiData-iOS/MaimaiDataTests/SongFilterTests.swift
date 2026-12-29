@@ -5,12 +5,11 @@ final class SongFilterTests: XCTestCase {
     func testLiveMatchCountAndResetKeepTheKeywordOnly() throws {
         let songs = try fixtures()
         let draft = SongFilterCriteria(keyword: "first", selectedGenres: ["舞萌"], onlyFavorites: true, sortOption: .masterDesc)
-        XCTAssertEqual(SongFilter.matchCount(draft, in: songs, favoriteIds: [], enableAliasSearch: true, enableCharterSearch: false), 0)
+        XCTAssertEqual(SongFilter.matchCount(draft, in: songs, favoriteIds: []), 0)
         let reset = draft.resettingFilters()
         XCTAssertEqual(reset, SongFilterCriteria(keyword: "first"))
         XCTAssertFalse(reset.isActive)
-        XCTAssertEqual(SongFilter.matchCount(reset, in: songs, favoriteIds: [], enableAliasSearch: true, enableCharterSearch: false), 1)
-        XCTAssertEqual(SongFilter.matchCount(reset, in: songs, favoriteIds: [], enableAliasSearch: false, enableCharterSearch: false), 0)
+        XCTAssertEqual(SongFilter.matchCount(reset, in: songs, favoriteIds: []), 1)
     }
 
     private func makeSong(
@@ -39,22 +38,18 @@ final class SongFilterTests: XCTestCase {
         ]
     }
 
-    private func run(_ c: SongFilterCriteria, favorites: Set<String> = [], alias: Bool = true, charter: Bool = false) throws -> [String] {
-        SongFilter.apply(c, to: try fixtures(), favoriteIds: favorites, enableAliasSearch: alias, enableCharterSearch: charter).map(\.id)
+    private func run(_ c: SongFilterCriteria, favorites: Set<String> = []) throws -> [String] {
+        SongFilter.apply(c, to: try fixtures(), favoriteIds: favorites).map(\.id)
     }
 
     private func ranked(
         _ keyword: String,
-        songs: [SongData],
-        alias: Bool = true,
-        charter: Bool = false
+        songs: [SongData]
     ) -> [String] {
         SongFilter.apply(
             SongFilterCriteria(keyword: keyword),
             to: songs,
-            favoriteIds: [],
-            enableAliasSearch: alias,
-            enableCharterSearch: charter
+            favoriteIds: []
         ).map(\.id)
     }
 
@@ -77,18 +72,16 @@ final class SongFilterTests: XCTestCase {
         XCTAssertEqual(try run(c), ["1"])
         c.keyword = "FIRST"
         XCTAssertEqual(try run(c), ["1"])
-        XCTAssertEqual(try run(c, alias: false), [])
         c.keyword = "2"
         XCTAssertEqual(try run(c), ["2"])
         c.keyword = "0002"
         XCTAssertEqual(try run(c), ["2"])
     }
 
-    func testCharterSearchOnlyWhenEnabled() throws {
+    func testCharterSearchIsAlwaysEnabled() throws {
         var c = SongFilterCriteria()
         c.keyword = "zed"
-        XCTAssertEqual(try run(c), [])
-        XCTAssertEqual(try run(c, charter: true), ["4"])
+        XCTAssertEqual(try run(c), ["4"])
     }
 
     func testFavoritesOnly() throws {
@@ -159,9 +152,7 @@ final class SongFilterTests: XCTestCase {
         let sorted = SongFilter.apply(
             SongFilterCriteria(),
             to: [olderHigherId, newerLowerId, sameDayHigherId, undated],
-            favoriteIds: [],
-            enableAliasSearch: false,
-            enableCharterSearch: false
+            favoriteIds: []
         ).map(\.id)
 
         XCTAssertEqual(sorted, ["11500", "10030", "11999", "99999"])
@@ -178,9 +169,7 @@ final class SongFilterTests: XCTestCase {
         let ranked = SongFilter.apply(
             SongFilterCriteria(keyword: "OW"),
             to: songs,
-            favoriteIds: [],
-            enableAliasSearch: true,
-            enableCharterSearch: false
+            favoriteIds: []
         ).map(\.id)
         // "pow" (an infix `ow` inside a longer ASCII word) must not match a
         // 2-char ASCII query; only whole-token aliases ("OW"/"ow") qualify.
@@ -190,9 +179,7 @@ final class SongFilterTests: XCTestCase {
         let fullWidth = SongFilter.apply(
             SongFilterCriteria(keyword: "ＯＷ"),
             to: songs,
-            favoriteIds: [],
-            enableAliasSearch: true,
-            enableCharterSearch: false
+            favoriteIds: []
         ).map(\.id)
         XCTAssertEqual(fullWidth, ["90", "80", "70", "100"])
     }
@@ -283,13 +270,11 @@ final class SongFilterTests: XCTestCase {
             try makeSong(id: "20", title: "Song B", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], charter: "Charter Y"),
             try makeSong(id: "30", title: "Song C", ds: [3, 5, 8, 12], level: ["3", "5", "8", "12"], artist: "Composer Extra")
         ]
-        func matched(_ keyword: String, charter: Bool = true) -> [String] {
+        func matched(_ keyword: String) -> [String] {
             SongFilter.apply(
                 SongFilterCriteria(keyword: keyword),
                 to: songs,
-                favoriteIds: [],
-                enableAliasSearch: true,
-                enableCharterSearch: charter
+                favoriteIds: []
             ).map(\.id)
         }
         XCTAssertEqual(matched("Composer X"), ["10"])
@@ -297,7 +282,31 @@ final class SongFilterTests: XCTestCase {
         XCTAssertEqual(matched("Composer"), [])
         XCTAssertEqual(matched("Charter Y"), ["20"])
         XCTAssertEqual(matched("Charter"), [])
-        XCTAssertEqual(matched("Composer X", charter: false), [])
+    }
+
+    func testArtistAndCharterMatchesRankAfterTitleAndAliasMatches() throws {
+        let level = ["3", "5", "8", "12"]
+        let songs = [
+            try makeSong(id: "60", title: "By Artist", ds: [3, 5, 8, 12], level: level, artist: "Nova"),
+            try makeSong(id: "50", title: "By Charter", ds: [3, 5, 8, 12], level: level, charter: "Nova"),
+            try makeSong(id: "40", title: "By Alias", ds: [3, 5, 8, 12], level: level, alias: ["super nova mix"]),
+            try makeSong(id: "30", title: "Supernova", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "20", title: "Nova 曲目", ds: [3, 5, 8, 12], level: level),
+            try makeSong(id: "10", title: "Nova", ds: [3, 5, 8, 12], level: level)
+        ]
+        XCTAssertEqual(ranked("nova", songs: songs), ["10", "20", "30", "40", "60", "50"])
+    }
+
+    func testRetiredSearchPreferenceKeysAreRemovedAtLaunch() throws {
+        let suite = "SongFilterTests.retired.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let retired = ["enable_show_alias", "enable_alias_search", "enable_charter_search"]
+        retired.forEach { defaults.set(false, forKey: $0) }
+        defaults.set("kept", forKey: PreferenceKeys.customNickname)
+        PreferenceKeys.removeRetiredKeys(in: defaults)
+        retired.forEach { XCTAssertNil(defaults.object(forKey: $0)) }
+        XCTAssertEqual(defaults.string(forKey: PreferenceKeys.customNickname), "kept")
     }
 
     func testExplicitSortIgnoresKeywordRelevanceRanking() throws {
@@ -310,9 +319,7 @@ final class SongFilterTests: XCTestCase {
         let ranked = SongFilter.apply(
             criteria,
             to: songs,
-            favoriteIds: [],
-            enableAliasSearch: true,
-            enableCharterSearch: false
+            favoriteIds: []
         ).map(\.id)
         XCTAssertEqual(ranked, ["100", "90"])
     }
@@ -355,9 +362,7 @@ final class SongFilterTests: XCTestCase {
         let matchedIds = SongFilter.apply(
             criteria,
             to: merged,
-            favoriteIds: [],
-            enableAliasSearch: true,
-            enableCharterSearch: false
+            favoriteIds: []
         ).map(\.id)
         XCTAssertEqual(matchedIds, ["10835", "835"])
     }

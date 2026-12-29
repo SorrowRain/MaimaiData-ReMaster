@@ -23,6 +23,7 @@ struct SongDetailView: View {
     @State private var currentSong: SongData
     @State private var selectedChartIndex: Int
     @State private var showCoverZoom = false
+    @State private var songCardPreview: SongCardPreviewModel?
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
     @State private var ambientCover: (song: SongData, image: UIImage)?
@@ -90,12 +91,12 @@ struct SongDetailView: View {
                 .accessibilityLabel(isFav ? "取消收藏" : "收藏歌曲")
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if !currentSong.isUtage, !chartsDesc.isEmpty {
-                    let chart = chartsDesc[min(selectedChartIndex, chartsDesc.count - 1)]
-                    if currentSong.numericId > 0 {
-                        chartPlanMenu(chart: chart)
-                    }
+                Button {
+                    openSongCardPreview()
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
                 }
+                .accessibilityLabel("分享曲目卡片")
             }
         }
         .sensoryFeedback(.selection, trigger: selectedChartIndex)
@@ -104,6 +105,9 @@ struct SongDetailView: View {
         .statusToast(toast)
         .fullScreenCover(isPresented: $showCoverZoom) {
             CoverZoomView(song: currentSong)
+        }
+        .fullScreenCover(item: $songCardPreview) { model in
+            SongCardPreviewView(model: model)
         }
         .onChange(of: store.catalogRevision) { _, _ in
             if let refreshed = store.song(forId: currentSong.id) {
@@ -118,131 +122,31 @@ struct SongDetailView: View {
         }
     }
 
-    // MARK: - Chart Plan Menu (wishlist / excluded list)
+    // MARK: - Share Card Entry
 
-    private func chartPlanMenu(chart currentChart: ResolvedChart) -> some View {
-        let keySongId = currentSong.numericId
-        let eligibleDifficulties: Set<DifficultyType> = [.expert, .master, .remaster]
-        let eligibleCharts = currentSong.resolvedCharts.filter {
-            $0.ds > 0 && eligibleDifficulties.contains($0.difficulty)
-        }
-
-        let pushable: [ResolvedChart] = store.isLoggedIn
-            ? ScoreRecommender.pushableCharts(
-                for: currentSong,
-                records: store.records,
-                best50: store.best50Summary,
-                region: store.serverRegion
-            )
-            : eligibleCharts.sorted { lhs, rhs in
-                if lhs.index == currentChart.index { return true }
-                if rhs.index == currentChart.index { return false }
-                return lhs.ds < rhs.ds
-            }
-
-        let managedOnlyCharts = eligibleCharts.filter { chart in
-            store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index) != .none
-                && !pushable.contains(where: { $0.index == chart.index })
-        }
-
-        return Menu {
-            if let primary = pushable.first {
-                let primaryStatus = store.recommendPlanStatus(songId: keySongId, difficultyIndex: primary.index)
-                let primaryShort = "\(primary.difficulty.shortName) \(String(format: "%.1f", primary.ds))"
-                let primaryLong = "\(difficultyLongName(primary.difficulty)) \(String(format: "%.1f", primary.ds))"
-                let otherCharts = Array(pushable.dropFirst()) + managedOnlyCharts
-
-                Section(primary.index == currentChart.index ? "当前 · \(primaryShort)" : "推荐 · \(primaryShort)") {
-                    Button {
-                        store.toggleRecommendPinned(songId: keySongId, difficultyIndex: primary.index)
-                        toast.show(primaryStatus == .pinned ? "已将 \(primaryLong) 移出规划清单" : "已将 \(primaryLong) 加入规划清单")
-                    } label: {
-                        Label(
-                            primaryStatus == .pinned ? "移出规划清单" : "加入规划清单",
-                            systemImage: primaryStatus == .pinned ? "bookmark.slash" : "bookmark.fill"
-                        )
-                    }
-
-                    Button(role: primaryStatus == .excluded ? nil : .destructive) {
-                        store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: primary.index)
-                        toast.show(primaryStatus == .excluded ? "已恢复 \(primaryLong) 的推荐" : "已将 \(primaryLong) 移入排除列表")
-                    } label: {
-                        Label(
-                            primaryStatus == .excluded ? "恢复推荐" : "不再推荐",
-                            systemImage: primaryStatus == .excluded ? "eye" : "eye.slash"
-                        )
-                    }
-                }
-
-                if !otherCharts.isEmpty {
-                    Menu {
-                        ForEach(otherCharts, id: \.index) { chart in
-                            let status = store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index)
-                            let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
-                            let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
-                            Section(shortLabel) {
-                                Button {
-                                    store.toggleRecommendPinned(songId: keySongId, difficultyIndex: chart.index)
-                                    toast.show(status == .pinned ? "已将 \(longLabel) 移出规划清单" : "已将 \(longLabel) 加入规划清单")
-                                } label: {
-                                    Label(
-                                        status == .pinned ? "移出规划清单" : "加入规划清单",
-                                        systemImage: status == .pinned ? "bookmark.slash" : "bookmark.fill"
-                                    )
-                                }
-
-                                Button(role: status == .excluded ? nil : .destructive) {
-                                    store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: chart.index)
-                                    toast.show(status == .excluded ? "已恢复 \(longLabel) 的推荐" : "已将 \(longLabel) 移入排除列表")
-                                } label: {
-                                    Label(
-                                        status == .excluded ? "恢复推荐" : "不再推荐",
-                                        systemImage: status == .excluded ? "eye" : "eye.slash"
-                                    )
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("其他难度", systemImage: "slider.horizontal.3")
-                    }
-                }
-            } else {
-                Section("推分规划") {
-                    Button {} label: {
-                        Label("该曲目已无推分空间", systemImage: "checkmark.circle")
-                    }
-                    .disabled(true)
-                }
-
-                if !managedOnlyCharts.isEmpty {
-                    Section("已标记谱面") {
-                        ForEach(managedOnlyCharts, id: \.index) { chart in
-                            let status = store.recommendPlanStatus(songId: keySongId, difficultyIndex: chart.index)
-                            let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
-                            let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
-                            if status == .pinned {
-                                Button {
-                                    store.toggleRecommendPinned(songId: keySongId, difficultyIndex: chart.index)
-                                    toast.show("已将 \(longLabel) 移出规划清单")
-                                } label: {
-                                    Label("移出规划清单（\(shortLabel)）", systemImage: "bookmark.slash")
-                                }
-                            } else if status == .excluded {
-                                Button {
-                                    store.toggleRecommendExcluded(songId: keySongId, difficultyIndex: chart.index)
-                                    toast.show("已恢复 \(longLabel) 的推荐")
-                                } label: {
-                                    Label("恢复推荐（\(shortLabel)）", systemImage: "eye")
-                                }
-                            }
-                        }
-                    }
+    private func openSongCardPreview() {
+        let song = currentSong
+        var fitDiffs: [Int: Double] = [:]
+        if !song.isUtage, song.numericId > 0, let entries = store.chartStats[song.numericId] {
+            for (idx, entry) in entries.enumerated() {
+                if let fit = entry.fitDiff {
+                    fitDiffs[idx] = fit
                 }
             }
-        } label: {
-            Image(systemName: "ellipsis.circle")
         }
-        .accessibilityLabel("更多")
+        let initialChartIndex = chartsDesc.isEmpty
+            ? (song.resolvedCharts.last?.index ?? 0)
+            : chartsDesc[min(selectedChartIndex, chartsDesc.count - 1)].index
+        // Always pass the original full-resolution cached cover — never the downscaled ambient blur!
+        let preloadedCover = CoverImageCache.shared.cachedMemoryImage(for: song)
+        let model = SongCardPreviewModel(
+            song: song,
+            initialChartIndex: initialChartIndex,
+            region: store.serverRegion,
+            fitDiffsByIndex: fitDiffs,
+            preloadedCover: preloadedCover
+        )
+        songCardPreview = model
     }
 
     private func difficultyLongName(_ difficulty: DifficultyType) -> String {
@@ -476,11 +380,9 @@ struct SongDetailView: View {
             return String(format: "定数 (旧%.1f)", old)
         }()
         let titleKey = currentSong.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let aliases = store.enableShowAlias
-            ? (currentSong.alias ?? [])
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty && $0.lowercased() != titleKey }
-            : []
+        let aliases = (currentSong.alias ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.lowercased() != titleKey }
 
         return VStack(spacing: AppTheme.cardSpacing) {
             AppSectionCard(title: "谱面信息") {
@@ -579,7 +481,7 @@ struct SongDetailView: View {
         }
     }
 
-    // MARK: - Tab 2: Rating & B50 Gain Table
+    // MARK: - Tab 2: Push Planner Card (top) + Rating Tier Table (bottom)
 
     @ViewBuilder
     private func ratingSection(chart: ResolvedChart) -> some View {
@@ -590,6 +492,7 @@ struct SongDetailView: View {
                     .foregroundStyle(.secondary)
             }
         } else {
+            let eligibleCharts = ScoreRecommender.planEligibleCharts(for: currentSong)
             let record = store.record(forSongId: currentSong.numericId, difficultyIndex: chart.index)
             let showB50 = store.isLoggedIn
             let baseline = showB50 ? store.b50BaselineRating(forSong: currentSong, difficultyIndex: chart.index) : nil
@@ -601,16 +504,187 @@ struct SongDetailView: View {
                 includeAPBonusRow: store.serverRegion.usesAPBonus
             )
 
-            AppSectionCard(title: "分段 Rating 对照") {
-                AppCapsuleLabel(text: String(format: "定数 %.1f", chart.ds))
-            } content: {
-                RatingTierTable(
-                    rows: rows,
-                    showB50Column: showB50,
-                    region: store.serverRegion
-                )
+            VStack(spacing: AppTheme.cardSpacing) {
+                if !eligibleCharts.isEmpty {
+                    pushPlannerCard(eligibleCharts: eligibleCharts)
+                }
+
+                AppSectionCard(title: "分段 Rating 对照") {
+                    AppCapsuleLabel(text: String(format: "定数 %.1f", chart.ds))
+                } content: {
+                    RatingTierTable(
+                        rows: rows,
+                        showB50Column: showB50,
+                        region: store.serverRegion
+                    )
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func pushPlannerCard(eligibleCharts: [ResolvedChart]) -> some View {
+        let potential: PushPotential? = store.isLoggedIn
+            ? ScoreRecommender.pushPotential(for: currentSong, records: store.records, best50: store.best50Summary)
+            : nil
+
+        AppSectionCard(title: "推分规划") {
+            if store.isLoadingLocalData {
+                HStack(spacing: AppTheme.Space.s) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("读取成绩中…")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.vertical, AppTheme.Space.s)
+            } else if !store.isLoggedIn {
+                let ordered = eligibleCharts.sorted { $0.index > $1.index }
+                VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                    AppInsetGroup {
+                        VStack(spacing: 0) {
+                            ForEach(Array(ordered.enumerated()), id: \.element.index) { idx, item in
+                                if idx > 0 { AppInsetDivider() }
+                                planHeaderRow(chart: item, isRecommended: false)
+                                    .padding(.vertical, AppTheme.Space.s)
+                            }
+                        }
+                    }
+                    Text("绑定档案后显示加分空间")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let potential {
+                // Fixed descending difficulty order: Re:MAS -> MAS -> EXP
+                let pushableOrdered = potential.pushable.sorted { $0.chart.index > $1.chart.index }
+                let markedNoGain = potential.charts
+                    .filter { item in
+                        !item.isPushable &&
+                            store.recommendPlanStatus(songId: currentSong.numericId, difficultyIndex: item.chart.index) != .none
+                    }
+                    .sorted { $0.chart.index > $1.chart.index }
+
+                VStack(alignment: .leading, spacing: AppTheme.itemSpacing) {
+                    if pushableOrdered.isEmpty {
+                        Text("推至 SSS+ 暂无加分")
+                            .font(AppTheme.Typography.body)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        let showRecommendTag = pushableOrdered.count > 1
+                        AppInsetGroup {
+                            VStack(spacing: 0) {
+                                ForEach(Array(pushableOrdered.enumerated()), id: \.element.chart.index) { idx, item in
+                                    if idx > 0 { AppInsetDivider() }
+                                    VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                                        planHeaderRow(
+                                            chart: item.chart,
+                                            isRecommended: showRecommendTag && item.chart.index == potential.recommendedChartIndex
+                                        )
+                                        compactGainStrip(tiers: Array(item.tiers.prefix(3)))
+                                    }
+                                    .padding(.vertical, AppTheme.itemSpacing)
+                                }
+                            }
+                        }
+
+                        if pushableOrdered.count > 1 {
+                            Text("各难度加分单独计算，不直接叠加")
+                                .font(AppTheme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !markedNoGain.isEmpty {
+                        if !pushableOrdered.isEmpty {
+                            Text("已标记")
+                                .font(AppTheme.Typography.captionBold)
+                                .foregroundStyle(.secondary)
+                        }
+                        AppInsetGroup {
+                            VStack(spacing: 0) {
+                                ForEach(Array(markedNoGain.enumerated()), id: \.element.chart.index) { idx, item in
+                                    if idx > 0 { AppInsetDivider() }
+                                    markedNoGainInlineRow(chart: item.chart)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func planHeaderRow(
+        chart: ResolvedChart,
+        isRecommended: Bool
+    ) -> some View {
+        let status = store.recommendPlanStatus(songId: currentSong.numericId, difficultyIndex: chart.index)
+        let isPinned = status == .pinned
+        let isExcluded = status == .excluded
+        let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
+        let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
+
+        return HStack(spacing: AppTheme.Space.xs) {
+            DifficultyLevelBadge(difficulty: chart.difficulty, text: shortLabel)
+            if isRecommended {
+                AppCapsuleLabel(text: "推荐", tint: AppTheme.Palette.deltaDown, style: .compact)
+            }
+            Spacer(minLength: AppTheme.Space.xs)
+            AppInlineButton(
+                title: isPinned ? "已规划" : "加入规划",
+                icon: isPinned ? "bookmark.fill" : "bookmark",
+                tint: AppTheme.accent,
+                isSolidActive: isPinned
+            ) {
+                store.toggleRecommendPinned(songId: currentSong.numericId, difficultyIndex: chart.index)
+                toast.show(isPinned ? "已将 \(longLabel) 移出规划清单" : "已将 \(longLabel) 加入规划清单")
+            }
+            AppInlineButton(
+                title: isExcluded ? "恢复" : "排除",
+                icon: isExcluded ? "eye" : "eye.slash",
+                tint: isExcluded ? AppTheme.accent : AppTheme.destructive
+            ) {
+                store.toggleRecommendExcluded(songId: currentSong.numericId, difficultyIndex: chart.index)
+                toast.show(isExcluded ? "已恢复 \(longLabel) 的推荐" : "已将 \(longLabel) 移入排除列表")
+            }
+        }
+    }
+
+    private func compactGainStrip(tiers: [RatingGainTier]) -> some View {
+        let maxVisibleGain = tiers.map(\.gain).max() ?? 0
+        return AppMetricStrip(
+            metrics: tiers.map { tier in
+                AppMetric(
+                    title: tier.label,
+                    value: "+\(tier.gain)",
+                    highlight: tier.gain == maxVisibleGain
+                )
+            }
+        )
+    }
+
+    private func markedNoGainInlineRow(chart: ResolvedChart) -> some View {
+        let status = store.recommendPlanStatus(songId: currentSong.numericId, difficultyIndex: chart.index)
+        let shortLabel = "\(chart.difficulty.shortName) \(String(format: "%.1f", chart.ds))"
+        let longLabel = "\(difficultyLongName(chart.difficulty)) \(String(format: "%.1f", chart.ds))"
+
+        return HStack(spacing: AppTheme.Space.s) {
+            DifficultyLevelBadge(difficulty: chart.difficulty, text: shortLabel)
+            Spacer(minLength: 0)
+            if status == .pinned {
+                AppInlineButton(title: "移出规划", icon: "bookmark.slash", isNeutral: true) {
+                    store.toggleRecommendPinned(songId: currentSong.numericId, difficultyIndex: chart.index)
+                    toast.show("已将 \(longLabel) 移出规划清单")
+                }
+            } else if status == .excluded {
+                AppInlineButton(title: "恢复推荐", icon: "eye", tint: AppTheme.accent) {
+                    store.toggleRecommendExcluded(songId: currentSong.numericId, difficultyIndex: chart.index)
+                    toast.show("已恢复 \(longLabel) 的推荐")
+                }
+            }
+        }
+        .padding(.vertical, AppTheme.Space.s)
     }
 
     // MARK: - Helpers
@@ -902,5 +976,140 @@ private struct ChartToleranceCard: View {
 
     private func pct(_ ratio: Double) -> String {
         String(format: "%.4f%%", ratio * 100)
+    }
+}
+
+@MainActor
+@Observable
+private final class SongCardPreviewModel: Identifiable {
+    let id = UUID()
+    let song: SongData
+    let region: MaimaiConstants.ServerRegion
+    let fitDiffsByIndex: [Int: Double]
+
+    var selectedChartIndex: Int
+    var image: UIImage?
+    var cachedCover: UIImage?
+    var notice: String?
+    var isRendering: Bool = true
+
+    init(
+        song: SongData,
+        initialChartIndex: Int,
+        region: MaimaiConstants.ServerRegion,
+        fitDiffsByIndex: [Int: Double],
+        preloadedCover: UIImage?
+    ) {
+        self.song = song
+        self.selectedChartIndex = initialChartIndex
+        self.region = region
+        self.fitDiffsByIndex = fitDiffsByIndex
+        self.cachedCover = preloadedCover
+    }
+
+    func renderCard() async {
+        isRendering = true
+        let result = await SongCardRenderer.render(
+            song: song,
+            selectedChartIndex: selectedChartIndex,
+            region: region,
+            fitDiffsByIndex: fitDiffsByIndex,
+            preloadedCover: cachedCover
+        )
+        guard !Task.isCancelled else { return }
+        if let cover = result.coverImage {
+            cachedCover = cover
+        }
+        image = result.image
+        if result.usedFallbackCover && notice == nil {
+            notice = "封面加载超时，已使用占位图"
+        }
+        isRendering = false
+    }
+}
+
+private struct SongCardPreviewView: View {
+    @Bindable var model: SongCardPreviewModel
+
+    private var chartsDesc: [ResolvedChart] {
+        Array(model.song.resolvedCharts.reversed())
+    }
+
+    var body: some View {
+        let activeChart = SongCardRenderer.resolvedSelectedChart(for: model.song, preferredIndex: model.selectedChartIndex)
+        let suffix = activeChart.map { "_\($0.difficulty.shortName)" } ?? ""
+
+        PhotoPreviewScaffold(
+            title: "分享曲目卡片",
+            image: model.image,
+            imagePadding: AppTheme.Space.m,
+            accessibilityLabel: "\(model.song.title) 曲目卡片，可双击或双指缩放",
+            shareAccessibilityLabel: "分享曲目卡片",
+            saveAccessibilityLabel: "保存曲目卡片到相册",
+            fileNamePrefix: "ReMaiData_Song_\(model.song.id)\(suffix)",
+            notice: model.notice
+        ) {
+            VStack(spacing: AppTheme.Space.m) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在生成曲目卡片…")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+        } bottomAccessory: {
+            if chartsDesc.count > 1 {
+                HStack(spacing: AppTheme.Space.xs) {
+                    ForEach(chartsDesc, id: \.index) { chart in
+                        let isSelected = chart.index == model.selectedChartIndex
+                        let style = DifficultyBadgeAppearance(
+                            difficulty: chart.difficulty,
+                            isDark: true,
+                            isSelected: isSelected,
+                            isSwitcher: true
+                        )
+                        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.chip, style: .continuous)
+                        let label = model.song.isUtage
+                            ? (chart.kanji ?? chart.difficulty.shortName)
+                            : chart.difficulty.shortName
+                        Button {
+                            guard !model.isRendering, model.selectedChartIndex != chart.index else { return }
+                            model.selectedChartIndex = chart.index
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text(label)
+                                    .font(AppTheme.Typography.caption2Bold)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                                Text(chart.level)
+                                    .font(AppTheme.Typography.caption2)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.75)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .padding(.horizontal, 4)
+                            .background(style.fill, in: shape)
+                            .foregroundStyle(style.foreground)
+                            .overlay {
+                                if let border = style.border {
+                                    shape.strokeBorder(border, lineWidth: 1)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.isRendering)
+                    }
+                }
+                .padding(AppTheme.Space.s)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous))
+                .environment(\.colorScheme, .dark)
+                .padding(.horizontal, AppTheme.pagePadding)
+                .padding(.bottom, AppTheme.Space.s)
+                .sensoryFeedback(.selection, trigger: model.selectedChartIndex)
+            }
+        }
+        .task(id: model.selectedChartIndex) {
+            await model.renderCard()
+        }
     }
 }

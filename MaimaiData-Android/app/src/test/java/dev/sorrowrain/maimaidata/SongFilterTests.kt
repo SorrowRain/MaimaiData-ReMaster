@@ -22,7 +22,6 @@ class SongFilterTests {
         assertEquals(SongFilterCriteria(keyword = "first"), reset)
         assertFalse(reset.isActive)
         assertEquals(1, SongFilter.matchCount(songs, reset))
-        assertEquals(0, SongFilter.matchCount(songs, reset, enableAliasSearch = false))
     }
 
     private fun makeSong(
@@ -69,29 +68,21 @@ class SongFilterTests {
 
     private fun runFilter(
         criteria: SongFilterCriteria,
-        favorites: Set<String> = emptySet(),
-        alias: Boolean = true,
-        charter: Boolean = false
+        favorites: Set<String> = emptySet()
     ): List<String> = SongFilter.apply(
         songs = fixtures(),
         criteria = criteria,
         region = MaimaiConstants.ServerRegion.CN,
-        favoriteIds = favorites,
-        enableAliasSearch = alias,
-        enableCharterSearch = charter
+        favoriteIds = favorites
     ).map { it.id }
 
     private fun ranked(
         keyword: String,
-        songs: List<SongData>,
-        alias: Boolean = true,
-        charter: Boolean = false
+        songs: List<SongData>
     ): List<String> = SongFilter.apply(
         songs = songs,
         criteria = SongFilterCriteria(keyword = keyword),
-        favoriteIds = emptySet(),
-        enableAliasSearch = alias,
-        enableCharterSearch = charter
+        favoriteIds = emptySet()
     ).map { it.id }
 
     @Test
@@ -111,16 +102,13 @@ class SongFilterTests {
         assertEquals(listOf("1"), runFilter(SongFilterCriteria(keyword = "alpha")))
         assertEquals(listOf("1"), runFilter(SongFilterCriteria(keyword = "ＡＬＰＨＡ")))
         assertEquals(listOf("1"), runFilter(SongFilterCriteria(keyword = "FIRST")))
-        assertEquals(emptyList<String>(), runFilter(SongFilterCriteria(keyword = "FIRST"), alias = false))
         assertEquals(listOf("2"), runFilter(SongFilterCriteria(keyword = "2")))
         assertEquals(listOf("2"), runFilter(SongFilterCriteria(keyword = "0002")))
     }
 
     @Test
-    fun testCharterSearchOnlyWhenEnabled() {
-        val c = SongFilterCriteria(keyword = "zed")
-        assertEquals(emptyList<String>(), runFilter(c, charter = false))
-        assertEquals(listOf("4"), runFilter(c, charter = true))
+    fun testCharterSearchIsAlwaysEnabled() {
+        assertEquals(listOf("4"), runFilter(SongFilterCriteria(keyword = "zed")))
     }
 
     @Test
@@ -169,9 +157,7 @@ class SongFilterTests {
         val sorted = SongFilter.apply(
             songs = listOf(olderHigherId, newerLowerId, sameDayHigherId, undated),
             criteria = SongFilterCriteria(),
-            favoriteIds = emptySet(),
-            enableAliasSearch = false,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         ).map { it.id }
 
         assertEquals(listOf("11500", "10030", "11999", "99999"), sorted)
@@ -189,9 +175,7 @@ class SongFilterTests {
         val ranked = SongFilter.apply(
             songs = songs,
             criteria = SongFilterCriteria(keyword = "OW"),
-            favoriteIds = emptySet(),
-            enableAliasSearch = true,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         ).map { it.id }
         // "pow" (an infix `ow` inside a longer ASCII word) must not match a
         // 2-char ASCII query; only whole-token aliases ("OW"/"ow") qualify.
@@ -201,9 +185,7 @@ class SongFilterTests {
         val fullWidth = SongFilter.apply(
             songs = songs,
             criteria = SongFilterCriteria(keyword = "ＯＷ"),
-            favoriteIds = emptySet(),
-            enableAliasSearch = true,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         ).map { it.id }
         assertEquals(listOf("90", "80", "70", "100"), fullWidth)
     }
@@ -305,19 +287,31 @@ class SongFilterTests {
             makeSong(id = "20", title = "Song B", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), charter = "Charter Y"),
             makeSong(id = "30", title = "Song C", ds = listOf(3.0, 5.0, 8.0, 12.0), level = listOf("3", "5", "8", "12"), artist = "Composer Extra")
         )
-        fun matched(keyword: String, charter: Boolean = true): List<String> = SongFilter.apply(
+        fun matched(keyword: String): List<String> = SongFilter.apply(
             songs = songs,
             criteria = SongFilterCriteria(keyword = keyword),
-            favoriteIds = emptySet(),
-            enableAliasSearch = true,
-            enableCharterSearch = charter
+            favoriteIds = emptySet()
         ).map { it.id }
         assertEquals(listOf("10"), matched("Composer X"))
         assertEquals(listOf("10"), matched("composer x"))
         assertEquals(emptyList<String>(), matched("Composer"))
         assertEquals(listOf("20"), matched("Charter Y"))
         assertEquals(emptyList<String>(), matched("Charter"))
-        assertEquals(emptyList<String>(), matched("Composer X", charter = false))
+    }
+
+    @Test
+    fun testArtistAndCharterMatchesRankAfterTitleAndAliasMatches() {
+        val ds = listOf(3.0, 5.0, 8.0, 12.0)
+        val level = listOf("3", "5", "8", "12")
+        val songs = listOf(
+            makeSong(id = "60", title = "By Artist", ds = ds, level = level, artist = "Nova"),
+            makeSong(id = "50", title = "By Charter", ds = ds, level = level, charter = "Nova"),
+            makeSong(id = "40", title = "By Alias", ds = ds, level = level, alias = listOf("super nova mix")),
+            makeSong(id = "30", title = "Supernova", ds = ds, level = level),
+            makeSong(id = "20", title = "Nova 曲目", ds = ds, level = level),
+            makeSong(id = "10", title = "Nova", ds = ds, level = level)
+        )
+        assertEquals(listOf("10", "20", "30", "40", "60", "50"), ranked("nova", songs))
     }
 
     @Test
@@ -329,9 +323,7 @@ class SongFilterTests {
         val ranked = SongFilter.apply(
             songs = songs,
             criteria = SongFilterCriteria(keyword = "OW", sortOption = dev.sorrowrain.maimaidata.models.SongSortOption.MASTER_DESC),
-            favoriteIds = emptySet(),
-            enableAliasSearch = true,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         ).map { it.id }
         assertEquals(listOf("100", "90"), ranked)
     }
@@ -371,9 +363,7 @@ class SongFilterTests {
         val matchedIds = SongFilter.apply(
             songs = merged,
             criteria = SongFilterCriteria(keyword = "相信彩虹"),
-            favoriteIds = emptySet(),
-            enableAliasSearch = true,
-            enableCharterSearch = false
+            favoriteIds = emptySet()
         ).map { it.id }
         assertEquals(listOf("10835", "835"), matchedIds)
     }

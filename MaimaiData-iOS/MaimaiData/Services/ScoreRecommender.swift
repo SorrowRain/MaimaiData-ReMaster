@@ -162,6 +162,44 @@ struct PinnedChartEntry: Identifiable, Hashable {
     let isInBucket: Bool
 }
 
+/// One S...SSS+ milestone that would raise the player's Best 50 total.
+struct RatingGainTier: Identifiable, Hashable {
+    let rate: String
+    let label: String
+    let achiTenThousandths: Int
+    let projectedRating: Int
+    let gain: Int
+
+    var id: Int { achiTenThousandths }
+}
+
+/// Rating push potential of a single chart. `tiers` only holds positive gains, lowest tier first.
+struct ChartRatingGain: Identifiable, Hashable {
+    let chart: ResolvedChart
+    let record: ProberRecord?
+    let baselineRating: Int
+    let tiers: [RatingGainTier]
+
+    var id: Int { chart.index }
+    var isPushable: Bool { !tiers.isEmpty }
+    var maxGain: Int { tiers.map(\.gain).max() ?? 0 }
+}
+
+/// Rating push potential of a whole song within its Best 50 bucket.
+struct PushPotential: Hashable {
+    let bucket: RecommendBucket
+    let filledCount: Int
+    /// Lowest rating in a full bucket; 0 while the bucket still has free slots.
+    let floorRating: Int
+    /// Every plan-eligible chart, gentlest constant first.
+    let charts: [ChartRatingGain]
+
+    var isBucketFull: Bool { filledCount >= bucket.expectedCount }
+    var pushable: [ChartRatingGain] { charts.filter(\.isPushable) }
+    var maxGain: Int { charts.map(\.maxGain).max() ?? 0 }
+    var recommendedChartIndex: Int? { pushable.first?.chart.index }
+}
+
 /// Pure-function score-pushing recommender based solely on objective
 /// Diving-Fish data. A full bucket is hard-locked to a steady
 /// `+1 ... +5` Ra gain, so an over-level chart can never be recommended
@@ -544,71 +582,122 @@ enum ScoreRecommender {
         return entries
     }
 
-    /// Charts on a song that genuinely have Rating push value for the
-    /// player: only Expert / Master / Re:MASTER (Basic and Advanced are
-    /// excluded), filtered to charts that can still raise the player's
-    /// bucket Rating (at SSS+ 100.5%, or any unfinished chart when the
-    /// bucket is not yet full), ordered from the gentlest constant up
-    /// (Master > Re:MASTER > Expert on ties) so progression is steady.
-    static func pushableCharts(
-        for song: SongData,
-        records: [ProberRecord],
-        best50: Best50Summary,
-        region: MaimaiConstants.ServerRegion
-    ) -> [ResolvedChart] {
-        guard !song.isUtage else { return [] }
+    /// S...SSS+ milestones evaluated by `pushPotential`, lowest first. The AP
+    /// `+1` bonus is intentionally left to the Rating tab.
+    static let gainTiers: [(rate: String, label: String, achiTenThousandths: Int)] = [
+        ("s", "S", 970_000),
+        ("sp", "S+", 980_000),
+        ("ss", "SS", 990_000),
+        ("ssp", "SS+", 995_000),
+        ("sss", "SSS", 1_000_000),
+        ("sssp", "SSS+", 1_005_000)
+    ]
+
+    /// Expert / Master / Re:MASTER charts that can hold plan marks and be
+    /// evaluated for Rating gain. Empty for special charts, disabled songs and
+    /// songs without a numeric ID.
+    static func planEligibleCharts(for song: SongData) -> [ResolvedChart] {
+        guard !song.isUtage, song.isDisabled != true, song.numericId > 0 else { return [] }
         let eligibleDifficulties: Set<DifficultyType> = [.expert, .master, .remaster]
-        let candidates = song.resolvedCharts.filter {
+        return song.resolvedCharts.filter {
             $0.ds > 0 && eligibleDifficulties.contains($0.difficulty)
-        }
-        guard !candidates.isEmpty else { return [] }
-
-        let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
-        let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
-        let recordsByKey = indexRecordsByKey(records + best50.b35 + best50.b15)
-
-        let pushable = candidates.filter { chart in
-            let key = chartPlanKey(songId: song.numericId, difficultyIndex: chart.index)
-            let record = recordsByKey[key]
-            // Already at or above SSS+ (100.5%) cannot raise Rating further
-            // except AP bonus, so treat it as no longer a regular push target.
-            if let record, record.achievements >= RecommendTarget.sssp.rawValue {
-                return false
-            }
-            if !bucketCtx.isFull {
-                return true
-            }
-            let maxRaAtSSSP = RatingCalculator.singleSongRating(
-                ds: chart.ds,
-                achievement: RecommendTarget.sssp.rawValue,
-                isAP: false,
-                apBonusEnabled: region.usesAPBonus
-            )
-            let baselineRa: Int = if let record, bucketCtx.keys.contains(key) {
-                record.computedRating
-            } else {
-                bucketCtx.floorRa
-            }
-            return maxRaAtSSSP > baselineRa
-        }
-
-        return pushable.sorted { lhs, rhs in
-            if lhs.ds != rhs.ds { return lhs.ds < rhs.ds }
-            return difficultyTieBreakOrder(lhs.difficulty) < difficultyTieBreakOrder(rhs.difficulty)
         }
     }
 
-    /// Primary chart automatically recommended on a song's detail page:
-    /// the gentlest (lowest-constant) chart in `pushableCharts(for:...)`.
-    /// Returns `nil` when no Expert/Master/Re:MASTER chart on this song
-    /// can raise the player's Rating anymore.
+    /// Single-chart rating that must be exceeded to raise the Best 50 total:
+    /// the chart's own bucket entry when it already counts, otherwise the
+    /// bucket floor (0 while the bucket still has free slots).
+    static func bucketBaselineRating(
+        for song: SongData,
+        difficultyIndex: Int,
+        best50: Best50Summary
+    ) -> Int {
+        let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
+        let bucketRecords = bucket.records(in: best50)
+        if song.numericId > 0,
+           let existing = bucketRecords.first(where: {
+               $0.songId == song.numericId && $0.levelIndex == difficultyIndex
+           }) {
+            return existing.computedRating
+        }
+        guard bucketRecords.count >= bucket.expectedCount else { return 0 }
+        return bucketRecords.last?.computedRating ?? 0
+    }
+
+    /// Rating push potential of every plan-eligible chart on a song, ordered
+    /// from the gentlest constant up (Master > Re:MASTER > Expert on ties).
+    /// Each chart keeps only the tiers that would raise the Best 50 total;
+    /// charts without any such tier stay listed with empty `tiers`.
+    /// Baselines come from `best50`, whose records are already re-projected
+    /// onto the active catalog. Returns `nil` when no chart is eligible.
+    static func pushPotential(
+        for song: SongData,
+        records: [ProberRecord],
+        best50: Best50Summary
+    ) -> PushPotential? {
+        let candidates = planEligibleCharts(for: song)
+        guard !candidates.isEmpty else { return nil }
+
+        let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
+        let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
+        let songRecords = (records + bucketCtx.records).filter {
+            $0.songId == song.numericId && !$0.isUtage
+        }
+
+        let charts = candidates.map { chart -> ChartRatingGain in
+            let record = songRecords.first { $0.levelIndex == chart.index }
+            let baseline = bucketBaselineRating(for: song, difficultyIndex: chart.index, best50: best50)
+            let currentAchi = record.map { Int(($0.achievements * 10_000).rounded()) }
+            let levelTenths = Int((chart.ds * 10).rounded())
+            let tiers = gainTiers.compactMap { tier -> RatingGainTier? in
+                if let currentAchi, currentAchi >= tier.achiTenThousandths { return nil }
+                let projected = RatingCalculator.achievementToRating(
+                    levelTenths: levelTenths,
+                    achievementTenThousandths: tier.achiTenThousandths
+                )
+                guard projected > baseline else { return nil }
+                return RatingGainTier(
+                    rate: tier.rate,
+                    label: tier.label,
+                    achiTenThousandths: tier.achiTenThousandths,
+                    projectedRating: projected,
+                    gain: projected - baseline
+                )
+            }
+            return ChartRatingGain(chart: chart, record: record, baselineRating: baseline, tiers: tiers)
+        }
+        .sorted { lhs, rhs in
+            if lhs.chart.ds != rhs.chart.ds { return lhs.chart.ds < rhs.chart.ds }
+            return difficultyTieBreakOrder(lhs.chart.difficulty) < difficultyTieBreakOrder(rhs.chart.difficulty)
+        }
+
+        return PushPotential(
+            bucket: bucket,
+            filledCount: min(bucketCtx.records.count, bucket.expectedCount),
+            floorRating: bucketCtx.floorRa,
+            charts: charts
+        )
+    }
+
+    /// Charts on a song that can still raise the player's Best 50 total,
+    /// gentlest first. Thin view over `pushPotential` so every surface agrees.
+    static func pushableCharts(
+        for song: SongData,
+        records: [ProberRecord],
+        best50: Best50Summary
+    ) -> [ResolvedChart] {
+        pushPotential(for: song, records: records, best50: best50)?.pushable.map(\.chart) ?? []
+    }
+
+    /// Primary chart recommended for a song: the gentlest (lowest-constant)
+    /// chart in `pushableCharts(for:...)`. Returns `nil` when no
+    /// Expert/Master/Re:MASTER chart can raise the player's Rating anymore.
     static func preferredChart(
         for song: SongData,
         records: [ProberRecord],
-        best50: Best50Summary,
-        region: MaimaiConstants.ServerRegion
+        best50: Best50Summary
     ) -> ResolvedChart? {
-        pushableCharts(for: song, records: records, best50: best50, region: region).first
+        pushableCharts(for: song, records: records, best50: best50).first
     }
 
     private static func difficultyTieBreakOrder(_ difficulty: DifficultyType) -> Int {
