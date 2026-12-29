@@ -66,9 +66,13 @@ struct AppSegmentedControl: View {
 private final class PagerMetrics<Page: Hashable> {
     var position: CGFloat = 0
     var heights: [Page: CGFloat] = [:]
+    /// False until the scroll view has really reached a non-zero initial page.
+    @ObservationIgnored var isPlaced: Bool
+    @ObservationIgnored var didCorrectPlacement = false
 
     init(position: CGFloat = 0) {
         self.position = position
+        isPlaced = position == 0
     }
 }
 
@@ -119,6 +123,8 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var selectedPage: Page?
     @State private var metrics = PagerMetrics<Page>()
+    /// Page index the scroll view must open on; cleared once it is there.
+    @State private var placementIndex: Int?
 
     init(
         pages: [Page],
@@ -159,6 +165,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
         _selectedPage = State(initialValue: initialPage)
         let initialIndex = initialPage.flatMap { pages.firstIndex(of: $0) } ?? 0
         _metrics = State(initialValue: PagerMetrics(position: CGFloat(initialIndex)))
+        _placementIndex = State(initialValue: initialIndex > 0 ? initialIndex : nil)
     }
 
     var body: some View {
@@ -173,6 +180,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                     selectedIndex: pages.firstIndex(of: currentPage) ?? 0,
                     metrics: metrics
                 ) { index in
+                    finishPlacement()
                     withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
                         selectedPage = pages[index]
                     }
@@ -181,34 +189,38 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 .accessibilityLabel(accessibilityTitle)
                 .padding(.horizontal, horizontalPadding)
 
-                ScrollView(.horizontal) {
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(pages, id: \.self) { page in
-                            content(page)
-                                .padding(.horizontal, horizontalPadding)
-                                .containerRelativeFrame(.horizontal)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                    metrics.heights[page] = height
-                                }
-                                .id(page)
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal) {
+                        HStack(alignment: .top, spacing: 0) {
+                            ForEach(pages, id: \.self) { page in
+                                content(page)
+                                    .padding(.horizontal, horizontalPadding)
+                                    .containerRelativeFrame(.horizontal)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                        metrics.heights[page] = height
+                                    }
+                                    .id(page)
+                            }
+                        }
+                        .scrollTargetLayout()
+                        .onGeometryChange(for: CGFloat?.self) { geometry in
+                            let frame = geometry.frame(in: .scrollView(axis: .horizontal))
+                            let width = frame.width / count
+                            guard width > 0 else { return nil }
+                            let offset = isRTL ? frame.maxX - width : -frame.minX
+                            return min(max(offset / width, 0), count - 1)
+                        } action: { position in
+                            guard let position else { return }
+                            updatePosition(position, proxy: proxy)
                         }
                     }
-                    .scrollTargetLayout()
-                    .onGeometryChange(for: CGFloat.self) { geometry in
-                        let frame = geometry.frame(in: .scrollView(axis: .horizontal))
-                        let width = frame.width / count
-                        guard width > 0 else { return 0 }
-                        let offset = isRTL ? frame.maxX - width : -frame.minX
-                        return min(max(offset / width, 0), count - 1)
-                    } action: { position in
-                        metrics.position = position
-                    }
+                    .scrollIndicators(.hidden)
+                    .scrollTargetBehavior(.paging)
+                    .defaultScrollAnchor(placementAnchor(count: count, isRTL: isRTL))
+                    .scrollPosition(id: scrolledPage, anchor: .center)
+                    .modifier(PagerHeight(pages: pages, metrics: metrics))
                 }
-                .scrollIndicators(.hidden)
-                .scrollTargetBehavior(.paging)
-                .scrollPosition(id: $selectedPage, anchor: .center)
-                .modifier(PagerHeight(pages: pages, metrics: metrics))
             }
             .sensoryFeedback(.selection, trigger: currentPage)
             .onChange(of: selectedPage) { _, newPage in
@@ -221,9 +233,46 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 // External binding -> internal scroll position (difference-guarded).
                 guard let newSelection, newSelection != selectedPage,
                       pages.contains(newSelection) else { return }
+                finishPlacement()
                 selectedPage = newSelection
             }
         }
+    }
+
+    /// `scrollPosition` reports page 0 while the initial layout is still resolving. Until the
+    /// initial page is really on screen those reports are layout noise, not a user selection.
+    private var scrolledPage: Binding<Page?> {
+        Binding(
+            get: { selectedPage },
+            set: { newPage in
+                guard metrics.isPlaced, let newPage else { return }
+                selectedPage = newPage
+            }
+        )
+    }
+
+    private func placementAnchor(count: CGFloat, isRTL: Bool) -> UnitPoint? {
+        guard let placementIndex, count > 1 else { return nil }
+        let fraction = CGFloat(placementIndex) / (count - 1)
+        return UnitPoint(x: isRTL ? 1 - fraction : fraction, y: 0)
+    }
+
+    private func updatePosition(_ position: CGFloat, proxy: ScrollViewProxy) {
+        if !metrics.isPlaced, let placementIndex {
+            if abs(position - CGFloat(placementIndex)) > 0.01, !metrics.didCorrectPlacement {
+                metrics.didCorrectPlacement = true
+                proxy.scrollTo(pages[placementIndex], anchor: .center)
+                return
+            }
+            finishPlacement()
+        }
+        metrics.position = position
+    }
+
+    private func finishPlacement() {
+        guard !metrics.isPlaced else { return }
+        metrics.isPlaced = true
+        placementIndex = nil
     }
 }
 
@@ -433,5 +482,33 @@ struct AppCircleIconButton: View {
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.4 : 1)
         .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+struct RegionMenu: View {
+    let region: MaimaiConstants.ServerRegion
+    let onSelect: (MaimaiConstants.ServerRegion) -> Void
+
+    var body: some View {
+        Menu {
+            Picker("游戏区服", selection: Binding(get: { region }, set: onSelect)) {
+                ForEach(MaimaiConstants.ServerRegion.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+        } label: {
+            HStack(spacing: AppTheme.Space.xs) {
+                Text(region.shortName)
+                    .font(AppTheme.Typography.body)
+                Image(systemName: "chevron.down")
+                    .font(AppTheme.Typography.captionBold)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(AppTheme.accentText)
+            .padding(.vertical, AppTheme.Space.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("游戏区服，当前为\(region.shortName)，点按切换")
     }
 }

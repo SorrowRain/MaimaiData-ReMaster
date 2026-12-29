@@ -27,7 +27,7 @@ struct AddIdentitySheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "选择成绩来源",
                         subtitle: "添加后还可以在档案详情里继续绑定其他账号"
                     ) {
@@ -136,7 +136,7 @@ struct FullSyncSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "玩家二维码",
                         subtitle: cardSubtitle
                     ) {
@@ -250,12 +250,13 @@ private struct ChannelBindFormView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isSubmitting)
         .interactiveDismissDisabled(isSubmitting)
-        .errorAlert("授权或同步提示", message: $errorMessage)
+        .errorAlert("绑定或同步提示", message: $errorMessage)
         .onChange(of: isSubmitting) { _, newValue in
             onSubmittingChange(newValue)
         }
         .onChange(of: errorMessage) { oldVal, newVal in
             if oldVal != nil && newVal == nil && shouldDismissAfterAlert {
+                shouldDismissAfterAlert = false
                 onCloseSheet()
             }
         }
@@ -271,7 +272,7 @@ private struct ChannelBindFormView: View {
     }
 
     private var cnDirectSection: some View {
-        AppGroupedSection(
+        AppSectionCard(
             title: "玩家二维码",
             subtitle: "用相机扫描，或在微信里长按识别后粘贴文本"
         ) {
@@ -297,17 +298,16 @@ private struct ChannelBindFormView: View {
     }
 
     private var lxnsSection: some View {
-        AppGroupedSection(
+        AppSectionCard(
             title: "连接落雪咖啡屋",
             subtitle: "凭据仅加密保存在本机"
         ) {
             VStack(spacing: AppTheme.Space.m) {
-                AppInsetGroup(padding: AppTheme.Space.m) {
-                    Text("将跳转到落雪网页登录，并授权读取和上传成绩。")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Text("将跳转到落雪网页登录，并授权读取和上传成绩。")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 AppPrimaryButton(
                     title: isSubmitting ? "正在授权并同步…" : "前往落雪授权",
@@ -335,7 +335,7 @@ private struct ChannelBindFormView: View {
     }
 
     private var divingFishSection: some View {
-        AppGroupedSection(
+        AppSectionCard(
             title: "连接水鱼查分器",
             subtitle: "凭据仅加密保存在本机"
         ) {
@@ -413,6 +413,7 @@ private struct ChannelBindFormView: View {
             onCompleted("已绑定 \(SyncChannelKind.selfHosted.displayName)")
             onCloseSheet()
         } catch let error as MaimaiAPIError {
+            if case .recordSyncFailedAfterLogin = error { shouldDismissAfterAlert = true }
             errorMessage = error.recoveryMessage
         } catch {
             errorMessage = error.localizedDescription
@@ -429,9 +430,7 @@ private struct ChannelBindFormView: View {
         } catch WebAuthSessionError.cancelled {
             return
         } catch let error as MaimaiAPIError {
-            if case .recordSyncFailedAfterLogin = error {
-                shouldDismissAfterAlert = true
-            }
+            if case .recordSyncFailedAfterLogin = error { shouldDismissAfterAlert = true }
             errorMessage = error.recoveryMessage
         } catch {
             errorMessage = "落雪授权失败：\(error.localizedDescription)"
@@ -450,9 +449,7 @@ private struct ChannelBindFormView: View {
             onCompleted("已绑定 \(SyncChannelKind.divingFish.displayName)")
             onCloseSheet()
         } catch let error as MaimaiAPIError {
-            if case .recordSyncFailedAfterLogin = error {
-                shouldDismissAfterAlert = true
-            }
+            if case .recordSyncFailedAfterLogin = error { shouldDismissAfterAlert = true }
             errorMessage = error.recoveryMessage
         } catch {
             errorMessage = "登录失败：\(error.localizedDescription)"
@@ -473,6 +470,7 @@ private struct ChannelSecondaryAuthView: View {
     @State private var remarkName: String = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+    @State private var shouldDismissAfterAlert = false
 
     private var navTitle: String {
         switch route {
@@ -486,7 +484,7 @@ private struct ChannelSecondaryAuthView: View {
             VStack(spacing: AppTheme.cardSpacing) {
                 switch route {
                 case .lxnsPersonalToken:
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "连接落雪咖啡屋",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
@@ -524,7 +522,7 @@ private struct ChannelSecondaryAuthView: View {
                     }
 
                 case .divingFishImportToken:
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "连接水鱼查分器",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
@@ -542,12 +540,11 @@ private struct ChannelSecondaryAuthView: View {
                                 }
                             }
 
-                            AppInsetGroup(padding: AppTheme.Space.m) {
-                                Text("成绩导入密钥可同时用于获取和上传成绩。")
-                                    .font(AppTheme.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
+                            Text("成绩导入密钥可同时用于获取和上传成绩。")
+                                .font(AppTheme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                             AppPrimaryButton(
                                 title: isSubmitting ? "正在验证并同步…" : "验证并绑定",
@@ -572,9 +569,15 @@ private struct ChannelSecondaryAuthView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(isSubmitting)
         .interactiveDismissDisabled(isSubmitting)
-        .errorAlert("授权或同步提示", message: $errorMessage)
+        .errorAlert("绑定或同步提示", message: $errorMessage)
         .onChange(of: isSubmitting) { _, newValue in
             onSubmittingChange(newValue)
+        }
+        .onChange(of: errorMessage) { oldValue, newValue in
+            if oldValue != nil && newValue == nil && shouldDismissAfterAlert {
+                shouldDismissAfterAlert = false
+                onCloseSheet()
+            }
         }
     }
 
@@ -590,6 +593,7 @@ private struct ChannelSecondaryAuthView: View {
             onCompleted("已绑定 \(SyncChannelKind.lxns.displayName)")
             onCloseSheet()
         } catch let error as MaimaiAPIError {
+            if case .recordSyncFailedAfterLogin = error { shouldDismissAfterAlert = true }
             errorMessage = error.recoveryMessage
         } catch {
             errorMessage = "验证失败：\(error.localizedDescription)"
@@ -607,6 +611,7 @@ private struct ChannelSecondaryAuthView: View {
             onCompleted("已绑定 \(SyncChannelKind.divingFish.displayName)")
             onCloseSheet()
         } catch let error as MaimaiAPIError {
+            if case .recordSyncFailedAfterLogin = error { shouldDismissAfterAlert = true }
             errorMessage = error.recoveryMessage
         } catch {
             errorMessage = "验证失败：\(error.localizedDescription)"
@@ -615,10 +620,13 @@ private struct ChannelSecondaryAuthView: View {
 }
 
 private struct QRPasteInputRow: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @Binding var text: String
     var onSubmit: (() -> Void)? = nil
     @State private var showScanner = false
     @State private var cameraAvailable: Bool?
+    @State private var cameraPermissionDenied = false
 
     var body: some View {
         AppPasteField(
@@ -636,11 +644,12 @@ private struct QRPasteInputRow: View {
                             showScanner = false
                         }, onUnavailable: { cameraAvailable = false })
                     } else if cameraAvailable == false {
-                        ContentUnavailableView(
-                            "无法使用相机",
-                            systemImage: "camera",
-                            description: Text("请在系统设置中允许 Re:MaiData 访问相机")
-                        )
+                        AppEmptyState(icon: "camera", title: "无法使用相机",
+                                      description: cameraPermissionDenied ? "请在系统设置中允许 Re:MaiData 访问相机" : "此设备暂时无法扫描二维码") {
+                            if cameraPermissionDenied, let url = URL(string: UIApplication.openSettingsURLString) {
+                                AppPrimaryButton(title: "前往系统设置") { openURL(url) }
+                            }
+                        }
                     }
                 }
                 .navigationTitle("扫描玩家二维码")
@@ -657,9 +666,19 @@ private struct QRPasteInputRow: View {
                     }
                     let granted = await AVCaptureDevice.requestAccess(for: .video)
                     guard !Task.isCancelled else { return }
+                    cameraPermissionDenied = !granted
                     cameraAvailable = granted && DataScannerViewController.isAvailable
                 }
-                .onDisappear { cameraAvailable = nil }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active, cameraPermissionDenied,
+                          AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+                    cameraPermissionDenied = false
+                    cameraAvailable = DataScannerViewController.isAvailable
+                }
+                .onDisappear {
+                    cameraAvailable = nil
+                    cameraPermissionDenied = false
+                }
             }
         }
     }

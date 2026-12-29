@@ -49,6 +49,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -114,9 +115,6 @@ data object RouteScoreRecommend
 data object RouteScoreRecommendDiscovery
 
 @Serializable
-data object RouteFinaleToDx
-
-@Serializable
 data object RouteAccounts
 
 @Serializable
@@ -125,19 +123,19 @@ data class RouteIdentityDetail(
 )
 
 @Serializable
-data object RoutePreferencesSettings
+data object RouteCatalogDataSettings
 
 @Serializable
-data object RouteDataStorageSettings
+data object RouteHelpFeedback
+
+@Serializable
+data object RoutePreferencesSettings
 
 @Serializable
 data object RouteAbout
 
 @Serializable
 data object RouteAcknowledgments
-
-@Serializable
-data object RouteFeedbackCommunity
 
 @Serializable
 data object RoutePrivacyPolicy
@@ -293,6 +291,9 @@ fun MainTabView() {
         navController.popBackIfResumed()
     }
 
+    // Outlives the Settings subpages, so leaving one does not cancel a refresh started there.
+    val settingsActionScope = rememberCoroutineScope()
+
     // Shared bucket/target session for 推分规划 (Level 1) + 系统推荐 (Level 2).
     val scoreRecommendSession = rememberScoreRecommendSessionState()
 
@@ -356,8 +357,11 @@ fun MainTabView() {
                 SongListScreen(onOpenSong = navigateToSong)
             }
 
-            composable<RouteRatingTools> {
+            composable<RouteRatingTools> { entry ->
                 RatingToolsScreen(
+                    isCurrentDestination = {
+                        navController.currentBackStackEntry == entry && entry.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    },
                     onNavigateVersionCheck = { navController.navigate(RouteVersionCheck) },
                     onNavigateLevelCheck = { navController.navigate(RouteLevelCheck) },
                     onNavigateCalculator = { navController.navigate(RouteCalculator) },
@@ -372,11 +376,10 @@ fun MainTabView() {
             composable<RouteSettings> {
                 SettingsScreen(
                     onNavigateAccounts = { navController.navigate(RouteAccounts) },
+                    onNavigateCatalogData = { navController.navigate(RouteCatalogDataSettings) },
                     onNavigatePreferences = { navController.navigate(RoutePreferencesSettings) },
-                    onNavigateDataStorage = { navController.navigate(RouteDataStorageSettings) },
-                    onNavigateAbout = { navController.navigate(RouteAbout) },
-                    onNavigateFeedbackCommunity = { navController.navigate(RouteFeedbackCommunity) },
-                    onNavigatePrivacyPolicy = { navController.navigate(RoutePrivacyPolicy) }
+                    onNavigateHelp = { navController.navigate(RouteHelpFeedback) },
+                    onNavigateAbout = { navController.navigate(RouteAbout) }
                 )
             }
 
@@ -431,10 +434,6 @@ fun MainTabView() {
                 )
             }
 
-            composable<RouteFinaleToDx> {
-                FinaleToDxScreen(onBack = navigateBack)
-            }
-
             composable<RouteAccounts> {
                 AccountManagementScreen(
                     onBack = navigateBack,
@@ -450,23 +449,25 @@ fun MainTabView() {
                 )
             }
 
-            composable<RoutePreferencesSettings> {
-                PreferencesSettingsScreen(onBack = navigateBack)
+            composable<RouteCatalogDataSettings> {
+                CatalogDataSettingsScreen(onBack = navigateBack, actionScope = settingsActionScope)
             }
 
-            composable<RouteDataStorageSettings> {
-                DataAndStorageSettingsScreen(onBack = navigateBack)
+            composable<RouteHelpFeedback> {
+                HelpFeedbackScreen(onBack = navigateBack)
+            }
+
+            composable<RoutePreferencesSettings> {
+                PreferencesSettingsScreen(onBack = navigateBack)
             }
 
             composable<RouteAbout> {
                 AboutScreen(
                     onBack = navigateBack,
-                    onNavigateAcknowledgments = { navController.navigate(RouteAcknowledgments) }
+                    onNavigateAcknowledgments = { navController.navigate(RouteAcknowledgments) },
+                    onNavigatePrivacyPolicy = { navController.navigate(RoutePrivacyPolicy) },
+                    actionScope = settingsActionScope
                 )
-            }
-
-            composable<RouteFeedbackCommunity> {
-                FeedbackCommunityScreen(onBack = navigateBack)
             }
 
             composable<RouteAcknowledgments> {
@@ -638,7 +639,7 @@ private fun AppUpdateSheet(
                     verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
                 ) {
                     AppPrimaryButton(
-                        title = "前往下载",
+                        title = "前往更新",
                         icon = Icons.AutoMirrored.Rounded.OpenInNew,
                         onClick = onPrimaryAction
                     )
@@ -648,7 +649,7 @@ private fun AppUpdateSheet(
                     ) {
                         TextButton(onClick = onIgnore) {
                             Text(
-                                text = "忽略此更新",
+                                text = "忽略此版本",
                                 style = AppTheme.AppTypography.rowTitle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

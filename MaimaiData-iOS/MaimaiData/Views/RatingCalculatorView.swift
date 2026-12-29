@@ -206,7 +206,7 @@ struct RatingCalculatorView: View {
                 }
 
                 if !targetRows.isEmpty {
-                    AppInsetGroup {
+                    AppInsetGroup(style: .filled) {
                         VStack(spacing: 0) {
                             HStack(spacing: AppTheme.Space.s) {
                                 Text("定数")

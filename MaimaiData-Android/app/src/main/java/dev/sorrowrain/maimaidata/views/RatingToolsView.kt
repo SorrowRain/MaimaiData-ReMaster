@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,8 +14,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -38,43 +41,44 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.bridges.PhotoPreviewDialog
-import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppIconTile
 import dev.sorrowrain.maimaidata.components.AppInlineButton
+import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppTabRootBackground
 import dev.sorrowrain.maimaidata.components.AppTopBar
-import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
 import dev.sorrowrain.maimaidata.components.SongCoverSize
 import dev.sorrowrain.maimaidata.components.StatusToastHost
+import dev.sorrowrain.maimaidata.components.SyncHealthLine
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.bestRatingStatistics
-import dev.sorrowrain.maimaidata.services.Best50Renderer
 import dev.sorrowrain.maimaidata.services.Best50Summary
+import dev.sorrowrain.maimaidata.services.DataStore
 import dev.sorrowrain.maimaidata.services.LocalDataStore
-import dev.sorrowrain.maimaidata.services.MaimaiAPIException
+import dev.sorrowrain.maimaidata.services.recordSyncFailureMessage
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import java.util.Locale
@@ -84,6 +88,7 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RatingToolsScreen(
+    isCurrentDestination: () -> Boolean,
     onNavigateVersionCheck: () -> Unit,
     onNavigateLevelCheck: () -> Unit,
     onNavigateCalculator: () -> Unit,
@@ -94,51 +99,92 @@ fun RatingToolsScreen(
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
 ) {
     val store = LocalDataStore.current
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val toastState = rememberToastState()
     var syncAlertTitle by remember { mutableStateOf("同步失败") }
     var syncErrorMessage by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
-    var isRenderingB50 by remember { mutableStateOf(false) }
     var b50PreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var b50PreviewNotice by remember { mutableStateOf<String?>(null) }
+    var b50PresentationEpoch by remember { mutableStateOf(0) }
+    val (completed, total) = store.b50RenderProgress
+    val b50ProgressText = "$completed/$total"
     var isPullRefreshing by remember { mutableStateOf(false) }
     val summary = store.best50Summary
+    val hasRecords = summary.b35.isNotEmpty() || summary.b15.isNotEmpty()
+    val listState = rememberLazyListState()
+    val announcement = store.syncAnnouncement
+    val b35Index = if (announcement == null) 2 else 3
 
-    suspend fun syncRecords(showToastOnSuccess: Boolean = true) {
+    suspend fun syncRecords(isAutomatic: Boolean = false) {
+        val identityId = store.activeIdentityId
         try {
             val outcome = store.syncActiveIdentityDefault()
+            if (isAutomatic || store.activeIdentityId != identityId) return
             if (outcome.warningMessage != null) {
                 syncAlertTitle = "部分同步成功"
                 syncErrorMessage = outcome.warningMessage
-            } else if (showToastOnSuccess) {
+            } else {
                 toastState.show("成绩已同步")
             }
         } catch (error: CancellationException) {
             throw error
-        } catch (_: MaimaiAPIException.SyncInProgress) {
-            return
-        } catch (error: MaimaiAPIException.BackendError) {
-            if (error.errorCode != "SYNC_IN_PROGRESS") {
-                syncAlertTitle = "同步失败"
-                syncErrorMessage = error.recoveryMessage
-            }
-        } catch (error: MaimaiAPIException) {
-            syncAlertTitle = "同步失败"
-            syncErrorMessage = error.recoveryMessage
         } catch (error: Throwable) {
+            if (isAutomatic || store.activeIdentityId != identityId) return
+            val message = recordSyncFailureMessage(error) ?: return
             syncAlertTitle = "同步失败"
-            syncErrorMessage = error.message ?: "同步失败，请稍后重试。"
+            syncErrorMessage = message
         }
+    }
+
+    fun generateBest50Image(forceRefresh: Boolean) {
+        if (store.isRenderingB50) return
+        val epoch = ++b50PresentationEpoch
+        scope.launch {
+            try {
+                val outcome = store.renderBest50(forceRefresh) ?: return@launch
+                if (epoch != b50PresentationEpoch || !isCurrentDestination() || showAddSheet ||
+                    store.availableAppUpdate != null || (forceRefresh && b50PreviewBitmap == null)
+                ) return@launch
+                when (outcome) {
+                    is DataStore.B50RenderOutcome.Ready -> {
+                        val missing = outcome.result.missingCoverCount
+                        b50PreviewNotice = if (outcome.isFresh && missing > 0) "已生成，缺 $missing 张曲绘" else null
+                        b50PreviewBitmap = outcome.result.image
+                    }
+                    DataStore.B50RenderOutcome.Stale -> {
+                        syncAlertTitle = "提示"
+                        syncErrorMessage = "生成期间成绩已变更，请重新生成"
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (epoch == b50PresentationEpoch && isCurrentDestination()) {
+                    syncAlertTitle = "提示"
+                    syncErrorMessage = "生成 Best50 图片失败：${error.message ?: "未知错误"}"
+                }
+            }
+        }
+    }
+
+    fun cancelBest50Render() {
+        ++b50PresentationEpoch
+        store.cancelBest50Render()
+    }
+
+    LaunchedEffect(showAddSheet) {
+        if (showAddSheet) ++b50PresentationEpoch
     }
 
     LaunchedEffect(store.isLoadingLocalData, store.isRestoringCachedRecords, store.activeIdentityId) {
         if (!store.isLoadingLocalData &&
             !store.isRestoringCachedRecords &&
             store.records.isEmpty() &&
-            store.activeIdentity?.hasAnyChannel == true
+            store.activeIdentity?.hasAnyChannel == true &&
+            store.lastSyncFailure?.identityId != store.activeIdentityId
         ) {
-            syncRecords(showToastOnSuccess = false)
+            syncRecords(isAutomatic = true)
         }
     }
 
@@ -169,6 +215,7 @@ fun RatingToolsScreen(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
                             horizontal = AppTheme.pagePadding,
@@ -176,7 +223,7 @@ fun RatingToolsScreen(
                         ),
                         verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                     ) {
-                        store.syncAnnouncement?.let { announcement ->
+                        announcement?.let {
                             item(key = "announcement") {
                                 AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
                             }
@@ -187,17 +234,20 @@ fun RatingToolsScreen(
                                 RatingSummaryCard(
                                     identity = identity,
                                     summary = summary,
-                                    onOpenProfile = {
-                                        if (store.identities.size == 1) {
-                                            onNavigateIdentityDetail(identity.id)
-                                        } else {
-                                            onNavigateAccountManagement()
-                                        }
-                                    },
+                                    onOpenProfile = { onNavigateIdentityDetail(identity.id) },
+                                    onManageProfiles = onNavigateAccountManagement,
                                     onSync = { scope.launch { syncRecords() } },
-                                    onBind = { onNavigateIdentityDetail(identity.id) }
+                                    onB35 = if (summary.b35.isEmpty()) null else ({ scope.launch { listState.animateScrollToItem(b35Index) } }),
+                                    onB15 = if (summary.b15.isEmpty()) null else ({
+                                        scope.launch { listState.animateScrollToItem(b35Index + if (summary.b35.isNotEmpty()) 1 else 0) }
+                                    })
                                 )
-                            } else {
+                            } else if (store.credentialStoreLoadFailed) {
+                                AppCard {
+                                    SyncHealthLine(null, credentialLoadFailed = true, isSyncing = store.isSyncingRecords,
+                                        hasSyncFailure = false, onOpenAccounts = onNavigateAccountManagement, showsProgress = false)
+                                }
+                            } else if (!store.isLoadingLocalData) {
                                 AddProfileCard(onAdd = { showAddSheet = true })
                             }
                         }
@@ -206,57 +256,15 @@ fun RatingToolsScreen(
                                 Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                                         RatingToolTile(
-                                            title = "生成 B50",
+                                            title = if (store.isRenderingB50) "取消 $b50ProgressText" else "生成 B50",
                                             drawableRes = R.drawable.tool_icon_b50,
                                             modifier = Modifier.weight(1f),
-                                            isLoading = isRenderingB50,
+                                            isLoading = store.isRenderingB50,
+                                            enabled = hasRecords || store.isRenderingB50,
+                                            disabledHint = "同步成绩后可生成 Best 50 图片",
                                             onClick = {
-                                                isRenderingB50 = true
-                                                scope.launch {
-                                                    try {
-                                                        // Freeze render inputs (mirrors iOS generateBest50Image).
-                                                        val frozenDecoration = store.activeIdentity?.resolvedDecoration
-                                                            ?: dev.sorrowrain.maimaidata.models.PlayerDecoration()
-                                                        val frozenIdentityId = store.activeIdentityId
-                                                        val rendered = Best50Renderer.render(
-                                                            context = context,
-                                                            playerName = store.activeB50PlayerName,
-                                                            songsById = store.songsById,
-                                                            b35 = summary.b35,
-                                                            b15 = summary.b15,
-                                                            region = store.serverRegion,
-                                                            decoration = frozenDecoration
-                                                        )
-                                                        if (rendered != null) {
-                                                            // The render may have fetched trophy metadata into the
-                                                            // persistent cache; backfill it onto the frozen archive's
-                                                            // binding (only when its trophy id is unchanged).
-                                                            val trophyId = frozenDecoration.positiveTrophyId
-                                                            if (frozenIdentityId != null && trophyId != null) {
-                                                                dev.sorrowrain.maimaidata.services.TrophyMetadataCache.shared(context)
-                                                                    .metadata(trophyId)?.let { metadata ->
-                                                                        store.backfillTrophyMetadata(
-                                                                            identityId = frozenIdentityId,
-                                                                            trophyId = trophyId,
-                                                                            name = metadata.name,
-                                                                            color = metadata.color
-                                                                        )
-                                                                    }
-                                                            }
-                                                            b50PreviewBitmap = rendered
-                                                        } else {
-                                                            syncAlertTitle = "提示"
-                                                            syncErrorMessage = "无法生成 Best50 图片，请先拉取成绩"
-                                                        }
-                                                    } catch (error: CancellationException) {
-                                                        throw error
-                                                    } catch (error: Throwable) {
-                                                        syncAlertTitle = "提示"
-                                                        syncErrorMessage = "生成 Best50 图片失败：${error.message ?: "未知错误"}"
-                                                    } finally {
-                                                        isRenderingB50 = false
-                                                    }
-                                                }
+                                                if (store.isRenderingB50) cancelBest50Render()
+                                                else generateBest50Image(forceRefresh = false)
                                             }
                                         )
                                         RatingToolTile(
@@ -295,13 +303,24 @@ fun RatingToolsScreen(
                                 }
                             }
                         }
-                        if (store.activeIdentity != null) {
-                            if (summary.b35.isEmpty() && summary.b15.isEmpty()) {
+                        val identity = store.activeIdentity
+                        if (!hasRecords && (store.isLoadingLocalData || store.isRestoringCachedRecords)) {
+                            item(key = "loading") { AppLoadingState(message = "正在读取成绩…") }
+                        } else if (identity != null) {
+                            if (!hasRecords) {
                                 item(key = "empty") {
                                     AppEmptyState(
                                         icon = Icons.Rounded.Inbox,
                                         title = "暂无成绩数据",
-                                        description = "下拉刷新获取最新成绩"
+                                        description = if (identity.hasAnyChannel) "同步数据源以获取最新成绩" else "绑定数据源后即可查看成绩",
+                                        action = {
+                                            if (identity.hasAnyChannel) {
+                                                AppPrimaryButton(title = "立即同步", isLoading = store.isSyncingRecords,
+                                                    onClick = { scope.launch { syncRecords() } })
+                                            } else {
+                                                AppPrimaryButton(title = "绑定账号", onClick = { onNavigateIdentityDetail(identity.id) })
+                                            }
+                                        }
                                     )
                                 }
                             } else {
@@ -318,18 +337,22 @@ fun RatingToolsScreen(
     if (showAddSheet) {
         AddIdentitySheet(
             onDismiss = { showAddSheet = false },
-            onCompleted = { toastState.show(it, durationMs = 2000L) },
-            onWarningMessage = {
-                syncAlertTitle = "提示"
-                syncErrorMessage = it
-            }
+            onCompleted = { toastState.show(it, durationMs = 2000L) }
         )
     }
     b50PreviewBitmap?.let { bitmap ->
         PhotoPreviewDialog(
             title = "Best 50 预览",
             bitmap = bitmap,
-            onDismiss = { b50PreviewBitmap = null },
+            onDismiss = {
+                ++b50PresentationEpoch
+                b50PreviewBitmap = null
+                b50PreviewNotice = null
+            },
+            onRegenerate = { generateBest50Image(forceRefresh = true) },
+            renderProgress = b50ProgressText.takeIf { store.isRenderingB50 },
+            onCancelRender = ::cancelBest50Render,
+            notice = b50PreviewNotice,
             onSavedToast = { toastState.show(it) },
             onError = {
                 syncAlertTitle = "提示"
@@ -347,14 +370,17 @@ private fun RatingSummaryCard(
     identity: PlayerIdentity,
     summary: Best50Summary,
     onOpenProfile: () -> Unit,
+    onManageProfiles: () -> Unit,
     onSync: () -> Unit,
-    onBind: () -> Unit
+    onB35: (() -> Unit)?,
+    onB15: (() -> Unit)?
 ) {
     val store = LocalDataStore.current
     val hasRecords = summary.b35.isNotEmpty() || summary.b15.isNotEmpty()
     AppCard {
         Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
             ) {
@@ -362,41 +388,38 @@ private fun RatingSummaryCard(
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
                 ) {
+                    ProfileButton(identity, onOpenProfile)
                     Row(
-                        modifier = Modifier.clickable(onClick = onOpenProfile),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                     ) {
-                        Text(
-                            text = store.displayPlayerName,
-                            style = AppTheme.AppTypography.cardTitle,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                            modifier = Modifier.size(16.dp)
-                        )
+                        val hasFailure = store.lastSyncFailure?.identityId == identity.id
+                        Box(Modifier.weight(1f, fill = false)) {
+                            SyncHealthLine(identity, store.credentialStoreLoadFailed, store.isSyncingRecords, hasFailure,
+                                onOpenIdentity = onOpenProfile, onOpenAccounts = onManageProfiles,
+                                onRetry = onSync.takeIf { hasFailure && identity.hasAnyChannel },
+                                showsProgress = false)
+                        }
+                        if (store.serverRegion != MaimaiConstants.ServerRegion.CN) {
+                            Text(
+                                text = "按${store.serverRegion.shortName}规则换算",
+                                style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
-                    Text(
-                        text = identity.lastSyncText() ?: "尚未同步",
-                        style = AppTheme.AppTypography.caption,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
                 if (identity.hasAnyChannel) {
                     AppInlineButton(
                         title = "同步成绩",
                         isLoading = store.isSyncingRecords,
-                        enabled = !store.isLoadingLocalData,
+                        enabled = !store.isLoadingLocalData && !store.isRestoringCachedRecords,
                         onClick = onSync
                     )
                 } else {
-                    AppInlineButton(title = "绑定账号", onClick = onBind)
+                    AppInlineButton(title = "绑定账号", onClick = onOpenProfile)
                 }
             }
             Row(
@@ -404,59 +427,65 @@ private fun RatingSummaryCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
-                    if (store.serverRegion != MaimaiConstants.ServerRegion.CN) {
-                        AppCapsuleLabel(
-                            text = "按${store.serverRegion.shortName}规则换算",
-                            tint = AppTheme.warning,
-                            style = CapsuleStyle.Compact
-                        )
-                    }
-                    Text(
-                        text = if (hasRecords) summary.totalRating.toString() else "—",
-                        style = AppTheme.AppTypography.ratingHero,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                Text(
+                    text = if (hasRecords) summary.totalRating.toString() else "—",
+                    style = AppTheme.AppTypography.ratingHero,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1
+                )
                 Spacer(modifier = Modifier.weight(1f))
-                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                    ) {
-                        SummaryLabel("B35")
-                        SummaryLabel("B15")
-                    }
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                    ) {
-                        SummaryValue(if (hasRecords) summary.b35Rating.toString() else "—")
-                        SummaryValue(if (hasRecords) summary.b15Rating.toString() else "—")
-                    }
+                Column(modifier = Modifier.width(IntrinsicSize.Max)) {
+                    SummaryRow("B35", if (hasRecords) summary.b35Rating.toString() else "—", onB35)
+                    SummaryRow("B15", if (hasRecords) summary.b15Rating.toString() else "—", onB15)
                 }
             }
         }
     }
 }
 
+/** Always opens the active profile; switching and managing profiles live in Settings. */
 @Composable
-private fun SummaryLabel(title: String) {
-    Text(
-        text = title,
-        style = AppTheme.AppTypography.caption,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(vertical = 2.dp)
-    )
+private fun ProfileButton(identity: PlayerIdentity, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "查看 ${identity.primaryDisplayName} 档案详情" },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+    ) {
+        Text(
+            text = identity.primaryDisplayName,
+            style = AppTheme.AppTypography.cardTitle,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(16.dp)
+        )
+    }
 }
 
 @Composable
-private fun SummaryValue(value: String) {
-    Text(
-        text = value,
-        style = AppTheme.AppTypography.rowMetric,
-        color = MaterialTheme.colorScheme.onSurface
-    )
+private fun SummaryRow(title: String, value: String, onTap: (() -> Unit)?) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(onTap?.let {
+                Modifier.clickable(role = Role.Button, onClickLabel = "查看 $title 成绩", onClick = it)
+            } ?: Modifier.semantics(mergeDescendants = true) {})
+            .padding(vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(title, modifier = Modifier.alignByBaseline(), style = AppTheme.AppTypography.captionMono,
+            color = if (onTap == null) MaterialTheme.colorScheme.onSurfaceVariant else AppTheme.accentText)
+        Text(value, modifier = Modifier.alignByBaseline().padding(start = AppTheme.Space.m),
+            style = AppTheme.AppTypography.rowMetric, color = MaterialTheme.colorScheme.onSurface)
+    }
 }
 
 @Composable
@@ -506,13 +535,17 @@ private fun RatingToolTile(
     drawableRes: Int,
     modifier: Modifier = Modifier,
     isLoading: Boolean = false,
+    enabled: Boolean = true,
+    disabledHint: String? = null,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(AppTheme.Radius.inset)
     Column(
         modifier = modifier
             .clip(shape)
-            .clickable(enabled = !isLoading, role = Role.Button, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .alpha(if (enabled) 1f else 0.45f)
+            .then(if (!enabled && disabledHint != null) Modifier.semantics { contentDescription = "$title，$disabledHint" } else Modifier)
             .padding(horizontal = AppTheme.Space.xs, vertical = AppTheme.Space.xs),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)

@@ -359,8 +359,7 @@ private struct CourseTrackRowContent: View {
 
             trailingView
         }
-        .padding(.horizontal, AppTheme.Space.m)
-        .padding(.vertical, AppTheme.Space.s)
+        .padding(.vertical, AppTheme.itemSpacing)
         .frame(minHeight: AppTheme.rowMinHeight)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)

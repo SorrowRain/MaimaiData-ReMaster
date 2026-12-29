@@ -29,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,8 +92,8 @@ fun CourseCheckScreen(
     val store = LocalDataStore.current
     val context = LocalContext.current
     val catalog = remember { CourseCatalogLoader.loadDefault(context) }
-    var selectedCategory by remember { mutableStateOf(CourseCategory.NORMAL) }
-    var selectedNormalCourseId by remember {
+    var selectedCategory by rememberSaveable { mutableStateOf(CourseCategory.NORMAL) }
+    var selectedNormalCourseId by rememberSaveable {
         mutableIntStateOf(
             CourseSpec.defaultSelectedId(
                 category = CourseCategory.NORMAL,
@@ -101,7 +102,7 @@ fun CourseCheckScreen(
             ) ?: 0
         )
     }
-    var selectedShinCourseId by remember {
+    var selectedShinCourseId by rememberSaveable {
         mutableIntStateOf(
             CourseSpec.defaultSelectedId(
                 category = CourseCategory.SHIN,
@@ -110,7 +111,7 @@ fun CourseCheckScreen(
             ) ?: 0
         )
     }
-    var didResolveDefaults by remember { mutableStateOf(false) }
+    var didResolveDefaults by rememberSaveable { mutableStateOf(false) }
     var plateImages by remember { mutableStateOf<Map<String, ImageBitmap>>(emptyMap()) }
 
     val currentCourseRank = store.activeIdentity?.resolvedDecoration?.courseRank
@@ -486,7 +487,7 @@ private fun CourseTrackRow(
             .clearAndSetSemantics {
                 contentDescription = accessibilityLabel
             }
-            .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.Space.s),
+            .padding(vertical = AppTheme.itemSpacing),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {

@@ -646,6 +646,33 @@ final class Best50RendererTests: XCTestCase {
         XCTAssertNil(image)
     }
 
+    func testRenderReportsEveryMissingChartSlotIncludingDuplicateSong() async {
+        let b35 = ProberRecord(achievements: 100, ds: 12, levelIndex: 3, songId: 1, title: "First", type: "DX")
+        let b15 = ProberRecord(achievements: 100, ds: 13, levelIndex: 4, songId: 1, title: "First", type: "DX")
+        var progress: [Int] = []
+        let result = await Best50Renderer.render(playerName: "Offline", songsById: [:], b35: [b35], b15: [b15]) {
+            completed, total in
+            XCTAssertEqual(total, 2)
+            progress.append(completed)
+        }
+        XCTAssertEqual(progress, [2])
+        XCTAssertEqual(result?.missingCoverCount, 2)
+        XCTAssertNotNil(result?.image)
+    }
+
+    func testTemporaryPNGExportKeepsPNGDataAndCleansUpOnRelease() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+        }
+        var export: TemporaryPNG? = try await TemporaryPNG.write(image)
+        let url = try XCTUnwrap(export?.url)
+        XCTAssertEqual(url.pathExtension, "png")
+        XCTAssertEqual(try Data(contentsOf: url), image.pngData())
+        export = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     // MARK: - Fixture builders
 
     private struct FullFixture {

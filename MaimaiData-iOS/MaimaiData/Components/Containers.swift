@@ -61,7 +61,7 @@ struct AppCard<Content: View>: View {
             useRaisedSurface: useRaisedSurface
         )
 
-        content()
+        VStack(alignment: .leading, spacing: 0) { content() }
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(surface, in: shape)
@@ -276,8 +276,8 @@ struct AppInsetGroup<Content: View>: View {
             content()
                 .padding(padding)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                // Reclaim 10pt top/bottom optical slack only for unpadded row lists (48pt rows).
-                .padding(.vertical, padding == 0 ? -10 : 0)
+                // Reclaim the rows' own top/bottom padding, only for unpadded row lists.
+                .padding(.vertical, padding == 0 ? -AppTheme.itemSpacing : 0)
                 .environment(\.appInsetRowPadding, 0)
         case .filled:
             let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
@@ -417,6 +417,8 @@ struct AppIconTile: View {
     var body: some View {
         let isDark = colorScheme == .dark
         let foreground = tint.map { isDark ? $0.brightened(toAtLeast: 0.90, maxSaturation: 0.65) : $0 } ?? role.foreground
+        // Assets carry their own margin inside a 24pt canvas; SF Symbols fill the frame edge to edge.
+        let glyphSize = size * (assetIcon == nil ? 0.5 : 0.625)
         Group {
             if let assetIcon {
                 Image(assetIcon)
@@ -428,7 +430,7 @@ struct AppIconTile: View {
             }
         }
         .scaledToFit()
-        .frame(width: size * 0.56, height: size * 0.56)
+        .frame(width: glyphSize, height: glyphSize)
         .foregroundStyle(foreground)
         .frame(width: size, height: size)
         .background(
@@ -441,7 +443,6 @@ struct AppIconTile: View {
 
 /// Standard row inside `AppInsetGroup` (leading optional icon + title/subtitle + trailing control/chevron).
 struct AppInsetRow<Leading: View, Trailing: View>: View {
-    @Environment(\.appInsetRowPadding) private var rowPadding
     let title: String
     var subtitle: String? = nil
     var monospacedSubtitle: Bool = false
@@ -503,9 +504,7 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
     }
 
     var body: some View {
-        HStack(spacing: AppTheme.Space.m) {
-            leading()
-
+        AppInsetRowLayout(showsChevron: showsChevron, leading: leading) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .font(AppTheme.Typography.rowTitle)
@@ -518,14 +517,31 @@ struct AppInsetRow<Leading: View, Trailing: View>: View {
                         .lineLimit(1)
                 }
             }
+        } trailing: {
+            trailing()
+        }
+    }
+}
 
+/// Standard inset-row layout for rows with custom leading or main content.
+struct AppInsetRowLayout<Leading: View, Content: View, Trailing: View>: View {
+    @Environment(\.appInsetRowPadding) private var rowPadding
+    var showsChevron = false
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: AppTheme.Space.m) {
+            leading()
+            content()
             Spacer(minLength: AppTheme.Space.s)
             trailing()
-
             if showsChevron {
                 Image(systemName: "chevron.right")
                     .font(AppTheme.Typography.captionBold)
                     .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
             }
         }
         .padding(.horizontal, rowPadding)
@@ -592,10 +608,16 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
     var shareAccessibilityLabel: String = "分享图片"
     var saveAccessibilityLabel: String?
 
+    var onRegenerate: (() -> Void)?
+    var renderProgress: String?
+    var onCancelRender: (() -> Void)?
+    var notice: String?
+
     @ViewBuilder let placeholder: () -> Placeholder
 
     @State private var saveToast = ToastState()
-    @State private var showShare = false
+    @State private var sharePNG: TemporaryPNG?
+    @State private var isPreparingShare = false
     @State private var isSaving = false
     @State private var didSaveTrigger = 0
 
@@ -606,6 +628,10 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         accessibilityLabel: String? = nil,
         shareAccessibilityLabel: String = "分享图片",
         saveAccessibilityLabel: String? = nil,
+        onRegenerate: (() -> Void)? = nil,
+        renderProgress: String? = nil,
+        onCancelRender: (() -> Void)? = nil,
+        notice: String? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder
     ) {
         self.title = title
@@ -614,6 +640,10 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
         self.accessibilityLabel = accessibilityLabel
         self.shareAccessibilityLabel = shareAccessibilityLabel
         self.saveAccessibilityLabel = saveAccessibilityLabel
+        self.onRegenerate = onRegenerate
+        self.renderProgress = renderProgress
+        self.onCancelRender = onCancelRender
+        self.notice = notice
         self.placeholder = placeholder
     }
 
@@ -630,6 +660,17 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
                     placeholder()
                 }
             }
+            .overlay(alignment: .center) {
+                if let renderProgress {
+                    ProgressView(renderProgress)
+                        .tint(.white)
+                        .foregroundStyle(.white)
+                        .font(AppTheme.Typography.captionMono)
+                        .padding(AppTheme.Space.m)
+                        .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous))
+                        .accessibilityLabel("正在生成 Best 50，\(renderProgress)")
+                }
+            }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbarColorScheme(.dark, for: .navigationBar)
@@ -639,13 +680,25 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
                         .foregroundStyle(.white)
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    if let onRegenerate {
+                        if let renderProgress, let onCancelRender {
+                            Button(action: onCancelRender) {
+                                Label("取消生成 \(renderProgress)", systemImage: "xmark.circle")
+                            }
+                            .foregroundStyle(.white)
+                        } else {
+                            Button("重新生成", action: onRegenerate)
+                                .foregroundStyle(.white)
+                        }
+                    }
                     if let image {
                         Button {
-                            showShare = true
+                            Task { await prepareShare(image) }
                         } label: {
                             Image(systemName: "square.and.arrow.up")
                                 .foregroundStyle(.white)
                         }
+                        .disabled(isPreparingShare || renderProgress != nil)
                         .accessibilityLabel(shareAccessibilityLabel)
 
                         Button("保存") {
@@ -654,18 +707,28 @@ struct PhotoPreviewScaffold<Placeholder: View>: View {
                         }
                         .fontWeight(.semibold)
                         .foregroundStyle(.white)
-                        .disabled(isSaving)
+                        .disabled(isSaving || renderProgress != nil)
                         .accessibilityLabel(saveAccessibilityLabel ?? "保存")
                     }
                 }
             }
             .statusToast(saveToast)
             .sensoryFeedback(.success, trigger: didSaveTrigger)
-            .sheet(isPresented: $showShare) {
-                if let image {
-                    ShareSheet(items: [image])
-                }
+            .onChange(of: image, initial: true) { _, _ in
+                if let notice { saveToast.show(notice, duration: 2.2) }
             }
+            .sheet(item: $sharePNG) { png in ShareSheet(png: png) }
+        }
+    }
+
+    private func prepareShare(_ image: UIImage) async {
+        guard !isPreparingShare else { return }
+        isPreparingShare = true
+        defer { isPreparingShare = false }
+        do {
+            sharePNG = try await TemporaryPNG.write(image)
+        } catch {
+            saveToast.show("分享失败：\(error.localizedDescription)", isError: true, duration: 2.5)
         }
     }
 

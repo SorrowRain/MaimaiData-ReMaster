@@ -7,7 +7,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -66,14 +69,19 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import dev.sorrowrain.maimaidata.bridges.ExternalLinkLauncher
+import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.services.AppAnnouncement
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -81,6 +89,9 @@ import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlinx.coroutines.CoroutineScope
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -719,6 +730,73 @@ fun AppNoticeBanner(announcement: AppAnnouncement, onDismiss: () -> Unit) {
             announcement.actionUrl?.let { url ->
                 AppInlineButton(title = "查看详情", onClick = { ExternalLinkLauncher.open(context, url) })
             }
+        }
+    }
+}
+
+/** Compact status for the current score profile. The parent owns navigation and sync. */
+@Composable
+fun SyncHealthLine(
+    identity: PlayerIdentity?,
+    credentialLoadFailed: Boolean,
+    isSyncing: Boolean,
+    hasSyncFailure: Boolean,
+    onOpenIdentity: (() -> Unit)? = null,
+    onOpenAccounts: (() -> Unit)? = null,
+    onRetry: (() -> Unit)? = null,
+    showsProgress: Boolean = true
+) {
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val status = when {
+        credentialLoadFailed -> SyncHealthStatus("档案存储异常", AppTheme.destructive, onOpenAccounts)
+        isSyncing && showsProgress -> SyncHealthStatus("正在同步…", secondary, isLoading = true)
+        isSyncing -> SyncHealthStatus(identity?.lastSyncText() ?: "尚未同步", secondary)
+        hasSyncFailure && identity != null -> {
+            val epoch = identity.lastSyncedAtEpochMs
+            val shortDate = remember(epoch) {
+                epoch?.takeIf { it > 0 }?.let { SimpleDateFormat("MM-dd", Locale.US).format(Date(it)) }
+            }
+            val text = if (shortDate != null) "同步失败 · 显示 $shortDate 成绩" else "同步失败 · 点击重试"
+            SyncHealthStatus(text, AppTheme.destructive, onRetry ?: onOpenIdentity)
+        }
+        identity == null -> SyncHealthStatus("尚未同步", secondary)
+        !identity.hasAnyChannel -> SyncHealthStatus("未绑定数据源", AppTheme.warning, onOpenIdentity)
+        identity.needsLXNSReauthForWrite -> SyncHealthStatus(
+            "${identity.lastSyncText() ?: "尚未同步"} · 上传需重新登录", AppTheme.warning, onOpenIdentity
+        )
+        else -> SyncHealthStatus(identity.lastSyncText() ?: "尚未同步", secondary)
+    }
+    Row(
+        modifier = status.action?.let { Modifier.clickable(role = Role.Button, onClick = it) } ?: Modifier,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (status.isLoading) {
+            CircularProgressIndicator(modifier = Modifier.size(10.dp), color = status.tint, strokeWidth = 1.dp)
+        } else if (status.tint != secondary) {
+            Box(Modifier.size(AppTheme.Space.xs).background(status.tint, CircleShape))
+        }
+        Text(status.text, style = AppTheme.AppTypography.caption, color = secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+private data class SyncHealthStatus(
+    val text: String,
+    val tint: Color,
+    val action: (() -> Unit)? = null,
+    val isLoading: Boolean = false
+)
+
+/** Copy-only interaction with an accessibility long-click action and no fake tap target. */
+@Composable
+fun Modifier.copyOnLongPress(label: String, onCopy: () -> Unit): Modifier {
+    val currentOnCopy by rememberUpdatedState(onCopy)
+    return pointerInput(Unit) {
+        detectTapGestures(onLongPress = { currentOnCopy() })
+    }.semantics {
+        onLongClick(label = "复制$label") {
+            currentOnCopy()
+            true
         }
     }
 }

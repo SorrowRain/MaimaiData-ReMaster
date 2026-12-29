@@ -44,6 +44,8 @@ import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.services.SyncDiagnostics
 import dev.sorrowrain.maimaidata.services.SyncHistoryStore
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
+import dev.sorrowrain.maimaidata.services.recordSyncFailureMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -71,6 +73,14 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 class SyncEngineAndIdentityTests {
+    @Test
+    fun testRecordSyncFailureMessageIgnoresCancellationAndBusyResponses() {
+        assertNull(recordSyncFailureMessage(CancellationException()))
+        assertNull(recordSyncFailureMessage(MaimaiAPIException.SyncInProgress()))
+        assertNull(recordSyncFailureMessage(MaimaiAPIException.BackendError(409, "SYNC_IN_PROGRESS", "busy")))
+        assertEquals("请重新登录", recordSyncFailureMessage(MaimaiAPIException.Unauthorized("请重新登录")))
+    }
+
     @Test
     fun testBootstrapReleaseBuildCompatibilityAndMerge() {
         val oldPayload = """{"payload":{"latestRelease":{"version":"1.2.4","notes":"old"}}}"""

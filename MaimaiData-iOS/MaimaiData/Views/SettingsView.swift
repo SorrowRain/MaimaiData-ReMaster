@@ -3,9 +3,9 @@ import UIKit
 
 private enum SettingsRoute: Hashable {
     case scoreProfiles
+    case catalogData
     case preferences
-    case dataAndStorage
-    case feedbackCommunity
+    case help
     case about
     case acknowledgments
     case privacyPolicy
@@ -13,6 +13,8 @@ private enum SettingsRoute: Hashable {
 
 struct SettingsView: View {
     @Environment(DataStore.self) private var store
+    @State private var path = NavigationPath()
+    @State private var toast = ToastState()
 
     private var shortVersionText: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -20,61 +22,12 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    NavigationLink(value: SettingsRoute.scoreProfiles) {
-                        profileCard
-                    }
-                    .buttonStyle(.plain)
-
-                    // 2. 偏好与数据
-                    AppGroupedSection(title: "偏好与数据") {
-                        AppInsetGroup {
-                            VStack(spacing: 0) {
-                                NavigationLink(value: SettingsRoute.preferences) {
-                                    directoryRow(title: "检索与显示")
-                                }
-                                .buttonStyle(.plain)
-
-                                AppInsetDivider()
-
-                                NavigationLink(value: SettingsRoute.dataAndStorage) {
-                                    AppInsetRow(title: "数据与缓存", showsChevron: true) {
-                                        if store.isSyncingSongs || store.isSyncingStats {
-                                            ProgressView().controlSize(.small)
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.plain)
-
-                                AppInsetDivider()
-
-                                NavigationLink(value: SettingsRoute.privacyPolicy) {
-                                    directoryRow(title: "隐私与统计", value: store.enableAnonymousTelemetry ? "已开启" : "已关闭")
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    AppGroupedSection(title: "支持与关于") {
-                        AppInsetGroup {
-                            VStack(spacing: 0) {
-                                NavigationLink(value: SettingsRoute.feedbackCommunity) {
-                                    directoryRow(title: "反馈与交流")
-                                }
-                                .buttonStyle(.plain)
-
-                                AppInsetDivider()
-
-                                NavigationLink(value: SettingsRoute.about) {
-                                    directoryRow(title: "关于 Re:MaiData", value: shortVersionText)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
+                    profileCard
+                    catalogCard
+                    supportCard
                 }
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
@@ -82,22 +35,16 @@ struct SettingsView: View {
             .appTabRootBackground()
             .navigationTitle("设置与数据")
             .navigationBarTitleDisplayMode(.inline)
+            .modifier(SettingsNoticesModifier(toast: toast, isActive: path.isEmpty))
             .navigationDestination(for: SettingsRoute.self) { route in
                 switch route {
-                case .scoreProfiles:
-                    AccountManagementView()
-                case .preferences:
-                    PreferencesSettingsView()
-                case .dataAndStorage:
-                    DataAndStorageSettingsView()
-                case .feedbackCommunity:
-                    FeedbackAndCommunityView()
-                case .about:
-                    AboutView(versionText: shortVersionText)
-                case .acknowledgments:
-                    AcknowledgmentsView()
-                case .privacyPolicy:
-                    PrivacyPolicyView()
+                case .scoreProfiles: AccountManagementView()
+                case .catalogData: CatalogDataSettingsView()
+                case .preferences: PreferencesSettingsView()
+                case .help: HelpFeedbackView()
+                case .about: AboutView(versionText: shortVersionText, path: $path)
+                case .acknowledgments: AcknowledgmentsView()
+                case .privacyPolicy: PrivacyPolicyView()
                 }
             }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
@@ -108,41 +55,287 @@ struct SettingsView: View {
 
     private var profileCard: some View {
         AppCard {
-            HStack(spacing: AppTheme.Space.m) {
-                PlayerAvatarView(identity: store.activeIdentity)
-                VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-                    Text(store.activeIdentity?.primaryDisplayName ?? "添加成绩档案")
-                        .font(AppTheme.Typography.cardTitle)
-                        .foregroundStyle(store.activeIdentity == nil ? AppTheme.accentText : Color.primary)
-                        .lineLimit(1)
-                    if store.activeIdentity == nil {
-                        Text("绑定成绩档案后即可查看 Rating 与 Best 50")
-                            .font(AppTheme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(AppTheme.Typography.captionBold)
-                    .foregroundStyle(.tertiary)
+            AppInsetGroup {
+                NavigationLink(value: SettingsRoute.scoreProfiles) { profileRow(identity: store.activeIdentity) }
+                    .buttonStyle(.plain)
             }
-            .contentShape(Rectangle())
         }
     }
 
-    private func directoryRow(title: String, value: String? = nil) -> some View {
-        AppInsetRow(title: title, showsChevron: true) {
-            if let value {
-                Text(value)
-                    .font(AppTheme.Typography.body)
-                    .foregroundStyle(.secondary)
+    private func profileRow(identity: PlayerIdentity?) -> some View {
+        let loadFailed = store.credentialStoreLoadFailed
+        return AppInsetRowLayout(showsChevron: true) {
+            PlayerAvatarView(identity: identity)
+        } content: {
+            VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                Text(identity?.primaryDisplayName ?? (loadFailed ? "成绩档案" : "添加成绩档案"))
+                    .font(AppTheme.Typography.cardTitle)
+                    .foregroundStyle(identity == nil && !loadFailed ? AppTheme.accentText : Color.primary)
                     .lineLimit(1)
+                if identity != nil || loadFailed {
+                    SyncHealthLine(identity: identity, credentialLoadFailed: loadFailed,
+                                   isSyncing: store.isSyncingRecords,
+                                   hasSyncFailure: store.lastSyncFailure.map { $0.identityId == identity?.id } ?? false)
+                } else {
+                    Text("绑定成绩档案后即可查看 Rating 与 Best 50")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } trailing: {
+            EmptyView()
+        }
+    }
+
+    private var catalogCard: some View {
+        AppCard {
+            AppInsetGroup {
+                VStack(spacing: 0) {
+                    NavigationLink(value: SettingsRoute.catalogData) {
+                        iconRow(assetIcon: "settings_icon_catalog", title: "曲库与数据") {
+                            SettingsRowValue(value: store.serverRegion.shortName)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    AppInsetDivider()
+                    NavigationLink(value: SettingsRoute.preferences) {
+                        iconRow(assetIcon: "settings_icon_search", title: "搜索与别名") {
+                            EmptyView()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
+    }
+
+    private var supportCard: some View {
+        AppCard {
+            AppInsetGroup {
+                VStack(spacing: 0) {
+                    NavigationLink(value: SettingsRoute.help) {
+                        iconRow(assetIcon: "settings_icon_feedback", title: "支持与反馈") {
+                            EmptyView()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    AppInsetDivider()
+                    NavigationLink(value: SettingsRoute.about) {
+                        iconRow(assetIcon: "settings_icon_about", title: "关于与隐私") {
+                            if let release = store.knownAppUpdate {
+                                AppCapsuleLabel(text: "发现新版本 \(release.displayVersion)", style: .compact)
+                            } else {
+                                SettingsRowValue(value: shortVersionText)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func iconRow<Value: View>(assetIcon: String, title: String, @ViewBuilder value: @escaping () -> Value) -> some View {
+        AppInsetRow(title: title, showsChevron: true, leading: {
+            AppIconTile(assetIcon: assetIcon, size: 32)
+        }, trailing: value)
     }
 }
 
-// MARK: - Secondary Page 2: 检索与显示
+private struct SettingsRowValue: View {
+    let value: String
+
+    var body: some View {
+        Text(value)
+            .font(AppTheme.Typography.body)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+    }
+}
+
+private struct SettingsNoticesModifier: ViewModifier {
+    @Environment(DataStore.self) private var store
+    let toast: ToastState
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .statusToast(toast)
+            .onChange(of: store.catalogSyncToast, initial: true) { _, _ in deliver() }
+            .onChange(of: store.appUpdateToast, initial: true) { _, _ in deliver() }
+            .onChange(of: isActive) { _, _ in deliver() }
+            .errorAlert("同步结果", message: catalogSyncMessage)
+            .errorAlert("版本检查", message: appUpdateMessage)
+    }
+
+    private func deliver() {
+        guard isActive else { return }
+        if let notice = store.catalogSyncToast {
+            toast.show(notice, duration: 2.0)
+            store.catalogSyncToast = nil
+        }
+        if let notice = store.appUpdateToast {
+            toast.show(notice, duration: 2.2)
+            store.appUpdateToast = nil
+        }
+    }
+
+    // A page going inactive must not discard the message it can no longer show.
+    private var catalogSyncMessage: Binding<String?> {
+        Binding(
+            get: { isActive ? store.catalogSyncMessage : nil },
+            set: { if isActive { store.catalogSyncMessage = $0 } }
+        )
+    }
+
+    private var appUpdateMessage: Binding<String?> {
+        Binding(
+            get: { isActive ? store.appUpdateMessage : nil },
+            set: { if isActive { store.appUpdateMessage = $0 } }
+        )
+    }
+}
+
+private struct CatalogDataSettingsView: View {
+    @Environment(DataStore.self) private var store
+    @State private var toast = ToastState()
+    @State private var cacheSizeText = "计算中…"
+    @State private var isClearingCache = false
+    @State private var cacheReadRevision = 0
+    @State private var confirmClearCache = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: AppTheme.cardSpacing) {
+                AppCard {
+                    AppInsetGroup {
+                        VStack(spacing: 0) {
+                            AppInsetRow(title: "当前区服", subtitle: "切换曲库与算分规则") {
+                                RegionMenu(region: store.serverRegion) { region in
+                                    Task { await store.switchServerRegion(region) }
+                                }
+                            }
+                            AppInsetDivider()
+                            AppInsetRow(title: "曲库数据", subtitle: store.lastCatalogSyncText ?? "包含曲目、定数与别名") {
+                                AppInlineButton(title: "更新", isLoading: store.isSyncingSongs) {
+                                    Task { await store.syncAllCatalogsAndRules(force: true) }
+                                }
+                            }
+                            AppInsetDivider()
+                            AppInsetRow(title: "水鱼拟合定数", subtitle: "用于详情页与难度参考") {
+                                AppInlineButton(title: "刷新", isLoading: store.isSyncingStats) {
+                                    Task { await store.refreshChartStatsIfStale(force: true) }
+                                }
+                            }
+                        }
+                    }
+                }
+                AppCard {
+                    AppInsetGroup {
+                        AppInsetRow(title: "曲绘缓存", subtitle: "当前占用 \(cacheSizeText)", monospacedSubtitle: true) {
+                            AppInlineButton(title: "清除", tint: AppTheme.destructive, isLoading: isClearingCache) {
+                                confirmClearCache = true
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, AppTheme.pagePadding)
+            .padding(.vertical, AppTheme.Space.m)
+        }
+        .appPageBackground()
+        .navigationTitle("曲库与数据")
+        .navigationBarTitleDisplayMode(.inline)
+        .modifier(SettingsNoticesModifier(toast: toast, isActive: true))
+        .task { await refreshCacheSize() }
+        .alert("清除曲绘缓存？", isPresented: $confirmClearCache) {
+            Button("取消", role: .cancel) {}
+            Button("清除", role: .destructive) { Task { await clearCache() } }
+        } message: {
+            Text("已下载的曲绘将被移除，之后浏览时会重新下载。成绩与收藏不会受影响。")
+        }
+    }
+
+    private func refreshCacheSize() async {
+        let revision = cacheReadRevision
+        let bytes = await Task.detached(priority: .utility) { CoverImageCache.shared.cacheSizeBytes() }.value
+        guard !Task.isCancelled, !isClearingCache, cacheReadRevision == revision else { return }
+        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private func clearCache() async {
+        guard !isClearingCache else { return }
+        isClearingCache = true
+        cacheReadRevision &+= 1
+        defer { isClearingCache = false }
+        let bytes = await Task.detached(priority: .utility) {
+            CoverImageCache.shared.clearCache()
+            SyncDiagnostics.shared.record(operation: "action", message: "清除封面磁盘缓存")
+            return CoverImageCache.shared.cacheSizeBytes()
+        }.value
+        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        toast.show("封面缓存已清除")
+    }
+}
+
+private struct HelpFeedbackView: View {
+    @State private var toast = ToastState()
+    @State private var showFeedback = false
+
+    private static let qqGroupNumber = "1016143695"
+    private static let issuesURL = URL(string: "https://github.com/SorrowRain/MaimaiData-ReMaster/issues")!
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: AppTheme.cardSpacing) {
+                AppCard {
+                    AppInsetGroup {
+                        VStack(spacing: 0) {
+                            if EdgeServiceConfig.builtIn().isConfigured {
+                                Button { showFeedback = true } label: {
+                                    AppInsetRow(title: "发送反馈", subtitle: "提交问题或建议，可附带脱敏日志", showsChevron: true)
+                                }
+                                .buttonStyle(.plain)
+                                AppInsetDivider()
+                            }
+                            Button {
+                                copyQQGroupNumber()
+                            } label: {
+                                AppInsetRow(title: "QQ 交流群", subtitle: "点按或长按复制群号") {
+                                    HStack(spacing: AppTheme.Space.s) {
+                                        SettingsRowValue(value: Self.qqGroupNumber)
+                                        Image(systemName: "doc.on.doc")
+                                            .font(AppTheme.Typography.captionBold)
+                                            .foregroundStyle(AppTheme.accentText)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("复制 QQ 群号 \(Self.qqGroupNumber)")
+                            .modifier(CopyableContextModifier(value: Self.qqGroupNumber, label: "QQ 群号", onCopy: { _, _ in copyQQGroupNumber() }))
+                            AppInsetDivider()
+                            AppExternalLinkRow(title: "GitHub Issues", subtitle: "提交 Bug 或功能建议", url: Self.issuesURL)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, AppTheme.pagePadding)
+            .padding(.vertical, AppTheme.Space.m)
+        }
+        .appPageBackground()
+        .navigationTitle("支持与反馈")
+        .navigationBarTitleDisplayMode(.inline)
+        .statusToast(toast)
+        .sheet(isPresented: $showFeedback) { FeedbackSheet() }
+    }
+
+    private func copyQQGroupNumber() {
+        UIPasteboard.general.string = Self.qqGroupNumber
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        toast.show("已复制 QQ 群号")
+    }
+}
 
 private struct PreferencesSettingsView: View {
     @Environment(DataStore.self) private var store
@@ -152,7 +345,7 @@ private struct PreferencesSettingsView: View {
 
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                AppGroupedSection(title: "曲库与搜索") {
+                AppCard {
                     AppInsetGroup {
                         VStack(spacing: 0) {
                             AppInsetToggleRow(
@@ -177,202 +370,16 @@ private struct PreferencesSettingsView: View {
             .padding(.vertical, AppTheme.Space.m)
         }
         .appPageBackground()
-        .navigationTitle("检索与显示")
+        .navigationTitle("搜索与别名")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
-
-// MARK: - Secondary Page 3: 数据与缓存
-
-private struct DataAndStorageSettingsView: View {
-    @Environment(DataStore.self) private var store
-    @State private var cacheSizeText: String = "计算中..."
-    @State private var toast = ToastState()
-
-    var body: some View {
-        @Bindable var storeBindable = store
-
-        ScrollView {
-            VStack(spacing: AppTheme.cardSpacing) {
-                AppGroupedSection(title: "曲库数据更新") {
-                    AppInsetGroup {
-                        VStack(spacing: 0) {
-                            AppInsetRow(
-                                title: "曲库与规则",
-                                subtitle: store.lastCatalogSyncText
-                            ) {
-                                AppInlineButton(
-                                    title: "检查更新",
-                                    icon: "arrow.down.circle",
-                                    isLoading: store.isSyncingSongs
-                                ) {
-                                    Task { await store.syncAllCatalogsAndRules(force: true) }
-                                }
-                            }
-
-                            AppInsetDivider()
-
-                            AppInsetRow(
-                                title: "水鱼拟合定数",
-                                subtitle: store.lastChartStatsSync?.formatted(date: .abbreviated, time: .shortened) ?? "尚未同步"
-                            ) {
-                                AppInlineButton(
-                                    title: "立即刷新",
-                                    icon: "arrow.clockwise",
-                                    isLoading: store.isSyncingStats
-                                ) {
-                                    Task { await store.refreshChartStatsIfStale(force: true) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                AppGroupedSection(title: "本地缓存") {
-                    AppInsetGroup {
-                        AppInsetRow(
-                            title: "封面磁盘缓存",
-                            subtitle: "当前占用 \(cacheSizeText)",
-                            monospacedSubtitle: true
-                        ) {
-                            AppInlineButton(
-                                title: "清除缓存",
-                                icon: "trash",
-                                tint: AppTheme.destructive
-                            ) {
-                                Task {
-                                    await Task.detached(priority: .utility) {
-                                        CoverImageCache.shared.clearCache()
-                                        SyncDiagnostics.shared.record(operation: "action", message: "清除封面磁盘缓存")
-                                    }.value
-                                    await refreshCacheSize()
-                                    toast.show("封面缓存已清除", duration: 1.8)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, AppTheme.pagePadding)
-            .padding(.vertical, AppTheme.Space.m)
-        }
-        .appPageBackground()
-        .navigationTitle("数据与缓存")
-        .navigationBarTitleDisplayMode(.inline)
-        .statusToast(toast)
-        .task {
-            await refreshCacheSize()
-        }
-        .onAppear {
-            if let notice = store.catalogSyncToast {
-                toast.show(notice, duration: 2.0)
-                store.catalogSyncToast = nil
-            }
-        }
-        .onChange(of: store.catalogSyncToast) { _, notice in
-            if let notice {
-                toast.show(notice, duration: 2.0)
-                store.catalogSyncToast = nil
-            }
-        }
-        .errorAlert("同步结果", message: $storeBindable.catalogSyncMessage)
-    }
-
-    private func refreshCacheSize() async {
-        let bytes = await Task.detached(priority: .utility) {
-            CoverImageCache.shared.cacheSizeBytes()
-        }.value
-        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-}
-
-// MARK: - 反馈与交流
-
-private struct FeedbackAndCommunityView: View {
-    @Environment(DataStore.self) private var store
-    @State private var toast = ToastState()
-    @State private var feedbackPresented = false
-
-    private static let qqGroupNumber = "1016143695"
-    private static let issuesURL = URL(string: "https://github.com/SorrowRain/MaimaiData-ReMaster/issues")!
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: AppTheme.cardSpacing) {
-                if EdgeServiceConfig.builtIn().isConfigured {
-                    AppGroupedSection(title: "向开发者反馈") {
-                        AppInsetGroup {
-                            Button { feedbackPresented = true } label: {
-                                AppInsetRow(title: "应用内反馈", subtitle: "提交问题或建议，可附带脱敏日志",
-                                            showsChevron: true)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                AppGroupedSection(title: "社区与公开渠道") {
-                    AppInsetGroup {
-                        VStack(spacing: 0) {
-                            Button {
-                                UIPasteboard.general.string = Self.qqGroupNumber
-                                toast.show("已复制 QQ 群号", duration: 1.8)
-                            } label: {
-                                AppInsetRow(title: "QQ 交流群", subtitle: "点按复制群号") {
-                                    HStack(spacing: AppTheme.Space.s) {
-                                        Text(Self.qqGroupNumber)
-                                            .font(AppTheme.Typography.body)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                        Image(systemName: "doc.on.doc")
-                                            .font(AppTheme.Typography.captionBold)
-                                            .foregroundStyle(AppTheme.accentText)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("复制 QQ 群号 \(Self.qqGroupNumber)")
-
-                            AppInsetDivider()
-
-                            AppExternalLinkRow(title: "GitHub Issues", subtitle: "提交 Bug 或功能建议", url: Self.issuesURL)
-                        }
-                    }
-                }
-
-                AppGroupedSection(title: "排查工具") {
-                    AppInsetGroup {
-                        AppInsetRow(title: "同步诊断日志", subtitle: "已脱敏，排查问题时可复制发送") {
-                            AppInlineButton(title: "复制日志", icon: "doc.on.doc") {
-                                let logText = store.exportSyncDiagnosticLog()
-                                if logText.isEmpty {
-                                    toast.show("暂无同步日志", duration: 1.6)
-                                } else {
-                                    UIPasteboard.general.string = logText
-                                    toast.show("已复制诊断日志", duration: 1.8)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, AppTheme.pagePadding)
-            .padding(.vertical, AppTheme.Space.m)
-        }
-        .appPageBackground()
-        .navigationTitle("反馈与交流")
-        .navigationBarTitleDisplayMode(.inline)
-        .statusToast(toast)
-        .sheet(isPresented: $feedbackPresented) { FeedbackSheet() }
-    }
-}
-
-// MARK: - Secondary Page 4: 关于 Re:MaiData
 
 private struct AboutView: View {
     @Environment(DataStore.self) private var store
-    @State private var toast = ToastState()
     let versionText: String
+    @Binding var path: NavigationPath
+    @State private var toast = ToastState()
 
     private static let repoURL = URL(string: "https://github.com/SorrowRain/MaimaiData-ReMaster")!
     private static let releasesURL = URL(string: "https://github.com/SorrowRain/MaimaiData-ReMaster/releases")!
@@ -380,8 +387,8 @@ private struct AboutView: View {
     private static let authorURL = URL(string: "https://github.com/SorrowRain")!
 
     var body: some View {
-        @Bindable var storeBindable = store
         let iconShape = RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous)
+        let release = store.knownAppUpdate
 
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
@@ -415,9 +422,13 @@ private struct AboutView: View {
                 AppGroupedSection(title: "版本") {
                     AppInsetGroup {
                         VStack(spacing: 0) {
-                            AppInsetRow(title: "检查版本更新") {
-                                AppInlineButton(title: "检查更新", icon: "arrow.clockwise", isLoading: store.isCheckingAppUpdate) {
-                                    Task { await store.checkAppUpdateIfNeeded(manual: true) }
+                            AppInsetRow(title: "应用更新", subtitle: release.map { "发现新版本 \($0.displayVersion)" } ?? "当前版本 \(versionText)") {
+                                if let release {
+                                    AppInlineButton(title: "查看") { store.availableAppUpdate = release }
+                                } else {
+                                    AppInlineButton(title: "检查", isLoading: store.isCheckingAppUpdate) {
+                                        Task { await store.checkAppUpdateIfNeeded(manual: true) }
+                                    }
                                 }
                             }
                             if IOSInstallChannel.current != .appStore {
@@ -426,6 +437,17 @@ private struct AboutView: View {
                                                    monospacedSubtitle: true, url: Self.releasesURL)
                             }
                         }
+                    }
+                }
+
+                AppCard {
+                    AppInsetGroup {
+                        NavigationLink(value: SettingsRoute.privacyPolicy) {
+                            AppInsetRow(title: "隐私与统计", subtitle: "了解数据用途与匿名统计", showsChevron: true) {
+                                SettingsRowValue(value: store.enableAnonymousTelemetry ? "已开启" : "已关闭")
+                            }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -451,26 +473,13 @@ private struct AboutView: View {
             .padding(.vertical, AppTheme.Space.m)
         }
         .appPageBackground()
-        .navigationTitle("关于 Re:MaiData")
+        .navigationTitle("关于与隐私")
         .navigationBarTitleDisplayMode(.inline)
-        .statusToast(toast)
-        .onAppear {
-            if let notice = store.appUpdateToast {
-                toast.show(notice, duration: 2.2)
-                store.appUpdateToast = nil
-            }
-        }
-        .onChange(of: store.appUpdateToast) { _, notice in
-            if let notice {
-                toast.show(notice, duration: 2.2)
-                store.appUpdateToast = nil
-            }
-        }
-        .errorAlert("版本检查", message: $storeBindable.appUpdateMessage)
+        .modifier(SettingsNoticesModifier(toast: toast, isActive: path.count == 1))
     }
 }
 
-// MARK: - Secondary Page 5: 致谢与参考
+// MARK: - 致谢与参考
 
 private struct AcknowledgmentsView: View {
     private struct ReferenceItem: Identifiable {
@@ -552,12 +561,11 @@ private struct AcknowledgmentsView: View {
                 referenceSection(title: "客户端形态参考", items: Self.designReferences)
 
                 AppSectionCard(title: "版权与免责声明") {
-                    AppInsetGroup(padding: AppTheme.Space.m) {
-                        Text("《maimai でらっくす》与《舞萌 DX》游戏本体及其曲绘封面、版本标识、评级贴图等相关美术与音乐素材版权均归 SEGA 及华立科技（Wahlap）所有。本应用为非商用开源工具，仅作玩家个人谱面查询与算分辅助使用。")
-                            .font(AppTheme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                    Text("《maimai でらっくす》与《舞萌 DX》游戏本体及其曲绘封面、版本标识、评级贴图等相关美术与音乐素材版权均归 SEGA 及华立科技（Wahlap）所有。本应用为非商用开源工具，仅作玩家个人谱面查询与算分辅助使用。")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, AppTheme.pagePadding)
@@ -570,8 +578,11 @@ private struct AcknowledgmentsView: View {
 
     private func referenceSection(title: String, items: [ReferenceItem]) -> some View {
         AppSectionCard(title: title) {
-            VStack(spacing: AppTheme.itemSpacing) {
-                ForEach(items) { item in
+            VStack(spacing: AppTheme.Space.m) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        AppInsetDivider()
+                    }
                     if let url = URL(string: item.urlString) {
                         Link(destination: url) {
                             referenceCardContent(item)
@@ -587,34 +598,34 @@ private struct AcknowledgmentsView: View {
     }
 
     private func referenceCardContent(_ item: ReferenceItem) -> some View {
-        AppInsetGroup(padding: AppTheme.Space.m) {
-            VStack(alignment: .leading, spacing: AppTheme.Space.s) {
-                HStack(alignment: .center, spacing: AppTheme.Space.s) {
-                    Text(item.name)
-                        .font(AppTheme.Typography.songTitle)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+            HStack(alignment: .center, spacing: AppTheme.Space.s) {
+                Text(item.name)
+                    .font(AppTheme.Typography.songTitle)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
 
-                    Spacer(minLength: AppTheme.Space.xs)
+                Spacer(minLength: AppTheme.Space.xs)
 
-                    AppCapsuleLabel(text: item.tag, style: .compact)
-                }
-
-                Text(item.summary)
-                    .font(AppTheme.Typography.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: AppTheme.Space.xs) {
-                    Image(systemName: "arrow.up.right.square")
-                        .font(AppTheme.Typography.caption2Bold)
-                    Text(item.displayHost)
-                        .font(AppTheme.Typography.captionMono)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(AppTheme.accentText)
+                AppCapsuleLabel(text: item.tag, style: .compact)
             }
+
+            Text(item.summary)
+                .font(AppTheme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: AppTheme.Space.xs) {
+                Image(systemName: "arrow.up.right.square")
+                    .font(AppTheme.Typography.caption2Bold)
+                Text(item.displayHost)
+                    .font(AppTheme.Typography.captionMono)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(AppTheme.accentText)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -630,6 +641,7 @@ struct FeedbackSheet: View {
     @State private var receiptId: String?
     @State private var copiedReceipt = false
     @State private var errorMessage: String?
+    @State private var toast = ToastState()
 
     @State private var diagnostics: String
     @State private var crashSummary: String
@@ -658,26 +670,24 @@ struct FeedbackSheet: View {
                 VStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
                     if let receiptId {
                         AppSectionCard(title: "提交成功") {
-                            AppInsetGroup(padding: AppTheme.Space.m) {
-                                VStack(alignment: .leading, spacing: AppTheme.Space.s) {
-                                    Text("回执编号：\(receiptId)")
-                                        .font(AppTheme.Typography.body.monospaced())
-                                    Text("如需跟进，可在交流群中提供此回执编号")
-                                        .font(AppTheme.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                                Text("回执编号：\(receiptId)")
+                                    .font(AppTheme.Typography.body.monospaced())
+                                    .modifier(CopyableContextModifier(value: receiptId, label: "回执编号", onCopy: { value, _ in copyReceipt(value) }))
+                                Text("如需跟进，可在交流群中提供此回执编号")
+                                    .font(AppTheme.Typography.caption)
+                                    .foregroundStyle(.secondary)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             AppPrimaryButton(
                                 title: copiedReceipt ? "已复制回执编号" : "复制回执编号",
                                 icon: copiedReceipt ? "checkmark" : "doc.on.doc"
                             ) {
-                                UIPasteboard.general.string = receiptId
-                                copiedReceipt = true
+                                copyReceipt(receiptId)
                             }
                         }
                     } else {
-                        AppGroupedSection(title: "反馈类型") {
+                        AppSectionCard(title: "反馈类型") {
                             FlowLayout(spacing: AppTheme.Space.s) {
                                 ForEach(FeedbackCategory.allCases) { item in
                                     FilterCapsuleChip(title: item.title, isSelected: category == item) { category = item }
@@ -685,50 +695,66 @@ struct FeedbackSheet: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        AppGroupedSection(title: "问题描述") {
+                        AppSectionCard(title: "问题描述") {
                             AppTextArea(placeholder: "请描述遇到的问题或建议", text: $message)
                         }
-                        AppGroupedSection(title: "联系方式") {
+                        AppSectionCard(title: "联系方式") {
                             AppTextField(placeholder: "QQ / 邮箱（可选，便于跟进）", text: $contact)
                         }
-                        AppGroupedSection(title: "诊断附件") {
-                            AppInsetGroup {
-                                VStack(spacing: 0) {
-                                    AppInsetToggleRow(title: "附带脱敏诊断日志", isOn: $attach)
-                                        .disabled(!hasAttachments)
-                                        .onChange(of: attach) { _, enabled in
-                                            if !enabled { showPreview = false }
-                                        }
-                                    if hasAttachments {
+                        AppSectionCard(title: "诊断附件") {
+                            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
+                                AppInsetGroup {
+                                    VStack(spacing: 0) {
+                                        AppInsetToggleRow(title: "附带脱敏诊断日志", isOn: $attach)
+                                            .disabled(!hasAttachments)
+                                            .onChange(of: attach) { _, enabled in
+                                                if !enabled { showPreview = false }
+                                            }
                                         AppInsetDivider()
-                                        Button { showPreview.toggle() } label: {
-                                            AppInsetRow(title: "查看日志内容") {
-                                                Image(systemName: showPreview ? "chevron.down" : "chevron.right")
-                                                    .font(AppTheme.Typography.captionBold)
-                                                    .foregroundStyle(.secondary)
+                                        AppInsetRow(title: "复制同步诊断日志", subtitle: "仅复制脱敏后的同步日志") {
+                                            AppInlineButton(title: "复制", icon: "doc.on.doc") {
+                                                if diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                    toast.show("暂无同步日志")
+                                                } else {
+                                                    copyLog(diagnostics)
+                                                }
                                             }
                                         }
-                                        .buttonStyle(.plain)
-                                        .disabled(!attach)
-                                        .opacity(attach ? 1 : 0.45)
+                                        .modifier(CopyableContextModifier(value: diagnostics, label: "诊断日志", onCopy: { value, _ in copyLog(value) }))
+                                        if hasAttachments {
+                                            AppInsetDivider()
+                                            Button { showPreview.toggle() } label: {
+                                                AppInsetRow(title: "查看日志内容") {
+                                                    Image(systemName: showPreview ? "chevron.down" : "chevron.right")
+                                                        .font(AppTheme.Typography.captionBold)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .buttonStyle(.plain)
+                                            .disabled(!attach)
+                                            .opacity(attach ? 1 : 0.45)
+                                        }
                                     }
                                 }
-                            }
-                            if !hasAttachments {
-                                Text("暂无可附带的诊断日志")
-                                    .font(AppTheme.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            if showPreview && attach && !preview.isEmpty {
-                                AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
-                                    ScrollView {
-                                        Text(preview)
-                                            .font(AppTheme.Typography.caption.monospaced())
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                if !hasAttachments {
+                                    Text("暂无可附带的诊断日志")
+                                        .font(AppTheme.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        // Offsets the plain inset group's bottom trim.
+                                        .padding(.top, AppTheme.itemSpacing)
+                                }
+                                if showPreview && attach && !preview.isEmpty {
+                                    AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
+                                        ScrollView {
+                                            Text(preview)
+                                                .font(AppTheme.Typography.caption.monospaced())
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .modifier(CopyableContextModifier(value: preview, label: "诊断日志", onCopy: { value, _ in copyLog(value) }))
+                                        }
+                                        .frame(maxHeight: 180)
                                     }
-                                    .frame(maxHeight: 180)
+                                    .padding(.top, hasAttachments ? AppTheme.itemSpacing : 0)
                                 }
                             }
                         }
@@ -740,7 +766,7 @@ struct FeedbackSheet: View {
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
             }
-            .appPageBackground()
+            .statusToast(toast)
             .navigationTitle("提交问题反馈")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -755,6 +781,19 @@ struct FeedbackSheet: View {
             .errorAlert("提交失败", message: $errorMessage)
         }
         .appSheetContainer()
+    }
+
+    private func copyReceipt(_ value: String) {
+        UIPasteboard.general.string = value
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copiedReceipt = true
+        toast.show("已复制回执编号")
+    }
+
+    private func copyLog(_ value: String) {
+        UIPasteboard.general.string = value
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        toast.show("已复制诊断日志")
     }
 
     private func submit() async {

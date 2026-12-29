@@ -30,6 +30,89 @@ final class DataStore {
             rebuildBest50Summary()
         }
     }
+    private struct B50RenderSignature: Equatable {
+        let b35: [ProberRecord]
+        let b15: [ProberRecord]
+        let region: MaimaiConstants.ServerRegion
+        let playerName: String
+        let decoration: PlayerDecoration
+        let catalogRevision: Int
+    }
+
+    enum B50RenderOutcome {
+        case ready(Best50Renderer.RenderResult, isFresh: Bool)
+        case stale
+    }
+
+    private(set) var isRenderingB50 = false
+    private(set) var b50RenderProgress = (completed: 0, total: 0)
+    private(set) var missingCoverCount = 0
+    // Keep only the most recent ~34 MiB image. The key uses full value equality, not a randomized hash.
+    @ObservationIgnored private var b50RenderCache: (key: B50RenderSignature, result: Best50Renderer.RenderResult)?
+    @ObservationIgnored private var b50RenderTask: Task<B50RenderOutcome?, Never>?
+    @ObservationIgnored private var b50RenderEpoch = 0
+
+    private var b50RenderSignature: B50RenderSignature {
+        B50RenderSignature(b35: best50Summary.b35, b15: best50Summary.b15, region: serverRegion,
+                           playerName: activeB50PlayerName, decoration: activeIdentity?.resolvedDecoration ?? PlayerDecoration(),
+                           catalogRevision: catalogRevision)
+    }
+
+    func renderBest50(forceRefresh: Bool) async -> B50RenderOutcome? {
+        guard !isRenderingB50 else { return nil }
+        let signature = b50RenderSignature
+        let total = signature.b35.count + signature.b15.count
+        guard total > 0 else { return nil }
+        if !forceRefresh, let cached = b50RenderCache, cached.key == signature {
+            missingCoverCount = cached.result.missingCoverCount
+            return .ready(cached.result, isFresh: false)
+        }
+        let frozenSongs = songsById
+        let identityId = activeIdentityId
+        b50RenderEpoch += 1
+        let epoch = b50RenderEpoch
+        isRenderingB50 = true
+        b50RenderProgress = (0, total)
+        let task = Task { () -> B50RenderOutcome? in
+            defer {
+                if b50RenderEpoch == epoch {
+                    isRenderingB50 = false
+                    b50RenderTask = nil
+                }
+            }
+            let result = await Best50Renderer.render(
+                playerName: signature.playerName, songsById: frozenSongs, b35: signature.b35, b15: signature.b15,
+                region: signature.region, decoration: signature.decoration
+            ) { completed, total in
+                reportB50Progress(completed: completed, total: total, epoch: epoch)
+            }
+            guard !Task.isCancelled, b50RenderEpoch == epoch, let result else { return nil }
+            let isCurrent = b50RenderSignature == signature && activeIdentityId == identityId
+            if isCurrent, let identityId, let trophyId = signature.decoration.positiveTrophyId,
+               let trophy = result.trophyBackfill {
+                backfillTrophyMetadata(identityId: identityId, trophyId: trophyId, name: trophy.name, color: trophy.color)
+            }
+            b50RenderCache = (isCurrent ? b50RenderSignature : signature, result)
+            missingCoverCount = result.missingCoverCount
+            return isCurrent ? .ready(result, isFresh: true) : .stale
+        }
+        b50RenderTask = task
+        return await task.value
+    }
+
+    private func reportB50Progress(completed: Int, total: Int, epoch: Int) {
+        guard b50RenderEpoch == epoch else { return }
+        b50RenderProgress = (completed, total)
+    }
+
+    func cancelBest50Render() {
+        b50RenderEpoch += 1
+        b50RenderTask?.cancel()
+        b50RenderTask = nil
+        isRenderingB50 = false
+        b50RenderProgress = (0, 0)
+    }
+
     /// B35 / B15 split of `records`. Rebuilt only when the records, the catalog or the region
     /// change, so views can read it on every render.
     private(set) var best50Summary = Best50Summary(b35: [], b15: [])
@@ -37,6 +120,8 @@ final class DataStore {
     private var recordsOwnerIdentityId: String?
     /// Monotonic token distinguishing network-fetched records from a slower cache backfill.
     private var recordsEpoch = 0
+    /// A failure from a previous profile selection must not repopulate the notice.
+    private var identitySelectionEpoch = 0
 
     // MARK: - Loading & Status
     private var isFetchingCNSongs = false
@@ -44,6 +129,7 @@ final class DataStore {
     var isSyncingSongs: Bool { isFetchingCNSongs || isFetchingZetaraku }
     private(set) var activeSyncTask: ActiveSyncTask?
     var isSyncingRecords: Bool { activeSyncTask != nil }
+    private(set) var lastSyncFailure: (identityId: String, message: String)?
     private(set) var isSyncingStats = false
     private(set) var isLoadingLocalData = true
     private(set) var isRestoringCachedRecords = false
@@ -62,10 +148,18 @@ final class DataStore {
     @ObservationIgnored private lazy var directSyncConfigService = DirectSyncConfigService(directoryURL: appSupportDir)
     private let edgeDirectConfigured = EdgeServiceConfig.builtIn().isConfigured
     var availableAppUpdate: AppReleaseInfo?
+    private(set) var latestKnownRelease: AppReleaseInfo?
     private var pendingAppUpdate: AppReleaseInfo?
     private var appUpdateBlockerCount: Int = 0
     private(set) var isCheckingAppUpdate = false
     @ObservationIgnored private var lastAppStoreBootstrapAttempt: Date?
+
+    var knownAppUpdate: AppReleaseInfo? {
+        guard IOSInstallChannel.current != .appStore, let release = latestKnownRelease else { return nil }
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+        return release.isNewer(than: version, currentBuild: build) ? release : nil
+    }
 
     // Single-flight guard for rotating LXNS OAuth refresh tokens
     private var inFlightTokenRefreshTasks: [String: Task<String, Error>] = [:]
@@ -131,6 +225,8 @@ final class DataStore {
     var activeIdentityId: String? {
         didSet {
             guard oldValue != activeIdentityId else { return }
+            identitySelectionEpoch &+= 1
+            lastSyncFailure = nil
             UserDefaults.standard.set(activeIdentityId, forKey: Keys.activeIdentityId)
             if suppressNextIdentityRestore {
                 suppressNextIdentityRestore = false
@@ -309,7 +405,7 @@ final class DataStore {
         }
     }
 
-    var lastCatalogSyncText: String {
+    var lastCatalogSyncText: String? {
         let latest: Date? = {
             switch (lastCNCatalogSync, lastZetarakuSync) {
             case let (cn?, z?): return max(cn, z)
@@ -318,7 +414,7 @@ final class DataStore {
             case (nil, nil): return nil
             }
         }()
-        return latest?.formatted(date: .abbreviated, time: .shortened) ?? "内置离线数据"
+        return latest?.formatted(date: .abbreviated, time: .shortened)
     }
 
     private typealias Keys = PreferenceKeys
@@ -596,6 +692,7 @@ final class DataStore {
             let currentShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
 
             let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+            latestKnownRelease = latest
             let isNewer = latest.isNewer(than: currentShort, currentBuild: currentBuild)
             finishDiagnostic("update_check", isNewer ? "发现新版本（来源：\(source)）" : "当前已是最新版本", since: start)
             if isNewer {
@@ -825,6 +922,10 @@ final class DataStore {
         await syncZetarakuCatalog()
     }
 
+    func refreshCatalog(force: Bool) async {
+        await syncAllCatalogsAndRules(force: force)
+    }
+
     /// Unified full catalog & rules sync (LXNS CN songs + aliases + plates, plus Zetaraku JP/INTL catalog + DXData IDs)
     /// with strict multi-layer throttling:
     /// - Cold install uses bundled seeds without hitting upstream servers;
@@ -834,7 +935,7 @@ final class DataStore {
         guard !isSyncingSongs else { return }
 
         if force {
-            if let lastCN = lastCNCatalogSync,
+            if !songs.isEmpty, let lastCN = lastCNCatalogSync,
                let lastZ = lastZetarakuSync,
                Date().timeIntervalSince(min(lastCN, lastZ)) < SyncPolicy.catalogManualCooldown,
                !cnSongs.isEmpty,
@@ -1069,18 +1170,50 @@ final class DataStore {
         }
         let channel = channel ?? defaultChannel
         let start = startDiagnostic(name, "开始\(label)", channel: channel)
+        let targetId = identityId?.lowercased()
+        let selectionEpoch = identitySelectionEpoch
+        var didStart = false
         do {
             try ensureCredentialStoreWritable()
             guard activeSyncTask == nil else { throw MaimaiAPIError.syncInProgress }
-            activeSyncTask = ActiveSyncTask(identityId: identityId?.lowercased(), operation: operation)
+            didStart = true
+            lastSyncFailure = nil
+            activeSyncTask = ActiveSyncTask(identityId: targetId, operation: operation)
             defer { activeSyncTask = nil }
             let result = try await work()
+            lastSyncFailure = nil
             finishDiagnostic(name, "\(label)结束", since: start, channel: channel)
             return result
         } catch {
+            if didStart, selectionEpoch == identitySelectionEpoch, let targetId,
+               identities.contains(where: { $0.id == targetId }),
+               operation != .bind, operation != .writeback,
+               let message = Self.recordSyncFailureMessage(error) {
+                lastSyncFailure = (targetId, message)
+            }
             recordDiagnosticFailure(operation: name, channel: channel, error: error, since: start, message: "\(label)失败")
             throw error
         }
+    }
+
+    nonisolated static func recordSyncFailureMessage(_ error: Error) -> String? {
+        guard !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return nil }
+        if let apiError = error as? MaimaiAPIError {
+            switch apiError {
+            case .syncInProgress, .backendError(_, "SYNC_IN_PROGRESS", _, _): return nil
+            default: break
+            }
+        }
+        return (error as? MaimaiAPIError)?.recoveryMessage ?? error.localizedDescription
+    }
+
+    private func initialRecordSyncFailure(_ error: Error, for identityId: String) -> Error {
+        guard let message = Self.recordSyncFailureMessage(error) else { return error }
+        let failure = MaimaiAPIError.recordSyncFailedAfterLogin(message)
+        if identities.contains(where: { $0.id == identityId }) && activeIdentityId == identityId {
+            lastSyncFailure = (identityId, failure.recoveryMessage)
+        }
+        return failure
     }
 
     func loadHistory(for identityId: String) -> [SyncHistoryEntry] {
@@ -1123,6 +1256,7 @@ final class DataStore {
         if identities.contains(where: { $0.id == lower }) {
             SyncDiagnostics.shared.record(operation: "action", message: "移除成绩档案")
         }
+        if lastSyncFailure?.identityId == lower { lastSyncFailure = nil }
         let wasActive = (activeIdentityId == lower)
         inFlightTokenRefreshTasks.removeValue(forKey: lower)?.cancel()
 
@@ -1605,7 +1739,7 @@ final class DataStore {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
-                throw MaimaiAPIError.recordSyncFailedAfterLogin(error.localizedDescription)
+                throw initialRecordSyncFailure(error, for: targetId)
             }
         }
     }
@@ -1793,7 +1927,7 @@ final class DataStore {
                 if makeActive && activeIdentityId != targetId {
                     activeIdentityId = targetId
                 }
-                throw MaimaiAPIError.recordSyncFailedAfterLogin(error.localizedDescription)
+                throw initialRecordSyncFailure(error, for: targetId)
             }
         }
     }
@@ -3105,6 +3239,11 @@ final class DataStore {
             enableCharterSearch: enableCharterSearch,
             region: serverRegion
         )
+    }
+
+    func songMatchCount(criteria: SongFilterCriteria) -> Int {
+        SongFilter.matchCount(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
+                              enableCharterSearch: enableCharterSearch, region: serverRegion)
     }
 
     // MARK: - Records & Best50 Helpers

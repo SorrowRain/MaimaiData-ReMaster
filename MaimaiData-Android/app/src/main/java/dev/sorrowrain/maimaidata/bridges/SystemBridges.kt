@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
@@ -100,11 +101,15 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.findViewTreeViewModelStoreOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
 import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppInlineButton
+import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
@@ -447,6 +452,10 @@ fun PhotoPreviewDialog(
     bitmap: Bitmap?,
     songForCover: SongData? = null,
     onDismiss: () -> Unit,
+    onRegenerate: (() -> Unit)? = null,
+    renderProgress: String? = null,
+    onCancelRender: (() -> Unit)? = null,
+    notice: String? = null,
     onSavedToast: (String) -> Unit = {},
     onError: (String) -> Unit = {}
 ) {
@@ -459,6 +468,7 @@ fun PhotoPreviewDialog(
     var isSharing by remember { mutableStateOf(false) }
 
     val effectiveBitmap = bitmap ?: fallbackBitmap
+    LaunchedEffect(bitmap) { notice?.let { dialogToast.show(it, durationMs = 2200L) } }
 
     fun performSave(target: Bitmap) {
         if (isSaving) return
@@ -573,6 +583,24 @@ fun PhotoPreviewDialog(
                 }
             }
 
+            if (renderProgress != null) {
+                Surface(
+                    modifier = Modifier.align(Alignment.Center),
+                    shape = RoundedCornerShape(AppTheme.Radius.inset),
+                    color = Color.Black.copy(alpha = 0.75f),
+                    contentColor = Color.White
+                ) {
+                    Column(
+                        modifier = Modifier.padding(AppTheme.Space.m),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                    ) {
+                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
+                        Text(renderProgress, style = AppTheme.AppTypography.captionMono)
+                    }
+                }
+            }
+
             // Top bar with subtle gradient scrim + title + close button
             Row(
                 modifier = Modifier
@@ -598,6 +626,14 @@ fun PhotoPreviewDialog(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+
+                if (onRegenerate != null) {
+                    if (renderProgress != null && onCancelRender != null) {
+                        AppInlineButton(title = "取消生成 $renderProgress", tint = Color.White, onClick = onCancelRender)
+                    } else {
+                        AppInlineButton(title = "重新生成", tint = Color.White, onClick = onRegenerate)
+                    }
+                }
 
                 Surface(
                     shape = CircleShape,
@@ -659,7 +695,7 @@ fun PhotoPreviewDialog(
                             }
                         }
                     },
-                    enabled = effectiveBitmap != null && !isSharing,
+                    enabled = effectiveBitmap != null && !isSharing && renderProgress == null,
                     shape = RoundedCornerShape(AppTheme.Radius.button),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = Color.White.copy(alpha = 0.12f),
@@ -703,7 +739,7 @@ fun PhotoPreviewDialog(
                             performSave(target)
                         }
                     },
-                    enabled = effectiveBitmap != null && !isSaving,
+                    enabled = effectiveBitmap != null && !isSaving && renderProgress == null,
                     shape = RoundedCornerShape(AppTheme.Radius.button),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AppTheme.accent,
@@ -872,9 +908,22 @@ fun QRScannerDialog(onDismiss: () -> Unit, onScan: (String) -> Unit) {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
     var cameraUnavailable by remember { mutableStateOf(!hasCamera) }
+    var permissionDenied by remember { mutableStateOf(false) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         permissionGranted = it
-        cameraUnavailable = !it
+        permissionDenied = !it
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && permissionDenied &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            ) {
+                permissionDenied = false
+                permissionGranted = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(Unit) {
         if (hasCamera && !permissionGranted) {
@@ -894,11 +943,19 @@ fun QRScannerDialog(onDismiss: () -> Unit, onScan: (String) -> Unit) {
                 }
             ) { padding ->
                 Box(modifier = Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-                    if (cameraUnavailable) {
+                    if (cameraUnavailable || permissionDenied) {
                         AppEmptyState(
                             icon = Icons.Rounded.CameraAlt,
                             title = "无法使用相机",
-                            description = "请在系统设置中允许 Re:MaiData 访问相机"
+                            description = if (permissionDenied) "请在系统设置中允许 Re:MaiData 访问相机" else "此设备暂时无法扫描二维码",
+                            action = if (permissionDenied) {
+                                {
+                                    AppPrimaryButton(title = "前往系统设置", onClick = {
+                                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)))
+                                    })
+                                }
+                            } else null
                         )
                     } else if (permissionGranted) {
                         val previewView = remember { PreviewView(context) }

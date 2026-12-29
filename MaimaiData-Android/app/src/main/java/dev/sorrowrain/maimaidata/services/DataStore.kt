@@ -48,6 +48,8 @@ import dev.sorrowrain.maimaidata.models.WritebackChannelStatus
 import dev.sorrowrain.maimaidata.models.WritebackSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -101,6 +103,14 @@ data class Best50Summary(
     val b35Rating: Int = b35.sumOf { it.computedRating }
     val b15Rating: Int = b15.sumOf { it.computedRating }
     val totalRating: Int get() = b35Rating + b15Rating
+}
+
+data class SyncFailureNotice(val identityId: String, val message: String)
+
+internal fun recordSyncFailureMessage(error: Throwable): String? {
+    if (error is CancellationException || error is MaimaiAPIException.SyncInProgress ||
+        (error is MaimaiAPIException.BackendError && error.errorCode == "SYNC_IN_PROGRESS")) return null
+    return (error as? MaimaiAPIException)?.recoveryMessage ?: error.message ?: "同步失败，请稍后重试。"
 }
 
 data class DataSyncNotice(
@@ -165,6 +175,88 @@ class DataStore(context: Context) {
     val records: List<ProberRecord>
         get() = _records
 
+    private data class B50RenderSignature(
+        val b35: List<ProberRecord>,
+        val b15: List<ProberRecord>,
+        val region: MaimaiConstants.ServerRegion,
+        val playerName: String,
+        val decoration: PlayerDecoration,
+        val catalogRevision: Int
+    )
+
+    sealed interface B50RenderOutcome {
+        data class Ready(val result: Best50Renderer.RenderResult, val isFresh: Boolean) : B50RenderOutcome
+        data object Stale : B50RenderOutcome
+    }
+
+    var isRenderingB50 by mutableStateOf(false)
+        private set
+    var b50RenderProgress by mutableStateOf(0 to 0)
+        private set
+    var missingCoverCount by mutableIntStateOf(0)
+        private set
+    // Keep only the most recent ~34 MiB image. A preview/share may still own evicted images.
+    private var b50RenderCache: Pair<B50RenderSignature, Best50Renderer.RenderResult>? = null
+    private var b50RenderTask: Deferred<B50RenderOutcome?>? = null
+    private var b50RenderEpoch = 0
+
+    private fun b50RenderSignature() = B50RenderSignature(
+        best50Summary.b35, best50Summary.b15, serverRegion, activeB50PlayerName,
+        activeIdentity?.resolvedDecoration ?: PlayerDecoration(), catalogRevision
+    )
+
+    suspend fun renderBest50(forceRefresh: Boolean): B50RenderOutcome? = withContext(Dispatchers.Main.immediate) {
+        if (isRenderingB50) return@withContext null
+        val signature = b50RenderSignature()
+        val total = signature.b35.size + signature.b15.size
+        if (total == 0) return@withContext null
+        val cached = b50RenderCache
+        if (!forceRefresh && cached?.first == signature) {
+            missingCoverCount = cached.second.missingCoverCount
+            return@withContext B50RenderOutcome.Ready(cached.second, isFresh = false)
+        }
+        val frozenSongs = songsById
+        val identityId = activeIdentityId
+        val epoch = ++b50RenderEpoch
+        isRenderingB50 = true
+        b50RenderProgress = 0 to total
+        val task = storeScope.async(start = CoroutineStart.LAZY) {
+            try {
+                val result = Best50Renderer.render(
+                    appContext, signature.playerName, frozenSongs, signature.b35, signature.b15,
+                    signature.region, signature.decoration
+                ) { completed, count ->
+                    if (epoch == b50RenderEpoch) b50RenderProgress = completed to count
+                } ?: return@async null
+                val isCurrent = b50RenderSignature() == signature && activeIdentityId == identityId
+                val trophyId = signature.decoration.positiveTrophyId
+                if (isCurrent && identityId != null && trophyId != null) {
+                    result.trophyBackfill?.let { (name, color) ->
+                        backfillTrophyMetadata(identityId, trophyId, name, color)
+                    }
+                }
+                b50RenderCache = (if (isCurrent) b50RenderSignature() else signature) to result
+                missingCoverCount = result.missingCoverCount
+                if (isCurrent) B50RenderOutcome.Ready(result, isFresh = true) else B50RenderOutcome.Stale
+            } finally {
+                if (epoch == b50RenderEpoch) {
+                    isRenderingB50 = false
+                    b50RenderTask = null
+                }
+            }
+        }
+        b50RenderTask = task
+        task.await()
+    }
+
+    fun cancelBest50Render() {
+        ++b50RenderEpoch
+        b50RenderTask?.cancel()
+        b50RenderTask = null
+        isRenderingB50 = false
+        b50RenderProgress = 0 to 0
+    }
+
     /**
      * B35 / B15 split of [records]. Recomputed only when the records, the catalog or the region
      * change, so composables can read it on every recomposition.
@@ -191,6 +283,8 @@ class DataStore(context: Context) {
         private set
     val isSyncingRecords: Boolean
         get() = activeSyncTask != null
+    var lastSyncFailure: SyncFailureNotice? by mutableStateOf(null)
+        private set
     var isLoadingLocalData: Boolean by mutableStateOf(true)
         private set
     var isRestoringCachedRecords: Boolean by mutableStateOf(false)
@@ -223,6 +317,10 @@ class DataStore(context: Context) {
     }
 
     var availableAppUpdate: AppReleaseInfo? by mutableStateOf(null)
+    var latestKnownRelease: AppReleaseInfo? by mutableStateOf(null)
+        private set
+    val knownAppUpdate: AppReleaseInfo?
+        get() = latestKnownRelease?.takeIf { it.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE) }
     private var pendingAppUpdate: AppReleaseInfo? = null
     private var appUpdateBlockerCount: Int = 0
     var isCheckingAppUpdate: Boolean by mutableStateOf(false)
@@ -342,8 +440,17 @@ class DataStore(context: Context) {
     var identities: List<PlayerIdentity> by mutableStateOf(emptyList())
         private set
 
-    var activeIdentityId: String? by mutableStateOf(null)
-        private set
+    // A failure from a previous profile selection must not repopulate the notice.
+    private var identitySelectionEpoch = 0L
+    private var selectedIdentityId: String? by mutableStateOf(null)
+    var activeIdentityId: String?
+        get() = selectedIdentityId
+        private set(value) {
+            if (selectedIdentityId == value) return
+            identitySelectionEpoch += 1
+            lastSyncFailure = null
+            selectedIdentityId = value
+        }
 
     val activeIdentity: PlayerIdentity?
         get() {
@@ -570,7 +677,7 @@ class DataStore(context: Context) {
         }
     }
 
-    val lastCatalogSyncText: String
+    val lastCatalogSyncText: String?
         get() {
             val latest = when {
                 lastCNCatalogSyncEpochMs != null && lastZetarakuSyncEpochMs != null ->
@@ -579,7 +686,7 @@ class DataStore(context: Context) {
                 lastZetarakuSyncEpochMs != null -> lastZetarakuSyncEpochMs
                 else -> null
             }
-            return latest?.let(::formatSyncTimestamp) ?: "内置离线数据"
+            return latest?.let(::formatSyncTimestamp)
         }
 
     val lastChartStatsSyncText: String
@@ -737,6 +844,7 @@ class DataStore(context: Context) {
             prefs.edit().putLong(PreferenceKeys.appUpdateCheck, System.currentTimeMillis()).apply()
             val currentShort = BuildConfig.VERSION_NAME
 
+            latestKnownRelease = latest
             val isNewer = latest.isNewerThan(currentShort, BuildConfig.VERSION_CODE)
             finishDiagnostic("update_check", if (isNewer) "发现新版本（来源：$source）" else "当前已是最新版本", start)
             if (isNewer) {
@@ -1097,6 +1205,8 @@ class DataStore(context: Context) {
         syncZetarakuCatalog()
     }
 
+    suspend fun refreshCatalog(force: Boolean) = syncAllCatalogsAndRules(force)
+
     suspend fun syncAllCatalogsAndRules(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
         if (isSyncingSongs) return@withContext
         val now = System.currentTimeMillis()
@@ -1104,7 +1214,8 @@ class DataStore(context: Context) {
         if (force) {
             val lastCN = lastCNCatalogSyncEpochMs
             val lastZ = lastZetarakuSyncEpochMs
-            if (lastCN != null &&
+            if (songs.isNotEmpty() &&
+                lastCN != null &&
                 lastZ != null &&
                 now - min(lastCN, lastZ) < SyncPolicy.CATALOG_MANUAL_COOLDOWN_MS &&
                 cnSongs.isNotEmpty() &&
@@ -1381,6 +1492,7 @@ class DataStore(context: Context) {
         if (credentialStoreLoadFailed) return
         val lower = identityId.lowercase(Locale.ROOT)
         if (identities.any { it.id == lower }) SyncDiagnostics.record(operation = "action", message = "移除成绩档案")
+        if (lastSyncFailure?.identityId == lower) lastSyncFailure = null
         val wasActive = activeIdentityId == lower
         val updated = identities.filterNot { it.id == lower }
         identities = updated
@@ -1588,15 +1700,24 @@ class DataStore(context: Context) {
                 recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
                 throw error
             }
-            activeSyncTask = ActiveSyncTask(
-                identityId = identityId?.lowercase(Locale.ROOT),
-                operation = operation
-            )
+            val targetId = identityId?.lowercase(Locale.ROOT)
+            val selectionEpoch = identitySelectionEpoch
+            lastSyncFailure = null
+            activeSyncTask = ActiveSyncTask(identityId = targetId, operation = operation)
             storeScope.async {
                 try {
                     ensureCredentialStoreWritable()
-                    block().also { finishDiagnostic(name, "${label}结束", start, diagnosticChannel) }
+                    block().also {
+                        lastSyncFailure = null
+                        finishDiagnostic(name, "${label}结束", start, diagnosticChannel)
+                    }
                 } catch (error: Throwable) {
+                    if (selectionEpoch == identitySelectionEpoch && targetId != null &&
+                        operation != SyncOperationKind.BIND && operation != SyncOperationKind.WRITEBACK &&
+                        identities.any { it.id == targetId }
+                    ) {
+                        recordSyncFailureMessage(error)?.let { lastSyncFailure = SyncFailureNotice(targetId, it) }
+                    }
                     recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
                     throw error
                 } finally {
@@ -1606,6 +1727,15 @@ class DataStore(context: Context) {
                 }
             }.await()
         }
+
+    private fun initialRecordSyncFailure(error: Throwable, identityId: String): Throwable {
+        val message = recordSyncFailureMessage(error) ?: return error
+        val failure = MaimaiAPIException.RecordSyncFailedAfterLogin(message)
+        if (activeIdentityId == identityId && identities.any { it.id == identityId }) {
+            lastSyncFailure = SyncFailureNotice(identityId, failure.recoveryMessage)
+        }
+        return failure
+    }
 
     private suspend fun loadDirectSyncConfig(): LoadedDirectSyncConfig {
         bootstrapService.refreshIfNeeded(maxCacheAgeSec = 900)
@@ -2057,7 +2187,7 @@ class DataStore(context: Context) {
                 if (makeActive && activeIdentityId != targetId) {
                     setActiveIdentityInternal(targetId, restoreFromCache = true)
                 }
-                throw MaimaiAPIException.RecordSyncFailedAfterLogin(err.message ?: "成绩拉取失败")
+                throw initialRecordSyncFailure(err, targetId)
             }
 
             identities.first { it.id == targetId }
@@ -2226,7 +2356,7 @@ class DataStore(context: Context) {
             if (makeActive && activeIdentityId != targetId) {
                 setActiveIdentityInternal(targetId, restoreFromCache = true)
             }
-            throw MaimaiAPIException.RecordSyncFailedAfterLogin(err.message ?: "成绩拉取失败")
+            throw initialRecordSyncFailure(err, targetId)
         }
 
         identities.first { it.id == targetId }
@@ -3641,6 +3771,9 @@ class DataStore(context: Context) {
             enableAliasSearch = enableAliasSearch,
             enableCharterSearch = enableCharterSearch
         )
+
+    fun songMatchCount(criteria: SongFilterCriteria): Int =
+        SongFilter.matchCount(songs, criteria, serverRegion, favoriteIds, enableAliasSearch, enableCharterSearch)
 
     // Rating, Records & Counterpart Queries
 

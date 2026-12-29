@@ -85,29 +85,8 @@ final class CoverImageCache: @unchecked Sendable {
         return image
     }
 
-    func loadCover(song: SongData) async -> UIImage? {
-        let keyString = cacheKey(for: song)
-        let key = keyString as NSString
-
-        if let cached = memory.object(forKey: key) {
-            return cached
-        }
-
-        let urls = song.coverCandidateURLs
-        let diskFile = diskDir.appendingPathComponent("\(keyString).png")
-        let loaded = await coordinator.coalesce(key: keyString) { [session, diskDir, diskMaintenance] in
-            await Self.fetchFromDiskOrNetwork(
-                diskFile: diskFile,
-                diskDir: diskDir,
-                urls: urls,
-                session: session,
-                diskMaintenance: diskMaintenance
-            )
-        }
-        if let loaded {
-            memory.setObject(loaded, forKey: key, cost: Self.imageMemoryCost(loaded))
-        }
-        return loaded
+    func loadCover(song: SongData, coalescing: Bool = true) async -> UIImage? {
+        await loadCachedImage(keyString: cacheKey(for: song), urls: song.coverCandidateURLs, coalescing: coalescing)
     }
 
     // MARK: - Player Decoration Images (share the memory + disk cache with song covers)
@@ -150,32 +129,32 @@ final class CoverImageCache: @unchecked Sendable {
         memory.object(forKey: Self.playerIconCacheKey(for: iconId) as NSString)
     }
 
-    func loadPlayerIcon(iconId: Int) async -> UIImage? {
+    func loadPlayerIcon(iconId: Int, coalescing: Bool = true) async -> UIImage? {
         guard iconId > 0 else { return nil }
-        return await loadDecorationImage(keyString: Self.playerIconCacheKey(for: iconId),
-                                  urls: Self.playerIconURLs(for: iconId))
+        return await loadCachedImage(keyString: Self.playerIconCacheKey(for: iconId),
+                                  urls: Self.playerIconURLs(for: iconId), coalescing: coalescing)
     }
 
-    func loadPlayerPlate(plateId: Int) async -> UIImage? {
+    func loadPlayerPlate(plateId: Int, coalescing: Bool = true) async -> UIImage? {
         guard plateId > 0 else { return nil }
-        return await loadDecorationImage(keyString: Self.playerPlateCacheKey(for: plateId),
-                                  urls: Self.playerPlateURLs(for: plateId))
+        return await loadCachedImage(keyString: Self.playerPlateCacheKey(for: plateId),
+                                  urls: Self.playerPlateURLs(for: plateId), coalescing: coalescing)
     }
 
     func loadPlayerFrame(frameId: Int) async -> UIImage? {
         guard frameId > 0 else { return nil }
-        return await loadDecorationImage(keyString: Self.playerFrameCacheKey(for: frameId),
+        return await loadCachedImage(keyString: Self.playerFrameCacheKey(for: frameId),
                                   urls: Self.playerFrameURLs(for: frameId))
     }
 
-    private func loadDecorationImage(keyString: String, urls: [URL]) async -> UIImage? {
+    private func loadCachedImage(keyString: String, urls: [URL], coalescing: Bool = true) async -> UIImage? {
         guard !urls.isEmpty else { return nil }
         let key = keyString as NSString
         if let cached = memory.object(forKey: key) {
             return cached
         }
         let diskFile = diskDir.appendingPathComponent("\(keyString).png")
-        let loaded = await coordinator.coalesce(key: keyString) { [session, diskDir, diskMaintenance] in
+        let operation: @Sendable () async -> UIImage? = { [session, diskDir, diskMaintenance] in
             await Self.fetchFromDiskOrNetwork(
                 diskFile: diskFile,
                 diskDir: diskDir,
@@ -183,6 +162,11 @@ final class CoverImageCache: @unchecked Sendable {
                 session: session,
                 diskMaintenance: diskMaintenance
             )
+        }
+        let loaded = if coalescing {
+            await coordinator.coalesce(key: keyString, operation: operation)
+        } else {
+            await operation()
         }
         if let loaded {
             memory.setObject(loaded, forKey: key, cost: Self.imageMemoryCost(loaded))
@@ -212,6 +196,7 @@ final class CoverImageCache: @unchecked Sendable {
         }
 
         for url in urls {
+            guard !Task.isCancelled else { return nil }
             if let data = await downloadImageData(url: url, session: session),
                let rawImg = UIImage(data: data) {
                 try? data.write(to: diskFile, options: .atomic)

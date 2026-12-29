@@ -657,6 +657,7 @@ private fun ScoreRecommendExcludedSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = AppTheme.Radius.card, topEnd = AppTheme.Radius.card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp
     ) {
@@ -667,7 +668,7 @@ private fun ScoreRecommendExcludedSheet(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = AppTheme.Space.s),
+                            .padding(horizontal = AppTheme.pagePadding),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
@@ -740,7 +741,7 @@ private fun ScoreRecommendExcludedSheet(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .defaultMinSize(minHeight = AppTheme.rowMinHeight)
-                                                    .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.Space.s),
+                                                    .padding(vertical = AppTheme.itemSpacing),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                                             ) {
@@ -918,7 +919,7 @@ private fun RecommendChartRow(
             .clearAndSetSemantics {
                 contentDescription = accessibilityLabel
             }
-            .padding(start = AppTheme.Space.m, top = AppTheme.Space.s, bottom = AppTheme.Space.s),
+            .padding(vertical = AppTheme.itemSpacing),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
     ) {

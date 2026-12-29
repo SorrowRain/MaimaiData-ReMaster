@@ -7,6 +7,7 @@ import android.text.format.Formatter
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,17 +23,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +42,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +55,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -69,14 +68,17 @@ import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.BuildConfig
 import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.bridges.ExternalLinkLauncher
+import dev.sorrowrain.maimaidata.components.copyOnLongPress
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
+import dev.sorrowrain.maimaidata.components.AppConfirmDialog
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppExternalLinkRow
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
+import dev.sorrowrain.maimaidata.components.AppInsetRowLayout
 import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppInsetToggleRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
@@ -90,7 +92,10 @@ import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
 import dev.sorrowrain.maimaidata.components.PlayerAvatarView
+import dev.sorrowrain.maimaidata.components.RegionMenu
 import dev.sorrowrain.maimaidata.components.StatusToastHost
+import dev.sorrowrain.maimaidata.components.SyncHealthLine
+import dev.sorrowrain.maimaidata.components.ToastState
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CrashReportStore
@@ -104,6 +109,7 @@ import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -111,124 +117,260 @@ import kotlinx.coroutines.withContext
 @Composable
 fun SettingsScreen(
     onNavigateAccounts: () -> Unit,
+    onNavigateCatalogData: () -> Unit,
     onNavigatePreferences: () -> Unit,
-    onNavigateDataStorage: () -> Unit,
-    onNavigateAbout: () -> Unit,
-    onNavigateFeedbackCommunity: () -> Unit,
-    onNavigatePrivacyPolicy: () -> Unit
+    onNavigateHelp: () -> Unit,
+    onNavigateAbout: () -> Unit
 ) {
     val store = LocalDataStore.current
     val toastState = rememberToastState()
 
     AppTabRootBackground {
         Scaffold(
-            topBar = {
-                AppTopBar(title = "设置与数据", showsTabRootBackground = true)
-            },
+            topBar = { AppTopBar(title = "设置与数据", showsTabRootBackground = true) },
             containerColor = Color.Transparent
         ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
+            Box(Modifier.fillMaxSize().padding(innerPadding)) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
-                    SettingsProfileCard(onClick = onNavigateAccounts)
-
-                    // 2. 偏好与数据
-                    AppGroupedSection(title = "偏好与数据") {
+                    AppCard {
                         AppInsetGroup {
-                            AppInsetRow(
-                                title = "检索与显示",
-                                showsChevron = true,
-                                onClick = onNavigatePreferences
-                            )
-                            AppInsetDivider()
-                            AppInsetRow(
-                                title = "数据与缓存",
-                                showsChevron = true,
-                                onClick = onNavigateDataStorage,
-                                trailing = if (store.isSyncingSongs || store.isSyncingStats) {
-                                    {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = AppTheme.accentText
-                                        )
-                                    }
-                                } else {
-                                    null
-                                }
-                            )
-                            AppInsetDivider()
-                            AppInsetRow(title = "隐私与统计", showsChevron = true, onClick = onNavigatePrivacyPolicy,
-                                trailing = { Text(if (store.enableAnonymousTelemetry) "已开启" else "已关闭", style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant) })
+                            SettingsProfileRow(onClick = onNavigateAccounts)
                         }
                     }
-
-                    AppGroupedSection(title = "支持与关于") {
+                    AppCard {
                         AppInsetGroup {
-                            AppInsetRow(title = "反馈与交流", showsChevron = true, onClick = onNavigateFeedbackCommunity)
+                            AppInsetRow(title = "曲库与数据", drawableRes = R.drawable.settings_icon_catalog, showsChevron = true,
+                                onClick = onNavigateCatalogData, trailing = { SettingsRowValue(store.serverRegion.shortName) })
                             AppInsetDivider()
-                            AppInsetRow(title = "关于 Re:MaiData", showsChevron = true, onClick = onNavigateAbout,
-                                trailing = { Text("v${BuildConfig.VERSION_NAME}", style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant) })
+                            AppInsetRow(title = "搜索与别名", drawableRes = R.drawable.settings_icon_search, showsChevron = true,
+                                onClick = onNavigatePreferences)
+                        }
+                    }
+                    AppCard {
+                        AppInsetGroup {
+                            AppInsetRow(title = "支持与反馈", drawableRes = R.drawable.settings_icon_feedback, showsChevron = true,
+                                onClick = onNavigateHelp)
+                            AppInsetDivider()
+                            val release = store.knownAppUpdate
+                            AppInsetRow(title = "关于与隐私", drawableRes = R.drawable.settings_icon_about, showsChevron = true,
+                                onClick = onNavigateAbout, trailing = {
+                                    if (release != null) {
+                                        AppCapsuleLabel(text = "发现新版本 ${release.displayVersion}", style = CapsuleStyle.Compact)
+                                    } else {
+                                        SettingsRowValue("v${BuildConfig.VERSION_NAME}")
+                                    }
+                                })
                         }
                     }
                 }
-
-                StatusToastHost(
-                    toastState = toastState,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
+                StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
             }
         }
     }
-
+    SettingsNotices(toastState)
 }
 
 @Composable
-private fun SettingsProfileCard(onClick: () -> Unit) {
+private fun SettingsNotices(toastState: ToastState) {
     val store = LocalDataStore.current
-    val identity = store.activeIdentity
-    AppCard(onClick = onClick) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-        ) {
-            PlayerAvatarView(identity = identity)
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-            ) {
-                Text(
-                    text = identity?.primaryDisplayName ?: "添加成绩档案",
-                    style = AppTheme.AppTypography.cardTitle,
-                    color = if (identity == null) AppTheme.accentText else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (identity == null) {
-                    Text(
-                        text = "绑定成绩档案后即可查看 Rating 与 Best 50",
-                        style = AppTheme.AppTypography.caption,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+    LaunchedEffect(store.catalogSyncToast) {
+        val notice = store.catalogSyncToast ?: return@LaunchedEffect
+        toastState.show(notice, durationMs = 2000L)
+        store.catalogSyncToast = null
+    }
+    LaunchedEffect(store.appUpdateToast) {
+        val notice = store.appUpdateToast ?: return@LaunchedEffect
+        toastState.show(notice, durationMs = 2200L)
+        store.appUpdateToast = null
+    }
+    AppErrorDialog(title = "同步结果", message = store.catalogSyncMessage, onDismiss = { store.catalogSyncMessage = null })
+    AppErrorDialog(title = "版本检查", message = store.appUpdateMessage, onDismiss = { store.appUpdateMessage = null })
+}
+
+@Composable
+fun CatalogDataSettingsScreen(onBack: () -> Unit, actionScope: CoroutineScope) {
+    val store = LocalDataStore.current
+    val context = LocalContext.current
+    val toastState = rememberToastState()
+    var cacheBytes by remember { mutableStateOf<Long?>(null) }
+    var isClearingCache by remember { mutableStateOf(false) }
+    var cacheReadRevision by remember { mutableIntStateOf(0) }
+    var confirmClearCache by rememberSaveable { mutableStateOf(false) }
+    val formattedCacheSize = remember(context, cacheBytes) {
+        cacheBytes?.let { Formatter.formatFileSize(context, it) } ?: "计算中…"
+    }
+
+    LaunchedEffect(context) {
+        val revision = cacheReadRevision
+        val bytes = withContext(Dispatchers.IO) { CoverImageManager.cacheSizeBytes(context) }
+        if (!isClearingCache && cacheReadRevision == revision) cacheBytes = bytes
+    }
+
+    AppPageBackground {
+        Scaffold(
+            topBar = { AppTopBar(title = "曲库与数据", onBack = onBack) },
+            containerColor = Color.Transparent
+        ) { innerPadding ->
+            Box(Modifier.fillMaxSize().padding(innerPadding)) {
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                ) {
+                    AppCard {
+                        AppInsetGroup {
+                            AppInsetRow(title = "当前区服", subtitle = "切换曲库与算分规则", trailing = {
+                                RegionMenu(store.serverRegion) { region -> actionScope.launch { store.switchServerRegion(region) } }
+                            })
+                            AppInsetDivider()
+                            AppInsetRow(title = "曲库数据", subtitle = store.lastCatalogSyncText ?: "包含曲目、定数与别名", trailing = {
+                                AppInlineButton(title = "更新", isLoading = store.isSyncingSongs, onClick = {
+                                    actionScope.launch { store.syncAllCatalogsAndRules(force = true) }
+                                })
+                            })
+                            AppInsetDivider()
+                            AppInsetRow(title = "水鱼拟合定数", subtitle = "用于详情页与难度参考", trailing = {
+                                AppInlineButton(title = "刷新", isLoading = store.isSyncingStats, onClick = {
+                                    actionScope.launch { store.refreshChartStatsIfStale(force = true) }
+                                })
+                            })
+                        }
+                    }
+                    AppCard {
+                        AppInsetGroup {
+                            AppInsetRow(title = "曲绘缓存", subtitle = "当前占用 $formattedCacheSize", monospacedSubtitle = true, trailing = {
+                                AppInlineButton(title = "清除", tint = AppTheme.destructive, isLoading = isClearingCache,
+                                    onClick = { confirmClearCache = true })
+                            })
+                        }
+                    }
                 }
+                StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
-                modifier = Modifier.size(16.dp)
-            )
         }
     }
+    SettingsNotices(toastState)
+
+    if (confirmClearCache) {
+        AppConfirmDialog(
+            title = "清除曲绘缓存？",
+            message = "已下载的曲绘将被移除，之后浏览时会重新下载。成绩与收藏不会受影响。",
+            confirmText = "清除",
+            isDestructive = true,
+            onDismiss = { confirmClearCache = false },
+            onConfirm = {
+                confirmClearCache = false
+                isClearingCache = true
+                cacheReadRevision += 1
+                actionScope.launch {
+                    try {
+                        cacheBytes = withContext(Dispatchers.IO) {
+                            CoverImageManager.clearCache(context)
+                            SyncDiagnostics.record(operation = "action", message = "清除封面磁盘缓存")
+                            CoverImageManager.cacheSizeBytes(context)
+                        }
+                        toastState.show("封面缓存已清除")
+                    } finally {
+                        isClearingCache = false
+                    }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun HelpFeedbackScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val toastState = rememberToastState()
+    val haptic = LocalHapticFeedback.current
+    val copyQQGroupNumber = {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+            ?.setPrimaryClip(ClipData.newPlainText("QQ 群号", QQ_GROUP_NUMBER))
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        toastState.show("已复制 QQ 群号")
+    }
+    var showFeedback by rememberSaveable { mutableStateOf(false) }
+
+    AppPageBackground {
+        Scaffold(
+            topBar = { AppTopBar(title = "支持与反馈", onBack = onBack) },
+            containerColor = Color.Transparent
+        ) { innerPadding ->
+            Box(Modifier.fillMaxSize().padding(innerPadding)) {
+                Column(
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                ) {
+                    AppCard {
+                        AppInsetGroup {
+                            if (EdgeServiceConfig.builtIn().isConfigured) {
+                                AppInsetRow(title = "发送反馈", subtitle = "提交问题或建议，可附带脱敏日志",
+                                    showsChevron = true, onClick = { showFeedback = true })
+                                AppInsetDivider()
+                            }
+                            AppInsetRow(title = "QQ 交流群", subtitle = "点按或长按复制群号",
+                                modifier = Modifier.combinedClickable(
+                                    onClick = copyQQGroupNumber,
+                                    onClickLabel = "复制 QQ 群号",
+                                    onLongClick = copyQQGroupNumber,
+                                    onLongClickLabel = "复制 QQ 群号",
+                                    role = Role.Button,
+                                    hapticFeedbackEnabled = false
+                                ), trailing = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s), verticalAlignment = Alignment.CenterVertically) {
+                                    SettingsRowValue(QQ_GROUP_NUMBER)
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
+                                }
+                            })
+                            AppInsetDivider()
+                            AppExternalLinkRow(title = "GitHub Issues", subtitle = "提交 Bug 或功能建议",
+                                onClick = { ExternalLinkLauncher.open(context, "https://github.com/SorrowRain/MaimaiData-ReMaster/issues") })
+                        }
+                    }
+                }
+                StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
+            }
+        }
+    }
+    if (showFeedback) FeedbackSheet(onDismiss = { showFeedback = false })
+}
+
+private const val QQ_GROUP_NUMBER = "1016143695"
+
+@Composable
+private fun SettingsProfileRow(onClick: () -> Unit) {
+    val store = LocalDataStore.current
+    val identity = store.activeIdentity
+    val loadFailed = store.credentialStoreLoadFailed
+    AppInsetRowLayout(showsChevron = true, onClick = onClick, leading = { PlayerAvatarView(identity) }) {
+        Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+            Text(
+                text = identity?.primaryDisplayName ?: if (loadFailed) "成绩档案" else "添加成绩档案",
+                style = AppTheme.AppTypography.cardTitle,
+                color = if (identity == null && !loadFailed) AppTheme.accentText else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (identity != null || loadFailed) {
+                SyncHealthLine(identity, loadFailed, store.isSyncingRecords,
+                    store.lastSyncFailure?.let { it.identityId == identity?.id } == true)
+            } else {
+                Text("绑定成绩档案后即可查看 Rating 与 Best 50", style = AppTheme.AppTypography.caption,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowValue(value: String) {
+    Text(value, style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
 }
 
 @Composable
@@ -239,7 +381,7 @@ fun PreferencesSettingsScreen(onBack: () -> Unit) {
         Scaffold(
             topBar = {
                 AppTopBar(
-                    title = "检索与显示",
+                    title = "搜索与别名",
                     onBack = onBack
                 )
             },
@@ -253,7 +395,7 @@ fun PreferencesSettingsScreen(onBack: () -> Unit) {
                     .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
             ) {
-                AppGroupedSection(title = "曲库与搜索") {
+                AppCard {
                     AppInsetGroup {
                         AppInsetToggleRow(
                             title = "曲目详情页显示别名",
@@ -277,139 +419,6 @@ fun PreferencesSettingsScreen(onBack: () -> Unit) {
             }
         }
     }
-}
-
-@Composable
-fun DataAndStorageSettingsScreen(onBack: () -> Unit) {
-    val store = LocalDataStore.current
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val toastState = rememberToastState()
-
-    var cacheBytes by remember { mutableStateOf<Long?>(null) }
-
-    LaunchedEffect(context) {
-        cacheBytes = withContext(Dispatchers.IO) {
-            CoverImageManager.cacheSizeBytes(context)
-        }
-    }
-
-    LaunchedEffect(store.catalogSyncToast) {
-        val notice = store.catalogSyncToast ?: return@LaunchedEffect
-        toastState.show(notice, durationMs = 2000L)
-        store.catalogSyncToast = null
-    }
-
-    val formattedCacheSize = remember(context, cacheBytes) {
-        cacheBytes?.let { Formatter.formatFileSize(context, it) } ?: "计算中..."
-    }
-
-    AppPageBackground {
-        Scaffold(
-            topBar = {
-                AppTopBar(
-                    title = "数据与缓存",
-                    onBack = onBack
-                )
-            },
-            containerColor = Color.Transparent
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                    verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-                ) {
-                    AppGroupedSection(title = "曲库数据更新") {
-                        AppInsetGroup {
-                            AppInsetRow(
-                                title = "曲库与规则",
-                                subtitle = store.lastCatalogSyncText,
-                                trailing = {
-                                    AppInlineButton(
-                                        title = "检查更新",
-                                        icon = Icons.Rounded.CloudDownload,
-                                        isLoading = store.isSyncingSongs,
-                                        onClick = {
-                                            scope.launch {
-                                                store.syncAllCatalogsAndRules(force = true)
-                                            }
-                                        }
-                                    )
-                                }
-                            )
-                            AppInsetDivider()
-                            AppInsetRow(
-                                title = "水鱼拟合定数",
-                                subtitle = store.lastChartStatsSyncText,
-                                trailing = {
-                                    AppInlineButton(
-                                        title = "立即刷新",
-                                        icon = Icons.Rounded.Refresh,
-                                        isLoading = store.isSyncingStats,
-                                        onClick = {
-                                            scope.launch {
-                                                store.refreshChartStatsIfStale(force = true)
-                                            }
-                                        }
-                                    )
-                                }
-                            )
-                        }
-                    }
-
-                    AppGroupedSection(title = "本地缓存") {
-                        AppInsetGroup {
-                            AppInsetRow(
-                                title = "封面磁盘缓存",
-                                subtitle = "当前占用 $formattedCacheSize",
-                                monospacedSubtitle = true,
-                                trailing = {
-                                    AppInlineButton(
-                                        title = "清除缓存",
-                                        icon = Icons.Rounded.DeleteOutline,
-                                        tint = AppTheme.destructive,
-                                        onClick = {
-                                            scope.launch {
-                                                withContext(Dispatchers.IO) {
-                                                    CoverImageManager.clearCache(context)
-                                                    SyncDiagnostics.record(operation = "action", message = "清除封面磁盘缓存")
-                                                }
-                                                cacheBytes = withContext(Dispatchers.IO) {
-                                                    CoverImageManager.cacheSizeBytes(context)
-                                                }
-                                                toastState.show("封面缓存已清除")
-                                            }
-                                        }
-                                    )
-                                }
-                            )
-
-                        }
-                    }
-
-
-                }
-
-                StatusToastHost(
-                    toastState = toastState,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
-            }
-        }
-    }
-
-    AppErrorDialog(
-        title = "同步结果",
-        message = store.catalogSyncMessage,
-        onDismiss = { store.catalogSyncMessage = null }
-    )
 }
 
 private data class ReferenceEntry(
@@ -482,72 +491,17 @@ private val designReferences = listOf(
 )
 
 @Composable
-fun FeedbackCommunityScreen(onBack: () -> Unit) {
-    val context = LocalContext.current
+fun AboutScreen(
+    onBack: () -> Unit,
+    onNavigateAcknowledgments: () -> Unit,
+    onNavigatePrivacyPolicy: () -> Unit,
+    actionScope: CoroutineScope
+) {
     val store = LocalDataStore.current
-    val toastState = rememberToastState()
-    var feedbackPresented by remember { mutableStateOf(false) }
-    AppPageBackground {
-        Scaffold(topBar = { AppTopBar(title = "反馈与交流", onBack = onBack) }, containerColor = Color.Transparent) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding)) {
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m), verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
-                    if (EdgeServiceConfig.builtIn().isConfigured) {
-                        AppGroupedSection(title = "向开发者反馈") {
-                            AppInsetGroup {
-                                AppInsetRow(title = "应用内反馈", subtitle = "提交问题或建议，可附带脱敏日志", showsChevron = true, onClick = { feedbackPresented = true })
-                            }
-                        }
-                    }
-                    AppGroupedSection(title = "社区与公开渠道") {
-                        AppInsetGroup {
-                            AppInsetRow(title = "QQ 交流群", subtitle = "点按复制群号", trailing = {
-                                Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s), verticalAlignment = Alignment.CenterVertically) {
-                                    Text("1016143695", style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "复制 QQ 群号", tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
-                                }
-                            }, onClick = {
-                                (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("QQ 群号", "1016143695"))
-                                toastState.show("已复制 QQ 群号")
-                            })
-                            AppInsetDivider()
-                            AppExternalLinkRow(title = "GitHub Issues", subtitle = "提交 Bug 或功能建议", onClick = { ExternalLinkLauncher.open(context, "https://github.com/SorrowRain/MaimaiData-ReMaster/issues") })
-                        }
-                    }
-                    AppGroupedSection(title = "排查工具") {
-                        AppInsetGroup {
-                            AppInsetRow(title = "同步诊断日志", subtitle = "已脱敏，排查问题时可复制发送", trailing = {
-                                AppInlineButton(title = "复制日志", icon = Icons.Rounded.ContentCopy, onClick = {
-                                    val text = store.exportSyncDiagnosticLog()
-                                    if (text.isBlank()) toastState.show("暂无同步日志") else {
-                                        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)?.setPrimaryClip(ClipData.newPlainText("MaimaiData Sync Log", text))
-                                        toastState.show("已复制诊断日志")
-                                    }
-                                })
-                            })
-                        }
-                    }
-                }
-                StatusToastHost(toastState = toastState, modifier = Modifier.align(Alignment.BottomCenter))
-            }
-        }
-    }
-    if (feedbackPresented) FeedbackSheet(onDismiss = { feedbackPresented = false })
-}
-
-@Composable
-fun AboutScreen(onBack: () -> Unit, onNavigateAcknowledgments: () -> Unit) {
-    val store = LocalDataStore.current
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val toastState = rememberToastState()
     val versionText = "v${BuildConfig.VERSION_NAME}"
     val iconShape = RoundedCornerShape(AppTheme.Radius.card)
-
-    LaunchedEffect(store.appUpdateToast) {
-        val notice = store.appUpdateToast ?: return@LaunchedEffect
-        toastState.show(notice, durationMs = 2200L)
-        store.appUpdateToast = null
-    }
 
     fun openExternalUrl(url: String) {
         ExternalLinkLauncher.open(context, url)
@@ -555,114 +509,107 @@ fun AboutScreen(onBack: () -> Unit, onNavigateAcknowledgments: () -> Unit) {
 
     AppPageBackground {
         Scaffold(
-            topBar = {
-                AppTopBar(
-                    title = "关于 Re:MaiData",
-                    onBack = onBack
-                )
-            },
+            topBar = { AppTopBar(title = "关于与隐私", onBack = onBack) },
             containerColor = Color.Transparent
         ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
+            Box(Modifier.fillMaxSize().padding(innerPadding)) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
-                // 1. Minimalist App Identity Card
-                AppCard(
-                    padding = AppTheme.cardPadding
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = AppTheme.Space.xs),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                    AppCard(
+                        padding = AppTheme.cardPadding
                     ) {
-                        Image(
-                            painter = painterResource(R.drawable.ic_launcher_foreground_art),
-                            contentDescription = "Re:MaiData",
-                            contentScale = ContentScale.Crop,
+                        Column(
                             modifier = Modifier
-                                .size(72.dp)
-                                .clip(iconShape)
-                                .border(
-                                    width = 1.dp,
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
-                                    shape = iconShape
-                                )
-                        )
+                                .fillMaxWidth()
+                                .padding(vertical = AppTheme.Space.xs),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_launcher_foreground_art),
+                                contentDescription = "Re:MaiData",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(iconShape)
+                                    .border(
+                                        width = 1.dp,
+                                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                        shape = iconShape
+                                    )
+                            )
 
-                        Text(
-                            text = "Re:MaiData",
-                            style = AppTheme.AppTypography.heroTitle,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                            Text(
+                                text = "Re:MaiData",
+                                style = AppTheme.AppTypography.heroTitle,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
 
-                        AppCapsuleLabel(
-                            text = versionText,
-                            style = CapsuleStyle.Count
-                        )
+                            AppCapsuleLabel(
+                                text = versionText,
+                                style = CapsuleStyle.Count
+                            )
 
-                        Text(
-                            text = "舞萌 DX 多区服曲库检索与成绩查询工具",
-                            style = AppTheme.AppTypography.caption,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(top = 2.dp)
-                        )
+                            Text(
+                                text = "舞萌 DX 多区服曲库检索与成绩查询工具",
+                                style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                    }
+
+                    AppGroupedSection(title = "版本") {
+                        AppInsetGroup {
+                            val release = store.knownAppUpdate
+                            AppInsetRow(title = "应用更新",
+                                subtitle = release?.let { "发现新版本 ${it.displayVersion}" } ?: "当前版本 $versionText",
+                                trailing = {
+                                    if (release != null) {
+                                        AppInlineButton(title = "查看", onClick = { store.availableAppUpdate = release })
+                                    } else {
+                                        AppInlineButton(title = "检查", isLoading = store.isCheckingAppUpdate, onClick = {
+                                            actionScope.launch { store.checkAppUpdateIfNeeded(manual = true) }
+                                        })
+                                    }
+                                })
+                            AppInsetDivider()
+                            AppExternalLinkRow(title = "版本发布与下载", subtitle = "GitHub Releases", monospacedSubtitle = true,
+                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/releases") })
+                        }
+                    }
+
+                    AppCard {
+                        AppInsetGroup {
+                            AppInsetRow(title = "隐私与统计", subtitle = "了解数据用途与匿名统计", showsChevron = true,
+                                onClick = onNavigatePrivacyPolicy, trailing = { SettingsRowValue(if (store.enableAnonymousTelemetry) "已开启" else "已关闭") })
+                        }
+                    }
+
+                    AppGroupedSection(title = "开源与致谢") {
+                        AppInsetGroup {
+                            AppExternalLinkRow(title = "GitHub 开源仓库", subtitle = "github.com/SorrowRain/MaimaiData-ReMaster",
+                                monospacedSubtitle = true, onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster") })
+                            AppInsetDivider()
+                            AppExternalLinkRow(title = "开源协议", value = "Apache-2.0",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/blob/main/LICENSE") })
+                            AppInsetDivider()
+                            AppExternalLinkRow(title = "开发者", value = "SorrowRain",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain") })
+                            AppInsetDivider()
+                            AppInsetRow(title = "致谢与参考", showsChevron = true, onClick = onNavigateAcknowledgments)
+                        }
                     }
                 }
-
-                AppGroupedSection(title = "版本") {
-                    AppInsetGroup {
-                        AppInsetRow(title = "检查版本更新", trailing = {
-                            AppInlineButton(title = "检查更新", icon = Icons.Rounded.Refresh,
-                                isLoading = store.isCheckingAppUpdate,
-                                onClick = { scope.launch { store.checkAppUpdateIfNeeded(manual = true) } })
-                        })
-                        AppInsetDivider()
-                        AppExternalLinkRow(title = "版本发布与下载", subtitle = "GitHub Releases", monospacedSubtitle = true,
-                            onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/releases") })
-                    }
-                }
-
-                AppGroupedSection(title = "开源与致谢") {
-                    AppInsetGroup {
-                        AppExternalLinkRow(title = "GitHub 开源仓库", subtitle = "github.com/SorrowRain/MaimaiData-ReMaster",
-                            monospacedSubtitle = true, onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster") })
-                        AppInsetDivider()
-                        AppExternalLinkRow(title = "开源协议", value = "Apache-2.0",
-                            onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/blob/main/LICENSE") })
-                        AppInsetDivider()
-                        AppExternalLinkRow(title = "开发者", value = "SorrowRain",
-                            onClick = { openExternalUrl("https://github.com/SorrowRain") })
-                        AppInsetDivider()
-                        AppInsetRow(title = "致谢与参考", showsChevron = true, onClick = onNavigateAcknowledgments)
-                    }
-                }
-            }
-
-                StatusToastHost(
-                    toastState = toastState,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
+                StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
             }
         }
     }
-
-    AppErrorDialog(
-        title = "版本检查",
-        message = store.appUpdateMessage,
-        onDismiss = { store.appUpdateMessage = null }
-    )
+    SettingsNotices(toastState)
 }
 
 @Composable
@@ -716,13 +663,12 @@ fun AcknowledgmentsScreen(onBack: () -> Unit) {
                 )
 
                 AppSectionCard(title = "版权与免责声明") {
-                    AppInsetGroup(padding = AppTheme.Space.m) {
-                        Text(
-                            text = "《maimai でらっくす》与《舞萌 DX》游戏本体及其曲绘封面、版本标识、评级贴图等相关美术与音乐素材版权均归 SEGA 及华立科技（Wahlap）所有。本应用为非商用开源工具，仅作玩家个人谱面查询与算分辅助使用。",
-                            style = AppTheme.AppTypography.caption,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = "《maimai でらっくす》与《舞萌 DX》游戏本体及其曲绘封面、版本标识、评级贴图等相关美术与音乐素材版权均归 SEGA 及华立科技（Wahlap）所有。本应用为非商用开源工具，仅作玩家个人谱面查询与算分辅助使用。",
+                        style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
@@ -738,66 +684,65 @@ private fun ReferenceSectionCard(
     AppSectionCard(title = title) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
+            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            items.forEach { item ->
-                AppInsetGroup(
+            items.forEachIndexed { index, item ->
+                if (index > 0) {
+                    AppInsetDivider()
+                }
+                Column(
                     modifier = Modifier
+                        .fillMaxWidth()
                         .semantics {
                             contentDescription = "${item.name}，${item.tag}，点击在浏览器中打开"
                         }
                         .clickable(role = Role.Button) {
                             onOpenUrl(item.urlString)
                         },
-                    padding = AppTheme.Space.m
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                 ) {
-                    Column(
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                        ) {
-                            Text(
-                                text = item.name,
-                                style = AppTheme.AppTypography.songTitle,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            AppCapsuleLabel(
-                                text = item.tag,
-                                style = CapsuleStyle.Compact
-                            )
-                        }
-
                         Text(
-                            text = item.summary,
-                            style = AppTheme.AppTypography.caption,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = item.name,
+                            style = AppTheme.AppTypography.songTitle,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        AppCapsuleLabel(
+                            text = item.tag,
+                            style = CapsuleStyle.Compact
+                        )
+                    }
 
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = null,
-                                tint = AppTheme.accentText,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = item.displayHost,
-                                style = AppTheme.AppTypography.captionMono,
-                                color = AppTheme.accentText,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                    Text(
+                        text = item.summary,
+                        style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = AppTheme.accentText,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = item.displayHost,
+                            style = AppTheme.AppTypography.captionMono,
+                            color = AppTheme.accentText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
@@ -811,6 +756,7 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val store = LocalDataStore.current
     val scope = rememberCoroutineScope()
+    val toastState = rememberToastState()
     val diagnostics = remember { FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.exportText()) }
     val crashSummary = remember { FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context)) }
     val hasAttachments = diagnostics.isNotBlank() || crashSummary.isNotBlank()
@@ -825,6 +771,21 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
     var errorMessage by remember { mutableStateOf<String?>(null) }
     val preview = remember(attach, diagnostics, crashSummary) {
         FeedbackService.buildAttachmentPreview(diagnostics.takeIf { attach }, crashSummary.takeIf { attach })
+    }
+
+    val haptic = LocalHapticFeedback.current
+    fun copyReceipt(value: String) {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+            ?.setPrimaryClip(ClipData.newPlainText("反馈回执编号", value))
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        copiedReceipt = true
+        toastState.show("已复制回执编号")
+    }
+    fun copyLog(value: String) {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+            ?.setPrimaryClip(ClipData.newPlainText("诊断日志", value))
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        toastState.show("已复制诊断日志")
     }
 
     val sheetState = rememberModalBottomSheetState(
@@ -852,22 +813,26 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                     enabled = !isSubmitting,
                     modifier = Modifier.padding(horizontal = AppTheme.pagePadding)
                 )
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                    verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-                ) {
-                    if (receiptId != null) {
-                        AppSectionCard(title = "提交成功") {
-                            AppInsetGroup(padding = AppTheme.Space.m) {
-                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                AppInsetDivider()
+                Box(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                    ) {
+                        if (receiptId != null) {
+                            AppSectionCard(title = "提交成功") {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                ) {
                                     Text(
                                         text = "回执编号：$receiptId",
                                         style = AppTheme.AppTypography.body,
-                                        fontFamily = FontFamily.Monospace
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier.copyOnLongPress("回执编号") { receiptId?.let(::copyReceipt) }
                                     )
                                     Text(
                                         text = "如需跟进，可在交流群中提供此回执编号",
@@ -875,111 +840,128 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                AppPrimaryButton(title = if (copiedReceipt) "已复制回执编号" else "复制回执编号", onClick = {
+                                    receiptId?.let(::copyReceipt)
+                                })
                             }
-                            AppPrimaryButton(title = if (copiedReceipt) "已复制回执编号" else "复制回执编号", onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("反馈回执编号", receiptId))
-                                copiedReceipt = true
-                            })
-                        }
-                    } else {
-                        AppGroupedSection(title = "反馈类型") {
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
-                                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                            ) {
-                                FeedbackCategory.entries.forEach { item ->
-                                    FilterCapsuleChip(
-                                        title = item.title,
-                                        isSelected = category == item,
-                                        onClick = { category = item }
-                                    )
+                        } else {
+                            AppSectionCard(title = "反馈类型") {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                ) {
+                                    FeedbackCategory.entries.forEach { item ->
+                                        FilterCapsuleChip(
+                                            title = item.title,
+                                            isSelected = category == item,
+                                            onClick = { category = item }
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        AppGroupedSection(title = "问题描述") {
-                            AppTextArea(message, { message = it }, "请描述遇到的问题或建议")
-                        }
-                        AppGroupedSection(title = "联系方式") {
-                            AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）")
-                        }
-                        AppGroupedSection(title = "诊断附件") {
-                            AppInsetGroup {
-                                AppInsetToggleRow(
-                                    title = "附带脱敏诊断日志",
-                                    checked = attach,
-                                    onCheckedChange = { enabled ->
-                                        attach = enabled
-                                        if (!enabled) showPreview = false
-                                    },
-                                    enabled = hasAttachments
-                                )
-                                if (hasAttachments) {
-                                    AppInsetDivider()
-                                    AppInsetRow(
-                                        title = "查看日志内容",
-                                        modifier = Modifier.alpha(if (attach) 1f else 0.45f),
-                                        onClick = if (attach) ({ showPreview = !showPreview }) else null,
-                                        trailing = {
-                                            Icon(
-                                                imageVector = if (showPreview) {
-                                                    Icons.Rounded.ExpandMore
-                                                } else {
-                                                    Icons.AutoMirrored.Rounded.KeyboardArrowRight
-                                                },
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
+                            AppSectionCard(title = "问题描述") {
+                                AppTextArea(message, { message = it }, "请描述遇到的问题或建议")
+                            }
+                            AppSectionCard(title = "联系方式") {
+                                AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）")
+                            }
+                            AppSectionCard(title = "诊断附件") {
+                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+                                    AppInsetGroup {
+                                        AppInsetToggleRow(
+                                            title = "附带脱敏诊断日志",
+                                            checked = attach,
+                                            onCheckedChange = { enabled ->
+                                                attach = enabled
+                                                if (!enabled) showPreview = false
+                                            },
+                                            enabled = hasAttachments
+                                        )
+                                        AppInsetDivider()
+                                        AppInsetRow(title = "复制同步诊断日志", subtitle = "仅复制脱敏后的同步日志",
+                                            modifier = if (diagnostics.isBlank()) Modifier else Modifier.copyOnLongPress("诊断日志") { copyLog(diagnostics) },
+                                            trailing = {
+                                                AppInlineButton(title = "复制", icon = Icons.Rounded.ContentCopy, onClick = {
+                                                    if (diagnostics.isBlank()) {
+                                                        toastState.show("暂无同步日志")
+                                                    } else {
+                                                        copyLog(diagnostics)
+                                                    }
+                                                })
+                                        })
+                                        if (hasAttachments) {
+                                            AppInsetDivider()
+                                            AppInsetRow(
+                                                title = "查看日志内容",
+                                                modifier = Modifier.alpha(if (attach) 1f else 0.45f),
+                                                onClick = if (attach) ({ showPreview = !showPreview }) else null,
+                                                trailing = {
+                                                    Icon(
+                                                        imageVector = if (showPreview) {
+                                                            Icons.Rounded.ExpandMore
+                                                        } else {
+                                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                                                        },
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
                                             )
                                         }
-                                    )
-                                }
-                            }
-                            if (!hasAttachments) {
-                                Text(
-                                    text = "暂无可附带的诊断日志",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            if (showPreview && attach && preview.isNotEmpty()) {
-                                AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(max = 180.dp)
-                                            .verticalScroll(rememberScrollState())
-                                    ) {
-                                        SelectionContainer {
-                                            Text(preview, fontFamily = FontFamily.Monospace, style = AppTheme.AppTypography.caption)
+                                    }
+                                    if (!hasAttachments) {
+                                        Text(
+                                            text = "暂无可附带的诊断日志",
+                                            style = AppTheme.AppTypography.caption,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            // Offsets the plain inset group's bottom trim.
+                                            modifier = Modifier.fillMaxWidth().padding(top = AppTheme.itemSpacing)
+                                        )
+                                    }
+                                    if (showPreview && attach && preview.isNotEmpty()) {
+                                        AppInsetGroup(
+                                            modifier = Modifier.padding(top = if (hasAttachments) AppTheme.itemSpacing else 0.dp),
+                                            style = AppInsetStyle.Filled,
+                                            padding = AppTheme.Space.m
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .heightIn(max = 180.dp)
+                                                    .verticalScroll(rememberScrollState())
+                                            ) {
+                                                Text(preview, fontFamily = FontFamily.Monospace, style = AppTheme.AppTypography.caption,
+                                                    modifier = Modifier.fillMaxWidth().copyOnLongPress("诊断日志") { copyLog(preview) })
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        AppPrimaryButton(
-                            title = "提交反馈",
-                            isLoading = isSubmitting,
-                            enabled = !isSubmitting && message.isNotBlank(),
-                            onClick = {
-                                scope.launch {
-                                    isSubmitting = true
-                                    try {
-                                        receiptId = FeedbackService.submit(
-                                            context, category, message, contact,
-                                            diagnostics.takeIf { attach }, crashSummary.takeIf { attach }
-                                        )
-                                    } catch (error: FeedbackServiceException) {
-                                        errorMessage = error.message
-                                    } finally {
-                                        isSubmitting = false
+                            AppPrimaryButton(
+                                title = "提交反馈",
+                                isLoading = isSubmitting,
+                                enabled = !isSubmitting && message.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        isSubmitting = true
+                                        try {
+                                            receiptId = FeedbackService.submit(
+                                                context, category, message, contact,
+                                                diagnostics.takeIf { attach }, crashSummary.takeIf { attach }
+                                            )
+                                        } catch (error: FeedbackServiceException) {
+                                            errorMessage = error.message
+                                        } finally {
+                                            isSubmitting = false
+                                        }
                                     }
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
+                    StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
                 }
             }
         }

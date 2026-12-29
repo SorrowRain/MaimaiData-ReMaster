@@ -167,7 +167,7 @@ fun RatingCalculatorScreen(
                             AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                                 ) {
                                     AppLabeledSliderRow(
                                         label = "等级",
@@ -296,7 +296,7 @@ fun RatingCalculatorScreen(
                             }
 
                             if (targetRows.isNotEmpty()) {
-                                AppInsetGroup {
+                                AppInsetGroup(style = AppInsetStyle.Filled) {
                                     AppDenseFontScale {
                                         Column(modifier = Modifier.fillMaxWidth()) {
                                         Row(

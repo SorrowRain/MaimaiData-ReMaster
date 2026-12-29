@@ -457,8 +457,7 @@ private struct ScoreRecommendExcludedSheet: View {
                                             }
                                             .accessibilityLabel("恢复 \(entry.song.title) 的推荐")
                                         }
-                                        .padding(.horizontal, AppTheme.Space.m)
-                                        .padding(.vertical, AppTheme.Space.s)
+                                        .padding(.vertical, AppTheme.itemSpacing)
                                         .frame(maxWidth: .infinity, minHeight: AppTheme.rowMinHeight)
                                         .accessibilityElement(children: .contain)
 
@@ -474,7 +473,6 @@ private struct ScoreRecommendExcludedSheet: View {
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
             }
-            .appPageBackground()
             .navigationTitle("排除列表")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -493,6 +491,7 @@ private struct ScoreRecommendExcludedSheet: View {
             }
         }
         .statusToast(toast)
+        .appSheetContainer()
     }
 }
 
@@ -599,8 +598,7 @@ private struct RecommendChartRow: View {
             trailingView
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.leading, AppTheme.Space.m)
-        .padding(.vertical, AppTheme.Space.s)
+        .padding(.vertical, AppTheme.itemSpacing)
         .frame(maxWidth: .infinity, minHeight: AppTheme.rowMinHeight)
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)

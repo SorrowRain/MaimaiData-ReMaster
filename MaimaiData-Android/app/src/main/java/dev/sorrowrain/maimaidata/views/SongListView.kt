@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SearchOff
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -71,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppFavoriteButton
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
@@ -267,7 +269,7 @@ fun SongListScreen(
                                 store.syncNotice = null
                                 scope.launch {
                                     when (kind) {
-                                        DataSyncNotice.Kind.SONGS -> store.syncAllCatalogsAndRules(force = true)
+                                        DataSyncNotice.Kind.SONGS -> store.refreshCatalog(force = true)
                                         DataSyncNotice.Kind.STATS -> store.refreshChartStatsIfStale(force = true)
                                     }
                                 }
@@ -407,27 +409,35 @@ private fun SongListResults(
             }
         }
 
-        if (criteria.isActive) {
+        if (criteria.isActive || criteria.keyword.isNotBlank()) {
             item(key = "active_filter_summary") {
                 ActiveFilterSummaryCard(
                     criteria = criteria,
                     count = displayedSongs.size,
                     onUpdate = onUpdate,
                     onReset = {
-                        onUpdate(SongFilterCriteria(keyword = criteria.keyword))
+                        onUpdate(criteria.resettingFilters())
                     }
                 )
             }
         }
 
         when {
-            (store.isLoadingLocalData || store.isSyncingSongs) && store.songs.isEmpty() -> {
+            store.isLoadingLocalData && store.songs.isEmpty() -> {
                 item(key = "loading_placeholder") {
-                    AppLoadingState(
-                        message = if (store.isLoadingLocalData) {
-                            "正在读取曲库…"
-                        } else {
-                            "正在同步${store.serverRegion.shortName}曲库…"
+                    AppLoadingState(message = "正在读取曲库…")
+                }
+            }
+
+            store.songs.isEmpty() -> {
+                item(key = "empty_catalog") {
+                    AppEmptyState(
+                        icon = Icons.Rounded.Sync,
+                        title = "暂无曲库数据",
+                        description = "同步曲库后即可浏览与搜索曲目",
+                        action = {
+                            AppPrimaryButton(title = "立即拉取曲库", isLoading = store.isSyncingSongs,
+                                onClick = { onRetry(DataSyncNotice.Kind.SONGS) })
                         }
                     )
                 }
@@ -447,6 +457,12 @@ private fun SongListResults(
                             "在曲目详情页点击右上角心形按钮即可收藏"
                         } else {
                             "试试修改关键词或重置筛选条件"
+                        },
+                        action = {
+                            AppPrimaryButton(title = "清空搜索与筛选", onClick = {
+                                onUpdate(SongFilterCriteria())
+                                focusManager.clearFocus()
+                            })
                         }
                     )
                 }
@@ -638,84 +654,84 @@ private fun ActiveFilterSummaryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "已筛选 $count 首曲目",
+                    text = "共 $count 首曲目",
                     style = AppTheme.AppTypography.inlineAction,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                AppInlineButton(
-                    title = "重置",
-                    icon = Icons.Rounded.Refresh,
-                    onClick = onReset
-                )
+                if (criteria.isActive) {
+                    AppInlineButton(title = "清空筛选", icon = Icons.Rounded.Refresh, onClick = onReset)
+                }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (criteria.onlyFavorites) {
-                    AppCapsuleLabel(
-                        text = "仅看收藏",
-                        tint = AppTheme.favoritePink,
-                        style = CapsuleStyle.Filter,
-                        onRemove = { onUpdate(criteria.copy(onlyFavorites = false)) }
-                    )
-                }
-                ConstantChangeFilter.entries.forEach { filter ->
-                    if (filter in criteria.constantChangeFilters) {
+            if (criteria.isActive) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (criteria.onlyFavorites) {
                         AppCapsuleLabel(
-                            text = "定数调整 · ${filter.title}",
-                            tint = filter.difficulty.color,
+                            text = "仅看收藏",
+                            tint = AppTheme.favoritePink,
+                            style = CapsuleStyle.Filter,
+                            onRemove = { onUpdate(criteria.copy(onlyFavorites = false)) }
+                        )
+                    }
+                    ConstantChangeFilter.entries.forEach { filter ->
+                        if (filter in criteria.constantChangeFilters) {
+                            AppCapsuleLabel(
+                                text = "定数调整 · ${filter.title}",
+                                tint = filter.difficulty.color,
+                                style = CapsuleStyle.Filter,
+                                onRemove = {
+                                    onUpdate(criteria.copy(constantChangeFilters = criteria.constantChangeFilters - filter))
+                                }
+                            )
+                        }
+                    }
+                    if (criteria.sortOption != SongSortOption.DEFAULT_DESC) {
+                        AppCapsuleLabel(
+                            text = criteria.sortOption.label,
+                            style = CapsuleStyle.Filter,
+                            onRemove = { onUpdate(criteria.copy(sortOption = SongSortOption.DEFAULT_DESC)) }
+                        )
+                    }
+                    if (criteria.useExactDS) {
+                        AppCapsuleLabel(
+                            text = String.format(Locale.US, "定数 %.1f", criteria.exactDS),
                             style = CapsuleStyle.Filter,
                             onRemove = {
-                                onUpdate(criteria.copy(constantChangeFilters = criteria.constantChangeFilters - filter))
+                                onUpdate(criteria.copy(useExactDS = false, selectedLevel = "ALL"))
+                            }
+                        )
+                    } else if (criteria.selectedLevel != "ALL") {
+                        AppCapsuleLabel(
+                            text = "等级 ${criteria.selectedLevel}",
+                            style = CapsuleStyle.Filter,
+                            onRemove = { onUpdate(criteria.copy(selectedLevel = "ALL")) }
+                        )
+                    }
+                    criteria.selectedGenres.sorted().forEach { genre ->
+                        AppCapsuleLabel(
+                            text = genre,
+                            tint = MaimaiConstants.genreColors(genre).bg,
+                            style = CapsuleStyle.Filter,
+                            onRemove = {
+                                onUpdate(criteria.copy(selectedGenres = criteria.selectedGenres - genre))
                             }
                         )
                     }
-                }
-                if (criteria.sortOption != SongSortOption.DEFAULT_DESC) {
-                    AppCapsuleLabel(
-                        text = criteria.sortOption.label,
-                        style = CapsuleStyle.Filter,
-                        onRemove = { onUpdate(criteria.copy(sortOption = SongSortOption.DEFAULT_DESC)) }
-                    )
-                }
-                if (criteria.useExactDS) {
-                    AppCapsuleLabel(
-                        text = String.format(Locale.US, "定数 %.1f", criteria.exactDS),
-                        style = CapsuleStyle.Filter,
-                        onRemove = {
-                            onUpdate(criteria.copy(useExactDS = false, selectedLevel = "ALL"))
-                        }
-                    )
-                } else if (criteria.selectedLevel != "ALL") {
-                    AppCapsuleLabel(
-                        text = "等级 ${criteria.selectedLevel}",
-                        style = CapsuleStyle.Filter,
-                        onRemove = { onUpdate(criteria.copy(selectedLevel = "ALL")) }
-                    )
-                }
-                criteria.selectedGenres.sorted().forEach { genre ->
-                    AppCapsuleLabel(
-                        text = genre,
-                        tint = MaimaiConstants.genreColors(genre).bg,
-                        style = CapsuleStyle.Filter,
-                        onRemove = {
-                            onUpdate(criteria.copy(selectedGenres = criteria.selectedGenres - genre))
-                        }
-                    )
-                }
-                criteria.selectedVersions.sorted().forEach { ver ->
-                    AppCapsuleLabel(
-                        text = ver,
-                        style = CapsuleStyle.Filter,
-                        onRemove = {
-                            onUpdate(criteria.copy(selectedVersions = criteria.selectedVersions - ver))
-                        }
-                    )
+                    criteria.selectedVersions.sorted().forEach { ver ->
+                        AppCapsuleLabel(
+                            text = ver,
+                            style = CapsuleStyle.Filter,
+                            onRemove = {
+                                onUpdate(criteria.copy(selectedVersions = criteria.selectedVersions - ver))
+                            }
+                        )
+                    }
                 }
             }
         }

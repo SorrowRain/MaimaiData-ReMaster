@@ -13,7 +13,7 @@ struct MainTabView: View {
                 }
                 .tag(0)
 
-            RatingToolsView()
+            RatingToolsView(selectedTab: $selectedTab)
                 .tabItem {
                     Label("Rating 与查分", systemImage: "chart.bar.doc.horizontal")
                 }
@@ -161,30 +161,24 @@ private struct AppUpdateSheet: View {
                 }
             }
 
-            if !EdgeServiceConfig.builtIn().isConfigured {
-                Text("请前往 TestFlight 更新至最新版本")
-                    .font(AppTheme.Typography.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-            }
-
             VStack(spacing: AppTheme.Space.xs) {
-                if EdgeServiceConfig.builtIn().isConfigured, let url = URL(string: release.htmlURL) {
-                    AppPrimaryButton(title: "前往更新") {
-                        onDismiss()
-                        openURL(url)
-                    }
-                } else {
-                    AppPrimaryButton(title: "知道了", action: onDismiss)
+                AppPrimaryButton(title: "前往更新") {
+                    guard let url = URL(string: release.htmlURL) else { return }
+                    onDismiss()
+                    openURL(url)
                 }
 
-                Button(action: onIgnore) {
-                    Text("忽略此更新")
-                        .font(AppTheme.Typography.rowTitle)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .contentShape(Rectangle())
+                HStack {
+                    Button(action: onIgnore) {
+                        Text("忽略此版本").frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    Spacer()
+                    Button(action: onDismiss) {
+                        Text("稍后提醒").frame(minHeight: 44).contentShape(Rectangle())
+                    }
                 }
+                .font(AppTheme.Typography.rowTitle)
+                .foregroundStyle(.secondary)
                 .buttonStyle(.plain)
             }
         }

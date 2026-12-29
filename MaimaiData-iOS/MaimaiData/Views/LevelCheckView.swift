@@ -131,12 +131,17 @@ struct LevelCheckView: View {
                         description: Text("请前往「设置与数据 → 数据与缓存」点击检查更新")
                     )
                     .padding(.top, AppTheme.Space.xl)
-                } else if visibleGroups.isEmpty && totalChartCount > 0 {
-                    ContentUnavailableView(
-                        "已全部达成 \(effectiveDisplayMode.title)",
-                        systemImage: "checkmark.seal.fill",
-                        description: Text("本等级全部谱面均已达成该目标")
-                    )
+                } else if visibleGroups.isEmpty {
+                    let hasCharts = totalChartCount > 0
+                    AppEmptyState(
+                        icon: hasCharts ? "checkmark.seal.fill" : "magnifyingglass",
+                        title: hasCharts ? "已全部达成 \(effectiveDisplayMode.title)" : "暂无匹配曲目",
+                        description: hasCharts ? "本等级全部谱面均已达成该目标" : "本等级没有匹配谱面，请尝试其他选项"
+                    ) {
+                        if store.checklistOnlyUnfinished {
+                            AppPrimaryButton(title: "显示全部曲目") { store.checklistOnlyUnfinished = false }
+                        }
+                    }
                     .padding(.top, AppTheme.Space.xl)
                 } else {
                     ForEach(visibleGroups) { group in

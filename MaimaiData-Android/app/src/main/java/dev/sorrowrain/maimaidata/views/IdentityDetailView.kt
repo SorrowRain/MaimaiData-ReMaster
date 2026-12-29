@@ -40,6 +40,7 @@ import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
+import dev.sorrowrain.maimaidata.components.PlayerAvatarView
 import dev.sorrowrain.maimaidata.components.AppSecondaryButton
 import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppTextField
@@ -136,61 +137,60 @@ fun IdentityDetailScreen(
                     ) {
                         // 1. Summary Card
                         AppCard(padding = AppTheme.cardPadding) {
-                            Column(
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                PlayerAvatarView(identity)
+
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
                                 ) {
                                     Text(
                                         text = identity.primaryDisplayName,
                                         style = AppTheme.AppTypography.cardTitle,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
+                                        overflow = TextOverflow.Ellipsis
                                     )
-
-                                    if (isMultiProfile) {
-                                        if (isCurrent) {
-                                            AppCapsuleLabel(text = "当前", style = CapsuleStyle.Compact)
-                                        } else {
-                                            AppInlineButton(
-                                                title = "设为当前",
-                                                enabled = !store.isSyncingRecords,
-                                                modifier = Modifier.semantics {
-                                                    contentDescription = "将 ${identity.primaryDisplayName} 设为当前档案"
-                                                },
-                                                onClick = {
-                                                    store.switchIdentity(identity.id)
-                                                    toastState.show("已切换至 ${identity.primaryDisplayName}")
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-
-                                Text(
-                                    text = identity.lastSyncText() ?: "尚未同步",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-
-                        // 2. Sync Section
-                        AppGroupedSection(title = "同步成绩") {
-                            if (!identity.hasAnyChannel) {
-                                AppInsetGroup(padding = AppTheme.cardPadding) {
                                     Text(
-                                        text = "先在下方绑定一个账号",
+                                        text = identity.lastSyncText() ?: "尚未同步",
                                         style = AppTheme.AppTypography.caption,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+
+                                if (isMultiProfile) {
+                                    if (isCurrent) {
+                                        AppCapsuleLabel(text = "当前", style = CapsuleStyle.Compact)
+                                    } else {
+                                        AppInlineButton(
+                                            title = "设为当前",
+                                            enabled = !store.isSyncingRecords,
+                                            modifier = Modifier.semantics {
+                                                contentDescription = "将 ${identity.primaryDisplayName} 设为当前档案"
+                                            },
+                                            onClick = {
+                                                store.switchIdentity(identity.id)
+                                                toastState.show("已切换至 ${identity.primaryDisplayName}")
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // 2. Sync Section
+                        AppGroupedSection(title = "数据源与同步") {
+                            if (!identity.hasAnyChannel) {
+                                Text(
+                                    text = "先在下方绑定一个账号",
+                                    style = AppTheme.AppTypography.caption,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             } else {
                                 AppInsetGroup {
                                     when (val plan = identity.syncPlan) {
@@ -416,11 +416,7 @@ fun IdentityDetailScreen(
             channel = channel,
             targetIdentityId = normalizedId,
             onDismiss = { rebindChannel = null },
-            onCompleted = { msg -> toastState.show(msg, durationMs = 2000L) },
-            onWarningMessage = { msg ->
-                alertTitle = "档案已更新"
-                errorMessage = msg
-            }
+            onCompleted = { msg -> toastState.show(msg, durationMs = 2000L) }
         )
     }
 

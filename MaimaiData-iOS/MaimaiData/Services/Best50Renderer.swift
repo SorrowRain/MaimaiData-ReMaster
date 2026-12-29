@@ -23,107 +23,116 @@ enum Best50Renderer {
 
     // MARK: - Entry point
 
+    struct RenderResult {
+        let image: UIImage
+        let missingCoverCount: Int
+        let trophyBackfill: (name: String, color: String)?
+    }
+
+    private enum PrefetchedAsset: Sendable {
+        case cover(Int, UIImage?)
+        case icon(UIImage?)
+        case plate(UIImage?)
+        case trophy((name: String, color: String)?)
+        case deadline
+    }
+
     static func render(
         playerName: String,
         songsById: [Int: SongData],
         b35: [ProberRecord],
         b15: [ProberRecord],
         region: MaimaiConstants.ServerRegion = .cn,
-        decoration: PlayerDecoration = PlayerDecoration()
-    ) async -> UIImage? {
-        // Freeze every input before the first await so a profile/region switch
-        // mid-render can never mix another archive's data into this image.
-        // `region` is part of the frozen snapshot: it selects the top logo
-        // (CN `b50_logo_cn` 2027 vs overseas `b50_logo` CiRCLE PLUS), while
-        // scoring still follows the projected records.
-        let frozenPlayerName = playerName
-        let frozenSongsById = songsById
-        let frozenB35 = Array(b35.prefix(35))
-        let frozenB15 = Array(b15.prefix(15))
-        let frozenDecoration = decoration
-        let frozenRegion = region
+        decoration: PlayerDecoration = PlayerDecoration(),
+        onProgress: (Int, Int) async -> Void = { _, _ in }
+    ) async -> RenderResult? {
+        let b35 = Array(b35.prefix(35))
+        let b15 = Array(b15.prefix(15))
+        let records = b35 + b15
+        guard !records.isEmpty, !Task.isCancelled else { return nil }
 
-        let allRecords = frozenB35 + frozenB15
-        guard !allRecords.isEmpty else { return nil }
-
-        // Personal decoration is loaded at most once per render, concurrently
-        // with the cover prefetch below. Trophy metadata follows the order
-        // decoration (complete pair) → `TrophyMetadataCache` → LXNS network
-        // fetch (which then populates the cache); it is only consulted when
-        // the frozen decoration lacks a complete (name + valid color) pair.
-        let needsTrophyFetch = frozenDecoration.positiveTrophyId != nil
-            && (cleaned(frozenDecoration.trophyName) == nil
-                || validTrophyColorKey(frozenDecoration.trophyColor) == nil)
-        async let fetchedIcon = decorationImage(id: frozenDecoration.positiveIconId, isPlate: false)
-        async let fetchedPlate = decorationImage(id: frozenDecoration.positiveNameplateId, isPlate: true)
-        async let fetchedTrophy = trophyMetadata(id: needsTrophyFetch ? frozenDecoration.positiveTrophyId : nil)
-
-        // Prefetch covers concurrently with a strict per-cover timeout so B50 never hangs
+        let deadline = ContinuousClock.now + .seconds(12)
+        let coverCounts = records.reduce(into: [Int: Int]()) { $0[$1.songId, default: 0] += 1 }
+        var seenIds: Set<Int> = []
+        let uniqueIds = records.map(\.songId).filter { seenIds.insert($0).inserted }
+        var completed = 0
         var covers: [Int: UIImage] = [:]
-        let uniqueIds = Array(Set(allRecords.map(\.songId)))
+        var iconImage: UIImage?
+        var plateImage: UIImage?
+        var fetchedTrophy: (name: String, color: String)?
 
-        for id in uniqueIds {
-            if let song = frozenSongsById[id],
-               let mem = CoverImageCache.shared.cachedMemoryImage(for: song) {
-                covers[id] = mem
+        // One wall-clock budget for the entire prefetch, including queued covers and decorations.
+        // B50 bypasses shared in-flight jobs so cancellation reaches its URLSession requests.
+        await withTaskGroup(of: PrefetchedAsset.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                return .deadline
+            }
+            group.addTask {
+                let image = if let id = decoration.positiveIconId {
+                    await CoverImageCache.shared.loadPlayerIcon(iconId: id, coalescing: false)
+                } else { nil as UIImage? }
+                return .icon(image)
+            }
+            group.addTask {
+                let image = if let id = decoration.positiveNameplateId {
+                    await CoverImageCache.shared.loadPlayerPlate(plateId: id, coalescing: false)
+                } else { nil as UIImage? }
+                return .plate(image)
+            }
+            let needsTrophy = cleaned(decoration.trophyName) == nil || validTrophyColorKey(decoration.trophyColor) == nil
+            group.addTask { .trophy(await trophyMetadata(id: needsTrophy ? decoration.positiveTrophyId : nil)) }
+
+            var waiting = uniqueIds.makeIterator()
+            func enqueueCover() -> Bool {
+                guard !Task.isCancelled, ContinuousClock.now < deadline, let id = waiting.next() else { return false }
+                let song = songsById[id]
+                return group.addTaskUnlessCancelled {
+                    guard let song else { return .cover(id, nil) }
+                    return .cover(id, await CoverImageCache.shared.loadCover(song: song, coalescing: false))
+                }
+            }
+            var pending = 3
+            for _ in 0..<8 where enqueueCover() { pending += 1 }
+            while pending > 0, !Task.isCancelled, let asset = await group.next() {
+                pending -= 1
+                switch asset {
+                case let .cover(id, image):
+                    covers[id] = image
+                    completed += coverCounts[id, default: 0]
+                    await onProgress(completed, records.count)
+                    if enqueueCover() { pending += 1 }
+                case let .icon(image): iconImage = image
+                case let .plate(image): plateImage = image
+                case let .trophy(metadata): fetchedTrophy = metadata
+                case .deadline: return
+                }
             }
         }
-
-        let missingIds = uniqueIds.filter { covers[$0] == nil }
-        if !missingIds.isEmpty {
-            let maxConcurrency = 8
-            await withTaskGroup(of: (Int, UIImage?).self) { group in
-                var iterator = missingIds.makeIterator()
-                var inFlight = 0
-                while inFlight < maxConcurrency, let id = iterator.next() {
-                    guard let song = frozenSongsById[id] else { continue }
-                    inFlight += 1
-                    group.addTask {
-                        (id, await loadCoverWithTimeout(song: song, seconds: 8))
-                    }
-                }
-                for await (id, img) in group {
-                    if let img { covers[id] = img }
-                    while let nextId = iterator.next() {
-                        guard let song = frozenSongsById[nextId] else { continue }
-                        group.addTask {
-                            (nextId, await loadCoverWithTimeout(song: song, seconds: 8))
-                        }
-                        break
-                    }
-                }
-            }
-        }
-
-        let iconImage = await fetchedIcon
-        let plateImage = await fetchedPlate
-        let trophy = resolveTrophy(decoration: frozenDecoration, fetched: await fetchedTrophy)
-
-        let frozenCovers = covers
-        return await Task.detached(priority: .userInitiated) {
-            drawBest50Canvas(
-                playerName: frozenPlayerName,
-                covers: frozenCovers,
-                songsById: frozenSongsById,
-                b35: frozenB35,
-                b15: frozenB15,
-                decoration: frozenDecoration,
-                iconImage: iconImage,
-                plateImage: plateImage,
-                trophy: trophy,
-                region: frozenRegion
-            )
-        }.value
-    }
-
-    private static func decorationImage(id: Int?, isPlate: Bool) async -> UIImage? {
-        guard let id else { return nil }
-        // Persistent memory+disk cache shared with the settings page avatar
-        // (icon) — no per-render throwaway session any more.
-        if isPlate {
-            return await CoverImageCache.shared.loadPlayerPlate(plateId: id)
-        }
-        return await CoverImageCache.shared.loadPlayerIcon(iconId: id)
+        guard !Task.isCancelled else { return nil }
+        if completed < records.count { await onProgress(records.count, records.count) }
+        guard !Task.isCancelled else { return nil }
+        let trophy = resolveTrophy(decoration: decoration, fetched: fetchedTrophy)
+        let trophyBackfill = if let fetchedTrophy, let name = trophy.name,
+                                let color = validTrophyColorKey(decoration.trophyColor) ?? validTrophyColorKey(fetchedTrophy.color) {
+            (name: name, color: color)
+        } else { nil as (name: String, color: String)? }
+        let image = drawBest50Canvas(
+            playerName: playerName,
+            covers: covers,
+            songsById: songsById,
+            b35: b35,
+            b15: b15,
+            decoration: decoration,
+            iconImage: iconImage,
+            plateImage: plateImage,
+            trophy: trophy,
+            region: region
+        )
+        guard !Task.isCancelled else { return nil }
+        return RenderResult(image: image, missingCoverCount: records.filter { covers[$0.songId] == nil }.count,
+                            trophyBackfill: trophyBackfill)
     }
 
     /// Trophy resolution order: persistent cache (when complete) → network
@@ -142,46 +151,6 @@ enum Best50Renderer {
             return (name: cached.name, color: cached.color)
         }
         return nil
-    }
-
-    /// One-shot continuation box for the timeout race below: the first
-    /// resume wins, later resumes (from the losing side) are dropped.
-    private final class TimeoutContinuationBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<UIImage?, Never>?
-
-        init(_ continuation: CheckedContinuation<UIImage?, Never>) {
-            self.continuation = continuation
-        }
-
-        func resumeOnce(returning value: UIImage?) {
-            lock.lock()
-            let pending = continuation
-            continuation = nil
-            lock.unlock()
-            pending?.resume(returning: value)
-        }
-    }
-
-    /// Bounded cover load. A structured task group cannot abandon the
-    /// `CoverImageCache` load (its coalesced inner task is unstructured and
-    /// outlives cancellation), so race it against the timeout with a
-    /// one-shot continuation instead: this returns at `seconds` even if the
-    /// underlying fetch keeps running in the background (and may still seed
-    /// the shared cover cache when it eventually finishes).
-    private static func loadCoverWithTimeout(song: SongData, seconds: Double) async -> UIImage? {
-        await withCheckedContinuation { continuation in
-            let box = TimeoutContinuationBox(continuation)
-            let loadTask = Task {
-                let image = await CoverImageCache.shared.loadCover(song: song)
-                box.resumeOnce(returning: image)
-            }
-            Task {
-                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                box.resumeOnce(returning: nil)
-                loadTask.cancel()
-            }
-        }
     }
 
     // MARK: - Trophy resolution

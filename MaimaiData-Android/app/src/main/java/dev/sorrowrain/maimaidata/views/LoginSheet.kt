@@ -53,7 +53,7 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppPasteField
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppGroupedSection
+import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSecureField
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.AppTextField
@@ -71,8 +71,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun AddIdentitySheet(
     onDismiss: () -> Unit,
-    onCompleted: (String) -> Unit = {},
-    onWarningMessage: ((String) -> Unit)? = null
+    onCompleted: (String) -> Unit = {}
 ) {
     val store = LocalDataStore.current
     val navController = rememberNavController()
@@ -130,7 +129,7 @@ fun AddIdentitySheet(
                             onClose = requestClose
                         )
 
-                        AppGroupedSection(
+                        AppSectionCard(
                             title = "选择成绩来源",
                             subtitle = "添加后还可以在档案详情里继续绑定其他账号"
                         ) {
@@ -162,8 +161,7 @@ fun AddIdentitySheet(
                             onRequestClose = requestClose,
                             onDismiss = forceClose,
                             onSubmittingChange = { isSubmitting = it },
-                            onCompleted = onCompleted,
-                            onWarningMessage = onWarningMessage
+                            onCompleted = onCompleted
                         )
                     }
                 }
@@ -178,8 +176,7 @@ fun ChannelBindSheet(
     channel: SyncChannelKind,
     targetIdentityId: String?,
     onDismiss: () -> Unit,
-    onCompleted: (String) -> Unit = {},
-    onWarningMessage: ((String) -> Unit)? = null
+    onCompleted: (String) -> Unit = {}
 ) {
     val store = LocalDataStore.current
     var isSubmitting by remember { mutableStateOf(false) }
@@ -221,8 +218,7 @@ fun ChannelBindSheet(
                 onRequestClose = requestClose,
                 onDismiss = forceClose,
                 onSubmittingChange = { isSubmitting = it },
-                onCompleted = onCompleted,
-                onWarningMessage = onWarningMessage
+                onCompleted = onCompleted
             )
         }
     }
@@ -236,8 +232,7 @@ private fun ChannelBindFormContent(
     onRequestClose: () -> Unit,
     onDismiss: () -> Unit,
     onSubmittingChange: (Boolean) -> Unit,
-    onCompleted: (String) -> Unit,
-    onWarningMessage: ((String) -> Unit)?
+    onCompleted: (String) -> Unit
 ) {
     val store = LocalDataStore.current
     val context = LocalContext.current
@@ -255,7 +250,6 @@ private fun ChannelBindFormContent(
     var lxnsPersonalToken by remember { mutableStateOf("") }
 
     var isSubmitting by remember { mutableStateOf(false) }
-    var errorTitle by remember { mutableStateOf("授权或同步提示") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var shouldDismissAfterAlert by remember { mutableStateOf(false) }
 
@@ -264,14 +258,8 @@ private fun ChannelBindFormContent(
     }
 
     fun handleRecordSyncFailureAfterLogin(err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
-        if (onWarningMessage != null) {
-            onDismiss()
-            onWarningMessage(err.recoveryMessage)
-        } else {
-            shouldDismissAfterAlert = true
-            errorTitle = "档案已添加"
-            errorMessage = err.recoveryMessage
-        }
+        shouldDismissAfterAlert = true
+        errorMessage = err.recoveryMessage
     }
 
     LaunchedEffect(store, channel) {
@@ -287,10 +275,8 @@ private fun ChannelBindFormContent(
             } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
                 handleRecordSyncFailureAfterLogin(err)
             } catch (err: MaimaiAPIException) {
-                errorTitle = "授权或同步提示"
                 errorMessage = err.recoveryMessage
             } catch (err: Throwable) {
-                errorTitle = "授权或同步提示"
                 errorMessage = "落雪授权失败：${err.message ?: "请检查网络连接后重试"}"
             } finally {
                 isSubmitting = false
@@ -314,11 +300,11 @@ private fun ChannelBindFormContent(
                 onDismiss()
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
+                handleRecordSyncFailureAfterLogin(err)
             } catch (err: MaimaiAPIException) {
-                errorTitle = "绑定或同步提示"
                 errorMessage = err.recoveryMessage
             } catch (err: Throwable) {
-                errorTitle = "绑定或同步提示"
                 errorMessage = err.message ?: "国服直连绑定失败"
             } finally {
                 isSubmitting = false
@@ -341,11 +327,11 @@ private fun ChannelBindFormContent(
                 onDismiss()
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
+                handleRecordSyncFailureAfterLogin(err)
             } catch (err: MaimaiAPIException) {
-                errorTitle = "授权或同步提示"
                 errorMessage = err.recoveryMessage
             } catch (err: Throwable) {
-                errorTitle = "授权或同步提示"
                 errorMessage = "验证失败：${err.message ?: "网络异常"}\n请检查网络连接或个人密钥是否正确。"
             } finally {
                 isSubmitting = false
@@ -371,10 +357,8 @@ private fun ChannelBindFormContent(
             } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
                 handleRecordSyncFailureAfterLogin(err)
             } catch (err: MaimaiAPIException) {
-                errorTitle = "授权或同步提示"
                 errorMessage = err.recoveryMessage
             } catch (err: Throwable) {
-                errorTitle = "授权或同步提示"
                 errorMessage = "登录失败：${err.message ?: "网络异常"}\n请检查网络连接后重试。"
             } finally {
                 isSubmitting = false
@@ -396,11 +380,11 @@ private fun ChannelBindFormContent(
                 onDismiss()
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
+                handleRecordSyncFailureAfterLogin(err)
             } catch (err: MaimaiAPIException) {
-                errorTitle = "授权或同步提示"
                 errorMessage = err.recoveryMessage
             } catch (err: Throwable) {
-                errorTitle = "授权或同步提示"
                 errorMessage = "验证失败：${err.message ?: "网络异常"}\n请检查成绩导入密钥是否正确。"
             } finally {
                 isSubmitting = false
@@ -422,7 +406,7 @@ private fun ChannelBindFormContent(
 
         when (channel) {
             SyncChannelKind.SELF_HOSTED -> {
-                AppGroupedSection(
+                AppSectionCard(
                     title = "玩家二维码",
                     subtitle = "用相机扫描，或在微信里长按识别后粘贴文本"
                 ) {
@@ -449,7 +433,7 @@ private fun ChannelBindFormContent(
 
             SyncChannelKind.LXNS -> {
                 if (!secondaryStep) {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "连接落雪咖啡屋",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -457,13 +441,12 @@ private fun ChannelBindFormContent(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                         ) {
-                            AppInsetGroup(padding = AppTheme.Space.m) {
-                                Text(
-                                    text = "将跳转到落雪网页登录，并授权读取和上传成绩。",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "将跳转到落雪网页登录，并授权读取和上传成绩。",
+                                style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
                             AppPrimaryButton(
                                 title = if (isSubmitting) "正在授权并同步…" else "前往落雪授权",
@@ -476,10 +459,8 @@ private fun ChannelBindFormContent(
                                         val authorizeUrl = store.beginLXNSOAuth(targetIdentityId)
                                         CustomTabOAuthLauncher.launch(context, authorizeUrl)
                                     } catch (err: MaimaiAPIException) {
-                                        errorTitle = "授权或同步提示"
                                         errorMessage = err.recoveryMessage
                                     } catch (err: Throwable) {
-                                        errorTitle = "授权或同步提示"
                                         errorMessage = "无法打开授权页面：${err.message ?: "请检查系统浏览器设置"}"
                                     }
                                 }
@@ -497,7 +478,7 @@ private fun ChannelBindFormContent(
                         }
                     }
                 } else {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "连接落雪咖啡屋",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -536,7 +517,7 @@ private fun ChannelBindFormContent(
 
             SyncChannelKind.DIVING_FISH -> {
                 if (!secondaryStep) {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "连接水鱼查分器",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -586,7 +567,7 @@ private fun ChannelBindFormContent(
                         }
                     }
                 } else {
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "连接水鱼查分器",
                         subtitle = "凭据仅加密保存在本机"
                     ) {
@@ -602,13 +583,12 @@ private fun ChannelBindFormContent(
                                 keyboardActions = KeyboardActions(onDone = { submitDivingFishImportToken() })
                             )
 
-                            AppInsetGroup(padding = AppTheme.Space.m) {
-                                Text(
-                                    text = "成绩导入密钥可同时用于获取和上传成绩。",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "成绩导入密钥可同时用于获取和上传成绩。",
+                                style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
                             AppPrimaryButton(
                                 title = if (isSubmitting) "正在验证并同步…" else "验证并绑定",
@@ -625,7 +605,7 @@ private fun ChannelBindFormContent(
     }
 
     AppErrorDialog(
-        title = errorTitle,
+        title = "绑定或同步提示",
         message = errorMessage,
         onDismiss = {
             errorMessage = null
@@ -752,7 +732,7 @@ fun FullSyncSheet(
                     enabled = !isSubmitting
                 )
 
-                AppGroupedSection(
+                AppSectionCard(
                     title = "玩家二维码",
                     subtitle = subtitle
                 ) {

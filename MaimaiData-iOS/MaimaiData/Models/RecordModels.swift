@@ -464,6 +464,8 @@ struct SongFilterCriteria: Equatable {
     var constantChangeFilters: Set<ConstantChangeFilter> = []
     var sortOption: SongSortOption = .defaultDesc
 
+    func resettingFilters() -> Self { Self(keyword: keyword) }
+
     var isActive: Bool {
         !selectedGenres.isEmpty ||
         !selectedVersions.isEmpty ||

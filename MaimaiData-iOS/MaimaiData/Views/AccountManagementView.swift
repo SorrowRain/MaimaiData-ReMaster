@@ -78,15 +78,14 @@ struct AccountManagementView: View {
     }
 
     private var identitiesSection: some View {
-        AppGroupedSection(title: "成绩档案") {
+        AppCard {
             if store.identities.isEmpty {
-                AppInsetGroup(padding: AppTheme.cardPadding) {
-                    Text("还没有成绩档案，点击下方按钮添加")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text("还没有成绩档案，点击下方按钮添加")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                AppInsetGroup(style: isMultiProfile ? .filled : .plain) {
+                AppInsetGroup {
                     VStack(spacing: 0) {
                         ForEach(Array(store.identities.enumerated()), id: \.element.id) { idx, identity in
                             if idx > 0 {
@@ -137,10 +136,8 @@ struct AccountManagementView: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-                .padding(.trailing, AppTheme.Space.m)
             }
         }
-        .appInsetRowHighlight(isCurrent)
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 }

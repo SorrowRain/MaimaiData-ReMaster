@@ -3,6 +3,16 @@ import XCTest
 @testable import MaimaiData
 
 final class SyncEngineAndIdentityTests: XCTestCase {
+    func testRecordSyncFailureMessageIgnoresCancellationAndBusyResponses() {
+        XCTAssertNil(DataStore.recordSyncFailureMessage(CancellationError()))
+        XCTAssertNil(DataStore.recordSyncFailureMessage(URLError(.cancelled)))
+        XCTAssertNil(DataStore.recordSyncFailureMessage(MaimaiAPIError.syncInProgress))
+        XCTAssertNil(DataStore.recordSyncFailureMessage(MaimaiAPIError.backendError(
+            statusCode: 409, code: "SYNC_IN_PROGRESS", message: "busy", retryAfterSec: nil
+        )))
+        XCTAssertEqual(DataStore.recordSyncFailureMessage(MaimaiAPIError.unauthorized("请重新登录")), "请重新登录")
+    }
+
     func testBootstrapReleaseBuildCompatibilityAndMerge() throws {
         let oldPayload = #"{"latestRelease":{"version":"1.2.4","notes":"old"}}"#
         let newPayload = #"{"latestRelease":{"version":"1.2.4","notes":"new","build":11}}"#

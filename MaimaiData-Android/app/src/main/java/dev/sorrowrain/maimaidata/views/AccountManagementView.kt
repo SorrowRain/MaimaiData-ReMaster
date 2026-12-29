@@ -26,18 +26,14 @@ import androidx.compose.ui.semantics.semantics
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppConfirmDialog
-import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
-import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.StatusToastHost
-import dev.sorrowrain.maimaidata.components.appInsetRowHighlight
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
@@ -53,7 +49,6 @@ fun AccountManagementScreen(
 
     var showAddSheet by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
-    var warningMessage by remember { mutableStateOf<String?>(null) }
     val isMultiProfile = store.identities.size > 1
 
     AppPageBackground {
@@ -110,17 +105,16 @@ fun AccountManagementScreen(
                         }
                     }
 
-                    AppGroupedSection(title = "成绩档案") {
+                    AppCard {
                         if (store.identities.isEmpty()) {
-                            AppInsetGroup(padding = AppTheme.cardPadding) {
-                                Text(
-                                    text = "还没有成绩档案，点击下方按钮添加",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            Text(
+                                text = "还没有成绩档案，点击下方按钮添加",
+                                style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         } else {
-                            AppInsetGroup(style = if (isMultiProfile) AppInsetStyle.Filled else AppInsetStyle.Plain) {
+                            AppInsetGroup {
                                 store.identities.forEachIndexed { idx, identity ->
                                     if (idx > 0) {
                                         AppInsetDivider()
@@ -131,13 +125,11 @@ fun AccountManagementScreen(
                                     AppInsetRow(
                                         title = identity.primaryDisplayName,
                                         showsChevron = true,
-                                        modifier = Modifier
-                                            .appInsetRowHighlight(isCurrent)
-                                            .semantics {
-                                                if (isCurrent) {
-                                                    selected = true
-                                                }
-                                            },
+                                        modifier = Modifier.semantics {
+                                            if (isCurrent) {
+                                                selected = true
+                                            }
+                                        },
                                         onClick = { onOpenIdentityDetail(identity.id) },
                                         trailing = when {
                                             isCurrent -> {
@@ -189,8 +181,7 @@ fun AccountManagementScreen(
     if (showAddSheet) {
         AddIdentitySheet(
             onDismiss = { showAddSheet = false },
-            onCompleted = { msg -> toastState.show(msg, durationMs = 2000L) },
-            onWarningMessage = { msg -> warningMessage = msg }
+            onCompleted = { msg -> toastState.show(msg, durationMs = 2000L) }
         )
     }
 
@@ -208,10 +199,4 @@ fun AccountManagementScreen(
             onDismiss = { showResetConfirm = false }
         )
     }
-
-    AppErrorDialog(
-        title = "档案已添加",
-        message = warningMessage,
-        onDismiss = { warningMessage = null }
-    )
 }

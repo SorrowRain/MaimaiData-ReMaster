@@ -3,7 +3,6 @@ import SwiftUI
 struct SearchFilterSheet: View {
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Binding var criteria: SongFilterCriteria
 
     @State private var draft: SongFilterCriteria = SongFilterCriteria()
@@ -26,18 +25,16 @@ struct SearchFilterSheet: View {
         MaimaiConstants.baseIntegerLevel(forLevelIndex: currentLevelIndex)
     }
 
-    private var isLargeFont: Bool {
-        dynamicTypeSize >= .xxLarge
-    }
-
     var body: some View {
+        let matchCount = store.songMatchCount(criteria: SongFilter.prunedCriteria(draft, for: store.serverRegion))
+        let applyTitle = "应用筛选（\(matchCount) 首）"
         let isLevel15 = currentLevelIndex > 0 && baseIntegerLevel >= MaimaiConstants.maxLevelInteger
 
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
                     // 1. 等级 / 定数双滑块 + 排序
-                    AppGroupedSection(title: levelHeaderText) {
+                    AppSectionCard(title: levelHeaderText) {
                         Menu {
                             Picker("排序", selection: $draft.sortOption) {
                                 ForEach(SongSortOption.allCases) { opt in
@@ -81,7 +78,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 2. 分类
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "歌曲分类",
                         subtitle: draft.selectedGenres.isEmpty ? "默认包含除宴会场外的全部分类" : "已选 \(draft.selectedGenres.count) 项"
                     ) {
@@ -105,7 +102,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 3. 版本
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "收录版本",
                         subtitle: draft.selectedVersions.isEmpty ? "全部版本" : "已选 \(draft.selectedVersions.count) 个版本"
                     ) {
@@ -129,7 +126,7 @@ struct SearchFilterSheet: View {
                     }
 
                     // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
-                    AppGroupedSection(
+                    AppSectionCard(
                         title: "定数调整",
                         subtitle: draft.constantChangeFilters.isEmpty ? nil : "已选 \(draft.constantChangeFilters.count) 项"
                     ) {
@@ -171,25 +168,12 @@ struct SearchFilterSheet: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     AppInsetDivider()
-                    Group {
-                        if isLargeFont {
-                            VStack(spacing: AppTheme.Space.s) {
-                                AppPrimaryButton(title: "应用筛选", icon: "checkmark") {
-                                    criteria = SongFilter.prunedCriteria(draft, for: store.serverRegion)
-                                    dismiss()
-                                }
-                                AppSecondaryButton(title: "重置选项", action: resetDraft)
-                            }
-                        } else {
-                            HStack(spacing: AppTheme.Space.m) {
-                                AppSecondaryButton(title: "重置选项", action: resetDraft)
-
-                                AppPrimaryButton(title: "应用筛选", icon: "checkmark") {
-                                    criteria = SongFilter.prunedCriteria(draft, for: store.serverRegion)
-                                    dismiss()
-                                }
-                            }
+                    VStack(spacing: AppTheme.Space.s) {
+                        AppPrimaryButton(title: applyTitle, icon: "checkmark") {
+                            criteria = SongFilter.prunedCriteria(draft, for: store.serverRegion)
+                            dismiss()
                         }
+                        AppSecondaryButton(title: "重置选项", action: resetDraft)
                     }
                     .padding(.horizontal, AppTheme.pagePadding)
                     .padding(.top, AppTheme.itemSpacing)
@@ -275,10 +259,7 @@ struct SearchFilterSheet: View {
     }
 
     private func resetDraft() {
-        var reset = SongFilterCriteria()
-        reset.keyword = draft.keyword
-        reset.onlyFavorites = draft.onlyFavorites
-        draft = reset
+        draft = draft.resettingFilters()
         levelSliderIndex = 0
         decSliderIndex = 0
         preferredDecIdx = 0

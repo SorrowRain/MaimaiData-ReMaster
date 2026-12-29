@@ -51,6 +51,55 @@ object SongFilter {
         enableAliasSearch: Boolean = true,
         enableCharterSearch: Boolean = false
     ): List<SongData> {
+        val matched = matches(songs, criteria, region, favoriteIds, enableAliasSearch, enableCharterSearch)
+        val filtered = matched.map { it.first }
+        return when (criteria.sortOption) {
+            SongSortOption.DEFAULT_DESC ->
+                if (normalizeSearchText(criteria.keyword).isNotEmpty()) {
+                    matched.sortedWith { a, b ->
+                        if (a.second.tier != b.second.tier) {
+                            return@sortedWith a.second.tier.compareTo(b.second.tier)
+                        }
+                        if (a.second.matchedLength != b.second.matchedLength) {
+                            return@sortedWith a.second.matchedLength.compareTo(b.second.matchedLength)
+                        }
+                        SongData.defaultSortComparator.compare(a.first, b.first)
+                    }.map { it.first }
+                } else {
+                    filtered.sortedWith(SongData.defaultSortComparator)
+                }
+            SongSortOption.EXPERT_ASC ->
+                filtered.sortedBy { it.ds.getOrElse(2) { 0.0 } }
+            SongSortOption.EXPERT_DESC ->
+                filtered.sortedByDescending { it.ds.getOrElse(2) { 0.0 } }
+            SongSortOption.MASTER_ASC ->
+                filtered.sortedBy { it.ds.getOrElse(3) { 0.0 } }
+            SongSortOption.MASTER_DESC ->
+                filtered.sortedByDescending { it.ds.getOrElse(3) { 0.0 } }
+            SongSortOption.REMASTER_ASC ->
+                filtered.sortedWith { a, b -> compareRemaster(a, b, ascending = true) }
+            SongSortOption.REMASTER_DESC ->
+                filtered.sortedWith { a, b -> compareRemaster(a, b, ascending = false) }
+        }
+    }
+
+    fun matchCount(
+        songs: List<SongData>,
+        criteria: SongFilterCriteria,
+        region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
+        favoriteIds: Set<String> = emptySet(),
+        enableAliasSearch: Boolean = true,
+        enableCharterSearch: Boolean = false
+    ): Int = matches(songs, criteria, region, favoriteIds, enableAliasSearch, enableCharterSearch).size
+
+    private fun matches(
+        songs: List<SongData>,
+        criteria: SongFilterCriteria,
+        region: MaimaiConstants.ServerRegion,
+        favoriteIds: Set<String>,
+        enableAliasSearch: Boolean,
+        enableCharterSearch: Boolean
+    ): List<Pair<SongData, KeywordMatchRank>> {
         val rawQuery = criteria.keyword.trim()
         val query = normalizeSearchText(criteria.keyword)
         val queryNumericId = query.toIntOrNull()?.takeIf { it > 0 }
@@ -63,7 +112,9 @@ object SongFilter {
         val levelFilter = if (criteria.useExactDS) null else criteria.selectedLevel
         val seqDiff = criteria.sortOption.filterDifficulty
 
-        val matched: List<Pair<SongData, KeywordMatchRank>> = songs.mapNotNull { song ->
+        val constantChangeIndices = criteria.constantChangeFilters.flatMap { it.difficultyIndices }.toSet()
+
+        return songs.mapNotNull { song ->
             if (song.isDisabled == true) {
                 return@mapNotNull null
             }
@@ -87,10 +138,7 @@ object SongFilter {
             if (criteria.constantChangeFilters.isNotEmpty()) {
                 // OR semantics: a song matches when any selected difficulty
                 // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
-                val targetIndices = criteria.constantChangeFilters
-                    .flatMap { it.difficultyIndices }
-                    .toSet()
-                if (!song.hasConstantChange(targetIndices)) {
+                if (!song.hasConstantChange(constantChangeIndices)) {
                     return@mapNotNull null
                 }
             }
@@ -121,36 +169,6 @@ object SongFilter {
             }
 
             song to rank
-        }
-
-        val filtered = matched.map { it.first }
-        return when (criteria.sortOption) {
-            SongSortOption.DEFAULT_DESC ->
-                if (query.isNotEmpty()) {
-                    matched.sortedWith { a, b ->
-                        if (a.second.tier != b.second.tier) {
-                            return@sortedWith a.second.tier.compareTo(b.second.tier)
-                        }
-                        if (a.second.matchedLength != b.second.matchedLength) {
-                            return@sortedWith a.second.matchedLength.compareTo(b.second.matchedLength)
-                        }
-                        SongData.defaultSortComparator.compare(a.first, b.first)
-                    }.map { it.first }
-                } else {
-                    filtered.sortedWith(SongData.defaultSortComparator)
-                }
-            SongSortOption.EXPERT_ASC ->
-                filtered.sortedBy { it.ds.getOrElse(2) { 0.0 } }
-            SongSortOption.EXPERT_DESC ->
-                filtered.sortedByDescending { it.ds.getOrElse(2) { 0.0 } }
-            SongSortOption.MASTER_ASC ->
-                filtered.sortedBy { it.ds.getOrElse(3) { 0.0 } }
-            SongSortOption.MASTER_DESC ->
-                filtered.sortedByDescending { it.ds.getOrElse(3) { 0.0 } }
-            SongSortOption.REMASTER_ASC ->
-                filtered.sortedWith { a, b -> compareRemaster(a, b, ascending = true) }
-            SongSortOption.REMASTER_DESC ->
-                filtered.sortedWith { a, b -> compareRemaster(a, b, ascending = false) }
         }
     }
 

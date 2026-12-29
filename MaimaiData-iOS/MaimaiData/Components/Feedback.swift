@@ -224,3 +224,109 @@ struct AppNoticeBanner: View {
         }
     }
 }
+
+/// Standard empty state with a primary recovery action.
+struct AppEmptyState<Action: View>: View {
+    let icon: String
+    let title: String
+    let description: String
+    @ViewBuilder let action: () -> Action
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(title, systemImage: icon)
+        } description: {
+            Text(description)
+                .font(AppTheme.Typography.caption)
+        } actions: {
+            action()
+        }
+    }
+}
+
+/// Compact status for the current score profile. The parent owns navigation and sync.
+struct SyncHealthLine: View {
+    let identity: PlayerIdentity?
+    let credentialLoadFailed: Bool
+    let isSyncing: Bool
+    let hasSyncFailure: Bool
+    var onOpenIdentity: (() -> Void)? = nil
+    var onOpenAccounts: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var showsProgress = true
+
+    private var status: (text: String, tint: Color, isLoading: Bool, action: (() -> Void)?) {
+        if credentialLoadFailed { return ("档案存储异常", AppTheme.destructive, false, onOpenAccounts) }
+        if isSyncing {
+            if showsProgress { return ("正在同步…", .secondary, true, nil) }
+            return (identity?.lastSyncText() ?? "尚未同步", .secondary, false, nil)
+        }
+        if hasSyncFailure, let identity {
+            let text: String
+            if let epoch = identity.lastSyncedAtEpochMs, epoch > 0 {
+                let day = Date(timeIntervalSince1970: Double(epoch) / 1000)
+                let parts = Calendar.current.dateComponents([.month, .day], from: day)
+                let shortDate = String(format: "%02d-%02d", parts.month ?? 1, parts.day ?? 1)
+                text = "同步失败 · 显示 \(shortDate) 成绩"
+            } else {
+                text = "同步失败 · 点击重试"
+            }
+            return (text, AppTheme.destructive, false, onRetry ?? onOpenIdentity)
+        }
+        guard let identity else { return ("尚未同步", .secondary, false, nil) }
+        if !identity.hasAnyChannel { return ("未绑定数据源", AppTheme.warning, false, onOpenIdentity) }
+        let lastSync = identity.lastSyncText() ?? "尚未同步"
+        if identity.needsLXNSReauthForWrite {
+            return ("\(lastSync) · 上传需重新登录", AppTheme.warning, false, onOpenIdentity)
+        }
+        return (lastSync, .secondary, false, nil)
+    }
+
+    var body: some View {
+        let status = status
+        let label = HStack(spacing: AppTheme.Space.xs) {
+            if status.isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityHidden(true)
+            } else if status.tint != .secondary {
+                Circle()
+                    .fill(status.tint)
+                    .frame(width: AppTheme.Space.xs, height: AppTheme.Space.xs)
+                    .accessibilityHidden(true)
+            }
+            Text(status.text)
+                .font(AppTheme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+
+        if let action = status.action {
+            Button(action: action) { label }
+                .buttonStyle(.plain)
+        } else {
+            label
+        }
+    }
+}
+
+/// Copy-only interaction: no tap action and no contextual menu.
+struct CopyableContextModifier: ViewModifier {
+    let value: String?
+    let label: String
+    let onCopy: (String, String) -> Void
+
+    func body(content: Content) -> some View {
+        if let value, !value.isEmpty {
+            content
+                .contentShape(Rectangle())
+                .onLongPressGesture { onCopy(value, label) }
+                .accessibilityAction(named: Text("复制\(label)")) { onCopy(value, label) }
+        } else {
+            content
+        }
+    }
+}

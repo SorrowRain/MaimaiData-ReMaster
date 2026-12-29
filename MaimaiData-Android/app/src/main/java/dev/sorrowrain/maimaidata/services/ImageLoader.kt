@@ -22,6 +22,8 @@ import coil3.ImageLoader
 import coil3.compose.AsyncImage
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
+import coil3.network.NetworkHeaders
+import coil3.network.httpHeaders
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
 import coil3.request.ImageRequest
@@ -35,6 +37,7 @@ import dev.sorrowrain.maimaidata.models.SongData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toOkioPath
 import java.io.File
@@ -48,6 +51,7 @@ object CoverImageManager {
     private const val DISK_CACHE_DIR = "song_covers"
     private const val MAX_DISK_CACHE_BYTES = 256L * 1024L * 1024L
     private const val AMBIENT_SIZE = 24
+    private const val DEADLINE_HEADER = "X-Internal-Image-Deadline"
     private val ambientMemory = LruCache<Pair<String, String>, Bitmap>(256)
 
     @Volatile
@@ -80,7 +84,17 @@ object CoverImageManager {
         val cacheDir = File(appContext.cacheDir, DISK_CACHE_DIR)
         return ImageLoader.Builder(appContext)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { coverHttpClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = {
+                    Call.Factory { request ->
+                        val deadline = request.header(DEADLINE_HEADER)?.toLongOrNull()
+                        val cleanRequest = if (deadline == null) request else request.newBuilder().removeHeader(DEADLINE_HEADER).build()
+                        coverHttpClient.newCall(cleanRequest).also { call ->
+                            if (deadline != null) {
+                                call.timeout().timeout((deadline - System.nanoTime()).coerceAtLeast(1L), TimeUnit.NANOSECONDS)
+                            }
+                        }
+                    }
+                }))
             }
             .memoryCachePolicy(CachePolicy.ENABLED)
             .memoryCache {
@@ -177,14 +191,14 @@ object CoverImageManager {
 
     fun playerFrameURLs(frameId: Int): List<String> = listOf(playerFrameUrl(frameId))
 
-    suspend fun loadPlayerIconBitmap(context: Context, iconId: Int): Bitmap? {
+    suspend fun loadPlayerIconBitmap(context: Context, iconId: Int, deadlineNanos: Long? = null): Bitmap? {
         if (iconId <= 0) return null
-        return loadDecorationBitmap(context, playerIconCacheKey(iconId), playerIconURLs(iconId))
+        return loadDecorationBitmap(context, playerIconCacheKey(iconId), playerIconURLs(iconId), deadlineNanos)
     }
 
-    suspend fun loadPlayerPlateBitmap(context: Context, plateId: Int): Bitmap? {
+    suspend fun loadPlayerPlateBitmap(context: Context, plateId: Int, deadlineNanos: Long? = null): Bitmap? {
         if (plateId <= 0) return null
-        return loadDecorationBitmap(context, playerPlateCacheKey(plateId), playerPlateURLs(plateId))
+        return loadDecorationBitmap(context, playerPlateCacheKey(plateId), playerPlateURLs(plateId), deadlineNanos)
     }
 
     suspend fun loadPlayerFrameBitmap(context: Context, frameId: Int): Bitmap? {
@@ -192,7 +206,18 @@ object CoverImageManager {
         return loadDecorationBitmap(context, playerFrameCacheKey(frameId), playerFrameURLs(frameId))
     }
 
-    private suspend fun loadDecorationBitmap(context: Context, cacheKey: String, urls: List<String>): Bitmap? =
+    private fun ImageRequest.Builder.withDeadline(deadlineNanos: Long?): ImageRequest.Builder = apply {
+        if (deadlineNanos != null) {
+            httpHeaders(NetworkHeaders.Builder().set(DEADLINE_HEADER, deadlineNanos.toString()).build())
+        }
+    }
+
+    private suspend fun loadDecorationBitmap(
+        context: Context,
+        cacheKey: String,
+        urls: List<String>,
+        deadlineNanos: Long? = null
+    ): Bitmap? =
         withContext(Dispatchers.IO) {
             if (urls.isEmpty()) return@withContext null
             val appContext = context.applicationContext
@@ -203,6 +228,7 @@ object CoverImageManager {
                         .data(url)
                         .memoryCacheKey(cacheKey)
                         .diskCacheKey(cacheKey)
+                        .withDeadline(deadlineNanos)
                         .build()
                     val result = loader.execute(request)
                     if (result is SuccessResult) {
@@ -228,7 +254,8 @@ object CoverImageManager {
     suspend fun loadCoverBitmap(
         context: Context,
         song: SongData,
-        targetPx: Int = 200
+        targetPx: Int = 200,
+        deadlineNanos: Long? = null
     ): Bitmap? = withContext(Dispatchers.IO) {
         val appContext = context.applicationContext
         val loader = imageLoader(appContext)
@@ -242,6 +269,7 @@ object CoverImageManager {
                     .data(url)
                     .memoryCacheKey(memKey)
                     .diskCacheKey(song.coverCacheKey)
+                    .withDeadline(deadlineNanos)
                 if (targetPx > 0) {
                     requestBuilder.size(Size(targetPx, targetPx))
                 }

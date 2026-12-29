@@ -322,6 +322,8 @@ data class SongFilterCriteria(
     val constantChangeFilters: Set<ConstantChangeFilter> = emptySet(),
     val sortOption: SongSortOption = SongSortOption.DEFAULT_DESC
 ) {
+    fun resettingFilters() = SongFilterCriteria(keyword = keyword)
+
     /** Never include `keyword` here — prevents CJK IME composition flicker on the active-filter bar. */
     val isActive: Boolean
         get() = selectedGenres.isNotEmpty() ||

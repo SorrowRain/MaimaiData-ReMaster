@@ -13,17 +13,18 @@ import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlayerDecoration
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.text.BreakIterator
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 /**
  * CiRCLE-style Best 50 offscreen renderer.
@@ -51,6 +52,12 @@ object Best50Renderer {
 
     // MARK: - Entry point
 
+    data class RenderResult(
+        val image: Bitmap,
+        val missingCoverCount: Int,
+        val trophyBackfill: Pair<String, String>?
+    )
+
     suspend fun render(
         context: Context,
         playerName: String,
@@ -58,96 +65,89 @@ object Best50Renderer {
         b35: List<ProberRecord>,
         b15: List<ProberRecord>,
         region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
-        decoration: PlayerDecoration = PlayerDecoration()
-    ): Bitmap? {
-        // Freeze every input before the first await so a profile/region switch
-        // mid-render can never mix another archive's data into this image.
-        // `region` is part of the frozen snapshot: it selects the top logo
-        // (CN `b50_logo_cn` 2027 vs overseas `b50_logo` CiRCLE PLUS), while
-        // scoring still follows the projected records.
-        val frozenPlayerName = playerName
-        val frozenSongsById = songsById
-        val frozenB35 = b35.take(35)
-        val frozenB15 = b15.take(15)
-        val frozenDecoration = decoration
-        val frozenRegion = region
-
-        val allRecords = frozenB35 + frozenB15
-        if (allRecords.isEmpty()) return null
+        decoration: PlayerDecoration = PlayerDecoration(),
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): RenderResult? {
+        val oldRecords = b35.take(35)
+        val newRecords = b15.take(15)
+        val records = oldRecords + newRecords
+        if (records.isEmpty()) return null
 
         val appContext = context.applicationContext
+        val coverCounts = records.groupingBy { it.songId }.eachCount()
+        val covers = mutableMapOf<Int, Bitmap>()
+        var completed = 0
+        var iconImage: Bitmap? = null
+        var plateImage: Bitmap? = null
+        var fetchedTrophy: Pair<String, String>? = null
 
-        // Personal decoration is loaded at most once per render, concurrently
-        // with the cover prefetch below. Trophy metadata follows the order
-        // decoration (complete pair) → `TrophyMetadataCache` → LXNS network
-        // fetch (which then populates the cache); it is only consulted when
-        // the frozen decoration lacks a complete (name + valid color) pair.
-        val needsTrophyFetch = frozenDecoration.positiveTrophyId != null &&
-            (cleaned(frozenDecoration.trophyName) == null ||
-                validTrophyColorKey(frozenDecoration.trophyColor) == null)
-
-        val (iconImage, plateImage, fetchedTrophy, covers) = coroutineScope {
-            val iconDeferred = async(Dispatchers.IO) {
-                decorationImage(appContext, frozenDecoration.positiveIconId, isPlate = false)
-            }
-            val plateDeferred = async(Dispatchers.IO) {
-                decorationImage(appContext, frozenDecoration.positiveNameplateId, isPlate = true)
-            }
-            val trophyDeferred = async(Dispatchers.IO) {
-                trophyMetadata(appContext, if (needsTrophyFetch) frozenDecoration.positiveTrophyId else null)
-            }
-
-            // Prefetch covers concurrently with a strict per-cover timeout so B50 never hangs.
-            val uniqueIds = allRecords.map { it.songId }.distinct()
-            val semaphore = Semaphore(8)
-            val fetchedPairs = uniqueIds.map { songId ->
-                async(Dispatchers.IO) {
-                    val song = frozenSongsById[songId] ?: return@async songId to null
-                    val bmp = semaphore.withPermit {
-                        withTimeoutOrNull(8_000L) {
-                            CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 200)
-                        }
-                    }
-                    songId to bmp
+        // Keep progress and completed assets confined to Main; image loaders do their own IO.
+        withContext(Dispatchers.Main.immediate) {
+            // One budget for queued covers, network fallback, and personal decorations.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            withTimeoutOrNull(12_000L) {
+                val icon = async {
+                    decoration.positiveIconId?.let { iconImage = CoverImageManager.loadPlayerIconBitmap(appContext, it, deadline) }
                 }
-            }.awaitAll()
-
-            val coverMap = HashMap<Int, Bitmap>(fetchedPairs.size)
-            for ((id, bmp) in fetchedPairs) {
-                if (bmp != null) coverMap[id] = bmp
+                val plate = async {
+                    decoration.positiveNameplateId?.let { plateImage = CoverImageManager.loadPlayerPlateBitmap(appContext, it, deadline) }
+                }
+                val trophy = async {
+                    if (cleaned(decoration.trophyName) == null || validTrophyColorKey(decoration.trophyColor) == null) {
+                        fetchedTrophy = trophyMetadata(appContext, decoration.positiveTrophyId, deadline)
+                    }
+                }
+                val semaphore = Semaphore(8)
+                coverCounts.map { (id, count) ->
+                    async {
+                        val bitmap = songsById[id]?.let { song ->
+                            semaphore.withPermit {
+                                CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 200, deadlineNanos = deadline)
+                            }
+                        }
+                        if (bitmap != null) covers[id] = bitmap
+                        completed += count
+                        onProgress(completed, records.size)
+                    }
+                }.awaitAll()
+                icon.await()
+                plate.await()
+                trophy.await()
             }
-            Quadruple(iconDeferred.await(), plateDeferred.await(), trophyDeferred.await(), coverMap)
+            if (completed < records.size) onProgress(records.size, records.size)
         }
 
-        val trophy = resolveTrophy(frozenDecoration, fetchedTrophy)
-
-        return withContext(Dispatchers.Default) {
-            drawBest50Canvas(
-                context = appContext,
-                playerName = frozenPlayerName,
-                covers = covers,
-                songsById = frozenSongsById,
-                b35 = frozenB35,
-                b15 = frozenB15,
-                decoration = frozenDecoration,
-                iconImage = iconImage,
-                plateImage = plateImage,
-                trophy = trophy,
-                region = frozenRegion
-            )
+        val trophy = resolveTrophy(decoration, fetchedTrophy)
+        val trophyBackfill = fetchedTrophy?.let { (_, fetchedColor) ->
+            val color = validTrophyColorKey(decoration.trophyColor) ?: validTrophyColorKey(fetchedColor)
+            if (color != null && trophy.name != null) trophy.name to color else null
         }
-    }
-
-    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
-
-    private suspend fun decorationImage(context: Context, id: Int?, isPlate: Boolean): Bitmap? {
-        val resolvedId = id ?: return null
-        // Persistent memory+disk cache shared with the settings page avatar
-        // (icon) — no per-render throwaway session any more.
-        return if (isPlate) {
-            CoverImageManager.loadPlayerPlateBitmap(context, resolvedId)
-        } else {
-            CoverImageManager.loadPlayerIconBitmap(context, resolvedId)
+        // Keep ownership until withContext has successfully delivered the output to the caller.
+        // A cancelled dispatcher handoff may otherwise discard an already allocated bitmap.
+        var output: Bitmap? = null
+        try {
+            withContext(Dispatchers.Default) {
+                val job = currentCoroutineContext()
+                output = drawBest50Canvas(
+                    context = appContext,
+                    playerName = playerName,
+                    covers = covers,
+                    songsById = songsById,
+                    b35 = oldRecords,
+                    b15 = newRecords,
+                    decoration = decoration,
+                    iconImage = iconImage,
+                    plateImage = plateImage,
+                    trophy = trophy,
+                    region = region,
+                    checkCancellation = { job.ensureActive() }
+                )
+            }
+            currentCoroutineContext().ensureActive()
+            return RenderResult(checkNotNull(output), records.count { it.songId !in covers }, trophyBackfill)
+        } catch (error: Throwable) {
+            output?.recycle()
+            throw error
         }
     }
 
@@ -156,14 +156,14 @@ object Best50Renderer {
      * fetch via the shared session (which stores into the cache) → stale
      * cached entry as a last resort before the rainbow fallback text.
      */
-    private suspend fun trophyMetadata(context: Context, id: Int?): Pair<String, String>? {
+    private suspend fun trophyMetadata(context: Context, id: Int?, deadlineNanos: Long): Pair<String, String>? {
         val trophyId = id ?: return null
         val cache = TrophyMetadataCache.shared(context)
         val cached = cache.metadata(trophyId)
         if (cached != null && cleaned(cached.name) != null && validTrophyColorKey(cached.color) != null) {
             return cached.name to cached.color
         }
-        MaimaiAPI.fetchLXNSTrophy(context, trophyId)?.let { return it }
+        MaimaiAPI.fetchLXNSTrophy(context, trophyId, deadlineNanos)?.let { return it }
         if (cached != null) return cached.name to cached.color
         return null
     }
@@ -267,34 +267,34 @@ object Best50Renderer {
         iconImage: Bitmap?,
         plateImage: Bitmap?,
         trophy: ResolvedTrophy,
-        region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN
+        region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
+        checkCancellation: () -> Unit = {}
     ): Bitmap {
         val outputWidth = (CANVAS_WIDTH * OUTPUT_SCALE).toInt()
         val outputHeight = (CANVAS_HEIGHT * OUTPUT_SCALE).toInt()
         val output = Bitmap.createBitmap(outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        canvas.scale(OUTPUT_SCALE, OUTPUT_SCALE)
-
-        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-
         // Per-render sprite cache: sheet art (e.g. difficulty backgrounds,
         // dxrating plates) is drawn dozens of times per canvas, so each
         // WebP is decoded from disk at most once per render.
         val spriteCache = HashMap<String, Bitmap?>()
-        fun sprite(name: String): Bitmap? {
-            if (spriteCache.containsKey(name)) return spriteCache[name]
-            val decoded = loadB50Sprite(context, name) ?: drawableSprite(context, name)
-            spriteCache[name] = decoded
-            return decoded
-        }
-        fun drawSprite(name: String, rect: RectF) {
-            sprite(name)?.let { canvas.drawBitmap(it, null, rect, bitmapPaint) }
-        }
-
-        val fonts = CanvasFonts(context)
-        val placeholderCover = sprite("mmd_song_jacket_placeholder")
-
         try {
+            checkCancellation()
+            val canvas = Canvas(output)
+            canvas.scale(OUTPUT_SCALE, OUTPUT_SCALE)
+            val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            fun sprite(name: String): Bitmap? {
+                if (spriteCache.containsKey(name)) return spriteCache[name]
+                checkCancellation()
+                val decoded = loadB50Sprite(context, name) ?: drawableSprite(context, name)
+                spriteCache[name] = decoded
+                return decoded
+            }
+            fun drawSprite(name: String, rect: RectF) {
+                sprite(name)?.let { canvas.drawBitmap(it, null, rect, bitmapPaint) }
+            }
+
+            val fonts = CanvasFonts(context)
+            val placeholderCover = sprite("mmd_song_jacket_placeholder")
             // Opaque base first, then the background art over it: every
             // pixel starts at alpha 255, so no semi-transparent canvas edge
             // (or translucent background art) can leak into the PNG.
@@ -429,7 +429,11 @@ object Best50Renderer {
                 fonts = fonts,
                 placeholderCover = placeholderCover
             )
+            checkCancellation()
             return output
+        } catch (error: Throwable) {
+            output.recycle()
+            throw error
         } finally {
             spriteCache.values.forEach { it?.recycle() }
         }

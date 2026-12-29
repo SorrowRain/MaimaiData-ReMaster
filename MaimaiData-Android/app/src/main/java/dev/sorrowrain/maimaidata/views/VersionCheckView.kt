@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
 import dev.sorrowrain.maimaidata.components.AppSectionCard
@@ -440,13 +442,16 @@ fun VersionCheckScreen(
                         }
                     }
 
-                    visibleGroups.isEmpty() && activeGroups.isNotEmpty() -> {
-                        item(key = "plate_all_completed") {
+                    visibleGroups.isEmpty() -> {
+                        item(key = "no_visible_charts") {
+                            val hasCharts = activeGroups.isNotEmpty()
                             AppEmptyState(
-                                icon = Icons.Rounded.CheckCircle,
-                                title = "已全部达成 ${effectiveMode.title}",
-                                description = "当前筛选下全部谱面均已达成该目标",
-                                iconTint = AppTheme.accentText
+                                icon = if (hasCharts) Icons.Rounded.CheckCircle else Icons.Rounded.SearchOff,
+                                title = if (hasCharts) "已全部达成 ${effectiveMode.title}" else "暂无匹配曲目",
+                                description = if (hasCharts) "当前筛选下全部谱面均已达成该目标" else "当前牌子没有匹配谱面，请尝试其他选项",
+                                action = if (store.checklistOnlyUnfinished) {
+                                    { AppPrimaryButton(title = "显示全部曲目", onClick = { store.checklistOnlyUnfinished = false }) }
+                                } else null
                             )
                         }
                     }

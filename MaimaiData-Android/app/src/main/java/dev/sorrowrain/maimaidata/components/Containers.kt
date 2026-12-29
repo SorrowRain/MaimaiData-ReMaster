@@ -300,11 +300,11 @@ fun AppInsetGroup(
     val isDark = LocalIsDarkTheme.current
     val surfaceLevel = LocalSurfaceLevel.current
     val surface = when (style) {
-        // Reclaim 10dp top/bottom optical slack only for unpadded row lists (48dp rows).
+        // Reclaim the rows' own top/bottom padding, only for unpadded row lists.
         AppInsetStyle.Plain -> if (padding == 0.dp) {
             Modifier.layout { measurable, constraints ->
                 val placeable = measurable.measure(constraints)
-                val trim = 10.dp.roundToPx()
+                val trim = AppTheme.itemSpacing.roundToPx()
                 val height = (placeable.height - trim * 2).coerceAtLeast(constraints.minHeight)
                 layout(placeable.width, height) { placeable.placeRelative(0, -trim) }
             }
@@ -437,6 +437,9 @@ fun AppInsetColumnDivider(verticalPadding: Dp = 0.dp) {
     )
 }
 
+/** Vector assets and Material icons both draw inside a 24dp canvas whose own margins inset the glyph. */
+private const val ICON_TILE_CANVAS_RATIO = 0.625f
+
 /** Semantic tint of an [AppIconTile]; ordinary rows default to [AppIconTileRole.Brand]. */
 enum class AppIconTileRole {
     Brand,
@@ -458,7 +461,7 @@ fun AppIconTile(
             imageVector = icon,
             contentDescription = null,
             tint = foreground,
-            modifier = Modifier.size(size * 0.56f)
+            modifier = Modifier.size(size * ICON_TILE_CANVAS_RATIO)
         )
     }
 }
@@ -476,7 +479,7 @@ fun AppIconTile(
             painter = painterResource(drawableRes),
             contentDescription = null,
             tint = foreground,
-            modifier = Modifier.size(size * 0.56f)
+            modifier = Modifier.size(size * ICON_TILE_CANVAS_RATIO)
         )
     }
 }
@@ -521,6 +524,7 @@ fun AppInsetRow(
     title: String,
     subtitle: String? = null,
     icon: ImageVector? = null,
+    @DrawableRes drawableRes: Int? = null,
     iconRole: AppIconTileRole = AppIconTileRole.Brand,
     monospacedSubtitle: Boolean = false,
     showsChevron: Boolean = false,
@@ -528,31 +532,18 @@ fun AppInsetRow(
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val rowPadding = LocalInsetRowPadding.current
-    val isPlain = rowPadding == 0.dp
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = if (isPlain) 48.dp else AppTheme.rowMinHeight)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable(onClick = onClick)
-                } else {
-                    Modifier
-                }
-            )
-            .padding(horizontal = rowPadding, vertical = AppTheme.itemSpacing),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+    AppInsetRowLayout(
+        showsChevron = showsChevron,
+        modifier = modifier,
+        onClick = onClick,
+        leading = when {
+            drawableRes != null -> ({ AppIconTile(drawableRes = drawableRes, role = iconRole, size = 32.dp) })
+            icon != null -> ({ AppIconTile(icon = icon, role = iconRole, size = 32.dp) })
+            else -> null
+        },
+        trailing = trailing
     ) {
-        if (icon != null) {
-            AppIconTile(icon = icon, role = iconRole)
-        }
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
                 text = title,
                 style = AppTheme.AppTypography.rowTitle,
@@ -563,22 +554,39 @@ fun AppInsetRow(
             if (!subtitle.isNullOrEmpty()) {
                 Text(
                     text = subtitle,
-                    style = if (monospacedSubtitle) {
-                        AppTheme.AppTypography.captionMono
-                    } else {
-                        AppTheme.AppTypography.caption
-                    },
+                    style = if (monospacedSubtitle) AppTheme.AppTypography.captionMono else AppTheme.AppTypography.caption,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
         }
+    }
+}
 
-        if (trailing != null) {
-            trailing()
-        }
-
+/** Standard inset-row layout for rows with custom leading or main content. */
+@Composable
+fun AppInsetRowLayout(
+    showsChevron: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null,
+    leading: (@Composable () -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit
+) {
+    val rowPadding = LocalInsetRowPadding.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = if (rowPadding == 0.dp) 48.dp else AppTheme.rowMinHeight)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .padding(horizontal = rowPadding, vertical = AppTheme.itemSpacing),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+    ) {
+        leading?.invoke()
+        Box(Modifier.weight(1f)) { content() }
+        trailing?.invoke()
         if (showsChevron) {
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,

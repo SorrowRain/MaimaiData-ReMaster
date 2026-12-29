@@ -2,6 +2,17 @@ import XCTest
 @testable import MaimaiData
 
 final class SongFilterTests: XCTestCase {
+    func testLiveMatchCountAndResetKeepTheKeywordOnly() throws {
+        let songs = try fixtures()
+        let draft = SongFilterCriteria(keyword: "first", selectedGenres: ["舞萌"], onlyFavorites: true, sortOption: .masterDesc)
+        XCTAssertEqual(SongFilter.matchCount(draft, in: songs, favoriteIds: [], enableAliasSearch: true, enableCharterSearch: false), 0)
+        let reset = draft.resettingFilters()
+        XCTAssertEqual(reset, SongFilterCriteria(keyword: "first"))
+        XCTAssertFalse(reset.isActive)
+        XCTAssertEqual(SongFilter.matchCount(reset, in: songs, favoriteIds: [], enableAliasSearch: true, enableCharterSearch: false), 1)
+        XCTAssertEqual(SongFilter.matchCount(reset, in: songs, favoriteIds: [], enableAliasSearch: false, enableCharterSearch: false), 0)
+    }
+
     private func makeSong(
         id: String, title: String, genre: String = "舞萌", from: String = "舞萌DX",
         ds: [Double], level: [String], alias: [String]? = nil, charter: String = "-",

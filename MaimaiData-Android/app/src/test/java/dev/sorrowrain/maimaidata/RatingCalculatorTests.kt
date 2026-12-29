@@ -94,33 +94,6 @@ class RatingCalculatorTests {
     }
 
     @Test
-    fun testFinaleToDxConversion() {
-        // Missing break notes must throw
-        assertThrows(RatingCalculator.FinaleConversionException.MissingNotesOrBreak::class.java) {
-            RatingCalculator.convertFinaleToDx(RatingCalculator.FinaleNoteCounts(tapPerfect = 100))
-        }
-
-        // All Perfect without breakScore returns 100.5000% ~ 101.0000%
-        val rangeText = RatingCalculator.convertFinaleToDx(
-            RatingCalculator.FinaleNoteCounts(tapPerfect = 100, breakPerfect = 10)
-        )
-        assertEquals("100.5000% ~ 101.0000%", rangeText)
-
-        // All 2600 Critical Break Perfect returns exact 101.0000%
-        val exactMax = RatingCalculator.convertFinaleToDx(
-            RatingCalculator.FinaleNoteCounts(tapPerfect = 100, breakPerfect = 10, breakScore = 26_000)
-        )
-        assertEquals("101.0000%", exactMax)
-
-        // Invalid breakScore (< 2500 per break) throws
-        assertThrows(RatingCalculator.FinaleConversionException.InvalidBreakScore::class.java) {
-            RatingCalculator.convertFinaleToDx(
-                RatingCalculator.FinaleNoteCounts(tapPerfect = 100, breakPerfect = 10, breakScore = 24_900)
-            )
-        }
-    }
-
-    @Test
     fun testVersionStringNumericComparison() {
         assertTrue(VersionString.isNewer("20261113", than = "2026113"))
         assertFalse(VersionString.isNewer("2026113", than = "20261113"))

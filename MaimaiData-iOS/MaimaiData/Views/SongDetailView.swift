@@ -623,8 +623,7 @@ struct SongDetailView: View {
             Spacer(minLength: AppTheme.Space.m)
             content()
         }
-        .padding(.horizontal, AppTheme.Space.m)
-        .padding(.vertical, AppTheme.Space.s)
+        .padding(.vertical, AppTheme.itemSpacing)
         .frame(maxWidth: .infinity, minHeight: 42)
         .contentShape(Rectangle())
     }
@@ -903,27 +902,5 @@ private struct ChartToleranceCard: View {
 
     private func pct(_ ratio: Double) -> String {
         String(format: "%.4f%%", ratio * 100)
-    }
-}
-
-private struct CopyableContextModifier: ViewModifier {
-    let value: String?
-    let label: String
-    let onCopy: (String, String) -> Void
-
-    func body(content: Content) -> some View {
-        if let value, !value.isEmpty {
-            content
-                .onLongPressGesture { onCopy(value, label) }
-                .contextMenu {
-                    Button {
-                        onCopy(value, label)
-                    } label: {
-                        Label("复制\(label)", systemImage: "doc.on.doc")
-                    }
-                }
-        } else {
-            content
-        }
     }
 }

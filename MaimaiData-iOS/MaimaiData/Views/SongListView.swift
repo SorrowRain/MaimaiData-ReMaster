@@ -57,28 +57,31 @@ struct SongListView: View {
                             }
                             SyncStatusBanner(store: store)
 
-                            if criteria.isActive {
+                            if criteria.isActive || !criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                 activeFilterSummaryCard
                             }
 
-                            if (store.isLoadingLocalData || store.isSyncingSongs) && store.songs.isEmpty {
-                                AppLoadingState(
-                                    message: store.isLoadingLocalData
-                                        ? "正在读取曲库…"
-                                        : "正在同步\(store.serverRegion.shortName)曲库…",
-                                    topPadding: 56
-                                )
+                            if store.isLoadingLocalData && store.songs.isEmpty {
+                                AppLoadingState(message: "正在读取曲库…", topPadding: 56)
+                            } else if store.songs.isEmpty {
+                                AppEmptyState(icon: "arrow.triangle.2.circlepath", title: "暂无曲库数据",
+                                              description: "同步曲库后即可浏览与搜索曲目") {
+                                    AppPrimaryButton(title: "立即拉取曲库", isLoading: store.isSyncingSongs) {
+                                        Task { await store.refreshCatalog(force: true) }
+                                    }
+                                }
                             } else if displayedSongs.isEmpty {
-                                ContentUnavailableView(
-                                    criteria.onlyFavorites && store.favoriteIds.isEmpty ? "还没有收藏歌曲" : "未找到匹配曲目",
-                                    systemImage: criteria.onlyFavorites && store.favoriteIds.isEmpty ? "heart" : "magnifyingglass",
-                                    description: Text(
-                                        criteria.onlyFavorites && store.favoriteIds.isEmpty
-                                            ? "在曲目详情页点击右上角心形按钮即可收藏"
-                                            : "试试修改关键词或重置筛选条件"
-                                    )
-                                )
-                                .padding(.top, 48)
+                                let emptyFavorites = criteria.onlyFavorites && store.favoriteIds.isEmpty
+                                AppEmptyState(
+                                    icon: emptyFavorites ? "heart" : "magnifyingglass",
+                                    title: emptyFavorites ? "还没有收藏歌曲" : "未找到匹配曲目",
+                                    description: emptyFavorites ? "在曲目详情页点击右上角心形按钮即可收藏" : "试试修改关键词或重置筛选条件"
+                                ) {
+                                    AppPrimaryButton(title: "清空搜索与筛选") {
+                                        criteria = SongFilterCriteria()
+                                        isSearchFocused = false
+                                    }
+                                }
                             } else {
                                 ForEach(displayedSongs) { song in
                                     NavigationLink(value: song) {
@@ -313,57 +316,58 @@ struct SongListView: View {
         AppCard(padding: AppTheme.compactCardPadding) {
             VStack(alignment: .leading, spacing: AppTheme.Space.s) {
                 HStack {
-                    Text("已筛选 \(displayedSongs.count) 首曲目")
+                    Text("共 \(displayedSongs.count) 首曲目")
                         .font(AppTheme.Typography.inlineAction)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    AppInlineButton(title: "重置", icon: "arrow.counterclockwise") {
-                        withAnimation(.snappy(duration: 0.22)) {
-                            let currentKeyword = criteria.keyword
-                            var reset = SongFilterCriteria()
-                            reset.keyword = currentKeyword
-                            criteria = reset
+                    if criteria.isActive {
+                        AppInlineButton(title: "清空筛选", icon: "arrow.counterclockwise") {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                criteria = criteria.resettingFilters()
+                            }
                         }
                     }
                 }
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        if criteria.onlyFavorites {
-                            filterBadge("仅看收藏", tint: AppTheme.favoritePink) {
-                                criteria.onlyFavorites = false
-                            }
-                        }
-                        ForEach(ConstantChangeFilter.allCases) { filter in
-                            if criteria.constantChangeFilters.contains(filter) {
-                                filterBadge("定数调整 · \(filter.title)", tint: filter.difficulty.color) {
-                                    criteria.constantChangeFilters.remove(filter)
+                if criteria.isActive {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            if criteria.onlyFavorites {
+                                filterBadge("仅看收藏", tint: AppTheme.favoritePink) {
+                                    criteria.onlyFavorites = false
                                 }
                             }
-                        }
-                        if criteria.sortOption != .defaultDesc {
-                            filterBadge(criteria.sortOption.rawValue) {
-                                criteria.sortOption = .defaultDesc
+                            ForEach(ConstantChangeFilter.allCases) { filter in
+                                if criteria.constantChangeFilters.contains(filter) {
+                                    filterBadge("定数调整 · \(filter.title)", tint: filter.difficulty.color) {
+                                        criteria.constantChangeFilters.remove(filter)
+                                    }
+                                }
                             }
-                        }
-                        if criteria.useExactDS {
-                            filterBadge(String(format: "定数 %.1f", criteria.exactDS)) {
-                                criteria.useExactDS = false
-                                criteria.selectedLevel = "ALL"
+                            if criteria.sortOption != .defaultDesc {
+                                filterBadge(criteria.sortOption.rawValue) {
+                                    criteria.sortOption = .defaultDesc
+                                }
                             }
-                        } else if criteria.selectedLevel != "ALL" {
-                            filterBadge("等级 \(criteria.selectedLevel)") {
-                                criteria.selectedLevel = "ALL"
+                            if criteria.useExactDS {
+                                filterBadge(String(format: "定数 %.1f", criteria.exactDS)) {
+                                    criteria.useExactDS = false
+                                    criteria.selectedLevel = "ALL"
+                                }
+                            } else if criteria.selectedLevel != "ALL" {
+                                filterBadge("等级 \(criteria.selectedLevel)") {
+                                    criteria.selectedLevel = "ALL"
+                                }
                             }
-                        }
-                        ForEach(Array(criteria.selectedGenres).sorted(), id: \.self) { genre in
-                            filterBadge(genre, tint: MaimaiConstants.genreColors(for: genre).bg) {
-                                criteria.selectedGenres.remove(genre)
+                            ForEach(Array(criteria.selectedGenres).sorted(), id: \.self) { genre in
+                                filterBadge(genre, tint: MaimaiConstants.genreColors(for: genre).bg) {
+                                    criteria.selectedGenres.remove(genre)
+                                }
                             }
-                        }
-                        ForEach(Array(criteria.selectedVersions).sorted(), id: \.self) { ver in
-                            filterBadge(ver) {
-                                criteria.selectedVersions.remove(ver)
+                            ForEach(Array(criteria.selectedVersions).sorted(), id: \.self) { ver in
+                                filterBadge(ver) {
+                                    criteria.selectedVersions.remove(ver)
+                                }
                             }
                         }
                     }

@@ -276,12 +276,17 @@ struct VersionCheckView: View {
                         description: Text("请前往「设置与数据 → 数据与缓存」点击检查更新")
                     )
                     .padding(.top, AppTheme.Space.xl)
-                } else if visibleGroups.isEmpty && !activeGroups.isEmpty {
-                    ContentUnavailableView(
-                        "已全部达成 \(effectiveMode.title)",
-                        systemImage: "checkmark.seal.fill",
-                        description: Text("当前筛选下全部谱面均已达成该目标")
-                    )
+                } else if visibleGroups.isEmpty {
+                    let hasCharts = !activeGroups.isEmpty
+                    AppEmptyState(
+                        icon: hasCharts ? "checkmark.seal.fill" : "magnifyingglass",
+                        title: hasCharts ? "已全部达成 \(effectiveMode.title)" : "暂无匹配曲目",
+                        description: hasCharts ? "当前筛选下全部谱面均已达成该目标" : "当前牌子没有匹配谱面，请尝试其他选项"
+                    ) {
+                        if store.checklistOnlyUnfinished {
+                            AppPrimaryButton(title: "显示全部曲目") { store.checklistOnlyUnfinished = false }
+                        }
+                    }
                     .padding(.top, AppTheme.Space.xl)
                 } else {
                     ForEach(visibleGroups) { group in

@@ -13,6 +13,18 @@ import org.junit.Test
 
 class SongFilterTests {
 
+    @Test
+    fun testLiveMatchCountAndResetKeepTheKeywordOnly() {
+        val songs = fixtures()
+        val draft = SongFilterCriteria(keyword = "first", selectedGenres = setOf("舞萌"), onlyFavorites = true, sortOption = SongSortOption.MASTER_DESC)
+        assertEquals(0, SongFilter.matchCount(songs, draft))
+        val reset = draft.resettingFilters()
+        assertEquals(SongFilterCriteria(keyword = "first"), reset)
+        assertFalse(reset.isActive)
+        assertEquals(1, SongFilter.matchCount(songs, reset))
+        assertEquals(0, SongFilter.matchCount(songs, reset, enableAliasSearch = false))
+    }
+
     private fun makeSong(
         id: String,
         title: String,

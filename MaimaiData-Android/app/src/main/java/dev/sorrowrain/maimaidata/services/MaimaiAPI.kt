@@ -842,7 +842,7 @@ object MaimaiAPI {
      * failure (invalid id, non-2xx, timeout, undecodable payload, or a
      * payload for a different trophy id); callers fall back to cache/defaults.
      */
-    suspend fun fetchLXNSTrophy(context: android.content.Context, id: Int): Pair<String, String>? {
+    suspend fun fetchLXNSTrophy(context: android.content.Context, id: Int, deadlineNanos: Long): Pair<String, String>? {
         if (id <= 0) return null
         val request = Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/maimai/trophy/$id")
@@ -850,8 +850,25 @@ object MaimaiAPI {
             .get()
             .build()
         return try {
-            val (code, bytes) = executeAndRead(request, validate2xx = false)
-            if (code !in 200..299 || bytes.isEmpty()) return null
+            val call = httpClient.newCall(request)
+            val budget = (deadlineNanos - System.nanoTime()).coerceIn(1L, TimeUnit.SECONDS.toNanos(8))
+            call.timeout().timeout(budget, TimeUnit.NANOSECONDS)
+            val bytes = suspendCancellableCoroutine<ByteArray?> { cont ->
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        val result = runCatching {
+                            response.use { if (it.isSuccessful) it.body?.bytes() else null }
+                        }
+                        cont.resumeWith(result)
+                    }
+                })
+            } ?: return null
+            if (bytes.isEmpty()) return null
             val text = bytes.toString(Charsets.UTF_8)
             val trophy: dev.sorrowrain.maimaidata.models.LXNSTrophy? = run {
                 val envelope = runCatching { json.decodeFromString<LXNSAPIEnvelope<dev.sorrowrain.maimaidata.models.LXNSTrophy>>(text) }.getOrNull()
@@ -867,6 +884,8 @@ object MaimaiAPI {
             val color = trophy.color?.trim().orEmpty()
             TrophyMetadataCache.shared(context).store(name, color, id)
             name to color
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (_: Exception) {
             null
         }

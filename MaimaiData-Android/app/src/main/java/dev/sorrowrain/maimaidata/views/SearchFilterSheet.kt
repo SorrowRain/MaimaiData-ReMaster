@@ -5,11 +5,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -29,7 +29,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppInlineButton
@@ -40,7 +39,7 @@ import dev.sorrowrain.maimaidata.components.AppLabeledSliderRow
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSecondaryButton
-import dev.sorrowrain.maimaidata.components.AppGroupedSection
+import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.FilterCapsuleChip
 import dev.sorrowrain.maimaidata.models.ConstantChangeFilter
@@ -49,6 +48,7 @@ import dev.sorrowrain.maimaidata.models.SongFilterCriteria
 import dev.sorrowrain.maimaidata.models.SongSortOption
 import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
+import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 import kotlinx.coroutines.launch
@@ -69,12 +69,16 @@ fun SearchFilterSheet(
     onApply: (SongFilterCriteria) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val store = LocalDataStore.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val initialPruned = remember(criteria, region) { SongFilter.prunedCriteria(criteria, region) }
     var draft by remember(initialPruned) { mutableStateOf(initialPruned) }
+    val matchCount = remember(draft, region, store.catalogRevision, store.favoriteIds, store.enableAliasSearch, store.enableCharterSearch) {
+        store.songMatchCount(SongFilter.prunedCriteria(draft, region))
+    }
+    val applyTitle = "应用筛选（$matchCount 首）"
     var sortMenuExpanded by remember { mutableStateOf(false) }
-    val isLargeFont = LocalDensity.current.fontScale >= 1.2f
 
     var levelSliderIndex by remember(initialPruned) {
         val initial = if (initialPruned.useExactDS) {
@@ -170,6 +174,7 @@ fun SearchFilterSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = AppTheme.Radius.card, topEnd = AppTheme.Radius.card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp
     ) {
@@ -178,7 +183,7 @@ fun SearchFilterSheet(
                 AppSheetHeader(
                     title = "筛选与排序",
                     onClose = { hideSheet(onDismiss) },
-                    modifier = Modifier.padding(horizontal = AppTheme.Space.s)
+                    modifier = Modifier.padding(horizontal = AppTheme.pagePadding)
                 )
 
                 AppInsetDivider()
@@ -192,7 +197,7 @@ fun SearchFilterSheet(
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
                     // 1. 等级 / 定数双滑块 + 排序胶囊菜单
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = levelHeaderText,
                         trailing = {
                             Box {
@@ -225,7 +230,7 @@ fun SearchFilterSheet(
                         AppInsetGroup(style = AppInsetStyle.Filled, padding = AppTheme.Space.m) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                             ) {
                                 AppLabeledSliderRow(
                                     label = "等级",
@@ -250,7 +255,7 @@ fun SearchFilterSheet(
                     }
 
                     // 2. 歌曲分类
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "歌曲分类",
                         subtitle = if (draft.selectedGenres.isEmpty()) {
                             "默认包含除宴会场外的全部分类"
@@ -290,7 +295,7 @@ fun SearchFilterSheet(
                     }
 
                     // 3. 收录版本
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "收录版本",
                         subtitle = if (draft.selectedVersions.isEmpty()) {
                             "全部版本"
@@ -329,7 +334,7 @@ fun SearchFilterSheet(
                         }
                     }
                     // 4. 定数调整（Expert / Master / Re:MASTER 可多选，严格忽略绿/黄谱）
-                    AppGroupedSection(
+                    AppSectionCard(
                         title = "定数调整",
                         subtitle = if (draft.constantChangeFilters.isEmpty()) null else "已选 ${draft.constantChangeFilters.size} 项",
                         trailing = if (draft.constantChangeFilters.isNotEmpty()) {
@@ -372,10 +377,7 @@ fun SearchFilterSheet(
                 AppInsetDivider()
 
                 val resetAction = {
-                    draft = SongFilterCriteria(
-                        keyword = draft.keyword,
-                        onlyFavorites = draft.onlyFavorites
-                    )
+                    draft = draft.resettingFilters()
                     levelSliderIndex = 0
                     preferredDecIdx = 0
                 }
@@ -384,44 +386,15 @@ fun SearchFilterSheet(
                     hideSheet { onApply(updated) }
                 }
 
-                if (isLargeFont) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.itemSpacing),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        AppPrimaryButton(
-                            title = "应用筛选",
-                            icon = Icons.Rounded.Check,
-                            onClick = applyAction
-                        )
-                        AppSecondaryButton(
-                            title = "重置选项",
-                            onClick = resetAction
-                        )
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.itemSpacing),
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                    ) {
-                        AppSecondaryButton(
-                            title = "重置选项",
-                            modifier = Modifier.weight(1f),
-                            onClick = resetAction
-                        )
-                        AppPrimaryButton(
-                            title = "应用筛选",
-                            icon = Icons.Rounded.Check,
-                            modifier = Modifier.weight(1f),
-                            onClick = applyAction
-                        )
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.itemSpacing),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                ) {
+                    AppPrimaryButton(title = applyTitle, icon = Icons.Rounded.Check, onClick = applyAction)
+                    AppSecondaryButton(title = "重置选项", onClick = resetAction)
                 }
             }
         }

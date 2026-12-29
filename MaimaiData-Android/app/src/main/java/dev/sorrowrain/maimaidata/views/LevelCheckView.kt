@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
@@ -45,6 +46,7 @@ import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppCircleIconButton
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppSectionHeader
 import dev.sorrowrain.maimaidata.components.AppSlider
@@ -369,13 +371,16 @@ fun LevelCheckScreen(
                             }
                         }
 
-                        visibleGroups.isEmpty() && totalChartCount > 0 -> {
-                            item(key = "level_all_completed") {
+                        visibleGroups.isEmpty() -> {
+                            item(key = "no_visible_charts") {
+                                val hasCharts = totalChartCount > 0
                                 AppEmptyState(
-                                    icon = Icons.Rounded.CheckCircle,
-                                    title = "已全部达成 ${effectiveDisplayMode.title}",
-                                    description = "本等级全部谱面均已达成该目标",
-                                    iconTint = AppTheme.accentText
+                                    icon = if (hasCharts) Icons.Rounded.CheckCircle else Icons.Rounded.SearchOff,
+                                    title = if (hasCharts) "已全部达成 ${effectiveDisplayMode.title}" else "暂无匹配曲目",
+                                    description = if (hasCharts) "本等级全部谱面均已达成该目标" else "本等级没有匹配谱面，请尝试其他选项",
+                                    action = if (store.checklistOnlyUnfinished) {
+                                        { AppPrimaryButton(title = "显示全部曲目", onClick = { store.checklistOnlyUnfinished = false }) }
+                                    } else null
                                 )
                             }
                         }

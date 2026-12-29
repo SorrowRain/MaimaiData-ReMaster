@@ -34,12 +34,15 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LocalContentColor
@@ -56,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -70,13 +74,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlin.math.abs
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 /**
@@ -577,6 +584,7 @@ fun <T> AppSegmentedPager(
     LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }
             .distinctUntilChanged()
+            .drop(1) // The page the pager opens on (or restores) is not a user selection.
             .collect { settled ->
                 if (settled != latestSelectedIndex) {
                     latestOnSelect(settled)
@@ -584,9 +592,14 @@ fun <T> AppSegmentedPager(
             }
     }
 
+    var isFirstSync by remember { mutableStateOf(true) }
     LaunchedEffect(selectedIndex) {
         val clamped = selectedIndex.coerceIn(0, pages.lastIndex)
-        if (clamped != pagerState.targetPage && clamped != pagerState.currentPage) {
+        if (isFirstSync) {
+            // Returning to this screen restores the old page; the selection may have moved on since.
+            isFirstSync = false
+            if (clamped != pagerState.currentPage) pagerState.scrollToPage(clamped)
+        } else if (clamped != pagerState.targetPage && clamped != pagerState.currentPage) {
             pagerState.animateScrollToPage(clamped)
         }
     }
@@ -631,7 +644,7 @@ fun <T> AppSegmentedPager(
     modifier: Modifier = Modifier,
     content: @Composable (T) -> Unit
 ) {
-    var selectedIndex by remember { mutableIntStateOf(0) }
+    var selectedIndex by rememberSaveable { mutableIntStateOf(0) }
     AppSegmentedPager(
         pages = pages,
         selectedIndex = selectedIndex,
@@ -641,4 +654,32 @@ fun <T> AppSegmentedPager(
         modifier = modifier,
         content = content
     )
+}
+
+@Composable
+fun RegionMenu(region: MaimaiConstants.ServerRegion, onSelect: (MaimaiConstants.ServerRegion) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            modifier = Modifier.clickable(role = Role.Button) { expanded = true }
+                .semantics { contentDescription = "游戏区服，当前为${region.shortName}，点按切换" }
+                .padding(vertical = AppTheme.Space.xs),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+        ) {
+            Text(region.shortName, style = AppTheme.AppTypography.body, color = AppTheme.accentText)
+            Icon(Icons.Rounded.ExpandMore, null, tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
+        }
+        AppDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            MaimaiConstants.ServerRegion.entries.forEach { option ->
+                val isActive = option == region
+                DropdownMenuItem(
+                    text = { Text(option.displayName, style = AppTheme.AppTypography.rowTitle) },
+                    onClick = { expanded = false; onSelect(option) },
+                    modifier = Modifier.semantics { selected = isActive },
+                    trailingIcon = if (isActive) ({ Icon(Icons.Rounded.Check, null, tint = AppTheme.accentText) }) else null
+                )
+            }
+        }
+    }
 }

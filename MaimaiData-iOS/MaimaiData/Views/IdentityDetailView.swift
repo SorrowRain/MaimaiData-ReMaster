@@ -130,47 +130,48 @@ struct IdentityDetailView: View {
 
     private func summaryCard(_ identity: PlayerIdentity) -> some View {
         AppCard(padding: AppTheme.cardPadding) {
-            VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-                HStack(alignment: .center, spacing: AppTheme.Space.s) {
+            HStack(alignment: .center, spacing: AppTheme.Space.m) {
+                PlayerAvatarView(identity: identity)
+
+                VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
                     Text(identity.primaryDisplayName)
                         .font(AppTheme.Typography.cardTitle)
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .transaction { $0.animation = nil }
 
-                    Spacer(minLength: AppTheme.Space.s)
-
-                    if isMultiProfile {
-                        if isCurrent {
-                            AppCapsuleLabel(text: "当前", style: .compact)
-                        } else {
-                            AppInlineButton(
-                                title: "设为当前",
-                                isDisabled: store.isSyncingRecords
-                            ) {
-                                store.switchIdentity(to: identity.id)
-                                toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
-                            }
-                            .accessibilityLabel("将 \(identity.primaryDisplayName) 设为当前档案")
-                        }
-                    }
+                    Text(identity.lastSyncText() ?? "尚未同步")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.secondary)
                 }
 
-                Text(identity.lastSyncText() ?? "尚未同步")
-                    .font(AppTheme.Typography.caption)
-                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+
+                if isMultiProfile {
+                    if isCurrent {
+                        AppCapsuleLabel(text: "当前", style: .compact)
+                    } else {
+                        AppInlineButton(
+                            title: "设为当前",
+                            isDisabled: store.isSyncingRecords
+                        ) {
+                            store.switchIdentity(to: identity.id)
+                            toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
+                        }
+                        .accessibilityLabel("将 \(identity.primaryDisplayName) 设为当前档案")
+                    }
+                }
             }
         }
     }
 
     private func syncSection(_ identity: PlayerIdentity) -> some View {
-        AppGroupedSection(title: "同步成绩") {
+        AppGroupedSection(title: "数据源与同步") {
             if !identity.hasAnyChannel {
-                AppInsetGroup(padding: AppTheme.cardPadding) {
-                    Text("先在下方绑定一个账号")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text("先在下方绑定一个账号")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 AppInsetGroup {
                     VStack(spacing: 0) {

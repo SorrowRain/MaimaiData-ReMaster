@@ -11,7 +11,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -86,6 +85,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.components.copyOnLongPress
 import dev.sorrowrain.maimaidata.components.AppAutoShrinkText
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
@@ -483,19 +483,13 @@ private fun SongHeroHeaderCard(
                         text = song.title,
                         style = AppTheme.AppTypography.detailHeroTitle,
                         color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.combinedClickable(
-                            onClick = {},
-                            onLongClick = { onCopyText(song.title, "歌曲名") }
-                        )
+                        modifier = Modifier.copyOnLongPress("歌曲名") { onCopyText(song.title, "歌曲名") }
                     )
                     Text(
                         text = song.basicInfo.artist,
                         style = AppTheme.AppTypography.body,
                         color = AppTheme.heroSecondaryText,
-                        modifier = Modifier.combinedClickable(
-                            onClick = {},
-                            onLongClick = { onCopyText(song.basicInfo.artist, "曲师") }
-                        )
+                        modifier = Modifier.copyOnLongPress("曲师") { onCopyText(song.basicInfo.artist, "曲师") }
                     )
                 }
             }
@@ -533,7 +527,7 @@ private fun SongHeroMetadataColumn(
     onCopy: (() -> Unit)? = null
 ) {
     val interaction = if (onCopy != null) {
-        Modifier.combinedClickable(onClick = {}, onLongClickLabel = "复制歌曲 ID", onLongClick = onCopy)
+        Modifier.copyOnLongPress("歌曲 ID", onCopy)
     } else {
         Modifier
     }
@@ -1029,10 +1023,7 @@ private fun OverviewSection(
                         .fillMaxWidth()
                         .let { base ->
                             if (desc != null) {
-                                base.combinedClickable(
-                                    onClick = {},
-                                    onLongClick = { onCopyText(desc, "谱面说明") }
-                                )
+                                base.copyOnLongPress("谱面说明") { onCopyText(desc, "谱面说明") }
                             } else {
                                 base
                             }
@@ -1061,10 +1052,7 @@ private fun OverviewSection(
                             text = alias,
                             modifier = Modifier
                                 .clip(CircleShape)
-                                .combinedClickable(
-                                    onClick = {},
-                                    onLongClick = { onCopyText(alias, "别名") }
-                                )
+                                .copyOnLongPress("别名") { onCopyText(alias, "别名") }
                         )
                     }
                 }
@@ -1086,12 +1074,12 @@ private fun DetailRow(
             .defaultMinSize(minHeight = 42.dp)
             .let { base ->
                 if (onLongPress != null) {
-                    base.combinedClickable(onClick = {}, onLongClick = onLongPress)
+                    base.copyOnLongPress(title, onLongPress)
                 } else {
                     base
                 }
             }
-            .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.Space.s),
+            .padding(vertical = AppTheme.itemSpacing),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
     ) {

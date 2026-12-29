@@ -33,6 +33,56 @@ enum SongFilter {
         enableCharterSearch: Bool,
         region: MaimaiConstants.ServerRegion = .cn
     ) -> [SongData] {
+        let matched = matches(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
+                              enableCharterSearch: enableCharterSearch, region: region)
+        let filtered = matched.map(\.song)
+        switch criteria.sortOption {
+        case .defaultDesc:
+            if !normalizeSearchText(criteria.keyword).isEmpty {
+                return matched.sorted { lhs, rhs in
+                    if lhs.rank.tier != rhs.rank.tier { return lhs.rank.tier < rhs.rank.tier }
+                    if lhs.rank.matchedLength != rhs.rank.matchedLength {
+                        return lhs.rank.matchedLength < rhs.rank.matchedLength
+                    }
+                    return SongData.isOrderedBeforeInDefaultSort(lhs.song, rhs.song)
+                }.map(\.song)
+            }
+            return filtered.sorted { SongData.isOrderedBeforeInDefaultSort($0, $1) }
+        case .expertAsc:
+            return filtered.sorted { ($0.ds[safe: 2] ?? 0) < ($1.ds[safe: 2] ?? 0) }
+        case .expertDesc:
+            return filtered.sorted { ($0.ds[safe: 2] ?? 0) > ($1.ds[safe: 2] ?? 0) }
+        case .masterAsc:
+            return filtered.sorted { ($0.ds[safe: 3] ?? 0) < ($1.ds[safe: 3] ?? 0) }
+        case .masterDesc:
+            return filtered.sorted { ($0.ds[safe: 3] ?? 0) > ($1.ds[safe: 3] ?? 0) }
+        case .remasterAsc:
+            return filtered.sorted { Self.compareRemaster($0, $1, ascending: true) }
+        case .remasterDesc:
+            return filtered.sorted { Self.compareRemaster($0, $1, ascending: false) }
+        }
+    }
+
+    static func matchCount(
+        _ criteria: SongFilterCriteria,
+        in songs: [SongData],
+        favoriteIds: Set<String>,
+        enableAliasSearch: Bool,
+        enableCharterSearch: Bool,
+        region: MaimaiConstants.ServerRegion = .cn
+    ) -> Int {
+        matches(criteria, in: songs, favoriteIds: favoriteIds, enableAliasSearch: enableAliasSearch,
+                enableCharterSearch: enableCharterSearch, region: region).count
+    }
+
+    private static func matches(
+        _ criteria: SongFilterCriteria,
+        in songs: [SongData],
+        favoriteIds: Set<String>,
+        enableAliasSearch: Bool,
+        enableCharterSearch: Bool,
+        region: MaimaiConstants.ServerRegion
+    ) -> [(song: SongData, rank: KeywordMatchRank)] {
         let rawQuery = criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         let query = normalizeSearchText(criteria.keyword)
         let queryNumericId = Int(query).flatMap { $0 > 0 ? $0 : nil }
@@ -44,7 +94,11 @@ enum SongFilter {
         let levelFilter = criteria.useExactDS ? nil : criteria.selectedLevel
         let seqDiff = criteria.sortOption.filterDifficulty
 
-        let matched: [(song: SongData, rank: KeywordMatchRank)] = songs.compactMap { song in
+        let constantChangeIndices = criteria.constantChangeFilters.reduce(into: Set<Int>()) {
+            $0.formUnion($1.difficultyIndices)
+        }
+
+        return songs.compactMap { song in
             if song.isDisabled == true {
                 return nil
             }
@@ -68,10 +122,7 @@ enum SongFilter {
             if !criteria.constantChangeFilters.isEmpty {
                 // OR semantics: a song matches when any selected difficulty
                 // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
-                let targetIndices = criteria.constantChangeFilters.reduce(into: Set<Int>()) {
-                    $0.formUnion($1.difficultyIndices)
-                }
-                if !song.hasConstantChange(in: targetIndices) {
+                if !song.hasConstantChange(in: constantChangeIndices) {
                     return nil
                 }
             }
@@ -107,33 +158,6 @@ enum SongFilter {
             }
 
             return (song, rank)
-        }
-
-        let filtered = matched.map(\.song)
-        switch criteria.sortOption {
-        case .defaultDesc:
-            if !query.isEmpty {
-                return matched.sorted { lhs, rhs in
-                    if lhs.rank.tier != rhs.rank.tier { return lhs.rank.tier < rhs.rank.tier }
-                    if lhs.rank.matchedLength != rhs.rank.matchedLength {
-                        return lhs.rank.matchedLength < rhs.rank.matchedLength
-                    }
-                    return SongData.isOrderedBeforeInDefaultSort(lhs.song, rhs.song)
-                }.map(\.song)
-            }
-            return filtered.sorted { SongData.isOrderedBeforeInDefaultSort($0, $1) }
-        case .expertAsc:
-            return filtered.sorted { ($0.ds[safe: 2] ?? 0) < ($1.ds[safe: 2] ?? 0) }
-        case .expertDesc:
-            return filtered.sorted { ($0.ds[safe: 2] ?? 0) > ($1.ds[safe: 2] ?? 0) }
-        case .masterAsc:
-            return filtered.sorted { ($0.ds[safe: 3] ?? 0) < ($1.ds[safe: 3] ?? 0) }
-        case .masterDesc:
-            return filtered.sorted { ($0.ds[safe: 3] ?? 0) > ($1.ds[safe: 3] ?? 0) }
-        case .remasterAsc:
-            return filtered.sorted { Self.compareRemaster($0, $1, ascending: true) }
-        case .remasterDesc:
-            return filtered.sorted { Self.compareRemaster($0, $1, ascending: false) }
         }
     }
 

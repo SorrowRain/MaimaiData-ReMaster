@@ -6,23 +6,46 @@ import SwiftUI
 import UIKit
 import VisionKit
 
+/// Owns a shareable lossless export. ShareSheet's completion captures it while the system is using it.
+final class TemporaryPNG: Identifiable, @unchecked Sendable {
+    let url: URL
+
+    private init(url: URL) { self.url = url }
+
+    static func write(_ image: UIImage) async throws -> TemporaryPNG {
+        guard let data = image.pngData() else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let export = TemporaryPNG(url: FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReMaiData-\(UUID().uuidString).png"))
+        try data.write(to: export.url, options: .atomic)
+        return export
+    }
+
+    deinit { try? FileManager.default.removeItem(at: url) }
+}
+
 enum PhotoLibrarySaver {
     static func save(_ image: UIImage) async throws {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "MaimaiData", code: 1, userInfo: [NSLocalizedDescriptionKey: "请在系统设置中允许访问相册权限"])
         }
+        let png = try await TemporaryPNG.write(image)
         try await PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAsset(from: image)
+            PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: png.url, options: nil)
         }
+        withExtendedLifetime(png) {}
     }
 }
 
 struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
+    let png: TemporaryPNG
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [png.url], applicationActivities: nil)
+        controller.completionWithItemsHandler = { [png] _, _, _, _ in withExtendedLifetime(png) {} }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

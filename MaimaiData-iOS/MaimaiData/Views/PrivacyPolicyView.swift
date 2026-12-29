@@ -7,34 +7,23 @@ struct PrivacyPolicyView: View {
         @Bindable var storeBindable = store
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
-                AppGroupedSection(
-                    title: "匿名使用统计",
-                    footer: "仅在拉取公告与更新时附带系统、App 版本及本机计算的日/周/月活跃标记，用于了解各版本大致使用人数。不含任何设备标识、账号、成绩或日志，关闭后不影响正常使用。"
-                ) {
+                AppSectionCard(title: "匿名使用统计") {
                     AppInsetGroup {
                         AppInsetToggleRow(title: "参与匿名版本与活跃统计", isOn: $storeBindable.enableAnonymousTelemetry)
                     }
-                }
-                AppSectionCard(title: "本地数据与凭据") {
-                    Text("成绩缓存、收藏、历史记录及账号凭据均仅保存在本机（凭据经系统安全存储加密），开发者无法访问。")
+                    Text("仅在拉取公告与更新时附带系统、App 版本及本机计算的日/周/月活跃标记，用于了解各版本大致使用人数。不含任何设备标识、账号、成绩或日志，关闭后不影响正常使用。")
                         .font(AppTheme.Typography.caption)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                AppSectionCard(title: "第三方服务直连") {
-                    Text("曲库与查分数据由设备直接请求落雪（LXNS）、水鱼（Diving-Fish）、GitHub、Zetaraku、DXRating、Cloudflare 及对应区服官方成绩接口。")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                AppSectionCard(title: "主动问题反馈") {
-                    Text("仅在你主动提交反馈时，上传填写的内容及勾选的脱敏日志至 Cloudflare 边缘服务，90 天后自动清理，与上方统计开关无关。")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
+                AppSectionCard(title: "隐私说明") {
+                    VStack(alignment: .leading, spacing: AppTheme.Space.m) {
+                        policyBlock("本地数据与凭据", "成绩缓存、收藏、历史记录及账号凭据均仅保存在本机（凭据经系统安全存储加密），开发者无法访问。")
+                        AppInsetDivider()
+                        policyBlock("第三方服务直连", "曲库与查分数据由设备直接请求落雪（LXNS）、水鱼（Diving-Fish）、GitHub、Zetaraku、DXRating、Cloudflare 及对应区服官方成绩接口。")
+                        AppInsetDivider()
+                        policyBlock("主动问题反馈", "仅在你主动提交反馈时，上传填写的内容及勾选的脱敏日志至 Cloudflare 边缘服务，90 天后自动清理，与上方统计开关无关。")
+                    }
                 }
             }
             .padding(.horizontal, AppTheme.pagePadding).padding(.vertical, AppTheme.Space.m)
@@ -42,5 +31,18 @@ struct PrivacyPolicyView: View {
         .appPageBackground()
         .navigationTitle("隐私与统计")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func policyBlock(_ title: String, _ description: String) -> some View {
+        VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+            Text(title)
+                .font(AppTheme.Typography.rowTitle)
+                .accessibilityAddTraits(.isHeader)
+            Text(description)
+                .font(AppTheme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

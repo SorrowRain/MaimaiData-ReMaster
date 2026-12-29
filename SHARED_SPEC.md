@@ -14,15 +14,16 @@
 | 外服独占曲目 ID | `https://miruku.dxrating.net/api/v1/dxdata` | `dxdata_id_map.json` | 随 Zetaraku 并发更新 | 10 分钟 |
 | 水鱼拟合定数 | `https://www.diving-fish.com/api/maimaidxprober/chart_stats` | `chart_stats.json` | 5 天 | 5 分钟 |
 | 曲绘 CDN 优先级 | 国服曲：`assets2.lxns.net/maimai/jacket/{baseId}.png` -> 水鱼 5 位补零兜底；外服独占曲：Zetaraku CloudFront `img/cover/{imageName}` | 内存 + 磁盘双层永久缓存 | 按需懒加载 | 手动清除缓存 |
-| 客户端版本检查 | 已配置 Edge 时并发读取签名 `/v1/bootstrap` 与 GitHub Atom `https://github.com/SorrowRain/MaimaiData-ReMaster/releases.atom` | `PreferenceKeys.appUpdateCheck` | 冷启动即检 + 前台 2 小时节流（Android 全渠道；iOS TestFlight 与自签/开发渠道） | 「关于」页手动点击即时检测 |
+| 客户端版本检查 | 已配置 Edge 时并发读取签名 `/v1/bootstrap` 与 GitHub Atom `https://github.com/SorrowRain/MaimaiData-ReMaster/releases.atom` | `PreferenceKeys.appUpdateCheck` | 冷启动即检 + 前台 2 小时节流（Android 全渠道；iOS TestFlight 与自签/开发渠道） | 「设置与数据」手动点击即时检测 |
 
 - 统一 Toast：节流命中 **`当前已是最新数据`**；全量曲库与规则更新成功 **`已更新至最新数据`**；拟合定数刷新成功 **`拟合定数已刷新`**。
-- 版本检查：任一源成功即可；`VersionString.compare` 先比版本号，同版本再比整数 Build，全等时优先 Edge（Android 走 R2 镜像）。`latestRelease.build` 为可选正整数，对应 `CFBundleVersion` / `VERSION_CODE`（缺失按 0），正式发布统一递增。GitHub Atom 同时识别 `vX.Y.Z` 与 `vX.Y.Z-build.N`。弹窗展示 `vX.Y.Z (N)`，忽略键为 `version#build`（无 Build 时用 `version`），手动检测可重显。App Store 渠道不展示外部更新。
+- 版本检查：任一源成功即可；`VersionString.compare` 先比版本号，同版本再比整数 Build，全等时优先 Edge（Android 走 R2 镜像）。`latestRelease.build` 为可选正整数，对应 `CFBundleVersion` / `VERSION_CODE`（缺失按 0），正式发布统一递增。GitHub Atom 同时识别 `vX.Y.Z` 与 `vX.Y.Z-build.N`。弹窗展示 `vX.Y.Z (N)`，忽略键为 `version#build`（无 Build 时用 `version`），关闭弹窗不清除本次进程已发现的版本，仍可从「应用更新」查看；忽略只停止该版本的自动提醒。App Store 渠道不展示外部更新。
 
 ## 2. 多源玩家身份、国服直连与凭据安全
 
 - **身份 v3（`PlayerIdentity`）**：每档案独立小写 UUID，可同时绑定直连（`selfHosted`）、落雪（`lxns`）、水鱼（`divingFish`），共用同一份本地成绩；成绩隔离存 `records_identity_<uuid>.json`。元数据存 `player_identities_v3`，三渠道密钥隔离存 `identity_sh_/lxns_/df_<uuid>` 至 Keychain / AndroidKeyStore（AES-256-GCM）；读取失败触发 `loadFailed` 写保护、禁止覆写。旧后端配置编译期注入（`Local.xcconfig`/`Info.plist`、`local.properties`/`BuildConfig`，经 `SyncServiceConfig`），界面无输入框，启动清理遗留槽位 `self_hosted_endpoint_v1`。
 - **统一调度（`SyncPlan`）**：已绑直连默认快速同步；仅绑双查分器时并发合并（`PULL_MERGED`），单端失败保留另一端且不得覆写直连权威成绩。展示以当前曲库为准，隐藏 `isDisabled` 并过滤跨服/删除曲。
+- **成绩同步状态**：同步失败只在内存记录对应档案；开始或成功同步、切档或删除对应档案时清除。取消和 `SYNC_IN_PROGRESS` 不记为失败；切档前发起的请求不恢复旧提示。Rating 自动同步失败仅显示状态行，手动同步仍可展示错误。
 - **国服直连**：二维码本地扫码或粘贴、手动提交（画面不保存不上传）；首绑默认完整（`full`），后续分快速（`quick`）/完整。快速：Edge 用 `externalUserId` 直读公开对手成绩（旧档案免重绑），否则旧后端 `syncToken`；`mergeQuickSync` 保留较高达成率/DX 分与本地 FC/FS（`>=101%` 升 `app`）。完整：二维码换一次性凭据、核对 UID 登录取成绩、成功或不明时独立退出，覆盖本地（含 FC/FS），配置更新不重试二维码；无 Edge 沿用旧后端。Edge `cn_direct` 停用标记阻止新直连同步；解绑/删档仅对旧后端令牌解绑，不发 `direct:` 本地标识。同步含未知 `songId` 时触发 **12 小时冷却**的国服曲库刷新与删除曲解析并重投射。
 - **落雪（OAuth PKCE + 单飞轮换 + Fail-Closed 写回）**：OAuth 2.0 + PKCE S256（编译期客户端标识、回调 `maimaidata://oauth/lxns`、Scopes `read_player write_player openid profile`），二级入口个人密钥 `X-User-Token`；`refresh_token` 按档案单飞互斥轮换并立即落盘，刷新失败或仅只读 Scope 时 Fail-Closed 禁止上传/写回。上传 `POST /api/v0/user/maimai/player/scores`：宴谱 `id>=100000`（`type="utage"`、Buddy 归并），仅优于云端才上传、不降徽章，跳过 `0%`/删除曲。
 - **水鱼写回**：账号密码登录取 `jwt_token` Cookie 拉成绩，二级入口 `Import-Token`；上传 `POST /api/maimaidxprober/player/update_records`，过滤宴谱/`0%`/国服删除曲，写入前 Fail-Closed 校验 `cnSongsById` 非空且单曲可映射（排除 `isDisabled`），跳过数计入 `WritebackSummary`；`400` 不重登，仅 `401/403` 尝试重登。
@@ -42,11 +43,13 @@
 6. **`oldDs` 与定数调整筛选**：
    - 胶囊 Expert（2 红）/ Master（3 紫）/ Re:MASTER（4 白）多选 OR，选中显「已选 N 项」可清空；`hasConstantChange(in:)` 忽略 Basic（0）/ Advanced（1），要求 `current > 0 && old > 0 && abs(old - current) >= 0.05`。
    - `oldDs` 按本区服当前 vs 上一版本、绝不跨区：国服取上一大版本（兜底期取 2026 值）；日服取末位（现 MAGiCAL）对前位（现 CiRCLE PLUS）；国际服取最新有效（现 CiRCLE PLUS）对前位（现 CiRCLE）。外服源 DXRating `versionConstantsByKey`（仅近 4 版，缺失视为与当前相同，以增量作用于 Zetaraku 生效值）。上一版无此谱记 `oldDs = 0`、整曲新记 `nil`、宴谱记 `nil`；旧缓存缺字段兼容解码并自动补拉。
+   - 筛选实时计数与列表使用同一匹配规则；「重置选项」与「清空筛选」清除含仅收藏在内的所有筛选，保留关键词。无匹配结果页可清除关键词与筛选。
 7. **段位认定、推分规划与 B50**：
    - 段位认定内置 `courses_cn_2027.json`（CN1.60 / CiRCLE，22 段 × 4 轨 = 88 轨，含难度与 LIFE 规则），普通/真分段；无段位默认十段、普通默认十段、真默认真初段，已有段位优先定位下一挑战段位。
    - 推分规划 `ScoreRecommender` 纯函数基于水鱼客观数据。硬过滤：排除宴谱、禁用曲、非当前桶与已排除谱面（截断前排除补位）；满桶 `deltaRa ∈ +1...+5`，未满桶 `ds <= min(15.0, medianDs + 0.5)` 且 `deltaRa >= 1`。排序后按 **20 / 30 / 50 档位**切「优先 / 常规 / 备选」（Tier1 `score >= 60`、Tier2 `>= 45`；30 首为 6 / 9 / 15）。详情页 `pushableCharts` 仅含红/紫/白有真实加分空间的谱面，按定数升序，无空间时禁用并提示「该曲目已无推分空间」。
    - 首页六入口：生成 B50、Ra 计算器、推分规划、牌子进度、等级进度、段位认定；`best50Summary` 仅变化时重算，无成绩显「暂无成绩数据」。
    - CiRCLE B50：1400×1600 逻辑画布（2800×3200 输出）、B35 上 B15 下，复用 `best50Summary`。全同步 `GetUserDataApi` 优先、`GetUserPreviewApi` 兜底抓档案（失败不阻断），快速同步缺失保留旧值。国服 Logo `b50_logo_cn.webp`、外服 `b50_logo.webp` 框内等比居中；兜底图标 `509506` / 姓名框 `550101`；称号仅同 `trophyId` 合并。
+   - B50 网络预取共用 12 秒截止时间（含装饰），按谱面格实时报告进度；同曲只请求一次，未取到曲绘用占位并报告缺失格数。`DataStore` 缓存最近一张（有序 B35/B15、区服、玩家名、装饰、曲库修订），重新生成跳过成图缓存；完成时不抢占其他页面。
 
 ## 4. Edge、公告统计、反馈与 Stage 3 直连热更新
 
