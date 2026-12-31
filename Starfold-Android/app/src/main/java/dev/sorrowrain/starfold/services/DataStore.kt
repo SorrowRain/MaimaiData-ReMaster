@@ -1,0 +1,3726 @@
+package dev.sorrowrain.starfold.services
+
+import android.content.Context
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import dev.sorrowrain.starfold.BuildConfig
+import dev.sorrowrain.starfold.components.CheckDisplayMode
+import dev.sorrowrain.starfold.models.AppReleaseInfo
+import dev.sorrowrain.starfold.models.CNPlateCatalog
+import dev.sorrowrain.starfold.models.CNPlateRuleGroup
+import dev.sorrowrain.starfold.models.ChartDiffStat
+import dev.sorrowrain.starfold.models.ChartStatEntry
+import dev.sorrowrain.starfold.models.ChartStatsResponse
+import dev.sorrowrain.starfold.models.DifficultyType
+import dev.sorrowrain.starfold.models.DivingFishBinding
+import dev.sorrowrain.starfold.models.DivingFishSecret
+import dev.sorrowrain.starfold.models.LXNSBinding
+import dev.sorrowrain.starfold.models.LXNSConfiguration
+import dev.sorrowrain.starfold.models.LXNSSecret
+import dev.sorrowrain.starfold.models.MaimaiConstants
+import dev.sorrowrain.starfold.models.PlateCheckScope
+import dev.sorrowrain.starfold.models.PlayerDecoration
+import dev.sorrowrain.starfold.models.PlayerIdentity
+import dev.sorrowrain.starfold.models.confirmingLXNSPlayer
+import dev.sorrowrain.starfold.models.recordBindingChange
+import dev.sorrowrain.starfold.models.ProberRecord
+import dev.sorrowrain.starfold.models.ProberRecordsResponse
+import dev.sorrowrain.starfold.models.ResolvedChart
+import dev.sorrowrain.starfold.models.ScoreAuthMethod
+import dev.sorrowrain.starfold.models.SelfHostedBinding
+import dev.sorrowrain.starfold.models.SelfHostedEndpointConfig
+import dev.sorrowrain.starfold.models.SelfHostedSecret
+import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.models.SongFilterCriteria
+import dev.sorrowrain.starfold.models.ActiveSyncTask
+import dev.sorrowrain.starfold.models.SyncChannelKind
+import dev.sorrowrain.starfold.models.SyncBackendResponse
+import dev.sorrowrain.starfold.models.SyncHistoryEntry
+import dev.sorrowrain.starfold.models.SyncMode
+import dev.sorrowrain.starfold.models.SyncOperationKind
+import dev.sorrowrain.starfold.models.SyncOutcome
+import dev.sorrowrain.starfold.models.SyncPlan
+import dev.sorrowrain.starfold.models.WritebackChannelStatus
+import dev.sorrowrain.starfold.models.WritebackSummary
+import kotlinx.coroutines.CancellationException
+import dev.sorrowrain.starfold.models.ChannelSecret
+import dev.sorrowrain.starfold.models.bindingKey
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.snapshotFlow
+import android.widget.Toast
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import java.io.File
+import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+val LocalDataStore = staticCompositionLocalOf<DataStore> {
+    error("LocalDataStore has not been provided")
+}
+
+data class LevelCheckChartItem(
+    val song: SongData,
+    val chart: ResolvedChart
+) {
+    val id: String get() = "${song.id}_${chart.index}"
+}
+
+data class LevelCheckDSBucket(
+    val ds: Double,
+    val items: List<LevelCheckChartItem>
+) {
+    val id: Int get() = (ds * 10.0).roundToInt()
+}
+
+data class Best50Summary(
+    val b35: List<ProberRecord>,
+    val b15: List<ProberRecord>
+) {
+    val b35Rating: Int = b35.sumOf { it.computedRating }
+    val b15Rating: Int = b15.sumOf { it.computedRating }
+    val totalRating: Int get() = b35Rating + b15Rating
+}
+
+data class SyncFailureNotice(val identityId: String, val message: String)
+
+internal fun recordSyncFailureMessage(error: Throwable): String? {
+    if (error is CancellationException || error is MaimaiAPIException.SyncInProgress ||
+        (error is MaimaiAPIException.BackendError && error.errorCode == "SYNC_IN_PROGRESS")) return null
+    return (error as? MaimaiAPIException)?.recoveryMessage ?: error.message ?: "同步失败，请稍后重试。"
+}
+
+data class DataSyncNotice(
+    val kind: Kind,
+    val message: String,
+    val id: String = UUID.randomUUID().toString()
+) {
+    enum class Kind {
+        SONGS,
+        STATS
+    }
+}
+
+/**
+ * Global application state center (1:1 architectural and business-rule parity with iOS `DataStore.swift`).
+ * Exposes Compose snapshot-backed properties mutated on `Dispatchers.Main.immediate` while running all
+ * JSON serialization, catalog conversion, and encrypted credential I/O off the main thread.
+ */
+@Stable
+class DataStore(context: Context) {
+    private val appContext: Context = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PreferenceKeys.PREFS_NAME, Context.MODE_PRIVATE)
+    private val appFilesDir: File = appContext.filesDir
+    private val storeErrors = CoroutineExceptionHandler { _, error ->
+        val (status, code) = SyncDiagnostics.failureFields(error)
+        SyncDiagnostics.record(operation = "store", statusCode = status, errorCode = code, message = "后台任务失败")
+    }
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + storeErrors)
+    private val coordinator = SyncCoordinator(storeScope)
+
+    private object SyncPolicy {
+        const val CATALOG_AUTO_REFRESH_MS = 7L * 24L * 3600L * 1000L
+        const val CATALOG_MANUAL_COOLDOWN_MS = 10L * 60L * 1000L
+        const val UNKNOWN_SONG_CATALOG_COOLDOWN_MS = 12L * 3600L * 1000L
+        const val STATS_AUTO_REFRESH_MS = 5L * 24L * 3600L * 1000L
+        const val STATS_MANUAL_COOLDOWN_MS = 5L * 60L * 1000L
+        const val APP_UPDATE_CHECK_INTERVAL_MS = 2L * 3600L * 1000L
+        const val BOOTSTRAP_DELAY_MS = 3_000L
+        const val OAUTH_EXPIRY_BUFFER_SEC = 30L
+    }
+
+    // Domain Catalog & Score State
+    var songs: List<SongData> by mutableStateOf(emptyList())
+        private set
+    var songsById: Map<Int, SongData> by mutableStateOf(emptyMap())
+        private set
+    var levelCheckBuckets: Map<String, List<LevelCheckDSBucket>> by mutableStateOf(emptyMap())
+        private set
+    var cnSongs: List<SongData> by mutableStateOf(emptyList())
+        private set
+    var cnSongsById: Map<Int, SongData> by mutableStateOf(emptyMap())
+        private set
+    var plateCatalog: CNPlateCatalog? by mutableStateOf(null)
+        private set
+    private var zetarakuCatalog: ZetarakuCatalog? by mutableStateOf(null)
+    private var dxDataIdMap: DXDataIdMap? = null
+
+    var chartStats: Map<Int, List<ChartStatEntry>> by mutableStateOf(emptyMap())
+        private set
+
+    var chartDiffStats: Map<String, ChartDiffStat> by mutableStateOf(emptyMap())
+        private set
+
+    private var _records: List<ProberRecord> by mutableStateOf(emptyList())
+    // A new immutable snapshot is published on every record update, even when the B50 is unchanged.
+    var recordsByKey: Map<String, ProberRecord> by mutableStateOf(emptyMap(), referentialEqualityPolicy())
+        private set
+    private var recordsOwnerIdentityId: String? = null
+    val records: List<ProberRecord>
+        get() = _records
+
+    private data class B50RenderSignature(
+        val b35: List<ProberRecord>,
+        val b15: List<ProberRecord>,
+        val region: MaimaiConstants.ServerRegion,
+        val playerName: String,
+        val decoration: PlayerDecoration,
+        val catalogRevision: Int
+    )
+
+    sealed interface B50RenderOutcome {
+        data class Ready(val result: Best50Renderer.RenderResult) : B50RenderOutcome
+        data object Stale : B50RenderOutcome
+    }
+
+    var isRenderingB50 by mutableStateOf(false)
+        private set
+    var b50RenderProgress by mutableStateOf(0 to 0)
+        private set
+    // Keep only the most recent ~34 MiB image. A preview/share may still own evicted images.
+    private var b50RenderCache: Pair<B50RenderSignature, Best50Renderer.RenderResult>? = null
+    private var b50RenderTask: Deferred<B50RenderOutcome?>? = null
+    private var b50RenderEpoch = 0
+
+    private fun b50RenderSignature() = B50RenderSignature(
+        best50Summary.b35, best50Summary.b15, serverRegion, activeB50PlayerName,
+        activeIdentity?.resolvedDecoration ?: PlayerDecoration(), catalogRevision
+    )
+
+    suspend fun renderBest50(forceRefresh: Boolean): B50RenderOutcome? = withContext(Dispatchers.Main.immediate) {
+        if (isRenderingB50) return@withContext null
+        val signature = b50RenderSignature()
+        val total = signature.b35.size + signature.b15.size
+        if (total == 0) return@withContext null
+        val cached = b50RenderCache
+        if (!forceRefresh && cached?.first == signature) {
+            return@withContext B50RenderOutcome.Ready(cached.second)
+        }
+        val frozenSongs = songsById
+        val identityId = activeIdentityId
+        val epoch = ++b50RenderEpoch
+        isRenderingB50 = true
+        b50RenderProgress = 0 to total
+        val task = storeScope.async(start = CoroutineStart.LAZY) {
+            try {
+                val result = Best50Renderer.render(
+                    appContext, signature.playerName, frozenSongs, signature.b35, signature.b15,
+                    signature.region, signature.decoration
+                ) { completed, count ->
+                    if (epoch == b50RenderEpoch) b50RenderProgress = completed to count
+                } ?: return@async null
+                val isCurrent = b50RenderSignature() == signature && activeIdentityId == identityId
+                val trophyId = signature.decoration.positiveTrophyId
+                if (isCurrent && identityId != null && trophyId != null) {
+                    result.trophyBackfill?.let { (name, color) ->
+                        backfillTrophyMetadata(identityId, trophyId, name, color)
+                    }
+                }
+                b50RenderCache = (if (isCurrent) b50RenderSignature() else signature) to result
+                if (isCurrent) B50RenderOutcome.Ready(result) else B50RenderOutcome.Stale
+            } finally {
+                if (epoch == b50RenderEpoch) {
+                    isRenderingB50 = false
+                    b50RenderTask = null
+                }
+            }
+        }
+        b50RenderTask = task
+        task.await()
+    }
+
+    fun cancelBest50Render() {
+        ++b50RenderEpoch
+        b50RenderTask?.cancel()
+        b50RenderTask = null
+        isRenderingB50 = false
+        b50RenderProgress = 0 to 0
+    }
+
+    /**
+     * B35 / B15 split of [records]. Recomputed only when the records, the catalog or the region
+     * change, so composables can read it on every recomposition.
+     */
+    val best50Summary: Best50Summary by derivedStateOf { ScoreSyncEngine.best50(records, songsById, serverRegion) }
+
+    var catalogRevision: Int by mutableIntStateOf(0)
+        private set
+    // The selected region can change before its asynchronous catalog projection finishes.
+    private var catalogRegion: MaimaiConstants.ServerRegion? by mutableStateOf(null)
+
+    // Monotonic concurrency race guards
+    private var regionEpoch: Int = 0
+    private var recordsEpoch: Int = 0
+    private var didBootstrap: Boolean = false
+
+    // Sync & Loading Flags
+    private var isFetchingCNSongs: Boolean by mutableStateOf(false)
+    private var isFetchingZetaraku: Boolean by mutableStateOf(false)
+    val isSyncingSongs: Boolean
+        get() = isFetchingCNSongs || isFetchingZetaraku
+
+    var isSyncingStats: Boolean by mutableStateOf(false)
+        private set
+    var activeSyncTask: ActiveSyncTask? by mutableStateOf(null)
+        private set
+    val isSyncingRecords: Boolean
+        get() = activeSyncTask != null
+    var lastSyncFailure: SyncFailureNotice? by mutableStateOf(null)
+        private set
+    var isLoadingLocalData: Boolean by mutableStateOf(true)
+        private set
+    var isRestoringCachedRecords: Boolean by mutableStateOf(false)
+        private set
+
+    fun isSyncing(identityId: String, operation: SyncOperationKind): Boolean =
+        activeSyncTask?.identityId == identityId.lowercase(Locale.ROOT) &&
+            activeSyncTask?.operation == operation
+
+    var catalogSyncMessage: String? by mutableStateOf(null)
+    var catalogSyncToast: String? by mutableStateOf(null)
+    var appUpdateMessage: String? by mutableStateOf(null)
+    var appUpdateToast: String? by mutableStateOf(null)
+    var syncNotice: DataSyncNotice? by mutableStateOf(null)
+    private val bootstrapService = BootstrapService(appFilesDir, prefs)
+    private val directSyncConfigService by lazy { DirectSyncConfigService(appFilesDir, prefs) }
+    private val edgeDirectConfigured = EdgeServiceConfig.builtIn().isConfigured
+    var globalAnnouncement: AppAnnouncement? by mutableStateOf(bootstrapService.announcement("global"))
+        private set
+    var syncAnnouncement: AppAnnouncement? by mutableStateOf(bootstrapService.announcement("sync"))
+        private set
+    var disabledEdgeFeatures: Set<String> by mutableStateOf(bootstrapService.disabledFeatures)
+        private set
+    var enableAnonymousTelemetry: Boolean by mutableStateOf(PreferenceKeys.isAnonymousTelemetryEnabled(prefs))
+        private set
+
+    fun setAnonymousTelemetryEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(PreferenceKeys.anonymousTelemetryOptIn, enabled).apply()
+        enableAnonymousTelemetry = enabled
+    }
+
+    var availableAppUpdate: AppReleaseInfo? by mutableStateOf(null)
+    var latestKnownRelease: AppReleaseInfo? by mutableStateOf(null)
+        private set
+    val knownAppUpdate: AppReleaseInfo?
+        get() = latestKnownRelease?.takeIf { it.isNewerThan(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE) }
+    private var pendingAppUpdate: AppReleaseInfo? = null
+    private var appUpdateBlockerCount: Int = 0
+    var isCheckingAppUpdate: Boolean by mutableStateOf(false)
+        private set
+
+    // Only the store consumes callback URIs. A login sheet can observe the result
+    // while present, but no code or error gets queued for a future login.
+    private data class PendingPKCESession(
+        val saved: AccountCredentialStore.PersistedPKCESession,
+        val authorization: SyncGenerations.Ticket
+    ) {
+        val targetIdentityId get() = saved.targetIdentityId
+    }
+
+    @Volatile private var pendingPKCESession: PendingPKCESession? = null
+    var completingOAuth by mutableStateOf(false)
+        private set
+    internal data class OAuthResult(val target: String?, val message: String? = null, val bound: Boolean = false)
+    private val oauthResults = Channel<OAuthResult>(Channel.RENDEZVOUS)
+    internal val oauthCompletions = oauthResults.receiveAsFlow()
+
+    private val pendingOAuthMutex = Mutex()
+
+    private suspend fun clearPendingAfterChange(id: String) {
+        pendingOAuthMutex.withLock {
+            val target = pendingPKCESession?.targetIdentityId
+            if (target != null && target != id) return
+            pendingPKCESession = null
+            withContext(Dispatchers.IO) { AccountCredentialStore.clearPendingOAuthSession(appContext) }
+        }
+    }
+
+    // Called under pendingOAuthMutex. A callback may arrive after process recreation
+    // or while a channel is being removed. Never restore it across a generation change.
+    private suspend fun loadActivePendingOAuthSession(): PendingPKCESession? {
+        val session = pendingPKCESession ?: run {
+            val authorization = coordinator.generations.capture(null)
+            val saved = withContext(Dispatchers.IO) {
+                AccountCredentialStore.loadPendingOAuthSession(appContext)
+            } ?: return null
+            authorization.check(saved.targetIdentityId)
+            pendingPKCESession ?: PendingPKCESession(saved, authorization).also { pendingPKCESession = it }
+        }
+        if (!session.saved.matches(identities, System.currentTimeMillis())) {
+            pendingPKCESession = null
+            withContext(Dispatchers.IO) { AccountCredentialStore.clearPendingOAuthSession(appContext) }
+            return null
+        }
+        session.authorization.check(session.targetIdentityId)
+        return session
+    }
+
+    // Per-identity single-flight mutex for LXNS refresh_token rotation & identity list write serialization
+    private val tokenRefreshMutexes = ConcurrentHashMap<String, Mutex>()
+    private val identityPersistMutex = Mutex()
+    private val recordRepository = RecordRepository(appContext)
+    private var divingFishMusicTitles: Map<Int, String> = emptyMap()
+
+    private var lastUnknownSongCatalogRefreshMs: Long?
+        get() = readOptionalEpochMs(PreferenceKeys.unknownSongCatalogRefresh)
+        set(value) = writeOptionalEpochMs(PreferenceKeys.unknownSongCatalogRefresh, value)
+
+    // Persisted Preferences & Multi-Channel Player Identities
+    var credentialStoreLoadFailed: Boolean by mutableStateOf(false)
+        private set
+
+    var selfHostedConfig: SelfHostedEndpointConfig by mutableStateOf(SelfHostedEndpointConfig())
+        private set
+
+    val isCNDirectAvailable: Boolean
+        get() = edgeDirectConfigured || selfHostedConfig.isConfigured
+
+    private var _favoriteIds: Set<String> by mutableStateOf(emptySet())
+    var favoriteIds: Set<String>
+        get() = _favoriteIds
+        set(value) {
+            if (_favoriteIds != value) {
+                _favoriteIds = value
+                prefs.edit().putStringSet(PreferenceKeys.favorites, HashSet(value)).apply()
+            }
+        }
+
+    /** Plan-list （规划清单） chart keys, `"${songId}_${difficultyIndex}"`. */
+    private var _recommendPinnedKeys: Set<String> by mutableStateOf(emptySet())
+    var recommendPinnedKeys: Set<String>
+        get() = _recommendPinnedKeys
+        set(value) {
+            if (_recommendPinnedKeys != value) {
+                _recommendPinnedKeys = value
+                prefs.edit().putStringSet(PreferenceKeys.recommendPinnedCharts, HashSet(value)).apply()
+            }
+        }
+
+    /** Excluded-list （从推荐中排除） chart keys; mutually exclusive with [recommendPinnedKeys]. */
+    private var _recommendExcludedKeys: Set<String> by mutableStateOf(emptySet())
+    var recommendExcludedKeys: Set<String>
+        get() = _recommendExcludedKeys
+        set(value) {
+            if (_recommendExcludedKeys != value) {
+                _recommendExcludedKeys = value
+                prefs.edit().putStringSet(PreferenceKeys.recommendExcludedCharts, HashSet(value)).apply()
+            }
+        }
+
+    private var _searchHistory: List<String> by mutableStateOf(emptyList())
+    var searchHistory: List<String>
+        get() = _searchHistory
+        set(value) {
+            if (_searchHistory != value) {
+                _searchHistory = value
+                prefs.edit()
+                    .putString(PreferenceKeys.searchHistory, MaimaiAPI.json.encodeToString(value))
+                    .apply()
+            }
+        }
+
+    var identities: List<PlayerIdentity> by mutableStateOf(emptyList())
+        private set
+
+    // A failure from a previous profile selection must not repopulate the notice.
+    private var identitySelectionEpoch = 0L
+    private var selectedIdentityId: String? by mutableStateOf(null)
+    var activeIdentityId: String?
+        get() = selectedIdentityId
+        private set(value) {
+            if (selectedIdentityId == value) return
+            identitySelectionEpoch += 1
+            lastSyncFailure = null
+            selectedIdentityId = value
+        }
+
+    val activeIdentity: PlayerIdentity?
+        get() {
+            val id = activeIdentityId ?: return null
+            return identities.firstOrNull { it.id == id }
+        }
+
+    val isLoggedIn: Boolean
+        get() = activeIdentity != null
+
+    private var _serverRegion: MaimaiConstants.ServerRegion by mutableStateOf(MaimaiConstants.ServerRegion.CN)
+    var serverRegion: MaimaiConstants.ServerRegion
+        get() = _serverRegion
+        private set(value) {
+            if (_serverRegion != value) {
+                _serverRegion = value
+                prefs.edit().putString(PreferenceKeys.serverRegion, value.rawValue).apply()
+            }
+        }
+
+    private var _lastCNCatalogSyncEpochMs: Long? by mutableStateOf(null)
+    var lastCNCatalogSyncEpochMs: Long?
+        get() = _lastCNCatalogSyncEpochMs
+        private set(value) {
+            _lastCNCatalogSyncEpochMs = value
+            writeOptionalEpochMs(PreferenceKeys.cnCatalogSync, value)
+        }
+
+    private var lastAliasSyncEpochMs: Long?
+        get() = readOptionalEpochMs(PreferenceKeys.aliasSync)
+        set(value) = writeOptionalEpochMs(PreferenceKeys.aliasSync, value)
+
+    private var lastPlateSyncEpochMs: Long?
+        get() = readOptionalEpochMs(PreferenceKeys.plateSync)
+        set(value) = writeOptionalEpochMs(PreferenceKeys.plateSync, value)
+
+    private var _lastZetarakuSyncEpochMs: Long? by mutableStateOf(null)
+    var lastZetarakuSyncEpochMs: Long?
+        get() = _lastZetarakuSyncEpochMs
+        private set(value) {
+            _lastZetarakuSyncEpochMs = value
+            writeOptionalEpochMs(PreferenceKeys.zetarakuSync, value)
+        }
+
+    private var _lastChartStatsSyncEpochMs: Long? by mutableStateOf(null)
+    var lastChartStatsSyncEpochMs: Long?
+        get() = _lastChartStatsSyncEpochMs
+        private set(value) {
+            _lastChartStatsSyncEpochMs = value
+            writeOptionalEpochMs(PreferenceKeys.chartStatsSync, value)
+        }
+
+    private var _lastVersionCheckIndex: Int by mutableIntStateOf(0)
+    var lastVersionCheckIndex: Int
+        get() = _lastVersionCheckIndex
+        set(value) {
+            if (_lastVersionCheckIndex != value) {
+                _lastVersionCheckIndex = value
+                prefs.edit().putInt(PreferenceKeys.lastVersionCheck, value).apply()
+            }
+        }
+
+    private var _lastVersionCheckIntlIndex: Int by mutableIntStateOf(0)
+    var lastVersionCheckIntlIndex: Int
+        get() = _lastVersionCheckIntlIndex
+        set(value) {
+            if (_lastVersionCheckIntlIndex != value) {
+                _lastVersionCheckIntlIndex = value
+                prefs.edit().putInt(PreferenceKeys.lastVersionCheckIntl, value).apply()
+            }
+        }
+
+    private var _lastVersionCheckJpIndex: Int by mutableIntStateOf(0)
+    var lastVersionCheckJpIndex: Int
+        get() = _lastVersionCheckJpIndex
+        set(value) {
+            if (_lastVersionCheckJpIndex != value) {
+                _lastVersionCheckJpIndex = value
+                prefs.edit().putInt(PreferenceKeys.lastVersionCheckJp, value).apply()
+            }
+        }
+
+    private var _lastLevelCheckIndex: Int by mutableIntStateOf(0)
+    var lastLevelCheckIndex: Int
+        get() = _lastLevelCheckIndex
+        set(value) {
+            if (_lastLevelCheckIndex != value) {
+                _lastLevelCheckIndex = value
+                prefs.edit().putInt(PreferenceKeys.lastLevelCheck, value).apply()
+            }
+        }
+
+    private var _lastVersionCheckScopeId: String? by mutableStateOf(null)
+    var lastVersionCheckScopeId: String?
+        get() = _lastVersionCheckScopeId
+        set(value) {
+            if (_lastVersionCheckScopeId != value) {
+                _lastVersionCheckScopeId = value
+                writeOptionalString(PreferenceKeys.lastVersionCheckScopeId, value)
+            }
+        }
+
+    private var _lastVersionCheckIntlScopeId: String? by mutableStateOf(null)
+    var lastVersionCheckIntlScopeId: String?
+        get() = _lastVersionCheckIntlScopeId
+        set(value) {
+            if (_lastVersionCheckIntlScopeId != value) {
+                _lastVersionCheckIntlScopeId = value
+                writeOptionalString(PreferenceKeys.lastVersionCheckIntlScopeId, value)
+            }
+        }
+
+    private var _lastVersionCheckJpScopeId: String? by mutableStateOf(null)
+    var lastVersionCheckJpScopeId: String?
+        get() = _lastVersionCheckJpScopeId
+        set(value) {
+            if (_lastVersionCheckJpScopeId != value) {
+                _lastVersionCheckJpScopeId = value
+                writeOptionalString(PreferenceKeys.lastVersionCheckJpScopeId, value)
+            }
+        }
+
+    // In-memory session state across navigation push/pop and bottom tab switches
+    var checklistDisplayMode: CheckDisplayMode by mutableStateOf(CheckDisplayMode.SSS)
+    var checklistOnlyUnfinished: Boolean by mutableStateOf(false)
+    var versionCheckDifficulty: DifficultyType by mutableStateOf(DifficultyType.MASTER)
+
+    var activeVersionCheckIndex: Int
+        get() = when (serverRegion) {
+            MaimaiConstants.ServerRegion.CN -> lastVersionCheckIndex
+            MaimaiConstants.ServerRegion.INTL -> lastVersionCheckIntlIndex
+            MaimaiConstants.ServerRegion.JP -> lastVersionCheckJpIndex
+        }
+        set(value) {
+            when (serverRegion) {
+                MaimaiConstants.ServerRegion.CN -> lastVersionCheckIndex = value
+                MaimaiConstants.ServerRegion.INTL -> lastVersionCheckIntlIndex = value
+                MaimaiConstants.ServerRegion.JP -> lastVersionCheckJpIndex = value
+            }
+        }
+
+    var activeVersionCheckScopeId: String?
+        get() = when (serverRegion) {
+            MaimaiConstants.ServerRegion.CN -> lastVersionCheckScopeId
+            MaimaiConstants.ServerRegion.INTL -> lastVersionCheckIntlScopeId
+            MaimaiConstants.ServerRegion.JP -> lastVersionCheckJpScopeId
+        }
+        set(value) {
+            when (serverRegion) {
+                MaimaiConstants.ServerRegion.CN -> lastVersionCheckScopeId = value
+                MaimaiConstants.ServerRegion.INTL -> lastVersionCheckIntlScopeId = value
+                MaimaiConstants.ServerRegion.JP -> lastVersionCheckJpScopeId = value
+            }
+        }
+
+    val displayPlayerName: String
+        get() = activeIdentity?.primaryDisplayName ?: "Player"
+
+    val activeB50PlayerName: String
+        get() = activeIdentity?.b50PlayerName ?: "Player"
+
+    fun updateCustomNickname(raw: String, identityId: String) {
+        if (credentialStoreLoadFailed) return
+        val lower = identityId.lowercase(Locale.ROOT)
+        val trimmed = raw.trim()
+        storeScope.launch {
+            updateIdentity(lower) { it.copy(customNickname = trimmed) }
+        }
+    }
+
+
+    var cnPlateCheckGroups: List<CNPlateRuleGroup> by mutableStateOf(emptyList())
+        private set
+
+    var activePlateScopes: List<PlateCheckScope> by mutableStateOf(emptyList())
+        private set
+
+    private fun rebuildPlateScopeCache() {
+        val sourceSongs = cnSongs.ifEmpty { songs }
+        val list = appendingCurrentCNPlateGroups(
+            officialGroups = plateCatalog?.groups.orEmpty(),
+            songs = sourceSongs
+        )
+        cnPlateCheckGroups = list
+        activePlateScopes = LXNSCatalogConverter.buildPlateScopes(
+            region = serverRegion,
+            cnPlateGroups = list,
+            activeSongs = songs,
+            zetarakuVersions = zetarakuCatalog?.versions
+        )
+        if (activeVersionCheckScopeId == null && activePlateScopes.isNotEmpty()) {
+            activeVersionCheckScopeId = migrateLegacyPlateScopeId(
+                legacyIndex = activeVersionCheckIndex,
+                scopes = activePlateScopes
+            )
+        }
+    }
+
+    val lastCatalogSyncText: String?
+        get() {
+            val latest = when {
+                lastCNCatalogSyncEpochMs != null && lastZetarakuSyncEpochMs != null ->
+                    max(lastCNCatalogSyncEpochMs!!, lastZetarakuSyncEpochMs!!)
+                lastCNCatalogSyncEpochMs != null -> lastCNCatalogSyncEpochMs
+                lastZetarakuSyncEpochMs != null -> lastZetarakuSyncEpochMs
+                else -> null
+            }
+            return latest?.let(::formatSyncTimestamp)
+        }
+
+    val lastChartStatsSyncText: String
+        get() = lastChartStatsSyncEpochMs?.let(::formatSyncTimestamp) ?: "尚未同步"
+
+    private val cachedSongsFile: File get() = File(appFilesDir, "songdata.json")
+    private val cachedPlatesFile: File get() = File(appFilesDir, "plate_rules.json")
+    private val cachedZetarakuFile: File get() = File(appFilesDir, "zetaraku_data.json")
+    private val cachedDXDataIdMapFile: File get() = File(appFilesDir, "dxdata_id_map.json")
+    private val cachedStatsFile: File get() = File(appFilesDir, "chart_stats.json")
+
+    init {
+        SyncDiagnostics.configure(appFilesDir)
+        PreferenceKeys.ensureDefaultBooleans(prefs)
+        PreferenceKeys.removeRetiredKeys(prefs)
+
+        _favoriteIds = prefs.getStringSet(PreferenceKeys.favorites, null)?.toSet() ?: emptySet()
+        // Pinned wins any corrupt overlap so the two lists stay exclusive.
+        val loadedPinned = prefs.getStringSet(PreferenceKeys.recommendPinnedCharts, null)?.toSet() ?: emptySet()
+        _recommendPinnedKeys = loadedPinned
+        _recommendExcludedKeys = (prefs.getStringSet(PreferenceKeys.recommendExcludedCharts, null)?.toSet()
+            ?: emptySet()) - loadedPinned
+        _searchHistory = prefs.getString(PreferenceKeys.searchHistory, null)?.let { raw ->
+            runCatching { MaimaiAPI.json.decodeFromString<List<String>>(raw) }.getOrNull()
+        } ?: emptyList()
+
+        val loaded = AccountCredentialStore.loadOrMigrateIdentities(appContext, prefs)
+        credentialStoreLoadFailed = loaded.loadFailed
+        var initialIdentities = loaded.identities
+        if (!loaded.loadFailed) {
+            val legacyUseDF = prefs.getBoolean(PreferenceKeys.useDFNickname, true)
+            val legacyCustom = prefs.getString(PreferenceKeys.customNickname, null).orEmpty()
+            val migrated = ScoreSyncEngine.migrateLegacyB50Nickname(
+                identities = initialIdentities,
+                legacyUseProberNickname = legacyUseDF,
+                legacyCustomNickname = legacyCustom
+            )
+            var savedMigrated = true
+            if (migrated.didChange) {
+                initialIdentities = migrated.identities
+                savedMigrated = AccountCredentialStore.saveIdentities(appContext, initialIdentities)
+            }
+            if (!migrated.didChange || savedMigrated) {
+                prefs.edit()
+                    .remove(PreferenceKeys.useDFNickname)
+                    .remove(PreferenceKeys.customNickname)
+                    .apply()
+            }
+        }
+        identities = initialIdentities
+        activeIdentityId = loaded.activeIdentityId
+        AccountCredentialStore.deleteSelfHostedEndpointConfig(appContext)
+        selfHostedConfig = SyncServiceConfig.builtIn()
+
+        _serverRegion = MaimaiConstants.ServerRegion.fromRawValue(
+            prefs.getString(PreferenceKeys.serverRegion, null)
+        )
+
+        _lastCNCatalogSyncEpochMs = readOptionalEpochMs(PreferenceKeys.cnCatalogSync)
+        _lastZetarakuSyncEpochMs = readOptionalEpochMs(PreferenceKeys.zetarakuSync)
+        _lastChartStatsSyncEpochMs = readOptionalEpochMs(PreferenceKeys.chartStatsSync)
+
+        _lastVersionCheckIndex = prefs.getInt(PreferenceKeys.lastVersionCheck, 0)
+        _lastVersionCheckIntlIndex = prefs.getInt(PreferenceKeys.lastVersionCheckIntl, 0)
+        _lastVersionCheckJpIndex = prefs.getInt(PreferenceKeys.lastVersionCheckJp, 0)
+        _lastVersionCheckScopeId = prefs.getString(PreferenceKeys.lastVersionCheckScopeId, null)
+        _lastVersionCheckIntlScopeId = prefs.getString(PreferenceKeys.lastVersionCheckIntlScopeId, null)
+        _lastVersionCheckJpScopeId = prefs.getString(PreferenceKeys.lastVersionCheckJpScopeId, null)
+        _lastLevelCheckIndex = prefs.getInt(PreferenceKeys.lastLevelCheck, 0)
+        val os = android.os.Build.VERSION.RELEASE.substringBefore('.').toIntOrNull() ?: 0
+        val edge = if (EdgeServiceConfig.builtIn().isConfigured) "on" else "off"
+        val telemetry = if (enableAnonymousTelemetry) "on" else "off"
+        SyncDiagnostics.record(operation = "app_launch", message =
+            "启动应用（v${BuildConfig.VERSION_NAME} / Android$os / 区服:${serverRegion.rawValue} / 档案:${identities.size} / 当前渠道:${channelsSummary(activeIdentity)} / Edge:$edge / 统计:$telemetry）")
+    }
+
+    // Bootstrap & Local Caching
+
+    fun launchBootstrap() {
+        storeScope.launch {
+            bootstrap()
+        }
+    }
+
+    suspend fun bootstrap() = withContext(Dispatchers.Main.immediate) {
+        if (didBootstrap) return@withContext
+        didBootstrap = true
+        loadLocalCaches()
+
+        if (serverRegion != MaimaiConstants.ServerRegion.CN &&
+            (zetarakuCatalog == null || dxDataIdMap?.versionConstantsByKey == null)
+        ) {
+            syncZetarakuCatalog()
+        }
+
+        val needsReleaseDateBackfill = cnSongs.isNotEmpty() && cnSongs.all { it.releaseDate == null }
+        delay(SyncPolicy.BOOTSTRAP_DELAY_MS)
+        coroutineScope {
+            val bootstrapJob = async { refreshBootstrapIfNeeded() }
+            val catalogJob = async { syncAllCatalogsAndRules(force = needsReleaseDateBackfill) }
+            val statsJob = async { refreshChartStatsIfStale(force = false) }
+            val updateJob = async { checkAppUpdateIfNeeded(manual = false, ignoreInterval = true) }
+            catalogJob.await()
+            statsJob.await()
+            updateJob.await()
+            bootstrapJob.await()
+        }
+    }
+
+    suspend fun refreshBootstrapIfNeeded(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
+        bootstrapService.refreshIfNeeded(force)
+        applyBootstrapState()
+    }
+
+    fun dismissAnnouncement(announcement: AppAnnouncement) {
+        bootstrapService.dismiss(announcement)
+        applyBootstrapState()
+    }
+
+    private fun applyBootstrapState() {
+        globalAnnouncement = bootstrapService.announcement("global")
+        syncAnnouncement = bootstrapService.announcement("sync")
+        disabledEdgeFeatures = bootstrapService.disabledFeatures
+    }
+
+    fun checkAppUpdateOnForeground() {
+        storeScope.launch {
+            retryCredentialStoreIfNeeded()
+            if (didBootstrap) checkAppUpdateIfNeeded(manual = false)
+        }
+    }
+
+    suspend fun checkAppUpdateIfNeeded(manual: Boolean, ignoreInterval: Boolean = false) = withContext(Dispatchers.Main.immediate) {
+        if (isCheckingAppUpdate) return@withContext
+        val nowMs = System.currentTimeMillis()
+        if (!manual && !ignoreInterval) {
+            val lastMs = prefs.getLong(PreferenceKeys.appUpdateCheck, 0L)
+            val elapsed = nowMs - lastMs
+            if (lastMs > 0L && elapsed in 0L until SyncPolicy.APP_UPDATE_CHECK_INTERVAL_MS) {
+                return@withContext
+            }
+        }
+
+        val start = startDiagnostic("update_check", "开始检查更新（${if (manual) "手动" else "自动"}）")
+        isCheckingAppUpdate = true
+        try {
+            if (manual) {
+                appUpdateMessage = null
+                appUpdateToast = null
+            }
+            val currentShort = BuildConfig.VERSION_NAME
+            val check = bootstrapService.latestRelease(manual, currentShort, BuildConfig.VERSION_CODE, knownAppUpdate)
+            applyBootstrapState()
+            val latest = check.release
+            val source = check.source.name.lowercase(Locale.ROOT)
+            if (check.source != BootstrapService.ReleaseSource.CACHE) {
+                prefs.edit().putLong(PreferenceKeys.appUpdateCheck, System.currentTimeMillis()).apply()
+            }
+            latestKnownRelease = latest
+            val isNewer = latest.isNewerThan(currentShort, BuildConfig.VERSION_CODE)
+            finishDiagnostic("update_check", if (isNewer) "发现新版本（来源：$source）" else "当前已是最新版本", start)
+            if (isNewer) {
+                val ignored = prefs.getString(PreferenceKeys.ignoredAppUpdateVersion, null)
+                if (manual || ignored != latest.id) {
+                    if (!manual && appUpdateBlockerCount > 0) {
+                        pendingAppUpdate = latest
+                    } else {
+                        pendingAppUpdate = null
+                        availableAppUpdate = latest
+                    }
+                }
+            } else if (manual) {
+                appUpdateToast = "当前已是最新版本（v$currentShort (${BuildConfig.VERSION_CODE})）"
+            }
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "update_check", error = error, start = start, message = "检查更新失败")
+            if (error is CancellationException) throw error
+            if (manual) {
+                appUpdateMessage = "检查更新失败，请检查网络连接后重试"
+            }
+        } finally {
+            isCheckingAppUpdate = false
+        }
+    }
+
+    fun beginAppUpdatePresentationBlock() {
+        appUpdateBlockerCount += 1
+    }
+
+    fun endAppUpdatePresentationBlock() {
+        appUpdateBlockerCount = max(0, appUpdateBlockerCount - 1)
+        if (appUpdateBlockerCount == 0) {
+            val deferred = pendingAppUpdate ?: return
+            pendingAppUpdate = null
+            if (availableAppUpdate == null) {
+                availableAppUpdate = deferred
+            }
+        }
+    }
+
+    fun ignoreAppUpdate(release: AppReleaseInfo) {
+        prefs.edit().putString(PreferenceKeys.ignoredAppUpdateVersion, release.id).apply()
+        availableAppUpdate = null
+        pendingAppUpdate = null
+    }
+
+    private data class LocalCaches(
+        val firstInstall: Boolean,
+        val songSeed: ByteArray?,
+        val plateSeed: ByteArray?,
+        val songs: List<SongData>? = null,
+        val plates: CNPlateCatalog? = null,
+        val zetaraku: ZetarakuCatalog? = null,
+        val dxIdMap: DXDataIdMap? = null,
+        val stats: ChartStatsResponse? = null,
+    )
+
+    private data class SongSnapshot(
+        val songs: List<SongData>,
+        val songsById: Map<Int, SongData>,
+        val levelCheckBuckets: Map<String, List<LevelCheckDSBucket>>,
+    )
+
+    private suspend fun cacheSeed(file: File, bytes: ByteArray): Boolean = withContext(Dispatchers.IO) {
+        runCatching { writeBytesAtomically(file, bytes) }.onFailure {
+            SyncDiagnostics.record(operation = "catalog_sync", message = "内置数据缓存写入失败，继续使用内存数据")
+        }.isSuccess
+    }
+
+    private suspend fun loadLocalCaches() {
+        val currentIdentityId = activeIdentityId
+        recoverArchives()
+
+        val caches = withContext(Dispatchers.IO) {
+            val firstInstall = !cachedSongsFile.exists() && !cachedPlatesFile.exists()
+            var songSeed: ByteArray? = null
+            var plateSeed: ByteArray? = null
+            fun decodeSongs(bytes: ByteArray) = MaimaiAPI.json
+                .decodeFromString<List<SongData>>(bytes.decodeToString(throwOnInvalidSequence = true)).takeIf { it.isNotEmpty() }
+            fun decodePlates(bytes: ByteArray) = MaimaiAPI.json
+                .decodeFromString<CNPlateCatalog>(bytes.decodeToString(throwOnInvalidSequence = true)).takeIf { it.groups.isNotEmpty() }
+            val loadedSongs = runCatching { decodeSongs(cachedSongsFile.readBytes()) }.getOrNull() ?: runCatching {
+                val bytes = appContext.assets.open("songdata_seed.json").use { it.readBytes() }
+                decodeSongs(bytes)?.also { songSeed = bytes }
+            }.getOrNull()
+            val loadedPlates = runCatching { decodePlates(cachedPlatesFile.readBytes()) }.getOrNull() ?: runCatching {
+                val bytes = appContext.assets.open("plate_rules_seed.json").use { it.readBytes() }
+                decodePlates(bytes)?.also { plateSeed = bytes }
+            }.getOrNull()
+
+            val loadedIdMap = if (cachedDXDataIdMapFile.exists()) {
+                runCatching {
+                    MaimaiAPI.json.decodeFromString<DXDataIdMap>(cachedDXDataIdMapFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            val loadedStats = if (cachedStatsFile.exists()) {
+                runCatching {
+                    MaimaiAPI.json.decodeFromString<ChartStatsResponse>(cachedStatsFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            LocalCaches(
+                firstInstall = firstInstall,
+                songSeed = songSeed,
+                plateSeed = plateSeed,
+                songs = loadedSongs,
+                plates = loadedPlates,
+                zetaraku = loadZetarakuCache(),
+                dxIdMap = loadedIdMap?.takeIf { it.idsByKey.isNotEmpty() },
+                stats = loadedStats?.takeIf { CatalogPolicy.usableStats(it) > 0 },
+            )
+        }
+
+        val firstInstall = caches.firstInstall && !prefs.getBoolean(PreferenceKeys.catalogInitialized, false) &&
+            lastCNCatalogSyncEpochMs == null && lastAliasSyncEpochMs == null && lastPlateSyncEpochMs == null
+        prefs.edit().putBoolean(PreferenceKeys.catalogInitialized, true).apply()
+        if (caches.songSeed != null || caches.songs == null) {
+            lastCNCatalogSyncEpochMs = null
+            lastAliasSyncEpochMs = null
+            lastUnknownSongCatalogRefreshMs = null
+        }
+        if (caches.songs?.any { !it.alias.isNullOrEmpty() } != true) lastAliasSyncEpochMs = null
+        if (caches.plateSeed != null || caches.plates == null) lastPlateSyncEpochMs = null
+        if (caches.zetaraku == null) lastZetarakuSyncEpochMs = null
+        if (caches.stats == null) lastChartStatsSyncEpochMs = null
+        plateCatalog = caches.plates
+        zetarakuCatalog = caches.zetaraku
+        dxDataIdMap = caches.dxIdMap
+        var cnSnapshot: SongSnapshot? = null
+        if (caches.songs != null) {
+            cnSnapshot = storeCNBaseline(caches.songs)
+        }
+
+        val epoch = regionEpoch
+        when (serverRegion) {
+            MaimaiConstants.ServerRegion.CN -> {
+                cnSnapshot?.let { applySnapshot(it, epoch = epoch) }
+            }
+            MaimaiConstants.ServerRegion.INTL, MaimaiConstants.ServerRegion.JP -> {
+                zetarakuCatalog?.let { catalog ->
+                    applyZetarakuCatalog(catalog, region = serverRegion, epoch = epoch)
+                }
+            }
+        }
+        rebuildPlateScopeCache()
+
+        caches.stats?.let(::applyChartStats)
+        if (cnSnapshot == null) prepareArchives(emptyMap())
+        if (currentIdentityId != null && activeIdentityId == currentIdentityId && recordsEpoch == 0) {
+            restoreArchive(currentIdentityId, 0)
+        }
+        // Publish the in-memory seeds before any best-effort disk I/O.
+        if (caches.songSeed != null && cacheSeed(cachedSongsFile, caches.songSeed) && firstInstall) {
+            lastCNCatalogSyncEpochMs = System.currentTimeMillis()
+            if (cnSongs.any { !it.alias.isNullOrEmpty() }) lastAliasSyncEpochMs = System.currentTimeMillis()
+        }
+        if (caches.plateSeed != null && cacheSeed(cachedPlatesFile, caches.plateSeed) && firstInstall) {
+            lastPlateSyncEpochMs = System.currentTimeMillis()
+        }
+        isLoadingLocalData = false
+        prefetchBest50Covers()
+    }
+
+    private suspend fun storeCNBaseline(rawList: List<SongData>): SongSnapshot {
+        val zCatalog = zetarakuCatalog
+        val fallback = LXNSCatalogConverter.loadCN2027DSFallback(appContext)
+        // Cached CN catalogs may carry `isNew` computed by a pre-1.60 build
+        // (which cleared 2026 out of B15 once LXNS listed 26000). Normalize
+        // from song versions on every load so stale caches self-heal.
+        val normalizedList = LXNSCatalogConverter.normalizedCNB15Flags(rawList)
+        val (rawSnapshot, displaySnapshot) = withContext(Dispatchers.Default) {
+            val withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(normalizedList, zCatalog)
+            // `cnSongs` keeps the raw LXNS baseline (so the next LXNS sync can
+            // still promote 2026 constants into `oldDs`), while the returned
+            // CN display snapshot overlays the bundled 2027 fallback constants
+            // until LXNS itself reaches version 26000.
+            val raw = buildSnapshotSync(withUtageMeta)
+            val displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(withUtageMeta, fallback)
+            val display = buildSnapshotSync(displayList)
+            raw to display
+        }
+        cnSongs = rawSnapshot.songs
+        cnSongsById = displaySnapshot.songsById
+        prepareArchives(cnSongsById)
+        return displaySnapshot
+    }
+
+    private fun applySnapshot(snapshot: SongSnapshot, epoch: Int? = null) {
+        if (epoch != null && regionEpoch != epoch) return
+        songs = snapshot.songs
+        songsById = snapshot.songsById
+        levelCheckBuckets = snapshot.levelCheckBuckets
+        catalogRegion = serverRegion
+        catalogRevision += 1
+        rebuildPlateScopeCache()
+    }
+
+    private suspend fun applySongs(list: List<SongData>, epoch: Int? = null) {
+        // Only used to re-apply the raw CN baseline on region switch, so the
+        // same 2027 fallback overlay as `storeCNBaseline` must be applied here.
+        val displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(
+            list,
+            LXNSCatalogConverter.loadCN2027DSFallback(appContext)
+        )
+        val snapshot = withContext(Dispatchers.Default) {
+            buildSnapshotSync(displayList)
+        }
+        applySnapshot(snapshot, epoch = epoch)
+    }
+
+    private suspend fun applyZetarakuCatalog(
+        catalog: ZetarakuCatalog,
+        region: MaimaiConstants.ServerRegion,
+        epoch: Int? = null
+    ) {
+        val cnRef = cnSongs
+        val idMap = dxDataIdMap
+        val (snapshot, migrations) = withContext(Dispatchers.Default) {
+            val output = ZetarakuCatalogConverter.convertWithMigrations(
+                catalog = catalog,
+                region = region,
+                cnReference = cnRef,
+                dxIdMap = idMap
+            )
+            buildSnapshotSync(output.songs) to output.migratedIdPairs
+        }
+        if (epoch != null && regionEpoch != epoch) return
+        migrateFavoriteIdsIfNeeded(migrations)
+        applySnapshot(snapshot, epoch = epoch)
+    }
+
+    private fun migrateFavoriteIdsIfNeeded(pairs: List<ZetarakuCatalogConverter.MigratedIdPair>) {
+        if (favoriteIds.isEmpty() || pairs.isEmpty()) return
+        val updated = favoriteIds.toMutableSet()
+        var changed = false
+        for (pair in pairs) {
+            if (updated.remove(pair.legacyId)) {
+                updated.add(pair.resolvedId)
+                changed = true
+            }
+        }
+        if (changed) {
+            favoriteIds = updated
+        }
+    }
+
+    private fun applyChartStats(response: ChartStatsResponse) {
+        val map = HashMap<Int, List<ChartStatEntry>>(response.charts.size)
+        for ((key, value) in response.charts) {
+            val id = key.toIntOrNull()
+            if (id != null) {
+                map[id] = value
+            }
+        }
+        chartStats = map
+        chartDiffStats = response.diffData ?: emptyMap()
+    }
+
+    private fun setRecordsSnapshot(list: List<ProberRecord>, ownerIdentityId: String?) {
+        val map = HashMap<String, ProberRecord>(list.size)
+        for (rec in list) {
+            map["${rec.songId}_${rec.levelIndex}"] = rec
+        }
+        recordsByKey = map
+        recordsOwnerIdentityId = ownerIdentityId?.lowercase(Locale.ROOT)
+        _records = list
+    }
+
+    // Server Region Switching & Multi-Tier Throttled Sync
+
+    suspend fun switchServerRegion(newRegion: MaimaiConstants.ServerRegion) {
+        val (epoch, cachedCatalog) = withContext(Dispatchers.Main.immediate) {
+            if (newRegion == serverRegion) return@withContext null
+            SyncDiagnostics.record(operation = "action", message = "切换游戏区服：${serverRegion.rawValue} -> ${newRegion.rawValue}")
+            regionEpoch += 1
+            val ep = regionEpoch
+            serverRegion = newRegion
+            syncNotice = null
+            if (newRegion == MaimaiConstants.ServerRegion.CN) {
+                ep to null
+            } else {
+                val cached = zetarakuCatalog
+                if (cached == null) {
+                    songs = emptyList()
+                    songsById = emptyMap()
+                    levelCheckBuckets = emptyMap()
+                    catalogRegion = newRegion
+                    catalogRevision += 1
+                    rebuildPlateScopeCache()
+                }
+                ep to cached
+            }
+        } ?: return
+
+        storeScope.async {
+            when (newRegion) {
+                MaimaiConstants.ServerRegion.CN -> {
+                    applySongs(cnSongs, epoch = epoch)
+                }
+                MaimaiConstants.ServerRegion.INTL, MaimaiConstants.ServerRegion.JP -> {
+                    if (cachedCatalog != null) {
+                        applyZetarakuCatalog(cachedCatalog, region = newRegion, epoch = epoch)
+                        refreshZetarakuIfStale()
+                    } else {
+                        loadOrFetchZetaraku(region = newRegion, epoch = epoch)
+                    }
+                }
+            }
+            if (regionEpoch == epoch) {
+                prefetchBest50Covers()
+            }
+        }.await()
+    }
+
+    private fun loadZetarakuCache(): ZetarakuCatalog? = runCatching {
+        val text = cachedZetarakuFile.readBytes().decodeToString(throwOnInvalidSequence = true)
+        MaimaiAPI.json.decodeFromString<ZetarakuCatalog>(text).takeIf { CatalogPolicy.acceptsZetaraku(it, null) }
+    }.getOrNull()
+
+    private suspend fun loadOrFetchZetaraku(region: MaimaiConstants.ServerRegion, epoch: Int) {
+        val (diskCatalog, diskIdMap) = withContext(Dispatchers.IO) {
+            val z = loadZetarakuCache()
+            val m = if (cachedDXDataIdMapFile.exists()) {
+                runCatching {
+                    MaimaiAPI.json.decodeFromString<DXDataIdMap>(cachedDXDataIdMapFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+            } else {
+                null
+            }
+            z to m
+        }
+        if (diskIdMap != null && diskIdMap.idsByKey.isNotEmpty() && dxDataIdMap == null) {
+            dxDataIdMap = diskIdMap
+        }
+        if (diskCatalog != null) {
+            if (regionEpoch != epoch) return
+            zetarakuCatalog = diskCatalog
+            applyZetarakuCatalog(diskCatalog, region = region, epoch = epoch)
+            refreshZetarakuIfStale()
+            return
+        }
+        if (regionEpoch != epoch) return
+        lastZetarakuSyncEpochMs = null
+        syncZetarakuCatalog()
+    }
+
+    suspend fun refreshCatalog(force: Boolean) = syncAllCatalogsAndRules(force)
+
+    suspend fun syncAllCatalogsAndRules(force: Boolean = false, notifySettings: Boolean = false) = CatalogPolicy.runRefresh(storeScope) {
+        if (isSyncingSongs || isLoadingLocalData) return@runRefresh
+        val now = System.currentTimeMillis()
+        val interval = if (force) SyncPolicy.CATALOG_MANUAL_COOLDOWN_MS else SyncPolicy.CATALOG_AUTO_REFRESH_MS
+        fun stale(stamp: Long?) = CatalogPolicy.needsRefresh(stamp, now, interval)
+        val needSongs = cnSongs.isEmpty() || stale(lastCNCatalogSyncEpochMs)
+        val needAliases = cnSongs.isEmpty() || stale(lastAliasSyncEpochMs)
+        val needPlates = plateCatalog == null || stale(lastPlateSyncEpochMs)
+        val needZetaraku = (force || serverRegion != MaimaiConstants.ServerRegion.CN || zetarakuCatalog != null) &&
+            stale(lastZetarakuSyncEpochMs)
+        if (!needSongs && !needAliases && !needPlates && !needZetaraku) {
+            if (notifySettings) catalogSyncToast = "当前已是最新数据"
+            return@runRefresh
+        }
+
+        val start = startDiagnostic("catalog_sync", "开始曲库同步（${if (force) "手动" else "自动"}，区服：${serverRegion.rawValue}）")
+        val (cnResult, zErr) = try {
+            coroutineScope {
+                val cnDeferred = async { performLXNSCatalogSync(needSongs, needAliases, needPlates) }
+                val zDeferred = async { if (needZetaraku) performZetarakuSync() else null }
+                cnDeferred.await() to zDeferred.await()
+            }
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = error, start = start, message = "曲库同步失败")
+            throw error
+        }
+        val cnErr = cnResult.error
+
+        val cnSource = cnResult.songs ?: cnSongs
+        val cnSnapshot = if (cnSource.isNotEmpty()) storeCNBaseline(cnSource) else null
+        when (serverRegion) {
+            MaimaiConstants.ServerRegion.CN -> {
+                if (cnSnapshot != null) {
+                    applySnapshot(cnSnapshot, epoch = regionEpoch)
+                } else {
+                    rebuildPlateScopeCache()
+                }
+            }
+            MaimaiConstants.ServerRegion.INTL, MaimaiConstants.ServerRegion.JP -> {
+                val catalog = zetarakuCatalog
+                if (catalog != null) {
+                    applyZetarakuCatalog(catalog, region = serverRegion, epoch = regionEpoch)
+                } else {
+                    rebuildPlateScopeCache()
+                }
+            }
+        }
+
+        cnErr?.let { recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = it, start = start, message = "曲库同步失败") }
+        zErr?.let { recordDiagnosticFailure(operation = "catalog_sync", error = it, start = start, message = "外服曲库同步失败") }
+        val isCN = serverRegion == MaimaiConstants.ServerRegion.CN
+        val updated = if (isCN) cnResult.primaryUpdated else needZetaraku && zErr == null
+        if (updated && syncNotice?.kind == DataSyncNotice.Kind.SONGS) syncNotice = null
+        val regionError = if (isCN) cnErr.takeIf { needSongs && !cnResult.primaryUpdated } else zErr
+        if (cnErr == null && zErr == null) {
+            finishDiagnostic("catalog_sync", "曲库同步完成（曲目=${songs.size}）", start)
+            if (notifySettings) catalogSyncToast = "已更新至最新数据"
+        } else if (force || regionError != null) {
+            val error = regionError ?: cnErr ?: zErr ?: return@runRefresh
+            if (notifySettings) catalogSyncMessage = "部分数据同步失败：${error.message ?: "网络请求异常"}"
+            showCatalogFailure(error, regionFetchFailed = regionError != null)
+        }
+    }
+
+    private fun showCatalogFailure(error: Throwable, regionFetchFailed: Boolean) {
+        syncNotice = DataSyncNotice(DataSyncNotice.Kind.SONGS, CatalogPolicy.failureMessage(
+            region = serverRegion, displayedRegion = catalogRegion,
+            hasVisibleSongs = songs.any { it.isDisabled != true },
+            regionFetchFailed = regionFetchFailed, detail = error.message ?: "网络请求异常"
+        ))
+    }
+
+    private suspend fun refreshZetarakuIfStale() {
+        // A cached DXDataIdMap from an older build lacks historical
+        // constants (`versionConstantsByKey == null`); switching to JP/INTL
+        // then falls through to one dxdata backfill pull + rebuild instead
+        // of serving JP/INTL songs without previous-version constants.
+        val last = lastZetarakuSyncEpochMs
+        if (last != null &&
+            System.currentTimeMillis() - last < SyncPolicy.CATALOG_AUTO_REFRESH_MS &&
+            zetarakuCatalog != null &&
+            dxDataIdMap?.versionConstantsByKey != null
+        ) {
+            return
+        }
+        syncZetarakuCatalog()
+    }
+
+    private suspend fun syncZetarakuCatalog() = withContext(Dispatchers.Main.immediate) {
+        val start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：${serverRegion.rawValue}）")
+        val err = try { performZetarakuSync() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = error, start = start, message = "外服曲库同步失败")
+            throw error
+        }
+        val catalog = zetarakuCatalog
+        if (catalog != null && serverRegion != MaimaiConstants.ServerRegion.CN) {
+            applyZetarakuCatalog(catalog, region = serverRegion, epoch = regionEpoch)
+        }
+        if (err != null) {
+            recordDiagnosticFailure(operation = "catalog_sync", error = err, start = start, message = "外服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "外服曲库同步完成（曲目=${songs.size}）", start)
+        }
+        if (serverRegion != MaimaiConstants.ServerRegion.CN) {
+            if (err != null) showCatalogFailure(err, regionFetchFailed = true)
+            else if (syncNotice?.kind == DataSyncNotice.Kind.SONGS) syncNotice = null
+        }
+    }
+
+    private suspend fun performZetarakuSync(): Throwable? {
+        if (isFetchingZetaraku) return null
+        isFetchingZetaraku = true
+        try {
+            val (zResult, fetchedIdMap) = coroutineScope {
+                val zTask = async { runCatchingCancellable { MaimaiAPI.fetchZetarakuCatalog() } }
+                val idTask = async { fetchCatalogSupplement("曲目 ID 映射") { MaimaiAPI.fetchDXDataIdMap() } }
+                zTask.await() to idTask.await()
+            }
+
+            return zResult.fold(
+                onSuccess = { (rawBytes, decoded) ->
+                    val previous = zetarakuCatalog
+                    if (!withContext(Dispatchers.Default) { CatalogPolicy.acceptsZetaraku(decoded, previous) }) {
+                        return@fold MaimaiAPIException.InvalidPayload("外服曲库为空或异常缩减")
+                    }
+                    val idMap = fetchedIdMap?.takeIf {
+                        CatalogPolicy.accepts(it.idsByKey.size, dxDataIdMap?.idsByKey?.size ?: 0)
+                    }
+                    val failure = withContext(Dispatchers.IO) {
+                        runCatching {
+                            writeBytesAtomically(cachedZetarakuFile, rawBytes)
+                            idMap?.let { map ->
+                                runCatching {
+                                    val bytes = MaimaiAPI.json.encodeToString(map).encodeToByteArray()
+                                    writeBytesAtomically(cachedDXDataIdMapFile, bytes)
+                                }
+                            }
+                        }.exceptionOrNull()
+                    }
+                    if (failure == null) {
+                        if (idMap != null) dxDataIdMap = idMap
+                        zetarakuCatalog = decoded
+                        lastZetarakuSyncEpochMs = System.currentTimeMillis()
+                    }
+                    failure
+                },
+                onFailure = { err ->
+                    if (err is CancellationException) throw err
+                    err
+                }
+            )
+        } finally {
+            isFetchingZetaraku = false
+        }
+    }
+
+    private data class CNCatalogResult(
+        val songs: List<SongData>? = null, val error: Throwable? = null, val primaryUpdated: Boolean = false
+    )
+
+    private suspend fun performLXNSCatalogSync(
+        songs: Boolean = true, aliases: Boolean = false, plates: Boolean = false
+    ): CNCatalogResult {
+        if ((!songs && !aliases && !plates) || isFetchingCNSongs) return CNCatalogResult()
+        isFetchingCNSongs = true
+        try {
+            // Keep LXNS requests sequential and advance only successfully persisted sources.
+            var failure: Throwable? = null
+            var pending = cnSongs
+            var gotSongs = false
+            var gotAliases = false
+            var persisted: List<SongData>? = null
+            if (songs) {
+                runCatchingCancellable {
+                    val response = MaimaiAPI.fetchLXNSSongCatalog()
+                    val converted = withContext(Dispatchers.Default) {
+                        LXNSCatalogConverter.convertCatalog(response, null, pending)
+                    }
+                    val previous = pending.maxOfOrNull { it.basicInfo.version.toIntOrNull() ?: 0 } ?: 0
+                    val newest = converted.songs.maxOfOrNull { it.basicInfo.version.toIntOrNull() ?: 0 } ?: 0
+                    if (!CatalogPolicy.accepts(converted.songs.size, pending.size) ||
+                        !CatalogPolicy.acceptsVersion(minOf(newest, converted.latestMajorVersion), previous)) {
+                        throw MaimaiAPIException.InvalidPayload("国服曲库为空、版本回退或异常缩减，已保留原有曲库")
+                    }
+                    pending = converted.songs
+                    gotSongs = true
+                }.onFailure { failure = it }
+            }
+            if (aliases && pending.isNotEmpty()) {
+                runCatchingCancellable {
+                    pending = CatalogPolicy.applying(MaimaiAPI.fetchLXNSAliases(), pending)
+                    gotAliases = true
+                }.onFailure { failure = failure ?: it }
+            }
+            if (gotSongs || gotAliases) {
+                runCatchingCancellable {
+                    withContext(Dispatchers.IO) {
+                        writeBytesAtomically(cachedSongsFile, MaimaiAPI.json.encodeToString(pending).encodeToByteArray())
+                    }
+                    persisted = pending
+                    if (gotSongs) lastCNCatalogSyncEpochMs = System.currentTimeMillis()
+                    if (gotAliases) lastAliasSyncEpochMs = System.currentTimeMillis()
+                }.onFailure { failure = failure ?: it }
+            }
+            if (plates) {
+                runCatchingCancellable {
+                    val catalog = LXNSCatalogConverter.extractPlateCatalog(MaimaiAPI.fetchLXNSPlates())
+                    if (!CatalogPolicy.accepts(catalog.groups.size, plateCatalog?.groups?.size ?: 0)) {
+                        throw MaimaiAPIException.InvalidPayload("牌子规则为空或异常缩减，已保留原有规则")
+                    }
+                    withContext(Dispatchers.IO) {
+                        writeBytesAtomically(cachedPlatesFile, MaimaiAPI.json.encodeToString(catalog).encodeToByteArray())
+                    }
+                    plateCatalog = catalog
+                    lastPlateSyncEpochMs = System.currentTimeMillis()
+                }.onFailure { failure = failure ?: it }
+            }
+            return CNCatalogResult(persisted, failure, gotSongs && persisted != null)
+        } finally {
+            isFetchingCNSongs = false
+        }
+    }
+
+    private suspend fun <T> fetchCatalogSupplement(label: String, channel: String? = null, work: suspend () -> T): T? {
+        val start = System.nanoTime()
+        return try { work() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = channel, error = error,
+                start = start, message = "${label}同步失败")
+            if (error is CancellationException) throw error
+            null
+        }
+    }
+
+    suspend fun refreshChartStatsIfStale(force: Boolean = false, notifySettings: Boolean = false) = CatalogPolicy.runRefresh(storeScope) {
+        if (isSyncingStats) return@runRefresh
+        val now = System.currentTimeMillis()
+        if (force) {
+            val last = lastChartStatsSyncEpochMs
+            if (last != null && now - last < SyncPolicy.STATS_MANUAL_COOLDOWN_MS && chartStats.isNotEmpty()) {
+                if (notifySettings) catalogSyncToast = "当前已是最新数据"
+                return@runRefresh
+            }
+        } else {
+            val last = lastChartStatsSyncEpochMs
+            if (last != null && now - last < SyncPolicy.STATS_AUTO_REFRESH_MS && chartStats.isNotEmpty()) {
+                return@runRefresh
+            }
+        }
+
+        val start = startDiagnostic("stats_sync", "开始拟合定数同步（${if (force) "手动" else "自动"}，区服：${serverRegion.rawValue}）")
+        isSyncingStats = true
+        try {
+            val (rawBytes, decoded) = MaimaiAPI.fetchChartStats()
+            if (!CatalogPolicy.accepts(CatalogPolicy.usableStats(decoded), chartStats.size)) {
+                throw MaimaiAPIException.InvalidPayload("拟合数据为空或异常缩减，已保留原有数据")
+            }
+            withContext(Dispatchers.IO) {
+                writeBytesAtomically(cachedStatsFile, rawBytes)
+            }
+            lastChartStatsSyncEpochMs = System.currentTimeMillis()
+            applyChartStats(decoded)
+            finishDiagnostic("stats_sync", "拟合定数同步完成（条目=${chartStats.values.sumOf { it.size }}）", start)
+            if (notifySettings) catalogSyncToast = "拟合定数已刷新"
+            if (syncNotice?.kind == DataSyncNotice.Kind.STATS) syncNotice = null
+        } catch (err: Throwable) {
+            recordDiagnosticFailure(operation = "stats_sync", error = err, start = start, message = "拟合定数同步失败")
+            if (err is CancellationException) throw err
+            if (notifySettings) {
+                val detail = err.message ?: "网络请求异常"
+                catalogSyncMessage = "拟合定数获取失败：$detail"
+            }
+            syncNotice = DataSyncNotice(
+                kind = DataSyncNotice.Kind.STATS,
+                message = if (chartStats.isEmpty()) "暂时无法获取拟合定数。" else "拟合定数更新失败，仍显示上次的数据。"
+            )
+        } finally {
+            isSyncingStats = false
+        }
+    }
+
+    // Multi-Channel Identity Connection, Sync & Writeback & OAuth 2.0 + PKCE
+
+    private suspend fun recoverArchives() {
+        if (credentialStoreLoadFailed) return
+        val players = identities
+        withContext(Dispatchers.IO) {
+            runCatchingCancellable {
+                recordRepository.recoverDeletions(players) { id ->
+                    val cleared = AccountCredentialStore.deleteAllChannelSecrets(appContext, id)
+                    AccountCredentialStore.deleteLegacyProfileSecret(appContext, id) && cleared
+                }
+            }.onFailure { SyncDiagnostics.record(operation = "archive", message = "档案清理未完成，将稍后重试") }
+        }
+    }
+
+    private fun prepareArchives(songs: Map<Int, SongData>) {
+        if (credentialStoreLoadFailed) return
+        val players = identities
+        storeScope.launch(Dispatchers.IO) {
+            for (player in players) {
+                runCatchingCancellable { recordRepository.prepare(player, songs) }
+                    .onFailure { SyncDiagnostics.record(operation = "archive", message = "档案迁移或历史补算未完成，已保留原数据") }
+            }
+        }
+    }
+
+    fun switchIdentity(identityId: String) {
+        val lower = identityId.lowercase(Locale.ROOT)
+        if (identities.none { it.id == lower } || activeIdentityId == lower) return
+        setActiveIdentityInternal(lower, restoreFromCache = true)
+        SyncDiagnostics.record(operation = "action", message = "切换成绩档案（渠道：${channelsSummary(activeIdentity)}）")
+    }
+
+    private fun channelsSummary(identity: PlayerIdentity?): String = listOfNotNull(
+        "cn".takeIf { identity?.selfHosted != null }, "lxns".takeIf { identity?.lxns != null },
+        "df".takeIf { identity?.divingFish != null }
+    ).joinToString("+").ifEmpty { "none" }
+
+    private suspend fun oldBackendToken(id: String, removing: SyncChannelKind?): String? {
+        if (removing != null && removing != SyncChannelKind.SELF_HOSTED) return null
+        val binding = identities.firstOrNull { it.id == id }?.selfHosted ?: return null
+        val secret = protectCredentials {
+            withContext(Dispatchers.IO) {
+                AccountCredentialStore.loadSecret(appContext, id, SyncChannelKind.SELF_HOSTED).valueOrNull()
+            }
+        } as? SelfHostedSecret ?: return null
+        if (secret.accountKey != null && secret.accountKey != binding.externalUserId.toString()) return null
+        return secret.syncToken
+    }
+
+    private fun revokeBackendToken(token: String?) {
+        val endpoint = selfHostedConfig
+        if (!endpoint.isConfigured || token.isNullOrEmpty() || token.startsWith("direct:")) return
+        storeScope.launch(Dispatchers.IO) {
+            runCatchingCancellable { MaimaiAPI.syncBackendUnbind(endpoint, token) }
+        }
+    }
+
+    suspend fun removeIdentity(identityId: String) = removeBinding(null, identityId.lowercase(Locale.ROOT))
+
+    suspend fun unbindChannel(channel: SyncChannelKind, identityId: String) =
+        removeBinding(channel, identityId.lowercase(Locale.ROOT))
+
+    // The caller can leave the screen after confirmation. The whole change belongs to the store.
+    private suspend fun removeBinding(channel: SyncChannelKind?, id: String) = storeScope.async {
+        ensureCredentialStoreWritable()
+        coordinator.mutate(id) {
+            identityPersistMutex.withLock {
+                val updated = identities.toMutableList()
+                val index = updated.indexOfFirst { it.id == id }
+                if (index < 0) return@withLock
+                val cur = updated[index]
+                if (channel != null) {
+                    if (cur.bindingKey(channel) == null) return@withLock
+                    protectCredentials {
+                        withContext(Dispatchers.IO) { AccountCredentialStore.checkUnbind(appContext, cur, channel) }
+                    }
+                }
+                val oldToken = oldBackendToken(id, channel)
+                if (channel == null) {
+                    updated.removeAt(index)
+                } else {
+                    updated[index] = when (channel) {
+                        SyncChannelKind.SELF_HOSTED -> cur.copy(selfHosted = null, hasMixedScoreSources = true)
+                        SyncChannelKind.LXNS -> cur.copy(lxns = null, hasMixedScoreSources = true)
+                        SyncChannelKind.DIVING_FISH -> cur.copy(divingFish = null, hasMixedScoreSources = true)
+                    }.recordBindingChange(channel, cur)
+                }
+                if (channel == null) withContext(Dispatchers.IO) { recordRepository.planDeletion(id) }
+                try {
+                    persistLocked(updated, id)
+                } catch (error: Exception) {
+                    if (channel == null) recoverArchives()
+                    throw error
+                }
+                if (lastSyncFailure?.identityId == id) lastSyncFailure = null
+                if (channel == null && activeIdentityId == id) {
+                    setActiveIdentityInternal(updated.firstOrNull()?.id, restoreFromCache = true)
+                }
+                tokenRefreshMutexes.remove(id)
+                clearPendingAfterChange(id)
+                val deleted = withContext(Dispatchers.IO) {
+                    if (channel == null) {
+                        val removed = AccountCredentialStore.deleteAllChannelSecrets(appContext, id)
+                        val cleared = AccountCredentialStore.deleteLegacyProfileSecret(appContext, id) && removed
+                        if (cleared) recordRepository.delete(id)
+                        cleared
+                    } else {
+                        AccountCredentialStore.deleteSecret(appContext, id, channel)
+                    }
+                }
+                revokeBackendToken(oldToken)
+                if (!deleted) {
+                    // A committed channel removal can be retried without locking the remaining bindings.
+                    if (channel == null) credentialStoreLoadFailed = true
+                    throw AccountCredentialStore.StorageError.WriteFailed()
+                }
+                SyncDiagnostics.record(operation = "action", message = if (channel == null) "移除成绩档案" else "解绑同步渠道")
+            }
+        }
+    }.await()
+
+    private suspend fun retryCredentialStoreIfNeeded() {
+        if (!credentialStoreLoadFailed || coordinator.busy) return
+        identityPersistMutex.withLock {
+            if (!credentialStoreLoadFailed || coordinator.busy) return
+            val selectionEpoch = identitySelectionEpoch
+            val loaded = withContext(Dispatchers.IO) {
+                AccountCredentialStore.loadOrMigrateIdentities(appContext, prefs).takeIf {
+                    !it.loadFailed && AccountCredentialStore.boundSecretsReadable(appContext, it.identities)
+                }
+            } ?: return
+            credentialStoreLoadFailed = false
+            identities = loaded.identities
+            recoverArchives()
+            prepareArchives(cnSongsById)
+            if (selectionEpoch != identitySelectionEpoch || credentialStoreLoadFailed) return
+            setActiveIdentityInternal(loaded.activeIdentityId, restoreFromCache = true)
+        }
+    }
+
+    suspend fun resetCredentialStoreAfterLoadFailure(): Boolean = storeScope.async {
+        identityPersistMutex.withLock {
+            if (!credentialStoreLoadFailed || coordinator.busy) return@withLock false
+            coordinator.generations.invalidate(null)
+            pendingPKCESession = null
+            val cleared = withContext(Dispatchers.IO) {
+                runCatchingCancellable {
+                    recordRepository.reset { AccountCredentialStore.resetIdentitiesAfterLoadFailure(appContext, prefs) }
+                }.isSuccess
+            }
+            if (!cleared) return@withLock false
+            credentialStoreLoadFailed = false
+            identities = emptyList()
+            lastSyncFailure = null
+            setActiveIdentityInternal(null, restoreFromCache = true)
+            true
+        }
+    }.await()
+
+    fun onOAuthCallbackIntent(uriString: String) {
+        storeScope.launch {
+            if (completingOAuth) return@launch
+            completingOAuth = true
+            try {
+                snapshotFlow { isLoadingLocalData }.first { !it }
+                ensureCredentialStoreWritable()
+                val session = pendingOAuthMutex.withLock { loadActivePendingOAuthSession() } ?: return@launch
+                val target = session.targetIdentityId
+                val result = try {
+                    completeLXNSOAuth(uriString, session)
+                    OAuthResult(target, bound = true)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (error: MaimaiAPIException) {
+                    OAuthResult(target, error.recoveryMessage, error is MaimaiAPIException.RecordSyncFailedAfterLogin)
+                } catch (_: Exception) {
+                    OAuthResult(target, "落雪授权失败，请检查网络连接后重试")
+                }
+                if (oauthResults.trySend(result).isFailure) {
+                    Toast.makeText(appContext, result.message ?: "已绑定落雪", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                completingOAuth = false
+            }
+        }
+    }
+
+    fun cancelPendingLXNSOAuth() {
+        pendingPKCESession = null
+        storeScope.launch {
+            pendingOAuthMutex.withLock {
+                if (pendingPKCESession == null) {
+                    withContext(Dispatchers.IO) { AccountCredentialStore.clearPendingOAuthSession(appContext) }
+                }
+            }
+        }
+    }
+
+    suspend fun beginLXNSOAuth(targetIdentityId: String? = null): String {
+        ensureCredentialStoreWritable()
+        if (coordinator.busy) throw MaimaiAPIException.SyncInProgress()
+        val verifier = PKCEHelper.generateCodeVerifier()
+        val state = PKCEHelper.generateState()
+        val nonce = PKCEHelper.generateState()
+        val challenge = PKCEHelper.codeChallengeS256(verifier)
+        val nowMs = System.currentTimeMillis()
+        val target = targetIdentityId?.lowercase(Locale.ROOT)
+        val revision = AccountCredentialStore.oauthRevision(identities, target)
+            ?: throw MaimaiAPIException.OAuthStateMismatch()
+        val saved = AccountCredentialStore.PersistedPKCESession(verifier, state, target, nowMs, revision)
+        val session = PendingPKCESession(saved, coordinator.generations.capture(target))
+        pendingOAuthMutex.withLock {
+            if (completingOAuth) throw MaimaiAPIException.SyncInProgress()
+            pendingPKCESession = session
+            try {
+                val stored = withContext(Dispatchers.IO) {
+                    session.authorization.commit(target) {
+                        pendingPKCESession === session && AccountCredentialStore.savePendingOAuthSession(appContext, saved)
+                    }
+                }
+                if (!stored) throw MaimaiAPIException.Unauthorized("无法保存授权状态，请检查设备存储后重试")
+                if (pendingPKCESession !== session) throw CancellationException()
+                session.authorization.check(target)
+            } catch (error: Exception) {
+                if (pendingPKCESession === session) pendingPKCESession = null
+                withContext(NonCancellable + Dispatchers.IO) { AccountCredentialStore.clearPendingOAuthSession(appContext) }
+                throw error
+            }
+        }
+        return MaimaiAPI.buildLXNSAuthorizeUrl(
+            codeChallenge = challenge,
+            state = state,
+            nonce = nonce
+        )
+    }
+
+    private suspend fun <T> runDetachedRecordSync(
+        identityId: String? = null,
+        operation: SyncOperationKind,
+        channel: String? = null,
+        block: suspend () -> T
+    ): T =
+        withContext(Dispatchers.Main.immediate) {
+            val (name, label, defaultChannel) = when (operation) {
+                SyncOperationKind.BIND -> Triple("bind", "绑定同步渠道", null)
+                SyncOperationKind.QUICK_SYNC -> Triple("quick_sync", "快速同步", "selfHosted")
+                SyncOperationKind.FULL_SYNC -> Triple("full_sync", "完整同步", "selfHosted")
+                SyncOperationKind.PULL_LXNS -> Triple("pull_lxns", "同步落雪成绩", "lxns")
+                SyncOperationKind.PULL_DIVING_FISH -> Triple("pull_df", "同步水鱼成绩", "divingFish")
+                SyncOperationKind.PULL_MERGED -> Triple("pull_merged", "双查分器合并同步", null)
+                SyncOperationKind.WRITEBACK -> Triple("writeback", "上传成绩", null)
+            }
+            val diagnosticChannel = channel ?: defaultChannel
+            val start = startDiagnostic(name, "开始$label", diagnosticChannel)
+            if (isSyncingRecords) {
+                val error = MaimaiAPIException.SyncInProgress()
+                recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
+                throw error
+            }
+            val targetId = identityId?.lowercase(Locale.ROOT)
+            val selectionEpoch = identitySelectionEpoch
+            if (targetId != null && identities.none { it.id == targetId }) throw CancellationException("档案已移除")
+            coordinator.run(targetId, binding = operation == SyncOperationKind.BIND) {
+                lastSyncFailure = null
+                activeSyncTask = ActiveSyncTask(identityId = targetId, operation = operation)
+                try {
+                    ensureCredentialStoreWritable()
+                    block().also {
+                        lastSyncFailure = null
+                        finishDiagnostic(name, "${label}结束", start, diagnosticChannel)
+                    }
+                } catch (error: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    if (selectionEpoch == identitySelectionEpoch && targetId != null &&
+                        operation != SyncOperationKind.BIND && operation != SyncOperationKind.WRITEBACK &&
+                        identities.any { it.id == targetId }
+                    ) {
+                        recordSyncFailureMessage(error)?.let { lastSyncFailure = SyncFailureNotice(targetId, it) }
+                    }
+                    recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
+                    throw error
+                } finally {
+                    activeSyncTask = null
+                }
+            }
+        }
+
+    private suspend fun observations(id: String, collect: () -> List<SourceSample>): List<ArchiveObservation> {
+        val identity = identities.firstOrNull { it.id == id } ?: throw CancellationException("档案已移除")
+        return withContext(Dispatchers.Default) { collect().map { it.observation(identity) } }
+    }
+
+    /** The binding is durable even if its first import fails. */
+    private suspend fun <T> finishBinding(id: String, makeActive: Boolean, work: suspend () -> T): T = try {
+        work()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (err: Exception) {
+        ticket(id)
+        if (makeActive && activeIdentityId != id) setActiveIdentityInternal(id, restoreFromCache = true)
+        throw initialRecordSyncFailure(err, id)
+    }
+
+    private fun initialRecordSyncFailure(error: Throwable, identityId: String): Throwable {
+        val message = recordSyncFailureMessage(error) ?: return error
+        val failure = MaimaiAPIException.RecordSyncFailedAfterLogin(message)
+        if (activeIdentityId == identityId && identities.any { it.id == identityId }) {
+            lastSyncFailure = SyncFailureNotice(identityId, failure.recoveryMessage)
+        }
+        return failure
+    }
+
+    private suspend fun loadDirectSyncConfig(): LoadedDirectSyncConfig {
+        bootstrapService.refreshIfNeeded(maxCacheAgeSec = 900)
+        applyBootstrapState()
+        if ("cn_direct" in disabledEdgeFeatures) {
+            throw MaimaiAPIException.Unauthorized("国服直连正在维护中，请稍后再试")
+        }
+        return directSyncConfigService.loadConfig()
+    }
+
+    private val directProfileFields by lazy {
+        val rules = appContext.assets.open("player_fields_v1.json").bufferedReader().use { it.readText() }
+        kotlinx.serialization.json.Json.decodeFromString<Map<String, Map<String, String>>>(rules)
+    }
+
+    private suspend fun performDirectQRSync(
+        loaded: LoadedDirectSyncConfig,
+        operation: suspend (CNDirectSyncEngine) -> SyncBackendResponse
+    ): SyncBackendResponse = try {
+        operation(CNDirectSyncEngine(loaded.config, directProfileFields))
+    } catch (error: CNDirectSyncError) {
+        if (!error.isConfigRefreshable) throw error
+        SyncDiagnostics.record(operation = "direct_config",
+            message = "直连请求异常，尝试刷新远端配置（当前版本 ${loaded.version}）")
+        val refreshed = runCatchingCancellable { directSyncConfigService.forceRefreshIfAllowed() }.getOrNull()
+        if (refreshed != null && refreshed.version > loaded.version) {
+            throw MaimaiAPIException.Unauthorized("直连协议已更新，请重新获取二维码后再试")
+        }
+        throw error
+    }
+
+    /** 0A. Self-Hosted Bind (paste QR text/URL -> initial quick or full sync) */
+    suspend fun bindSelfHosted(
+        qrContent: String,
+        initialFullSync: Boolean,
+        targetIdentityId: String? = null
+    ): Pair<PlayerIdentity, Int> = runDetachedRecordSync(
+        identityId = targetIdentityId,
+        operation = SyncOperationKind.BIND,
+        channel = "selfHosted"
+    ) {
+        ensureCredentialStoreWritable()
+        val endpoint = selfHostedConfig
+        val explicitLower = targetIdentityId?.lowercase(Locale.ROOT)
+        val (resp, usedVersion) = if (edgeDirectConfigured) {
+            val loaded = loadDirectSyncConfig()
+            val uid = identities.firstOrNull { it.id == explicitLower }?.selfHosted?.externalUserId
+            performDirectQRSync(loaded) { it.bind(qrContent, initialFullSync, uid) } to loaded.version
+        } else {
+            if (!endpoint.isConfigured) throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+            MaimaiAPI.syncBackendBind(endpoint, qrContent = qrContent, fullSync = initialFullSync) to null
+        }
+        val syncToken = resp.syncToken?.takeIf { it.isNotEmpty() }
+            ?: throw MaimaiAPIException.HttpError(-1, "服务端未返回同步令牌")
+
+        val explicitTarget = explicitLower?.let { target -> identities.firstOrNull { it.id == target } }
+        val existingUID = explicitTarget?.selfHosted?.externalUserId
+        if (existingUID != null && existingUID != resp.profile.userId) {
+            if (endpoint.isConfigured && !syncToken.startsWith("direct:")) {
+                storeScope.launch(Dispatchers.IO) {
+                    runCatchingCancellable { MaimaiAPI.syncBackendUnbind(endpoint, syncToken) }
+                }
+            }
+            throw MaimaiAPIException.BackendError(
+                statusCode = 403,
+                errorCode = "USER_ID_MISMATCH",
+                serverMessage = "二维码对应的玩家与该档案已绑定的国服账号不一致，请确认微信账号"
+            )
+        }
+
+        val resolvedId = when {
+            explicitTarget != null -> explicitTarget.id
+            else -> identities.firstOrNull { it.selfHosted?.externalUserId == resp.profile.userId }?.id
+                ?: UUID.randomUUID().toString().lowercase(Locale.ROOT)
+        }
+
+        val previousToken = oldBackendToken(resolvedId, SyncChannelKind.SELF_HOSTED)
+        val mode = if (initialFullSync) SyncMode.FULL else SyncMode.QUICK
+        val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
+        val displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: "UID ${resp.profile.userId}"
+        // Decoration carried over from this archive's previous CN binding is
+        // only kept when it belongs to the same CN account (same user id);
+        // a changed trophy id drops stored trophy name/color as a group.
+        val existingSelfHosted = identities.firstOrNull { it.id == resolvedId }?.selfHosted
+        val isSameCNAccount = existingSelfHosted?.externalUserId == resp.profile.userId
+        fun positiveDecorationId(value: Int?): Int? = value?.takeIf { it > 0 }
+        fun cleanedDecorationText(value: String?): String? =
+            value?.trim()?.takeIf { it.isNotEmpty() }
+        val bindingIconId = positiveDecorationId(resp.profile.iconId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.iconId) else null
+        val bindingNameplateId = positiveDecorationId(resp.profile.nameplateId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.nameplateId) else null
+        val bindingTrophyId = positiveDecorationId(resp.profile.trophyId)
+            ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.trophyId) else null
+        val keepExistingTrophyMetadata = isSameCNAccount && bindingTrophyId != null &&
+            positiveDecorationId(existingSelfHosted?.trophyId) == bindingTrophyId
+        // Full-profile fields: the incoming value wins when provided;
+        // quick sync (which omits them) retains the same account's stored
+        // values, and a different account never inherits them.
+        fun <T> retainedValue(incoming: T?, existing: T?): T? =
+            incoming ?: if (isSameCNAccount) existing else null
+        val binding = SelfHostedBinding(
+            externalUserId = resp.profile.userId,
+            displayName = displayName,
+            playerRating = resp.profile.playerRating,
+            boundAtEpochMs = nowMs,
+            iconId = bindingIconId,
+            nameplateId = bindingNameplateId,
+            trophyId = bindingTrophyId,
+            courseRank = retainedValue(resp.profile.courseRank, existingSelfHosted?.courseRank),
+            classRank = retainedValue(resp.profile.classRank, existingSelfHosted?.classRank),
+            trophyName = if (keepExistingTrophyMetadata) cleanedDecorationText(existingSelfHosted?.trophyName) else null,
+            trophyColor = if (keepExistingTrophyMetadata) cleanedDecorationText(existingSelfHosted?.trophyColor) else null,
+            frameId = positiveDecorationId(resp.profile.frameId)
+                ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.frameId) else null,
+            partnerId = positiveDecorationId(resp.profile.partnerId)
+                ?: if (isSameCNAccount) positiveDecorationId(existingSelfHosted?.partnerId) else null,
+            highestRating = retainedValue(resp.profile.highestRating, existingSelfHosted?.highestRating),
+            playCount = retainedValue(resp.profile.playCount, existingSelfHosted?.playCount),
+            totalAwake = retainedValue(resp.profile.totalAwake, existingSelfHosted?.totalAwake),
+            lastDataVersion = retainedValue(
+                cleanedDecorationText(resp.profile.lastDataVersion),
+                cleanedDecorationText(existingSelfHosted?.lastDataVersion)
+            ),
+            lastPlayDate = retainedValue(
+                cleanedDecorationText(resp.profile.lastPlayDate),
+                cleanedDecorationText(existingSelfHosted?.lastPlayDate)
+            )
+        )
+
+        identityPersistMutex.withLock {
+            val permit = ticket(resolvedId, allowNew = true)
+            val list = identities.toMutableList()
+            val idx = list.indexOfFirst { it.id == resolvedId }
+            if (idx >= 0) {
+                list[idx] = list[idx].copy(selfHosted = binding)
+            } else {
+                list += PlayerIdentity(id = resolvedId, label = displayName, selfHosted = binding)
+            }
+            persistLocked(list, resolvedId, permit, SelfHostedSecret(syncToken = syncToken))
+        }
+        if (previousToken != syncToken) revokeBackendToken(previousToken)
+
+        val shouldMakeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == resolvedId)
+        finishBinding(resolvedId, shouldMakeActive) {
+            val lookup = scoreImportSongLookup()
+            val incoming = withContext(Dispatchers.Default) {
+                ScoreSyncEngine.normalizeBackendRecords(
+                    resp.records,
+                    songsById = lookup,
+                    region = MaimaiConstants.ServerRegion.CN
+                )
+            }
+            val merged = if (initialFullSync) {
+                ScoreSyncEngine.applyFullSync(incoming)
+            } else {
+                val existing = loadRecordsSnapshot(resolvedId)
+                ScoreSyncEngine.mergeQuickSync(existing = existing, incoming = incoming)
+            }
+
+            installFetchedRecords(merged, resolvedId, mode, makeActive = shouldMakeActive, syncedAt = nowMs,
+                observations = observations(resolvedId) { SourceSample.backend(resp, initialFullSync) })
+            refreshCNCatalogIfUnknownSongsFound(merged, resolvedId)
+            val completionMessage = usedVersion?.let { "绑定国服直连成功（客户端直连，配置版本 $it，共 ${merged.size} 条）" }
+                ?: "绑定国服直连成功（共 ${merged.size} 条）"
+            SyncDiagnostics.record(operation = "bind_cn", message = completionMessage)
+
+            val updatedIdentity = identities.first { it.id == resolvedId }
+            updatedIdentity to merged.size
+        }
+    }
+
+    /** 0B. Self-Hosted Quick Sync (preserves local FC/FS badges) */
+    suspend fun quickSyncSelfHosted(
+        identityId: String? = null,
+        writeback: Boolean = false
+    ): WritebackSummary? {
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.QUICK_SYNC) {
+            val (targetId, endpoint, uid) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.selfHosted == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+                }
+                val cfg = selfHostedConfig
+                if (!edgeDirectConfigured && !cfg.isConfigured) {
+                    throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+                }
+                Triple(resolvedId, cfg, identity.selfHosted.externalUserId)
+            }
+            val (resp, usedVersion) = if (edgeDirectConfigured) {
+                val loaded = loadDirectSyncConfig()
+                try {
+                    CNDirectSyncEngine(loaded.config, directProfileFields).quickSync(uid) to loaded.version
+                } catch (error: CNDirectSyncError) {
+                    if (!error.isConfigRefreshable) throw error
+                    SyncDiagnostics.record(operation = "direct_config",
+                        message = "直连请求异常，尝试刷新远端配置（当前版本 ${loaded.version}）")
+                    val refreshed = directSyncConfigService.forceRefreshIfAllowed()
+                    if (refreshed == null || refreshed.version <= loaded.version) throw error
+                    CNDirectSyncEngine(refreshed.config, directProfileFields).quickSync(uid) to refreshed.version
+                }
+            } else {
+                val secret = channelSecret<SelfHostedSecret>(targetId, SyncChannelKind.SELF_HOSTED)
+                if (secret.syncToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
+                }
+
+                MaimaiAPI.syncBackendQuick(endpoint, syncToken = secret.syncToken) to null
+            }
+            val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
+            if (resp.profile.userId != uid) throw AccountCredentialStore.StorageError.AccountMismatch()
+            val lookup = scoreImportSongLookup()
+            val incoming = withContext(Dispatchers.Default) {
+                ScoreSyncEngine.normalizeBackendRecords(
+                    resp.records,
+                    songsById = lookup,
+                    region = MaimaiConstants.ServerRegion.CN
+                )
+            }
+            val existing = loadRecordsSnapshot(targetId)
+            val merged = ScoreSyncEngine.mergeQuickSync(existing = existing, incoming = incoming)
+
+            installFetchedRecords(merged, targetId, SyncMode.QUICK, makeActive = false, syncedAt = nowMs,
+                observations = observations(targetId) { SourceSample.backend(resp, false) }) { current ->
+                val hosted = current.selfHosted ?: throw CancellationException("绑定已移除")
+                val updated = hosted.copy(
+                    displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: hosted.displayName,
+                    playerRating = resp.profile.playerRating ?: hosted.playerRating
+                )
+                current.copy(selfHosted = applyCNProfileDecoration(updated, resp.profile))
+            }
+            refreshCNCatalogIfUnknownSongsFound(merged, targetId)
+            val completionMessage = usedVersion?.let { "快速同步完成（客户端直连，配置版本 $it，共 ${merged.size} 条）" }
+                ?: "快速同步完成（共 ${merged.size} 条）"
+            SyncDiagnostics.record(operation = "quick_sync", message = completionMessage)
+
+            if (writeback) {
+                performWriteback(targetId, merged)
+            } else {
+                null
+            }
+        }
+    }
+
+    /** 0C. Self-Hosted Full Sync (requires pasted QR, authoritative badge overwrite) */
+    suspend fun fullSyncSelfHosted(
+        identityId: String? = null,
+        qrContent: String,
+        writeback: Boolean = false
+    ): WritebackSummary? {
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.FULL_SYNC) {
+            val (targetId, endpoint, uid) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.selfHosted == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定国服直连")
+                }
+                val cfg = selfHostedConfig
+                if (!edgeDirectConfigured && !cfg.isConfigured) {
+                    throw MaimaiAPIException.Unauthorized("当前版本暂不支持国服直连")
+                }
+                Triple(resolvedId, cfg, identity.selfHosted.externalUserId)
+            }
+            val (resp, usedVersion) = if (edgeDirectConfigured) {
+                val loaded = loadDirectSyncConfig()
+                performDirectQRSync(loaded) { it.fullSync(uid, qrContent) } to loaded.version
+            } else {
+                val secret = channelSecret<SelfHostedSecret>(targetId, SyncChannelKind.SELF_HOSTED)
+                if (secret.syncToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("国服直连已失效，请重新绑定")
+                }
+
+                MaimaiAPI.syncBackendFull(endpoint, syncToken = secret.syncToken, qrContent = qrContent) to null
+            }
+            val nowMs = if (resp.syncedAtUnixMs > 0L) resp.syncedAtUnixMs else System.currentTimeMillis()
+            if (resp.profile.userId != uid) throw AccountCredentialStore.StorageError.AccountMismatch()
+            val lookup = scoreImportSongLookup()
+            val incoming = withContext(Dispatchers.Default) {
+                ScoreSyncEngine.normalizeBackendRecords(
+                    resp.records,
+                    songsById = lookup,
+                    region = MaimaiConstants.ServerRegion.CN
+                )
+            }
+            val replaced = ScoreSyncEngine.applyFullSync(incoming)
+
+            installFetchedRecords(replaced, targetId, SyncMode.FULL, makeActive = false, syncedAt = nowMs,
+                observations = observations(targetId) { SourceSample.backend(resp, true) }) { current ->
+                val hosted = current.selfHosted ?: throw CancellationException("绑定已移除")
+                val updated = hosted.copy(
+                    displayName = resp.profile.userName?.takeIf { it.isNotEmpty() } ?: hosted.displayName,
+                    playerRating = resp.profile.playerRating ?: hosted.playerRating
+                )
+                current.copy(selfHosted = applyCNProfileDecoration(updated, resp.profile))
+            }
+            refreshCNCatalogIfUnknownSongsFound(replaced, targetId)
+            val completionMessage = usedVersion?.let { "完整同步完成（客户端直连，配置版本 $it，共 ${replaced.size} 条）" }
+                ?: "完整同步完成（共 ${replaced.size} 条）"
+            SyncDiagnostics.record(operation = "full_sync", message = completionMessage)
+
+            if (writeback) {
+                performWriteback(targetId, replaced)
+            } else {
+                null
+            }
+        }
+    }
+
+    /** 1. LXNS OAuth 2.0 + PKCE Bind */
+    private suspend fun completeLXNSOAuth(callbackUriString: String, expected: PendingPKCESession): PlayerIdentity = withContext(Dispatchers.Main.immediate) {
+        val start = System.nanoTime()
+        val (session, code) = try {
+            pendingOAuthMutex.withLock {
+                val pending = loadActivePendingOAuthSession() ?: throw MaimaiAPIException.OAuthStateMismatch()
+                if (pending !== expected) throw MaimaiAPIException.OAuthStateMismatch()
+                val code = MaimaiAPI.parseOAuthCallback(callbackUriString, expectedState = pending.saved.state)
+                pendingPKCESession = null
+                withContext(NonCancellable + Dispatchers.IO) { AccountCredentialStore.clearPendingOAuthSession(appContext) }
+                pending.authorization.check(pending.targetIdentityId)
+                pending to code
+            }
+        } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "bind", channel = "lxns", error = error, start = start, message = "落雪授权失败")
+            throw error
+        }
+
+        runDetachedRecordSync(identityId = session.targetIdentityId, operation = SyncOperationKind.BIND, channel = "lxns") {
+            ensureCredentialStoreWritable()
+            val tokenResp = MaimaiAPI.exchangeLXNSCode(code = code, codeVerifier = session.saved.codeVerifier)
+            val expiresAtSec = System.currentTimeMillis() / 1000L + tokenResp.expiresIn
+            val userInfo = runCatchingCancellable { MaimaiAPI.fetchLXNSUserInfo(tokenResp.accessToken) }.getOrNull()
+
+            val accountKey = userInfo?.sub?.takeIf { it.isNotEmpty() }?.let { "oidc_$it" }
+                ?: "lxns_oauth_${UUID.randomUUID().toString().lowercase(Locale.ROOT)}"
+            // Existing archives (including CN-only ones) must verify the player before replacing credentials.
+            // A brand new archive pins its player on first pull and can retry that pull after a network error.
+            val verifyBeforeCommit = session.targetIdentityId != null || identities.any { it.lxns?.accountKey == accountKey }
+            val friendCode = if (verifyBeforeCommit) {
+                retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayer(tokenResp.accessToken) }.friendCode?.takeIf { it > 0L }
+            } else null
+            val lxUsername = userInfo?.displayUsername.orEmpty()
+            val grantedScopes = tokenResp.scope
+            val hasWriteScope = grantedScopes?.split(Regex("\\s+"))?.contains("write_player") ?: true
+            val nowMs = System.currentTimeMillis()
+
+            val binding = LXNSBinding(
+                authMethod = ScoreAuthMethod.LXNS_OAUTH,
+                accountKey = accountKey,
+                displayName = lxUsername.ifEmpty { "落雪用户" },
+                friendCode = friendCode,
+                hasWriteScope = hasWriteScope,
+                boundAtEpochMs = nowMs
+            )
+            val targetId = resolveOrCreateIdentity(
+                secret = LXNSSecret(accessToken = tokenResp.accessToken, refreshToken = tokenResp.refreshToken.orEmpty(),
+                                    accessTokenExpiresAtEpochSec = expiresAtSec, grantedScopes = grantedScopes),
+                targetIdentityId = session.targetIdentityId,
+                matchingLXNSKey = accountKey,
+                defaultLabel = binding.displayName
+            ) { cur ->
+                val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
+                // OAuth binding has no player decoration yet: carry over the
+                // previous LXNS decoration only for the same LXNS account.
+                // (When no CN binding exists, performPullLXNS below refills it.)
+                val effectiveBinding = if (isSameLXNSAccount(binding, cur.lxns)) {
+                    fillMissingLXNSDecoration(cur.lxns, binding)
+                } else {
+                    binding
+                }
+                cur.copy(lxns = effectiveBinding, hasMixedScoreSources = mixed)
+            }
+
+            val makeActive = (activeIdentityId == null) ||
+                (session.targetIdentityId == null) ||
+                (activeIdentityId == targetId)
+            val resolvedIdentity = identities.first { it.id == targetId }
+            if (resolvedIdentity.selfHosted != null) {
+                if (makeActive && activeIdentityId != targetId) {
+                    setActiveIdentityInternal(targetId, restoreFromCache = true)
+                }
+                SyncDiagnostics.record(operation = "bind", channel = "lxns", message = "绑定落雪账号（保留国服直连成绩）")
+                return@runDetachedRecordSync resolvedIdentity
+            }
+            finishBinding(targetId, makeActive) {
+                performPullLXNS(
+                    identityId = targetId,
+                    mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(session.targetIdentityId, resolvedIdentity),
+                    makeActive = makeActive
+                )
+            }
+
+            identities.first { it.id == targetId }
+        }
+    }
+
+    /** 2. LXNS Personal API Key Bind (`X-User-Token`) */
+    suspend fun bindLXNSPersonalToken(
+        rawToken: String,
+        remarkName: String = "",
+        targetIdentityId: String? = null
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "lxns") {
+        ensureCredentialStoreWritable()
+        val token = rawToken.trim()
+        val playerAndScores = retryScoreRead { MaimaiAPI.fetchLXNSPersonalTokenPlayerAndScores(token) }
+        val trimmedRemark = remarkName.trim()
+        val friendCode = playerAndScores.player?.friendCode?.takeIf { it > 0L }
+        val accountKey = LXNSBinding.personalTokenAccountKey(token, friendCode)
+        val nickname = playerAndScores.player?.name?.takeIf { it.isNotEmpty() }
+            ?: trimmedRemark.ifEmpty { "落雪用户" }
+        val nowMs = System.currentTimeMillis()
+
+        val playerDecoration = playerAndScores.player?.decoration ?: PlayerDecoration()
+        val binding = LXNSBinding(
+            authMethod = ScoreAuthMethod.LXNS_PERSONAL_TOKEN,
+            accountKey = accountKey,
+            displayName = nickname,
+            friendCode = friendCode,
+            hasWriteScope = true,
+            boundAtEpochMs = nowMs,
+            iconId = playerDecoration.positiveIconId,
+            nameplateId = playerDecoration.positiveNameplateId,
+            trophyId = playerDecoration.positiveTrophyId,
+            courseRank = playerDecoration.courseRank,
+            classRank = playerDecoration.classRank,
+            trophyName = playerDecoration.trophyName,
+            trophyColor = playerDecoration.trophyColor,
+            frameId = playerDecoration.positiveFrameId,
+            star = playerDecoration.totalAwake
+        )
+        val targetId = resolveOrCreateIdentity(
+            secret = LXNSSecret(personalToken = token, grantedScopes = LXNSConfiguration.SCOPES),
+            targetIdentityId = targetIdentityId,
+            matchingLXNSKey = accountKey,
+            defaultLabel = nickname
+        ) { cur ->
+            val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.divingFish != null
+            val effectiveBinding = if (isSameLXNSAccount(binding, cur.lxns)) {
+                fillMissingLXNSDecoration(cur.lxns, binding)
+            } else {
+                binding
+            }
+            cur.copy(lxns = effectiveBinding, hasMixedScoreSources = mixed)
+        }
+
+        val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
+        val resolvedIdentity = identities.first { it.id == targetId }
+        if (resolvedIdentity.selfHosted != null) {
+            if (makeActive && activeIdentityId != targetId) {
+                setActiveIdentityInternal(targetId, restoreFromCache = true)
+            }
+            SyncDiagnostics.record(operation = "bind", channel = "lxns", message = "绑定落雪个人密钥（保留国服直连成绩）")
+            return@runDetachedRecordSync resolvedIdentity
+        }
+
+        finishBinding(targetId, makeActive) {
+            val lookup = scoreImportSongLookup()
+            val converted = withContext(Dispatchers.Default) {
+                LXNSCatalogConverter.convertScores(playerAndScores.scores, lookup)
+            }
+            val merge = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity)
+            val existing = if (merge) loadRecordsSnapshot(targetId) else emptyList()
+            val finalRecords = if (existing.isEmpty()) ScoreSyncEngine.applyFullSync(converted)
+                else ScoreSyncEngine.mergeQuickSync(existing, converted)
+            installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = makeActive,
+                observations = observations(targetId) { listOf(SourceSample.lxns(playerAndScores.player, playerAndScores.scores)) }) {
+                if (existing.isEmpty()) it else it.copy(hasMixedScoreSources = true)
+            }
+            refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
+        }
+        identities.first { it.id == targetId }
+    }
+
+    /** 3. Diving-Fish Username + Password Bind */
+    suspend fun bindDivingFishPassword(
+        username: String,
+        password: String,
+        targetIdentityId: String? = null
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "divingFish") {
+        ensureCredentialStoreWritable()
+        val trimmedUser = username.trim()
+        val cookie = MaimaiAPI.loginDivingFish(trimmedUser, password)
+        val nowMs = System.currentTimeMillis()
+        val binding = DivingFishBinding(
+            authMethod = ScoreAuthMethod.DIVING_FISH_PASSWORD,
+            accountKey = trimmedUser,
+            username = trimmedUser,
+            nickname = "",
+            boundAtEpochMs = nowMs
+        )
+        val targetId = resolveOrCreateIdentity(
+            secret = DivingFishSecret(username = trimmedUser, password = password, cookie = cookie),
+            targetIdentityId = targetIdentityId,
+            matchingDFKey = trimmedUser,
+            defaultLabel = trimmedUser
+        ) { cur ->
+            val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.lxns != null
+            cur.copy(divingFish = binding, hasMixedScoreSources = mixed)
+        }
+
+        val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
+        val resolvedIdentity = identities.first { it.id == targetId }
+        if (resolvedIdentity.selfHosted != null) {
+            if (makeActive && activeIdentityId != targetId) {
+                setActiveIdentityInternal(targetId, restoreFromCache = true)
+            }
+            SyncDiagnostics.record(operation = "bind", channel = "divingFish", message = "绑定水鱼账号（保留国服直连成绩）")
+            return@runDetachedRecordSync resolvedIdentity
+        }
+        finishBinding(targetId, makeActive) {
+            performPullDivingFish(
+                identityId = targetId,
+                mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity),
+                makeActive = makeActive
+            )
+        }
+
+        identities.first { it.id == targetId }
+    }
+
+    /** 4. Diving-Fish Import-Token Bind */
+    suspend fun bindDivingFishImportToken(
+        rawToken: String,
+        remarkName: String = "",
+        targetIdentityId: String? = null
+    ): PlayerIdentity = runDetachedRecordSync(identityId = targetIdentityId, operation = SyncOperationKind.BIND, channel = "divingFish") {
+        ensureCredentialStoreWritable()
+        val token = rawToken.trim()
+        val resp = retryScoreRead { MaimaiAPI.fetchDivingFishRecordsByImportToken(token) }
+        val trimmedRemark = remarkName.trim()
+        val resolvedUsername = resp.username?.takeIf { it.isNotEmpty() } ?: trimmedRemark
+        val accountKey = resp.username?.takeIf { it.isNotEmpty() }
+            ?: "df_token_${token.sha256Hex().take(16)}"
+        val resolvedNickname = resp.nickname?.takeIf { it.isNotEmpty() } ?: trimmedRemark
+        val nowMs = System.currentTimeMillis()
+
+        val binding = DivingFishBinding(
+            authMethod = ScoreAuthMethod.DIVING_FISH_IMPORT_TOKEN,
+            accountKey = accountKey,
+            username = resolvedUsername,
+            nickname = resolvedNickname,
+            boundAtEpochMs = nowMs
+        )
+        val targetId = resolveOrCreateIdentity(
+            secret = DivingFishSecret(username = resolvedUsername, importToken = token),
+            targetIdentityId = targetIdentityId,
+            matchingDFKey = accountKey,
+            defaultLabel = resolvedNickname.ifEmpty { resolvedUsername }
+        ) { cur ->
+            val mixed = cur.hasMixedScoreSources || cur.selfHosted != null || cur.lxns != null
+            cur.copy(divingFish = binding, hasMixedScoreSources = mixed)
+        }
+
+        val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
+        val resolvedIdentity = identities.first { it.id == targetId }
+        if (resolvedIdentity.selfHosted != null) {
+            if (makeActive && activeIdentityId != targetId) {
+                setActiveIdentityInternal(targetId, restoreFromCache = true)
+            }
+            SyncDiagnostics.record(operation = "bind", channel = "divingFish", message = "绑定水鱼导入密钥（保留国服直连成绩）")
+            return@runDetachedRecordSync resolvedIdentity
+        }
+
+        finishBinding(targetId, makeActive) {
+            val fetched = resp.records
+            val merge = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId, resolvedIdentity)
+            val existing = if (merge) loadRecordsSnapshot(targetId) else emptyList()
+            val finalRecords = if (existing.isEmpty()) ScoreSyncEngine.applyFullSync(fetched)
+                else ScoreSyncEngine.mergeQuickSync(existing, fetched)
+            installFetchedRecords(finalRecords, targetId, SyncMode.DIVING_FISH, makeActive = makeActive,
+                observations = observations(targetId) { listOf(SourceSample.divingFish(resp)) }) {
+                if (existing.isEmpty()) it else it.copy(hasMixedScoreSources = true)
+            }
+            refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
+        }
+        identities.first { it.id == targetId }
+    }
+
+    suspend fun pullFromLXNS(identityId: String? = null) {
+        runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_LXNS) {
+            val (targetId, mergeExisting) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.lxns == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                val merge = identity.hasMixedScoreSources ||
+                    (identity.boundChannelCount > 1) ||
+                    (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.LXNS)
+                resolvedId to merge
+            }
+            performPullLXNS(identityId = targetId, mergeExisting = mergeExisting, makeActive = false)
+        }
+    }
+
+    suspend fun pullFromDivingFish(identityId: String? = null) {
+        runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_DIVING_FISH) {
+            val (targetId, mergeExisting) = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.divingFish == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未绑定水鱼查分器")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                val merge = identity.hasMixedScoreSources ||
+                    (identity.boundChannelCount > 1) ||
+                    (identity.lastSyncMode != null && identity.lastSyncMode != SyncMode.DIVING_FISH)
+                resolvedId to merge
+            }
+            performPullDivingFish(identityId = targetId, mergeExisting = mergeExisting, makeActive = false)
+        }
+    }
+
+    suspend fun pullMergedProbers(identityId: String? = null): SyncOutcome {
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.PULL_MERGED) {
+            val targetId = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                val identity = resolvedId?.let { id -> identities.firstOrNull { it.id == id } }
+                if (resolvedId == null || identity == null || identity.lxns == null || identity.divingFish == null) {
+                    throw MaimaiAPIException.Unauthorized("当前档案未同时绑定落雪咖啡屋和水鱼查分器")
+                }
+                if (identity.selfHosted != null) {
+                    throw MaimaiAPIException.Unauthorized("已绑定国服直连，请使用快速同步或完整同步")
+                }
+                resolvedId
+            }
+            val start = System.nanoTime()
+            val (lxRes, dfRes) = supervisorScope {
+                val lxDeferred = async {
+                    runCatchingCancellable {
+                        fetchLXNSRecordsRaw(targetId)
+                    }
+                }
+                val dfDeferred = async {
+                    runCatchingCancellable {
+                        fetchDivingFishRecordsRaw(targetId)
+                    }
+                }
+                lxDeferred.await() to dfDeferred.await()
+            }
+
+            val nowMs = System.currentTimeMillis()
+            val existing = loadRecordsSnapshot(targetId)
+            val lxSuccess = lxRes.getOrNull()
+            val dfSuccess = dfRes.getOrNull()
+
+            when {
+                lxSuccess != null && dfSuccess != null -> {
+                    val withDF = if (existing.isEmpty()) {
+                        ScoreSyncEngine.applyFullSync(dfSuccess.records)
+                    } else {
+                        ScoreSyncEngine.mergeQuickSync(existing, dfSuccess.records)
+                    }
+                    val finalRecords = ScoreSyncEngine.mergeQuickSync(withDF, lxSuccess.records)
+                    installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = false, syncedAt = nowMs,
+                        observations = observations(targetId) { listOf(lxSuccess.sample, SourceSample.divingFish(dfSuccess)) }) { cur ->
+                        val nextLx = cur.lxns?.copy(
+                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName
+                        )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
+                        val nextDf = cur.divingFish?.copy(
+                            username = dfSuccess.username?.takeIf { it.isNotEmpty() } ?: cur.divingFish.username,
+                            nickname = dfSuccess.nickname?.takeIf { it.isNotEmpty() } ?: cur.divingFish.nickname
+                        )
+                        cur.copy(
+                            lxns = nextLx,
+                            divingFish = nextDf,
+                            hasMixedScoreSources = true
+                        )
+                    }
+                    refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
+                    SyncDiagnostics.record(operation = "pull_merged", message = "双查分器合并同步完成（共 ${finalRecords.size} 条）")
+                    SyncOutcome()
+                }
+
+                lxSuccess != null -> {
+                    val dfErr = dfRes.exceptionOrNull()!!
+                    val finalRecords = if (existing.isEmpty()) {
+                        ScoreSyncEngine.applyFullSync(lxSuccess.records)
+                    } else {
+                        ScoreSyncEngine.mergeQuickSync(existing, lxSuccess.records)
+                    }
+                    installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = false, syncedAt = nowMs,
+                        observations = observations(targetId) { listOf(lxSuccess.sample, SourceSample("divingFish", "failed")) }) { cur ->
+                        val nextLx = cur.lxns?.copy(
+                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName
+                        )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
+                        cur.copy(
+                            lxns = nextLx,
+                            hasMixedScoreSources = true
+                        )
+                    }
+                    refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr, start = start, message = "双查分器合并同步失败")
+                    val msg = (dfErr as? MaimaiAPIException)?.recoveryMessage ?: (dfErr.message ?: "请求失败")
+                    SyncOutcome(warningMessage = "水鱼同步失败（已合并落雪与本地最佳成绩）：$msg")
+                }
+
+                dfSuccess != null -> {
+                    val lxErr = lxRes.exceptionOrNull()!!
+                    val finalRecords = if (existing.isEmpty()) {
+                        ScoreSyncEngine.applyFullSync(dfSuccess.records)
+                    } else {
+                        ScoreSyncEngine.mergeQuickSync(existing, dfSuccess.records)
+                    }
+                    installFetchedRecords(finalRecords, targetId, SyncMode.DIVING_FISH, makeActive = false, syncedAt = nowMs,
+                        observations = observations(targetId) { listOf(SourceSample("lxns", "failed"), SourceSample.divingFish(dfSuccess)) }) { cur ->
+                        val nextDf = cur.divingFish?.copy(
+                            username = dfSuccess.username?.takeIf { it.isNotEmpty() } ?: cur.divingFish.username,
+                            nickname = dfSuccess.nickname?.takeIf { it.isNotEmpty() } ?: cur.divingFish.nickname
+                        )
+                        cur.copy(
+                            divingFish = nextDf,
+                            hasMixedScoreSources = true
+                        )
+                    }
+                    refreshCNCatalogIfUnknownSongsFound(finalRecords, targetId)
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr, start = start, message = "双查分器合并同步失败")
+                    val msg = (lxErr as? MaimaiAPIException)?.recoveryMessage ?: (lxErr.message ?: "请求失败")
+                    SyncOutcome(warningMessage = "落雪同步失败（已合并水鱼与本地最佳成绩）：$msg")
+                }
+
+                else -> {
+                    val lxErr = lxRes.exceptionOrNull()!!
+                    val dfErr = dfRes.exceptionOrNull()!!
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "lxns", error = lxErr, start = start, message = "双查分器合并同步失败")
+                    recordDiagnosticFailure(operation = "pull_merged", channel = "divingFish", error = dfErr, start = start, message = "双查分器合并同步失败")
+                    val lxMsg = (lxErr as? MaimaiAPIException)?.recoveryMessage ?: (lxErr.message ?: "请求失败")
+                    val dfMsg = (dfErr as? MaimaiAPIException)?.recoveryMessage ?: (dfErr.message ?: "请求失败")
+                    throw MaimaiAPIException.HttpError(-1, "落雪与水鱼均同步失败：落雪（$lxMsg）；水鱼（$dfMsg）")
+                }
+            }
+        }
+    }
+
+    suspend fun writebackToBoundProbers(identityId: String? = null): WritebackSummary {
+        return runDetachedRecordSync(identityId = identityId ?: activeIdentityId, operation = SyncOperationKind.WRITEBACK) {
+            val targetId = run {
+                val resolvedId = (identityId ?: activeIdentityId)?.lowercase(Locale.ROOT)
+                if (resolvedId == null || identities.none { it.id == resolvedId }) {
+                    throw MaimaiAPIException.Unauthorized("请先选择要上传的成绩档案")
+                }
+                resolvedId
+            }
+            val localRecords = loadRecordsSnapshot(targetId)
+            performWriteback(targetId, localRecords)
+        }
+    }
+
+    suspend fun syncActiveIdentityDefault(): SyncOutcome = withContext(Dispatchers.Main.immediate) {
+        val identity = activeIdentity
+            ?: throw MaimaiAPIException.Unauthorized("请先添加成绩档案或绑定账号")
+        when (val plan = identity.syncPlan) {
+            SyncPlan.CNDirectQuick -> {
+                quickSyncSelfHosted(identityId = identity.id, writeback = false)
+                SyncOutcome()
+            }
+            is SyncPlan.SingleProber -> when (plan.channel) {
+                SyncChannelKind.LXNS -> {
+                    pullFromLXNS(identityId = identity.id)
+                    SyncOutcome()
+                }
+                SyncChannelKind.DIVING_FISH -> {
+                    pullFromDivingFish(identityId = identity.id)
+                    SyncOutcome()
+                }
+                else -> throw MaimaiAPIException.Unauthorized("请先绑定账号或查分器")
+            }
+            SyncPlan.MergedProbers -> pullMergedProbers(identityId = identity.id)
+            SyncPlan.None -> throw MaimaiAPIException.Unauthorized("请先绑定账号或查分器")
+        }
+    }
+
+    // Internal Channel Sync & Writeback Helpers
+
+    private fun isTransientSyncError(error: Throwable): Boolean {
+        if (error is CancellationException) return false
+        if (error is IOException) return true
+        return when (error) {
+            is MaimaiAPIException.HttpError -> error.code >= 500 || error.code == -1
+            is MaimaiAPIException.BackendError -> error.statusCode >= 500
+            else -> false
+        }
+    }
+
+    private suspend fun <T> retryScoreRead(block: suspend () -> T): T {
+        return try {
+            block()
+        } catch (err: Throwable) {
+            if (!isTransientSyncError(err)) throw err
+            delay(600L)
+            block()
+        }
+    }
+
+    private fun startDiagnostic(operation: String, message: String, channel: String? = null): Long {
+        val start = System.nanoTime()
+        SyncDiagnostics.record(operation = operation, channel = channel, message = message)
+        return start
+    }
+
+    private fun finishDiagnostic(operation: String, message: String, start: Long, channel: String? = null) {
+        SyncDiagnostics.record(operation = operation, channel = channel, message = message,
+            durationMs = SyncDiagnostics.elapsedMs(start))
+    }
+
+    private fun recordDiagnosticFailure(operation: String, channel: String? = null, error: Throwable,
+                                        start: Long? = null, message: String = "成绩同步失败") {
+        val (status, code) = SyncDiagnostics.failureFields(error)
+        SyncDiagnostics.record(operation = operation, channel = channel, statusCode = status,
+            errorCode = code, message = message, durationMs = start?.let(SyncDiagnostics::elapsedMs))
+    }
+
+    private data class LXNSRawResult(
+        val playerName: String?,
+        val decoration: PlayerDecoration,
+        val records: List<ProberRecord>,
+        val sample: SourceSample
+    )
+
+    private fun ensureCredentialStoreWritable() {
+        if (credentialStoreLoadFailed) {
+            throw MaimaiAPIException.Unauthorized("本地安全存储读取异常，已暂停写入以保护档案；请重启应用后重试")
+        }
+    }
+
+    private suspend fun ticket(id: String, allowNew: Boolean = false): SyncGenerations.Ticket {
+        currentCoroutineContext().ensureActive()
+        ensureCredentialStoreWritable()
+        val ticket = currentCoroutineContext()[SyncGenerations.Ticket] ?: throw CancellationException("同步已取消")
+        if (!allowNew && identities.none { it.id == id }) throw CancellationException("档案已移除")
+        ticket.check(id)
+        return ticket
+    }
+
+    private inline fun <T> protectCredentials(work: () -> T): T = try {
+        work()
+    } catch (error: AccountCredentialStore.StorageError) {
+        if (error is AccountCredentialStore.StorageError.ReadFailed ||
+            error is AccountCredentialStore.StorageError.RollbackFailed) credentialStoreLoadFailed = true
+        throw error
+    }
+
+    /** Call with identityPersistMutex held, building the snapshot inside the lock, never before waiting. */
+    private suspend fun persistLocked(
+        snapshot: List<PlayerIdentity>, id: String, permit: SyncGenerations.Ticket? = null, secret: ChannelSecret? = null
+    ) {
+        ensureCredentialStoreWritable()
+        val checked = if (secret == null) snapshot else {
+            val index = snapshot.indexOfFirst { it.id == id }
+            if (index < 0) throw CancellationException("档案已移除")
+            snapshot.toMutableList().also { list ->
+                list[index] = list[index].recordBindingChange(AccountCredentialStore.channel(secret), identities.firstOrNull { it.id == id })
+            }
+        }
+        protectCredentials {
+            withContext(NonCancellable) {
+                withContext(Dispatchers.IO) {
+                    fun write() {
+                        if (secret != null) {
+                            AccountCredentialStore.commitBinding(appContext, id, secret, checked)
+                        } else if (!AccountCredentialStore.saveIdentities(appContext, snapshot)) {
+                            throw AccountCredentialStore.StorageError.WriteFailed()
+                        }
+                    }
+                    if (permit != null) permit.commit(id, ::write) else write()
+                }
+                identities = checked
+            }
+        }
+    }
+
+    private suspend fun updateIdentity(id: String, change: (PlayerIdentity) -> PlayerIdentity) {
+        identityPersistMutex.withLock {
+            val permit = currentCoroutineContext()[SyncGenerations.Ticket]?.let { ticket(id) }
+            val list = identities.toMutableList()
+            val index = list.indexOfFirst { it.id == id }
+            if (index < 0) return
+            val updated = change(list[index])
+            if (updated == list[index]) return
+            list[index] = updated
+            persistLocked(list, id, permit)
+        }
+    }
+
+    private suspend inline fun <reified T : ChannelSecret> channelSecret(id: String, channel: SyncChannelKind): T {
+        val permit = ticket(id)
+        val key = identities.firstOrNull { it.id == id }?.bindingKey(channel) ?: throw CancellationException("绑定已移除")
+        val secret = protectCredentials {
+            withContext(Dispatchers.IO) {
+                AccountCredentialStore.checkedSecret(AccountCredentialStore.loadSecret(appContext, id, channel), key)
+            }
+        }
+        permit.check(id)
+        return secret as? T ?: throw MaimaiAPIException.Unauthorized("未找到已绑定的凭据，请重新绑定")
+    }
+
+    private suspend fun saveRotatedSecret(id: String, channel: SyncChannelKind, secret: ChannelSecret) {
+        val permit = ticket(id)
+        val key = identities.firstOrNull { it.id == id }?.bindingKey(channel)
+        if (key == null || secret.accountKey != key) throw AccountCredentialStore.StorageError.AccountMismatch()
+        withContext(NonCancellable + Dispatchers.IO) {
+            permit.commit(id) {
+                if (!AccountCredentialStore.saveSecret(appContext, id, secret) &&
+                    !AccountCredentialStore.saveSecret(appContext, id, secret)) {
+                    throw AccountCredentialStore.StorageError.WriteFailed()
+                }
+            }
+        }
+    }
+
+    private suspend fun resolveOrCreateIdentity(
+        secret: ChannelSecret,
+        targetIdentityId: String?,
+        matchingSelfHostedId: Long? = null,
+        matchingLXNSKey: String? = null,
+        matchingDFKey: String? = null,
+        defaultLabel: String,
+        mutate: (PlayerIdentity) -> PlayerIdentity
+    ): String = identityPersistMutex.withLock {
+        val list = identities.toMutableList()
+        val explicitLower = targetIdentityId?.lowercase(Locale.ROOT)
+        val explicitIdx = explicitLower?.let { target -> list.indexOfFirst { it.id == target } } ?: -1
+        val idx = when {
+            explicitIdx >= 0 -> explicitIdx
+            explicitLower != null -> throw CancellationException("档案已移除")
+            matchingSelfHostedId != null -> list.indexOfFirst { it.selfHosted?.externalUserId == matchingSelfHostedId }
+            matchingLXNSKey != null -> list.indexOfFirst { it.lxns?.accountKey == matchingLXNSKey }
+            matchingDFKey != null -> list.indexOfFirst { it.divingFish?.accountKey == matchingDFKey }
+            else -> -1
+        }
+        val resolvedId: String
+        if (idx >= 0) {
+            var updated = mutate(list[idx])
+            if (updated.label.isEmpty() && defaultLabel.isNotEmpty()) {
+                updated = updated.copy(label = defaultLabel)
+            }
+            list[idx] = updated
+            resolvedId = updated.id
+        } else {
+            val created = mutate(
+                PlayerIdentity(
+                    id = UUID.randomUUID().toString().lowercase(Locale.ROOT),
+                    label = defaultLabel
+                )
+            )
+            list += created
+            resolvedId = created.id
+        }
+        persistLocked(list, resolvedId, ticket(resolvedId, allowNew = true), secret)
+        resolvedId
+    }
+
+    private suspend fun fetchDivingFishRecordsRaw(identityId: String): ProberRecordsResponse {
+        val identity = identities.firstOrNull { it.id == identityId }
+        val df = identity?.divingFish
+            ?: throw MaimaiAPIException.Unauthorized("当前档案未绑定水鱼查分器")
+        val secret = channelSecret<DivingFishSecret>(identityId, SyncChannelKind.DIVING_FISH)
+
+        val resp: ProberRecordsResponse = when (df.authMethod) {
+            ScoreAuthMethod.DIVING_FISH_PASSWORD -> {
+                val username = df.username.ifEmpty { secret.username }
+                val password = secret.password
+                var cookie = secret.cookie
+                if (cookie.isEmpty()) {
+                    if (username.isEmpty() || password.isEmpty()) {
+                        throw MaimaiAPIException.Unauthorized("水鱼登录已过期，请解绑后重新绑定")
+                    }
+                    cookie = MaimaiAPI.loginDivingFish(username, password)
+                }
+                val (fetchedResp, usedCookie) = try {
+                    retryScoreRead { MaimaiAPI.fetchDivingFishRecordsByCookie(cookie) } to cookie
+                } catch (err: Throwable) {
+                    if (MaimaiAPI.shouldRetryLogin(err) && username.isNotEmpty() && password.isNotEmpty()) {
+                        val freshCookie = MaimaiAPI.loginDivingFish(username, password)
+                        retryScoreRead { MaimaiAPI.fetchDivingFishRecordsByCookie(freshCookie) } to freshCookie
+                    } else {
+                        throw err
+                    }
+                }
+                if (usedCookie != secret.cookie) {
+                    saveRotatedSecret(identityId, SyncChannelKind.DIVING_FISH, secret.copy(cookie = usedCookie))
+                }
+                fetchedResp
+            }
+
+            ScoreAuthMethod.DIVING_FISH_IMPORT_TOKEN -> {
+                if (secret.importToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("未找到保存的水鱼导入密钥，请解绑后重新绑定")
+                }
+                retryScoreRead { MaimaiAPI.fetchDivingFishRecordsByImportToken(secret.importToken) }
+            }
+
+            else -> throw MaimaiAPIException.Unauthorized("水鱼认证方式不受支持")
+        }
+
+        if (!df.accountKey.startsWith("df_token_") && !resp.username.isNullOrEmpty() && resp.username != df.accountKey) {
+            throw AccountCredentialStore.StorageError.AccountMismatch()
+        }
+        return resp
+    }
+
+    // MARK: - Decoration Merge Helpers
+
+    private fun positiveDecorationId(value: Int?): Int? = value?.takeIf { it > 0 }
+
+    private fun cleanedDecorationText(value: String?): String? =
+        value?.trim()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Whether two LXNS bindings demonstrably belong to the same LXNS account
+     * (same non-empty account key, or same known friend code). Decoration is
+     * only carried over from a previous binding when this holds, so rebinding
+     * a different account never inherits the previous account's decoration.
+     */
+    private fun isSameLXNSAccount(binding: LXNSBinding, previous: LXNSBinding?): Boolean {
+        if (previous == null) return false
+        if (binding.accountKey.isNotEmpty() && binding.accountKey == previous.accountKey) return true
+        val friendCode = binding.friendCode
+        val previousFriendCode = previous.friendCode
+        if (friendCode != null && previousFriendCode != null && friendCode > 0L &&
+            previousFriendCode > 0L && friendCode == previousFriendCode
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Fills fields missing on a freshly built LXNS binding from the same
+     * account's previous binding (`previous`). The trophy trio is filled as a
+     * group matched on trophy id: name/color are only carried over when the
+     * previous trophy id is the resolved trophy id.
+     */
+    private fun fillMissingLXNSDecoration(previous: LXNSBinding?, binding: LXNSBinding): LXNSBinding {
+        if (previous == null) return binding
+        var result = binding
+        if (positiveDecorationId(result.iconId) == null) {
+            result = result.copy(iconId = positiveDecorationId(previous.iconId))
+        }
+        if (positiveDecorationId(result.nameplateId) == null) {
+            result = result.copy(nameplateId = positiveDecorationId(previous.nameplateId))
+        }
+        if (positiveDecorationId(result.frameId) == null) {
+            result = result.copy(frameId = positiveDecorationId(previous.frameId))
+        }
+        val trophyId = positiveDecorationId(result.trophyId)
+        if (trophyId != null) {
+            if (positiveDecorationId(previous.trophyId) == trophyId) {
+                if (cleanedDecorationText(result.trophyName) == null) {
+                    result = result.copy(trophyName = cleanedDecorationText(previous.trophyName))
+                }
+                if (cleanedDecorationText(result.trophyColor) == null) {
+                    result = result.copy(trophyColor = cleanedDecorationText(previous.trophyColor))
+                }
+            }
+        } else {
+            positiveDecorationId(previous.trophyId)?.let { previousTrophyId ->
+                result = result.copy(
+                    trophyId = previousTrophyId,
+                    trophyName = cleanedDecorationText(previous.trophyName),
+                    trophyColor = cleanedDecorationText(previous.trophyColor)
+                )
+            }
+        }
+        if (result.courseRank == null) result = result.copy(courseRank = previous.courseRank)
+        if (result.classRank == null) result = result.copy(classRank = previous.classRank)
+        if (result.star == null) result = result.copy(star = previous.star)
+        return result
+    }
+
+    /**
+     * Applies a freshly fetched LXNS decoration onto an existing binding.
+     * Absent fields retain the binding's current values (e.g. a player payload
+     * without a nameplate must not erase a previously known one). A new
+     * trophy id replaces the trio as a group.
+     */
+    private fun applyLXNSDecoration(decoration: PlayerDecoration, binding: LXNSBinding): LXNSBinding =
+        binding.applyLXNSDecoration(decoration)
+
+    /**
+     * Applies a CN-direct profile onto an existing binding (see
+     * `SelfHostedBinding.applyCNProfile`): positive ids overwrite, absent
+     * fields retain stored values, a changed trophy id clears trophy
+     * name/color as a group.
+     */
+    private fun applyCNProfileDecoration(
+        binding: SelfHostedBinding,
+        profile: dev.sorrowrain.starfold.models.SyncBackendProfileDTO
+    ): SelfHostedBinding = binding.applyCNProfile(
+        iconId = profile.iconId,
+        nameplateId = profile.nameplateId,
+        trophyId = profile.trophyId,
+        frameId = profile.frameId,
+        partnerId = profile.partnerId,
+        courseRank = profile.courseRank,
+        classRank = profile.classRank,
+        highestRating = profile.highestRating,
+        playCount = profile.playCount,
+        totalAwake = profile.totalAwake,
+        lastDataVersion = profile.lastDataVersion,
+        lastPlayDate = profile.lastPlayDate
+    )
+
+    /**
+     * Backfills trophy name/color (typically just fetched into
+     * `TrophyMetadataCache` during a B50 render) onto the bindings of one
+     * archive whose trophy id still matches. No-op when the archive or its
+     * trophy id has moved on, so stale metadata can never be reattached to
+     * a different trophy.
+     */
+    fun backfillTrophyMetadata(identityId: String, trophyId: Int, name: String, color: String) {
+        if (trophyId <= 0 || cleanedDecorationText(name) == null) return
+        val lower = identityId.lowercase(Locale.ROOT)
+        if (credentialStoreLoadFailed) return
+        storeScope.launch {
+            updateIdentity(lower) { it.applyTrophyMetadata(trophyId, name, color) ?: it }
+        }
+    }
+
+    private suspend fun fetchLXNSRecordsRaw(identityId: String, forUpload: Boolean = false): LXNSRawResult {
+        val identity = identities.firstOrNull { it.id == identityId }
+        val lxns = identity?.lxns
+            ?: throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
+        val secret = channelSecret<LXNSSecret>(identityId, SyncChannelKind.LXNS)
+
+        val playerAndScores: MaimaiAPI.LXNSPlayerAndScores = when (lxns.authMethod) {
+            ScoreAuthMethod.LXNS_OAUTH -> {
+                val initialToken = validLXNSAccessToken(identityId, forceRefresh = false)
+                try {
+                    retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayerAndScores(initialToken) }
+                } catch (_: MaimaiAPIException.Unauthorized) {
+                    val refreshedToken = validLXNSAccessToken(
+                        identityId = identityId,
+                        forceRefresh = true,
+                        failedAccessToken = initialToken
+                    )
+                    retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayerAndScores(refreshedToken) }
+                }
+            }
+
+            ScoreAuthMethod.LXNS_PERSONAL_TOKEN -> {
+                if (secret.personalToken.isEmpty()) {
+                    throw MaimaiAPIException.Unauthorized("未找到保存的落雪个人密钥，请解绑后重新绑定")
+                }
+                retryScoreRead { MaimaiAPI.fetchLXNSPersonalTokenPlayerAndScores(secret.personalToken) }
+            }
+
+            else -> throw MaimaiAPIException.Unauthorized("落雪认证方式不受支持")
+        }
+
+        updateIdentity(identityId) { it.confirmingLXNSPlayer(playerAndScores.player?.friendCode, forUpload) }
+        val lookup = scoreImportSongLookup()
+        val converted = withContext(Dispatchers.Default) {
+            LXNSCatalogConverter.convertScores(playerAndScores.scores, lookup)
+        }
+        return LXNSRawResult(
+            sample = withContext(Dispatchers.Default) { SourceSample.lxns(playerAndScores.player, playerAndScores.scores) },
+            playerName = playerAndScores.player?.name,
+            decoration = playerAndScores.player?.decoration ?: PlayerDecoration(),
+            records = converted
+        )
+    }
+
+    private suspend fun performPullDivingFish(
+        identityId: String,
+        mergeExisting: Boolean,
+        makeActive: Boolean
+    ) {
+        val fetched = fetchDivingFishRecordsRaw(identityId)
+
+        val existing = if (mergeExisting) loadRecordsSnapshot(identityId) else emptyList()
+        val finalRecords = if (existing.isEmpty()) ScoreSyncEngine.applyFullSync(fetched.records)
+            else ScoreSyncEngine.mergeQuickSync(existing, fetched.records)
+        installFetchedRecords(finalRecords, identityId, SyncMode.DIVING_FISH, makeActive = makeActive,
+            observations = observations(identityId) { listOf(SourceSample.divingFish(fetched)) }) { cur ->
+            val curDf = cur.divingFish
+            val nextDf = curDf?.copy(
+                username = fetched.username?.takeIf { it.isNotEmpty() } ?: curDf.username,
+                nickname = fetched.nickname?.takeIf { it.isNotEmpty() } ?: curDf.nickname
+            )
+            cur.copy(
+                divingFish = nextDf,
+                hasMixedScoreSources = cur.hasMixedScoreSources || mergeExisting
+            )
+        }
+        refreshCNCatalogIfUnknownSongsFound(finalRecords, identityId)
+        SyncDiagnostics.record(operation = "pull_df", channel = "divingFish", message = "同步水鱼成绩完成（共 ${finalRecords.size} 条）")
+    }
+
+    private suspend fun performPullLXNS(
+        identityId: String,
+        mergeExisting: Boolean,
+        makeActive: Boolean
+    ) {
+        val fetched = fetchLXNSRecordsRaw(identityId)
+
+        val existing = if (mergeExisting) loadRecordsSnapshot(identityId) else emptyList()
+        val finalRecords = if (existing.isEmpty()) ScoreSyncEngine.applyFullSync(fetched.records)
+            else ScoreSyncEngine.mergeQuickSync(existing, fetched.records)
+        installFetchedRecords(finalRecords, identityId, SyncMode.LXNS, makeActive = makeActive,
+            observations = observations(identityId) { listOf(fetched.sample) }) { cur ->
+            val curLxns = cur.lxns
+            val nextLxns = curLxns?.copy(
+                displayName = fetched.playerName?.takeIf { it.isNotEmpty() } ?: curLxns.displayName
+            )?.let { applyLXNSDecoration(fetched.decoration, it) }
+            cur.copy(
+                lxns = nextLxns,
+                hasMixedScoreSources = cur.hasMixedScoreSources || mergeExisting
+            )
+        }
+        refreshCNCatalogIfUnknownSongsFound(finalRecords, identityId)
+        SyncDiagnostics.record(operation = "pull_lxns", channel = "lxns", message = "同步落雪成绩完成（共 ${finalRecords.size} 条）")
+    }
+
+    private data class WritebackChannelOutcome(
+        val uploadedCount: Int,
+        val skippedCount: Int,
+        val sampleSkippedIds: List<Int>
+    )
+
+    private suspend fun performWriteback(
+        identityId: String,
+        localRecords: List<ProberRecord>
+    ): WritebackSummary {
+        val identity = identities.firstOrNull { it.id == identityId } ?: return WritebackSummary(emptyList())
+        val cnCatalog = pureCNSongsLookup()
+        if (cnCatalog.isEmpty()) {
+            throw MaimaiAPIException.HttpError(-1, "国服曲库尚未加载完成，请稍后再试")
+        }
+        val titleLookup = scoreImportSongLookup()
+        val results = mutableListOf<WritebackChannelStatus>()
+
+        for (channel in identity.uploadTargets) {
+            when (channel) {
+                SyncChannelKind.DIVING_FISH -> {
+                    val df = identity.divingFish ?: continue
+                    val start = startDiagnostic("writeback", "开始上传水鱼成绩", channel = "divingFish")
+                    val outcome = runCatching {
+                        writebackToDivingFish(
+                            identityId = identityId,
+                            binding = df,
+                            localRecords = localRecords,
+                            songsById = titleLookup,
+                            cnSongsById = cnCatalog
+                        )
+                    }
+                    results += outcome.fold(
+                        onSuccess = { res ->
+                            SyncDiagnostics.record(
+                                operation = "writeback",
+                                channel = "divingFish",
+                                message = if (res.uploadedCount == 0) "水鱼无需更新" else "水鱼上传成功",
+                                uploadedCount = res.uploadedCount,
+                                skippedCount = res.skippedCount,
+                                durationMs = SyncDiagnostics.elapsedMs(start)
+                            )
+                            WritebackChannelStatus(
+                                channel = SyncChannelKind.DIVING_FISH,
+                                uploadedCount = res.uploadedCount,
+                                skippedCount = res.skippedCount
+                            )
+                        },
+                        onFailure = { err ->
+                            recordDiagnosticFailure(operation = "writeback", channel = "divingFish", error = err, start = start, message = "上传水鱼成绩失败")
+                            if (err is CancellationException) throw err
+                            WritebackChannelStatus(
+                                channel = SyncChannelKind.DIVING_FISH,
+                                uploadedCount = 0,
+                                skippedCount = 0,
+                                errorMessage = (err as? MaimaiAPIException)?.recoveryMessage ?: (err.message ?: "上传失败")
+                            )
+                        }
+                    )
+                }
+
+                SyncChannelKind.LXNS -> {
+                    val lxns = identity.lxns ?: continue
+                    val start = startDiagnostic("writeback", "开始上传落雪成绩", channel = "lxns")
+                    val outcome = runCatching {
+                        writebackToLXNS(
+                            identityId = identityId,
+                            binding = lxns,
+                            localRecords = localRecords,
+                            cnSongsById = cnCatalog
+                        )
+                    }
+                    results += outcome.fold(
+                        onSuccess = { res ->
+                            SyncDiagnostics.record(
+                                operation = "writeback",
+                                channel = "lxns",
+                                message = if (res.uploadedCount == 0) "落雪无需更新" else "落雪上传成功",
+                                uploadedCount = res.uploadedCount,
+                                skippedCount = res.skippedCount,
+                                durationMs = SyncDiagnostics.elapsedMs(start)
+                            )
+                            WritebackChannelStatus(
+                                channel = SyncChannelKind.LXNS,
+                                uploadedCount = res.uploadedCount,
+                                skippedCount = res.skippedCount
+                            )
+                        },
+                        onFailure = { err ->
+                            recordDiagnosticFailure(operation = "writeback", channel = "lxns", error = err, start = start, message = "上传落雪成绩失败")
+                            if (err is CancellationException) throw err
+                            WritebackChannelStatus(
+                                channel = SyncChannelKind.LXNS,
+                                uploadedCount = 0,
+                                skippedCount = 0,
+                                errorMessage = (err as? MaimaiAPIException)?.recoveryMessage ?: (err.message ?: "上传失败")
+                            )
+                        }
+                    )
+                }
+
+                SyncChannelKind.SELF_HOSTED -> Unit
+            }
+        }
+
+        return WritebackSummary(results = results)
+    }
+
+    private suspend fun writebackToDivingFish(
+        identityId: String,
+        binding: DivingFishBinding,
+        localRecords: List<ProberRecord>,
+        songsById: Map<Int, SongData>,
+        cnSongsById: Map<Int, SongData>
+    ): WritebackChannelOutcome {
+        val cloudRecords = fetchDivingFishRecordsRaw(identityId).records
+        val secret = channelSecret<DivingFishSecret>(identityId, SyncChannelKind.DIVING_FISH)
+        val username = binding.username.ifEmpty { secret.username }
+        val password = secret.password
+        val needsTitleMap = ScoreSyncEngine.needsDivingFishTitleMap(
+            localRecords = localRecords,
+            cloudRecords = cloudRecords,
+            cnSongsById = cnSongsById
+        )
+        if (needsTitleMap && divingFishMusicTitles.isEmpty()) {
+            val fetchedTitles = runCatchingCancellable { MaimaiAPI.fetchDivingFishMusicTitles() }.getOrNull()
+            if (fetchedTitles.isNullOrEmpty()) {
+                throw MaimaiAPIException.HttpError(-1, "获取水鱼曲名列表失败，已取消本次上传以避免误匹配曲目")
+            }
+            divingFishMusicTitles = fetchedTitles
+        }
+
+        val result = ScoreSyncEngine.buildDivingFishWriteback(
+            localRecords = localRecords,
+            cloudRecords = cloudRecords,
+            songsById = songsById,
+            cnSongsById = cnSongsById,
+            musicTitlesById = divingFishMusicTitles
+        )
+        val uploads = result.uploads
+        if (uploads.isEmpty()) {
+            return WritebackChannelOutcome(0, result.skippedDeletedCount, result.sampleSkippedSongIds)
+        }
+
+        when (binding.authMethod) {
+            ScoreAuthMethod.DIVING_FISH_PASSWORD -> {
+                val usedCookie = try {
+                    ticket(identityId)
+                    MaimaiAPI.uploadDivingFishRecordsByCookie(uploads, secret.cookie)
+                    secret.cookie
+                } catch (err: Throwable) {
+                    if (MaimaiAPI.shouldRetryUploadLogin(err) && username.isNotEmpty() && password.isNotEmpty()) {
+                        val freshCookie = MaimaiAPI.loginDivingFish(username, password)
+                        ticket(identityId)
+                        MaimaiAPI.uploadDivingFishRecordsByCookie(uploads, freshCookie)
+                        freshCookie
+                    } else {
+                        throw err
+                    }
+                }
+                if (usedCookie != secret.cookie) {
+                    saveRotatedSecret(identityId, SyncChannelKind.DIVING_FISH, secret.copy(cookie = usedCookie))
+                }
+            }
+
+            ScoreAuthMethod.DIVING_FISH_IMPORT_TOKEN -> {
+                ticket(identityId)
+                MaimaiAPI.uploadDivingFishRecordsByImportToken(uploads, secret.importToken)
+            }
+
+            else -> Unit
+        }
+        return WritebackChannelOutcome(uploads.size, result.skippedDeletedCount, result.sampleSkippedSongIds)
+    }
+
+    private suspend fun requireLXNSWrite(id: String): LXNSSecret {
+        val secret = channelSecret<LXNSSecret>(id, SyncChannelKind.LXNS)
+        if (identities.firstOrNull { it.id == id }?.lxns?.hasWriteScope != true ||
+            !secret.allowsWrite(fallback = true)) {
+            throw MaimaiAPIException.Unauthorized("落雪授权缺少写入权限，请重新授权")
+        }
+        return secret
+    }
+
+    private suspend fun writebackToLXNS(
+        identityId: String,
+        binding: LXNSBinding,
+        localRecords: List<ProberRecord>,
+        cnSongsById: Map<Int, SongData>
+    ): WritebackChannelOutcome {
+        val cloudRecords = fetchLXNSRecordsRaw(identityId, forUpload = true).records
+        val result = ScoreSyncEngine.buildLXNSWriteback(
+            localRecords = localRecords,
+            cloudRecords = cloudRecords,
+            cnSongsById = cnSongsById
+        )
+        val uploads = result.uploads
+        if (uploads.isEmpty()) {
+            return WritebackChannelOutcome(0, result.skippedDeletedCount, result.sampleSkippedSongIds)
+        }
+
+        try {
+            when (binding.authMethod) {
+                ScoreAuthMethod.LXNS_OAUTH -> {
+                    // The preceding read has already refreshed and verified this credential.
+                    val bearer = requireLXNSWrite(identityId).accessToken
+                    try {
+                        MaimaiAPI.uploadLXNSScoresByBearer(uploads, bearer)
+                    } catch (_: MaimaiAPIException.Unauthorized) {
+                        val refreshed = validLXNSAccessToken(
+                            identityId = identityId,
+                            forceRefresh = true,
+                            failedAccessToken = bearer
+                        )
+                        requireLXNSWrite(identityId)
+                        val player = retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayer(refreshed) }
+                        updateIdentity(identityId) { it.confirmingLXNSPlayer(player.friendCode, forUpload = true) }
+                        ticket(identityId)
+                        MaimaiAPI.uploadLXNSScoresByBearer(uploads, refreshed)
+                    }
+                }
+
+                ScoreAuthMethod.LXNS_PERSONAL_TOKEN -> {
+                    val secret = channelSecret<LXNSSecret>(identityId, SyncChannelKind.LXNS)
+                    MaimaiAPI.uploadLXNSScoresByPersonalToken(uploads, secret.personalToken)
+                }
+
+                else -> Unit
+            }
+        } catch (err: MaimaiAPIException.HttpError) {
+            if (err.code == 403) {
+                updateIdentity(identityId) { it.copy(lxns = it.lxns?.copy(hasWriteScope = false)) }
+            }
+            throw err
+        }
+        return WritebackChannelOutcome(uploads.size, result.skippedDeletedCount, result.sampleSkippedSongIds)
+    }
+
+    /**
+     * Single-flight per-identity `Mutex` serialization for LXNS OAuth `refresh_token` rotation.
+     * Immediately persists rotated `refresh_token` under `NonCancellable` before releasing the lock.
+     */
+    private suspend fun validLXNSAccessToken(
+        identityId: String,
+        forceRefresh: Boolean,
+        failedAccessToken: String? = null
+    ): String {
+        val lower = identityId.lowercase(Locale.ROOT)
+        val mutex = tokenRefreshMutexes.getOrPut(lower) { Mutex() }
+        return mutex.withLock {
+            val currentSecret = channelSecret<LXNSSecret>(lower, SyncChannelKind.LXNS)
+            val nowSec = System.currentTimeMillis() / 1000L
+            val alreadyRotatedSinceFailure = failedAccessToken != null &&
+                currentSecret.accessToken.isNotEmpty() &&
+                currentSecret.accessToken != failedAccessToken
+
+            if ((!forceRefresh || alreadyRotatedSinceFailure) &&
+                currentSecret.accessToken.isNotEmpty() &&
+                currentSecret.accessTokenExpiresAtEpochSec != null &&
+                nowSec < currentSecret.accessTokenExpiresAtEpochSec - SyncPolicy.OAUTH_EXPIRY_BUFFER_SEC
+            ) {
+                return@withLock currentSecret.accessToken
+            }
+
+            if (currentSecret.refreshToken.isEmpty()) {
+                throw MaimaiAPIException.Unauthorized("落雪授权已过期，请解绑后重新绑定")
+            }
+
+            val refreshed = MaimaiAPI.refreshLXNSToken(currentSecret.refreshToken)
+            ticket(lower)
+            val rotatedAtSec = System.currentTimeMillis() / 1000L
+            val updatedSecret = currentSecret.copy(
+                accessToken = refreshed.accessToken,
+                refreshToken = refreshed.refreshToken?.takeIf { it.isNotEmpty() } ?: currentSecret.refreshToken,
+                accessTokenExpiresAtEpochSec = rotatedAtSec + refreshed.expiresIn,
+                grantedScopes = refreshed.scope ?: currentSecret.grantedScopes
+            )
+            saveRotatedSecret(lower, SyncChannelKind.LXNS, updatedSecret)
+            if (refreshed.scope != null) {
+                updateIdentity(lower) {
+                    it.copy(lxns = it.lxns?.copy(hasWriteScope = updatedSecret.allowsWrite(fallback = false)))
+                }
+            }
+            refreshed.accessToken
+        }
+    }
+
+    private fun pureCNSongsLookup(): Map<Int, SongData> = cnSongsById
+
+    private fun scoreImportSongLookup(): Map<Int, SongData> {
+        val merged = HashMap<Int, SongData>(songsById.size + cnSongsById.size)
+        merged.putAll(songsById)
+        merged.putAll(cnSongsById)
+        return merged
+    }
+
+    private suspend fun loadRecordsSnapshot(identityId: String): List<ProberRecord> {
+        val lower = identityId.lowercase(Locale.ROOT)
+        val permit = ticket(lower)
+        val player = identities.firstOrNull { it.id == lower } ?: throw CancellationException("档案已移除")
+        val disk = withContext(Dispatchers.IO) { recordRepository.load(player) }
+        permit.check(lower)
+        if (disk.isEmpty() && recordsOwnerIdentityId == lower && records.isNotEmpty()) throw RecordRepository.Failure.Unreadable()
+        return disk
+    }
+
+    private suspend fun installFetchedRecords(
+        fetched: List<ProberRecord>,
+        identityId: String,
+        syncMode: SyncMode,
+        makeActive: Boolean,
+        syncedAt: Long = System.currentTimeMillis(),
+        observations: List<ArchiveObservation>,
+        update: (PlayerIdentity) -> PlayerIdentity = { it }
+    ) {
+        val lower = identityId.lowercase(Locale.ROOT)
+        val permit = ticket(lower)
+        val player = identities.firstOrNull { it.id == lower } ?: throw CancellationException("档案已移除")
+        val hasMemoryRecords = recordsOwnerIdentityId == lower && records.isNotEmpty()
+        val catalog = cnSongsById
+        val committed = withContext(Dispatchers.IO) {
+            recordRepository.save(fetched, player, permit, syncMode, syncedAt, observations, catalog, hasMemoryRecords)
+        }
+        if (catalog.isEmpty() && cnSongsById.isNotEmpty()) prepareArchives(cnSongsById)
+        updateIdentity(lower) { identity ->
+            val updated = update(identity)
+            updated.copy(
+                lastSyncMode = syncMode,
+                lastSyncedAtEpochMs = syncedAt,
+                lastFullSyncAtEpochMs = if (syncMode == SyncMode.FULL) syncedAt else updated.lastFullSyncAtEpochMs,
+                hasMixedScoreSources = syncMode != SyncMode.FULL && updated.hasMixedScoreSources
+            )
+        }
+        ticket(lower)
+        if (makeActive && activeIdentityId != lower) {
+            isRestoringCachedRecords = false
+            setActiveIdentityInternal(lower, restoreFromCache = false)
+        }
+        if (activeIdentityId == lower) {
+            recordsEpoch += 1
+            isRestoringCachedRecords = false
+            setRecordsSnapshot(committed, ownerIdentityId = lower)
+            prefetchBest50Covers()
+        }
+    }
+
+    /** Triggers at most one 12h-throttled LXNS catalog refresh when newly released CN songs appear in synced records. */
+    private suspend fun refreshCNCatalogIfUnknownSongsFound(
+        syncedRecords: List<ProberRecord>,
+        identityId: String
+    ) {
+        if (syncedRecords.isEmpty() || isFetchingCNSongs) return
+        if (syncedRecords.none { it.songId > 0 && !cnSongsById.containsKey(it.songId) }) return
+
+        val now = System.currentTimeMillis()
+        val last = lastUnknownSongCatalogRefreshMs
+        if (last != null && now - last < SyncPolicy.UNKNOWN_SONG_CATALOG_COOLDOWN_MS) return
+
+        val start = startDiagnostic("catalog_sync", "开始国服曲库同步（自动，区服：cn）", channel = "lxns")
+        val (fetchedSongs, error) = try { performLXNSCatalogSync() } catch (error: Throwable) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = error, start = start, message = "国服曲库同步失败")
+            throw error
+        }
+        if (error != null) {
+            recordDiagnosticFailure(operation = "catalog_sync", channel = "lxns", error = error, start = start, message = "国服曲库同步失败")
+        } else {
+            finishDiagnostic("catalog_sync", "国服曲库同步完成（曲目=${fetchedSongs?.size ?: 0}）", start, channel = "lxns")
+        }
+        if (fetchedSongs.isNullOrEmpty()) return
+        lastUnknownSongCatalogRefreshMs = now
+
+        val cnSnapshot = storeCNBaseline(fetchedSongs)
+        if (serverRegion == MaimaiConstants.ServerRegion.CN) {
+            applySnapshot(cnSnapshot, epoch = regionEpoch)
+        } else {
+            zetarakuCatalog?.let { applyZetarakuCatalog(it, region = serverRegion, epoch = regionEpoch) }
+        }
+
+        val normalizedIdentityId = identityId.lowercase(Locale.ROOT)
+        if (activeIdentityId == normalizedIdentityId) {
+            val lookup = scoreImportSongLookup()
+            val reprojected = records.map { rec ->
+                lookup[rec.songId]?.let { rec.projected(onto = it, region = serverRegion) } ?: rec
+            }
+            setRecordsSnapshot(reprojected, ownerIdentityId = normalizedIdentityId)
+        }
+    }
+
+    private fun setActiveIdentityInternal(identityId: String?, restoreFromCache: Boolean) {
+        val previousId = activeIdentityId
+        val lower = identityId?.lowercase(Locale.ROOT)
+        activeIdentityId = lower
+        if (lower != null) {
+            prefs.edit().putString(PreferenceKeys.activeIdentityId, lower).apply()
+        } else {
+            prefs.edit().remove(PreferenceKeys.activeIdentityId).apply()
+        }
+        if (restoreFromCache) {
+            restoreCachedRecords()
+        } else if (lower != previousId) {
+            recordsEpoch += 1
+            isRestoringCachedRecords = false
+            setRecordsSnapshot(emptyList(), ownerIdentityId = null)
+        }
+    }
+
+    private fun restoreCachedRecords() {
+        val targetId = activeIdentityId
+        recordsEpoch += 1
+        val epoch = recordsEpoch
+        isRestoringCachedRecords = targetId != null
+        setRecordsSnapshot(emptyList(), ownerIdentityId = null)
+        if (targetId == null) return
+
+        storeScope.launch { restoreArchive(targetId, epoch) }
+    }
+
+    private suspend fun restoreArchive(id: String, epoch: Int) {
+        if (credentialStoreLoadFailed) {
+            isRestoringCachedRecords = false
+            return
+        }
+        val player = identities.firstOrNull { it.id == id } ?: return
+        val restored = withContext(Dispatchers.IO) { runCatchingCancellable { recordRepository.load(player) } }
+        if (activeIdentityId != id || recordsEpoch != epoch) return
+        isRestoringCachedRecords = false
+        restored.onSuccess {
+            setRecordsSnapshot(it, ownerIdentityId = id)
+            prefetchBest50Covers()
+        }.onFailure { lastSyncFailure = SyncFailureNotice(id, it.message ?: "本地成绩库不可用，已停止覆盖") }
+    }
+
+    private fun prefetchBest50Covers() {
+        val summary = best50Summary
+        val b50Songs = (summary.b35 + summary.b15).mapNotNull { songsById[it.songId] }
+        if (b50Songs.isEmpty()) return
+        storeScope.launch(Dispatchers.IO) {
+            for (song in b50Songs) {
+                CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 200)
+            }
+        }
+    }
+
+    // Search, Filter & Favorites
+
+    fun isFavorite(song: SongData): Boolean = song.id in favoriteIds
+
+    fun toggleFavorite(song: SongData) {
+        favoriteIds = if (song.id in favoriteIds) {
+            favoriteIds - song.id
+        } else {
+            favoriteIds + song.id
+        }
+    }
+
+    // MARK: - Recommendation Plan (red / black list)
+
+    fun recommendPlanStatus(songId: Int, difficultyIndex: Int): RecommendPlanStatus {
+        val key = ScoreRecommender.chartPlanKey(songId, difficultyIndex)
+        if (key in recommendPinnedKeys) return RecommendPlanStatus.PINNED
+        if (key in recommendExcludedKeys) return RecommendPlanStatus.EXCLUDED
+        return RecommendPlanStatus.NONE
+    }
+
+    /** Sets one chart's plan status strictly exclusively: pinning removes any exclusion and vice versa; `NONE` removes it from both lists. */
+    fun setRecommendPlanStatus(status: RecommendPlanStatus, songId: Int, difficultyIndex: Int) {
+        val key = ScoreRecommender.chartPlanKey(songId, difficultyIndex)
+        when (status) {
+            RecommendPlanStatus.PINNED -> {
+                recommendExcludedKeys = recommendExcludedKeys - key
+                recommendPinnedKeys = recommendPinnedKeys + key
+            }
+
+            RecommendPlanStatus.EXCLUDED -> {
+                recommendPinnedKeys = recommendPinnedKeys - key
+                recommendExcludedKeys = recommendExcludedKeys + key
+            }
+
+            RecommendPlanStatus.NONE -> {
+                recommendPinnedKeys = recommendPinnedKeys - key
+                recommendExcludedKeys = recommendExcludedKeys - key
+            }
+        }
+    }
+
+    fun toggleRecommendPinned(songId: Int, difficultyIndex: Int) {
+        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.PINNED) {
+            RecommendPlanStatus.NONE
+        } else {
+            RecommendPlanStatus.PINNED
+        }
+        setRecommendPlanStatus(next, songId, difficultyIndex)
+    }
+
+    fun toggleRecommendExcluded(songId: Int, difficultyIndex: Int) {
+        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.EXCLUDED) {
+            RecommendPlanStatus.NONE
+        } else {
+            RecommendPlanStatus.EXCLUDED
+        }
+        setRecommendPlanStatus(next, songId, difficultyIndex)
+    }
+
+    fun clearRecommendExcluded() {
+        recommendExcludedKeys = emptySet()
+    }
+
+    fun addSearchHistory(term: String) {
+        val trimmed = term.trim()
+        if (trimmed.isEmpty()) return
+        val next = buildList {
+            add(trimmed)
+            for (item in searchHistory) {
+                if (item != trimmed && size < 20) {
+                    add(item)
+                }
+            }
+        }
+        searchHistory = next
+    }
+
+    fun clearSearchHistory() {
+        searchHistory = emptyList()
+    }
+
+    fun songFilterQuery(criteria: SongFilterCriteria) = SongFilter.Query(
+        revision = catalogRevision,
+        criteria = criteria,
+        region = serverRegion,
+        favoriteIds = if (criteria.onlyFavorites) favoriteIds else emptySet()
+    ).matchingCatalog(catalogRegion ?: serverRegion)
+
+    // Rating, Records & Counterpart Queries
+
+    fun songById(rawId: String): SongData? {
+        val numeric = rawId.toIntOrNull()
+        if (numeric != null) {
+            songsById[numeric]?.let { return it }
+        }
+        return songs.firstOrNull { it.id == rawId }
+    }
+
+    fun record(songId: Int, difficultyIndex: Int): ProberRecord? {
+        if (songId <= 0) return null
+        recordsByKey["${songId}_$difficultyIndex"]?.let { return it }
+        if (difficultyIndex == 11) {
+            return recordsByKey["${songId}_10"]
+        }
+        return null
+    }
+
+    fun fitDiff(songId: Int, chartIndex: Int): Double? {
+        if (songId <= 0) return null
+        return chartStats[songId]?.getOrNull(chartIndex)?.fitDiff
+    }
+
+    fun counterpartSong(song: SongData): SongData? {
+        if (song.isUtage) return null
+        if (song.numericId > 0) {
+            val targetId = if (song.numericId < 10_000) song.numericId + 10_000 else song.numericId - 10_000
+            val candidate = songsById[targetId]
+            if (candidate != null &&
+                !candidate.isUtage &&
+                candidate.isDisabled != true &&
+                candidate.title == song.title &&
+                candidate.isDX != song.isDX
+            ) {
+                return candidate
+            }
+        }
+        return songs.firstOrNull { candidate ->
+            !candidate.isUtage &&
+                candidate.isDisabled != true &&
+                candidate.isDX != song.isDX &&
+                candidate.title == song.title &&
+                candidate.basicInfo.genre == song.basicInfo.genre
+        }
+    }
+
+    /**
+     * Baseline single-song rating a chart must exceed to increase total B50 rating.
+     * Enabled across ALL 3 regions (`CN`, `INTL`, `JP`) whenever [isLoggedIn] is true.
+     */
+    fun b50BaselineRating(song: SongData, difficultyIndex: Int): Int? {
+        if (!isLoggedIn || song.isUtage || song.isDisabled == true) return null
+        return ScoreRecommender.bucketBaselineRating(song, difficultyIndex, best50Summary)
+    }
+
+    // Internal Utilities
+
+    private fun readOptionalEpochMs(key: String): Long? {
+        if (!prefs.contains(key)) return null
+        val raw = runCatching { prefs.getLong(key, -1L) }.getOrDefault(-1L)
+        if (raw <= 0L) return null
+        return if (raw < 100_000_000_000L) raw * 1000L else raw
+    }
+
+    private fun writeOptionalString(key: String, value: String?) {
+        val editor = prefs.edit()
+        if (value == null) {
+            editor.remove(key)
+        } else {
+            editor.putString(key, value)
+        }
+        editor.apply()
+    }
+
+    private fun writeOptionalEpochMs(key: String, value: Long?) {
+        val editor = prefs.edit()
+        if (value == null) {
+            editor.remove(key)
+        } else {
+            editor.putLong(key, value)
+        }
+        editor.apply()
+    }
+
+    companion object {
+        private val SYNC_TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
+
+        private val knownTransitionalCNPlates: Map<String, Pair<String, List<String>>> = mapOf(
+            "舞萌DX 2026" to ("彩 · 舞萌DX 2026" to listOf("彩極", "彩将", "彩神", "彩舞舞")),
+            "舞萌DX 2027" to (
+                "丸 / 廻 · 舞萌DX 2027" to listOf(
+                    "丸極", "丸将", "丸神", "丸舞舞", "廻極", "廻将", "廻神", "廻舞舞"
+                )
+                )
+        )
+
+        /**
+         * Pure transitional plate-scope builder: for every non-classic CN version
+         * present in the effective CN catalog that the official LXNS plate list
+         * does not cover yet (title/version), append an independent
+         * `current_<version>` preview group, in `cnVersionRegistry` order.
+         * Deliberately decoupled from `isNew`: since 2027 B15 spans two majors,
+         * filtering by `isNew` would merge 2026 and 2027 songs into one plate.
+         */
+        fun appendingCurrentCNPlateGroups(
+            officialGroups: List<CNPlateRuleGroup>,
+            songs: List<SongData>
+        ): List<CNPlateRuleGroup> {
+            val list = officialGroups.toMutableList()
+            val eligible = songs.filter { !it.isUtage && it.isDisabled != true && it.numericId > 0 }
+            for (spec in MaimaiConstants.cnVersionRegistry) {
+                if (spec.isClassicEra) continue
+                val ids = eligible.filter { it.basicInfo.from == spec.name }.map { it.numericId }
+                if (ids.isEmpty()) continue
+                val alreadyCovered = officialGroups.any {
+                    it.title == spec.name || it.title.contains(spec.name) ||
+                        it.resolvedVersionAsset == spec.asset
+                }
+                if (alreadyCovered) continue
+                val plateMeta = knownTransitionalCNPlates[spec.name]
+                list += CNPlateRuleGroup(
+                    id = "current_${spec.name}",
+                    title = plateMeta?.first ?: spec.name,
+                    versionAsset = MaimaiConstants.cnVersionAsset(spec.name) ?: spec.asset,
+                    badges = plateMeta?.second ?: emptyList(),
+                    basicToMasterSongIds = ids,
+                    remasterSongIds = emptyList()
+                )
+            }
+            return list
+        }
+
+        fun migrateLegacyPlateScopeId(legacyIndex: Int, scopes: List<PlateCheckScope>): String? {
+            val legacyOrder = scopes.filter { it.id != "覇者" }
+            return if (legacyIndex in legacyOrder.indices) {
+                legacyOrder[legacyIndex].id
+            } else {
+                scopes.firstOrNull()?.id
+            }
+        }
+
+        private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> {
+            return try {
+                Result.success(block())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+
+        private fun buildSnapshotSync(list: List<SongData>): SongSnapshot {
+            val enriched = SongData.mergingCounterpartAliases(list)
+            val sorted = enriched.sortedWith(SongData.defaultSortComparator)
+            val seenIds = HashSet<String>(sorted.size)
+            val ordered = sorted.filter { seenIds.add(it.id) }
+            val map = HashMap<Int, SongData>(ordered.size)
+            val byLevel = HashMap<String, MutableList<LevelCheckChartItem>>()
+            for (song in ordered) {
+                if (song.numericId > 0) {
+                    map[song.numericId] = song
+                }
+                if (!song.isUtage && song.isDisabled != true) {
+                    for (chart in song.resolvedCharts) {
+                        byLevel.getOrPut(chart.level) { mutableListOf() }
+                            .add(LevelCheckChartItem(song = song, chart = chart))
+                    }
+                }
+            }
+            val levelBuckets = HashMap<String, List<LevelCheckDSBucket>>(byLevel.size)
+            for ((level, items) in byLevel) {
+                val grouped = items.groupBy { (it.chart.ds * 10.0).roundToInt() }
+                levelBuckets[level] = grouped.keys
+                    .sortedDescending()
+                    .map { tenths ->
+                        LevelCheckDSBucket(
+                            ds = tenths / 10.0,
+                            items = grouped[tenths].orEmpty()
+                        )
+                    }
+            }
+            return SongSnapshot(
+                songs = ordered,
+                songsById = map,
+                levelCheckBuckets = levelBuckets
+            )
+        }
+
+        private fun formatSyncTimestamp(epochMs: Long): String =
+            Instant.ofEpochMilli(epochMs)
+                .atZone(ZoneId.systemDefault())
+                .format(SYNC_TIME_FORMATTER)
+    }
+}

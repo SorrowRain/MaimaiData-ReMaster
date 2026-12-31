@@ -1,73 +1,49 @@
-# MaimaiData Re:Master
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.webp">
+  <img width="100%" src="docs/images/banner.webp" alt="Starfold · 舞萌 DX 随身曲库与查分工具">
+</picture>
 
-**Re:MaiData** 是一款**双端纯原生**的舞萌 DX（maimai DX）曲库检索与查分工具，采用 **SwiftUI（iOS）** 与 **Jetpack Compose（Android）** 1:1 镜像同构开发，提供统一、克制、流畅的多区服曲库与成绩管理体验。
+<p align="center">
+  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/SorrowRain/MaimaiData-ReMaster?style=flat&amp;logo=github&amp;label=Release&amp;labelColor=162F4C&amp;color=1573CF"></a>
+  <a href="#安装"><img alt="iOS 17+" src="https://img.shields.io/badge/iOS-17%2B-2878C8?style=flat&amp;logo=apple&amp;labelColor=162F4C"></a>
+  <a href="#安装"><img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-098467?style=flat&amp;logo=android&amp;logoColor=white&amp;labelColor=162F4C"></a>
+  <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-7955B7?style=flat&amp;labelColor=162F4C"></a>
+</p>
 
-## 仓库结构
+<p align="center">
+  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest"><strong>下载 APK / IPA</strong></a> ·
+  <a href="#安装">TestFlight 邀请</a> ·
+  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/issues">反馈问题</a>
+</p>
 
-```text
-MaimaiData-ReMaster/
-├── MaimaiData-iOS/        # iOS 客户端（SwiftUI，iOS 17.0+，支持 iOS 26+ Liquid Glass）
-├── MaimaiData-Android/    # Android 客户端（Jetpack Compose + Material 3，Android 8.0+ / API 26+）
-├── cloudflare-edge/       # 可选 Cloudflare Workers 边缘服务（签名公告/配置分发、无标识活跃统计与问题反馈）
-├── shared_test_vectors/   # 双端共享验签、脱敏与协议兼容性测试向量
-├── SHARED_SPEC.md         # 双端共享数据源、三级节流、多区服算分与牌子规则契约
-├── AGENTS.md              # 双端防偏移协同开发规范
-└── LICENSE                # Apache License 2.0
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase-dark.webp">
+  <img width="100%" src="docs/images/showcase.webp" alt="从左到右依次是 Eureka 谱面详情、同步后的 Rating 和用演示档案导出的 B50 成绩图">
+</picture>
 
-## 核心功能
+## 功能
 
-- **多区服曲库与多维检索**：支持 **国服（CN）/ 国际服（INTL）/ 日服（JP）** 切换；支持曲名、别名、谱师、ID 搜索，支持按等级、精确小数定数、分类、版本、收藏及定数调整组合筛选与多难度排序。
-- **谱面详情与容错分析**：展示各难度定数（含跨服对比与水鱼拟合定数）、物量条、Tap / Hold / Slide / Break 容错参考，及高清曲绘预览/保存。
-- **多供应方成绩档案**：支持 **国服直连（扫码快速/完整同步）**、**落雪咖啡屋（OAuth 2.0 + PKCE / 个人 API 密钥）**、**水鱼查分器（账号密码 / Import-Token）** 多账号接入；凭据由 iOS Keychain / AndroidKeyStore 隔离。
-- **Rating 计算与 Best 50 出图**：支持 B35 / B15 列表与 **CiRCLE 风格 Best 50 导出**（1400×1600、按区服 Logo）；按三区服现行规则（双代 B15、`AP/AP+ +1`，国服 2027 起不清空）重排模拟。
-- **段位认定与推分规划**：支持国服 2027 段位课题认定进度查询，以及基于水鱼客观统计数据的分档推分规划。
-- **版本牌子与定数进度表**：支持国服官方牌子、日服 / 国际服旧框（含真超紫菫白輝舞/覇者）与 DX 全世代版本完成度进度表，以及 1～15 级定数完成度清单。
+- **查歌**　在国服、国际服和日服之间切换，用曲名、别名、曲师、谱师或 ID 搜索。
+- **看谱面**　对照定数和拟合定数，查绝赞数量、判定扣分和分段 Rating，生成谱面分享图。
+- **同步成绩**　支持国服直连、落雪和水鱼，可切换多个档案。国服绑定后可免扫码快速同步，也可将成绩回传至已绑定的查分器。
+- **看进度**　查看 B35 和 B15 明细，导出 B50，跟踪牌子、等级和段位进度，规划下一首推分曲。
 
-## 下载与安装
+## 安装
 
-前往 **[GitHub Releases](https://github.com/SorrowRain/MaimaiData-ReMaster/releases)** 下载对应平台安装包：
+- **Android 8.0+**　从 [GitHub Releases](https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest) 下载已签名的 `.apk` 安装。
+- **iOS 17+**　加入 QQ 交流群 **1016143695** 获取 TestFlight 邀请，或下载 `-unsigned.ipa` 自签安装。
 
-- **Android**：下载已签名的 `.apk` 安装包直接安装。
-- **iOS**：支持 **TestFlight**（加 QQ 交流群 **`1016143695`** 获取）；Release 也提供未签名的 `-unsigned.ipa`，可使用 AltStore 或 SideStore 签名安装，也可用 Xcode 打开 `MaimaiData-iOS/MaimaiData.xcodeproj` 编译到真机。
+请直接覆盖升级以保留已有档案。自签用户请沿用原签名身份和应用标识。
 
-## 本地构建与测试
+<details>
+<summary>致谢与开发</summary>
 
-### iOS (`MaimaiData-iOS/`)
+曲库、曲绘与成绩数据来自[落雪咖啡屋](https://maimai.lxns.net)、[水鱼查分器](https://github.com/Diving-Fish/maimaidx-prober)、[Zetaraku](https://github.com/zetaraku/arcade-songs-fetch) 与 [DXRating](https://github.com/gekichumai/dxrating)。
 
-- **环境要求**：Xcode 26+；应用支持 iOS 17.0+
-- **单元测试**（当前单元测试集）：
+感谢 [PaperPig / MaimaiData](https://github.com/PaperPig/MaimaiData) 提供早期设计与素材参考。CiRCLE 成绩图参考 [Yuri-YuzuChaN 与 BlueDeer233](https://github.com/Yuri-YuzuChaN/maimaiDX) 的设计与实现。
 
-```bash
-cd MaimaiData-iOS
-xcodebuild test \
-  -project MaimaiData.xcodeproj \
-  -scheme MaimaiData \
-  -destination 'platform=iOS Simulator,name=iPhone 16'
-```
+[iOS 工程](Starfold-iOS/) · [Android 工程](Starfold-Android/) · [构建与测试](AGENTS.md) · [双端规则](SHARED_SPEC.md) · [可选边缘服务](cloudflare-edge/README.md)
 
-### Android (`MaimaiData-Android/`)
+</details>
 
-- **环境要求**：JDK 17 / 21，Android SDK Platform 35
-- **单元测试与构建**（当前单元测试集）：
-
-```bash
-cd MaimaiData-Android
-./gradlew testDebugUnitTest assembleDebug
-```
-
-- **正式签名打包**：在 `MaimaiData-Android/` 下放置本地 `keystore.properties` 与 `.jks` 密钥库后执行 `./gradlew assembleRelease`（密钥文件已在 `.gitignore` 中排除）。
-
-## 致谢与参考
-
-- **PaperPig / MaimaiData**（[GitHub](https://github.com/PaperPig/MaimaiData)）：早期功能形态与部分静态贴图素材参考
-- **LXNS（落雪咖啡屋）**（[maimai.lxns.net](https://maimai.lxns.net)）：国服官方曲库、别名、官方牌子规则、OAuth 接口与高清曲绘源
-- **Diving-Fish（水鱼查分器）**（[GitHub](https://github.com/Diving-Fish/maimaidx-prober)）：成绩查分接口、全服拟合定数统计与曲绘兜底
-- **zetaraku / arcade-songs-fetch**（[GitHub](https://github.com/zetaraku/arcade-songs-fetch)）：日服与国际服多区服曲库与外服封面源
-- **DXRating**（[GitHub](https://github.com/gekichumai/dxrating)）与 **Yuri-YuzuChaN/maimaiDX**（[GitHub](https://github.com/Yuri-YuzuChaN/maimaiDX)）：数字 ID 映射、CiRCLE B50 设计与社区别名素材支持
-
-## 开源许可
-
-本项目基于 **[Apache License 2.0](./LICENSE)** 协议开源。
-
-Copyright © 2026 SorrowRain.
+© 2026 SorrowRain · 代码采用 [Apache-2.0](LICENSE) 许可。第三方素材归各自权利人所有。

@@ -1,0 +1,941 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		00486B9BEE0DF86A6A42975A /* DataStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E4AC324E3EA3D0251F2DAF8 /* DataStore.swift */; };
+		01B052FA61C5867902B4F442 /* ArchiveMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F36F69AC3E467F932CA9349F /* ArchiveMigration.swift */; };
+		01B32CA4ADDAE735D99CD2B1 /* SignedEnvelopeVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A565CC48D2D76111D698E215 /* SignedEnvelopeVerifier.swift */; };
+		02F69BADD71E5AC737533CA1 /* SyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF62BA3CAE9E0C3E835D984F /* SyncModels.swift */; };
+		0399FAD3E06B37326BF625B3 /* cn_2027_ds_fallback.json in Resources */ = {isa = PBXBuildFile; fileRef = 6940C69847C30217126E4820 /* cn_2027_ds_fallback.json */; };
+		064C87A486998E1EF5233B85 /* SyncHistoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 175D4929E6745BCFEA8C5C45 /* SyncHistoryStore.swift */; };
+		0A1657EC5279316943D732AE /* songdata_seed.json in Resources */ = {isa = PBXBuildFile; fileRef = 45069F8DF13330D5E6B664AB /* songdata_seed.json */; };
+		0E32860D726F938B1377F818 /* RatingTierTable.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20C42A6BA814C2F3FB4626A4 /* RatingTierTable.swift */; };
+		14902C9CF699847F3D4A331B /* CatalogPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7885C42009BFA97EE1B08EC /* CatalogPolicy.swift */; };
+		19DA2DEEBF784ACF513069EC /* RatingCalculatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CA9840333E298A20F399732 /* RatingCalculatorTests.swift */; };
+		19FF0BE3AA0BA86D3DEF8044 /* TrophyMetadataCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49B6E81075269C0099A4CE38 /* TrophyMetadataCache.swift */; };
+		1A3B86852B9862E63951D4F0 /* Containers.swift in Sources */ = {isa = PBXBuildFile; fileRef = E73B1A7707DEBEB5142CC50B /* Containers.swift */; };
+		1D0635AD94F70A69C9B45205 /* SongDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5691A6267E59618127CCDCD5 /* SongDetailView.swift */; };
+		20046F757C0C559F5B868EF1 /* LXNSModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5D544410C3FF33576DCF7FC /* LXNSModels.swift */; };
+		2033EBB7C09BAEB6A5B595E4 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 1ADCC611F013DB645ACCF9CF /* GRDB */; };
+		220F4242DEE06A1FE28E5E5E /* SongFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A5FA1469A91EF0F1BAF730D /* SongFilter.swift */; };
+		22AC3BF8D0DCA7306892D572 /* AppIconPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B4308C88466A787D9F63B4 /* AppIconPicker.swift */; };
+		251396772BED097BF3CA737C /* Buttons.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB2F35D6BE5F743505D6067A /* Buttons.swift */; };
+		255F95F84DFB768FE82A512B /* SearchFilterSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24AB1599AF485BF3A931A0BD /* SearchFilterSheet.swift */; };
+		258FDA0A894D31E52B6C92DC /* courses_cn_2027.json in Resources */ = {isa = PBXBuildFile; fileRef = 06DA111A63D8F19934B43682 /* courses_cn_2027.json */; };
+		2BE8E79F5AFA135801BC0E55 /* SyncSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C2ECD1F289E32028F5FC38F /* SyncSafetyTests.swift */; };
+		2DEE9D0A93953F0E083DFDE7 /* AccountManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E555D9895317FB73777D6FA4 /* AccountManagementView.swift */; };
+		30ABB7E3613E6E9F2E442B19 /* BootstrapService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E43928B958E2D5CBD1827D51 /* BootstrapService.swift */; };
+		370117BD7D0BEBED9E8DB268 /* IdentityDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF898FF049DD630C1BD0D212 /* IdentityDetailView.swift */; };
+		39309407B96F23CF94101C82 /* Feedback.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AE48F29EB347D184AF4154D /* Feedback.swift */; };
+		39DDD721264A218AC3E9F9C3 /* ArchiveDatabase.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCFA0C73DEB7E637A55DFA86 /* ArchiveDatabase.swift */; };
+		3C33256CBC1C03C5FAFD4D71 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35C29935116A33D6153EF4A7 /* MainTabView.swift */; };
+		3D40544E6AC415ECB662CCD4 /* CoverZoomView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44136864FEE13EBAB8BEF264 /* CoverZoomView.swift */; };
+		3DF9EC560EE2C866FDE7F10D /* MultiRegionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38F3BFFDB6551D9EDF6BE7D6 /* MultiRegionTests.swift */; };
+		44F920E8A3FCC701D447B0A0 /* RatingCalculatorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F44383CB3A3BB384A1B81C /* RatingCalculatorView.swift */; };
+		454F68832C22DBD3710A5F70 /* ArchiveSourceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65CD6F45CB57EFA015202F06 /* ArchiveSourceTests.swift */; };
+		4A97B534B17FF2DCFDB3D2A2 /* SyncServiceConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C30413FA8F72B2F1AC199C /* SyncServiceConfig.swift */; };
+		4D0864FB1D43C2043DA380C6 /* EdgeServiceConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = D526CCE34DBB96207AFFBFA0 /* EdgeServiceConfig.swift */; };
+		517847BB977C272E07B3F933 /* SyncDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2152F54FBF334E60C1196372 /* SyncDiagnostics.swift */; };
+		53638B19D22532CC00845AC9 /* LXNSCatalogConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26371741F48AF4F4540E6ED3 /* LXNSCatalogConverter.swift */; };
+		592DA6C988F5500C7FE87E7E /* DirectArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2346BD37B1712AA2DA278F99 /* DirectArchive.swift */; };
+		5AE024C8D55EBB54172AD483 /* shared_test_vectors in Resources */ = {isa = PBXBuildFile; fileRef = 402A10509369B69F29C09498 /* shared_test_vectors */; };
+		5BD0669CFFB5DCC107685A69 /* DirectSyncConfigService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D84E90455BEE7D080833E7E9 /* DirectSyncConfigService.swift */; };
+		5F9B3C04D4F1DE7D32B6BB9E /* ScoreSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = E38E45A81059DEAA9B2ABEF0 /* ScoreSyncEngine.swift */; };
+		61F0C917F3456D1DDF181DF6 /* CourseModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5AFC74679E7D5A8C53BB15C /* CourseModels.swift */; };
+		62928A56A3A337D2395A548B /* RecordModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AC1C4293280D67AFC7AFC88 /* RecordModels.swift */; };
+		62AF1869A0FBDE20B8B6539D /* SyncCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E0A531407B65B026A9B7E69 /* SyncCoordinator.swift */; };
+		67959B940CF19ECB880946C4 /* ScoreRecommendView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 465EF344EC96D7106782C04D /* ScoreRecommendView.swift */; };
+		6AFDAD036C3DFE556A034FEF /* AppTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3581CCDFBB1046CF3C84B8EC /* AppTheme.swift */; };
+		6C776BF8051D300A9E8D56FC /* MaimaiAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CAF6F06430D06D2B2797156 /* MaimaiAPI.swift */; };
+		6FB3951F5E6532C91B0B6CAC /* Best50Fonts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88BF26A3457C65B4B0918291 /* Best50Fonts.swift */; };
+		7BF2472D49CEA01BD71CA32A /* GRDB-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = BD69FD57036439919D9E53FE /* GRDB-LICENSE.txt */; };
+		7C7091AE33E6157BE3710088 /* SongData.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C333DD47FE1592D9A77B99B /* SongData.swift */; };
+		7DD660BDC6D5ADD6F1E392C8 /* PrivacyPolicyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAE1658506CBCD6730419E4A /* PrivacyPolicyView.swift */; };
+		80A5D67EE0936B6C18514B09 /* UIKitBridges.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5129179CC21134082840228 /* UIKitBridges.swift */; };
+		80BF76E61CD666DD3C69EB8C /* RecordRepository.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70EABC77C74D00B91512F1E9 /* RecordRepository.swift */; };
+		80C750468E3F24BFE0059756 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B953E227290124DAF69345 /* SettingsView.swift */; };
+		84D9D26059ADFBE96D9904F9 /* SourceSample.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1606373817BE6A863EC3975A /* SourceSample.swift */; };
+		8A031FAACFB53099D7D177BE /* ZetarakuCatalogConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C21B9429DA7782D62ECA39C /* ZetarakuCatalogConverter.swift */; };
+		91869A40A0AE1060E6232C07 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 6760AE334287FB8708B68676 /* AppIcon.icon */; };
+		93D9F3859A34D7761EAC72A8 /* RatingToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 081D8853E4CB738B644F87F3 /* RatingToolsView.swift */; };
+		944C0FA0BDDA0B0CAEF07BCB /* ScoreProfileAndLXNSTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3F137088AEB58393C56C270 /* ScoreProfileAndLXNSTests.swift */; };
+		955560FFC71770F0F352F510 /* CourseCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF878F0A4D47568A0297EADD /* CourseCatalogTests.swift */; };
+		9584953195F717E54D37C9D1 /* Forms.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B3A290E60E003F33905CACD /* Forms.swift */; };
+		9A4D60FB46FBAE8B527B7CB9 /* ScoreRecommender.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B703B6D61B451E59EE4395E /* ScoreRecommender.swift */; };
+		9CB3A06C3EA1D6250BF3D0D8 /* Badges.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFDCF3C4D12642F3BF4CBD8A /* Badges.swift */; };
+		9DC3700C358BF37A739C9966 /* StarfoldApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 154D4AC364A1207C2E07A9E2 /* StarfoldApp.swift */; };
+		9E4F4C196F28F1716ABB4843 /* Best50RendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A852F0AE909B03A2C18AF245 /* Best50RendererTests.swift */; };
+		9F20688B1AF0D57287B7F8F5 /* SongListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77560CD3B5EC6C8108939B2E /* SongListView.swift */; };
+		9F9F98E173816295402E9B5C /* Torus-SemiBold.otf in Resources */ = {isa = PBXBuildFile; fileRef = 2530641B01DA6DE31A97A2C4 /* Torus-SemiBold.otf */; };
+		9FE94307349386E72654517E /* SongFilterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFB724875D177C42AA4471CB /* SongFilterTests.swift */; };
+		A4C96E92A451279E8F9006C5 /* FeedbackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF3E09C74E898B9E88B6C0D4 /* FeedbackService.swift */; };
+		A52DE102E116373651043987 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 7CBABD2A5136CF7B5C1BA6EC /* PrivacyInfo.xcprivacy */; };
+		AAE135A29CCEA1B1ABF1D6F8 /* RatingCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8878FF9862C0558C7DFE297 /* RatingCalculator.swift */; };
+		AEB8099C2A3BA76DFA6DF128 /* B50Assets in Resources */ = {isa = PBXBuildFile; fileRef = C7E2AC1208AB61466DAB8D14 /* B50Assets */; };
+		AED986FE562D8E4C1BBE9681 /* CN2027Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDDDBA76F9369230B987E8AB /* CN2027Tests.swift */; };
+		B3230F385D70A837D08C6D3E /* VersionCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8FAEAE4D828E5BEAD5449E58 /* VersionCheckView.swift */; };
+		B62D30B5616F6EDE184CCD3A /* Extensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE2E3EED99D1E6C8DBCA53E6 /* Extensions.swift */; };
+		B67BC32C5BE106C79494ADC8 /* Yuri-YuzuChaN-maimaiDX-MIT.txt in Resources */ = {isa = PBXBuildFile; fileRef = A5236CA2F47215AD941CFC56 /* Yuri-YuzuChaN-maimaiDX-MIT.txt */; };
+		B72403866136B49C487D1FBB /* MaimaiConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = E00A27CD9CC917D997AAFFFB /* MaimaiConstants.swift */; };
+		B96029F28CC6265A6FA7ACC0 /* plate_rules_seed.json in Resources */ = {isa = PBXBuildFile; fileRef = 71E97AE6A3BA14B37E0211B2 /* plate_rules_seed.json */; };
+		BD451FF13842131893859C1E /* player_fields_v1.json in Resources */ = {isa = PBXBuildFile; fileRef = 104508DD876A3BE19B509E27 /* player_fields_v1.json */; };
+		BDAD576E23ADC7A0A56CC07B /* PlayerDecorationAndBest50FontTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 83EB6D812DB93015668290C1 /* PlayerDecorationAndBest50FontTests.swift */; };
+		BE0306931CF46063312280BC /* Best50Renderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7348C86AD5610DDBFEE83289 /* Best50Renderer.swift */; };
+		C20B57AE5515F0A316C9907E /* AccountCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03FBF46A7913122B7E7393F4 /* AccountCredentialStore.swift */; };
+		C28D348CACBEBC8B6EECC9AA /* ProjectLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6CF30A92BEF1496F79B6641 /* ProjectLinks.swift */; };
+		CCC3D849FEB0503FCA3B73C2 /* SyncEngineAndIdentityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90EFCA673A93B97FF2900D8 /* SyncEngineAndIdentityTests.swift */; };
+		D0A18CE58A64DE04757D42CC /* ScoreRecommenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C992382D16E677F496FE9D44 /* ScoreRecommenderTests.swift */; };
+		D536C90247B39131ADCAA8F8 /* SongCardRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FBF27DDE555B75356F95163 /* SongCardRenderer.swift */; };
+		D53D29BDB8E5A887EEA8CC1C /* Checklist.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DF9B43FC6BA01B124E77E98 /* Checklist.swift */; };
+		D7329DA1EDDD90A488A0B71B /* SongCardRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F402634ACB968DEF0CA9C08A /* SongCardRendererTests.swift */; };
+		D74C567D83A09F8F096A96E6 /* CourseCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D40387A7D69C693879F071B /* CourseCheckView.swift */; };
+		D77494AB530F8E3A4618B2E7 /* AppIconTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E87996B8955984DE1262D064 /* AppIconTests.swift */; };
+		DDF2C0CB3A9E196A5CA8F8D7 /* CrashReportStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3ECAD3A556698E3D49F7707B /* CrashReportStore.swift */; };
+		E2C2148DA0BBEE65A2F3383A /* LevelCheckView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0D7928AA3569776AA642816 /* LevelCheckView.swift */; };
+		E50FD830ECA1DA041B6860C9 /* PreferenceKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F5F86E1C5672F25182C215B /* PreferenceKeys.swift */; };
+		E6D04B10694EEF546AC2FB16 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8FFFF4E30A959CA09DF52D2F /* Assets.xcassets */; };
+		ECC1FFE03EDA9E631199319A /* LoginSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3C8DEB8A491446171A8EEA6 /* LoginSheet.swift */; };
+		ECC5E058BCDCF4C5972B4571 /* CNDirectSyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86F83B98ACB4E89D9F3F4FAC /* CNDirectSyncEngine.swift */; };
+		EEC216DE4D35B616DF75EB51 /* CircleB50SyncCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 592D70D3A89AFEF6008E26B9 /* CircleB50SyncCacheTests.swift */; };
+		F0ADBC057027CB6C97CEF1DF /* ImageLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64BE754BFA70233920AF8259 /* ImageLoader.swift */; };
+		F7A263354BE643922EE35AEA /* DifficultyType.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A33206619F3F7FD8CEEBFB7 /* DifficultyType.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		B37B7245EE9B34D7C219C1B4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 814342488001EC6A53638B42 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = EB369F9257825D37A2C51694;
+			remoteInfo = Starfold;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		03FBF46A7913122B7E7393F4 /* AccountCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountCredentialStore.swift; sourceTree = "<group>"; };
+		06DA111A63D8F19934B43682 /* courses_cn_2027.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = courses_cn_2027.json; sourceTree = "<group>"; };
+		081D8853E4CB738B644F87F3 /* RatingToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingToolsView.swift; sourceTree = "<group>"; };
+		0A33206619F3F7FD8CEEBFB7 /* DifficultyType.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DifficultyType.swift; sourceTree = "<group>"; };
+		0A5FA1469A91EF0F1BAF730D /* SongFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongFilter.swift; sourceTree = "<group>"; };
+		0E4AC324E3EA3D0251F2DAF8 /* DataStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataStore.swift; sourceTree = "<group>"; };
+		104508DD876A3BE19B509E27 /* player_fields_v1.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = player_fields_v1.json; sourceTree = "<group>"; };
+		10B953E227290124DAF69345 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		12F44383CB3A3BB384A1B81C /* RatingCalculatorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculatorView.swift; sourceTree = "<group>"; };
+		154D4AC364A1207C2E07A9E2 /* StarfoldApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StarfoldApp.swift; sourceTree = "<group>"; };
+		1606373817BE6A863EC3975A /* SourceSample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SourceSample.swift; sourceTree = "<group>"; };
+		175D4929E6745BCFEA8C5C45 /* SyncHistoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncHistoryStore.swift; sourceTree = "<group>"; };
+		1C21B9429DA7782D62ECA39C /* ZetarakuCatalogConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZetarakuCatalogConverter.swift; sourceTree = "<group>"; };
+		1CA9840333E298A20F399732 /* RatingCalculatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculatorTests.swift; sourceTree = "<group>"; };
+		20C42A6BA814C2F3FB4626A4 /* RatingTierTable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingTierTable.swift; sourceTree = "<group>"; };
+		2152F54FBF334E60C1196372 /* SyncDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncDiagnostics.swift; sourceTree = "<group>"; };
+		2346BD37B1712AA2DA278F99 /* DirectArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectArchive.swift; sourceTree = "<group>"; };
+		24AB1599AF485BF3A931A0BD /* SearchFilterSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchFilterSheet.swift; sourceTree = "<group>"; };
+		2530641B01DA6DE31A97A2C4 /* Torus-SemiBold.otf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Torus-SemiBold.otf"; sourceTree = "<group>"; };
+		26371741F48AF4F4540E6ED3 /* LXNSCatalogConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LXNSCatalogConverter.swift; sourceTree = "<group>"; };
+		3581CCDFBB1046CF3C84B8EC /* AppTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppTheme.swift; sourceTree = "<group>"; };
+		35C29935116A33D6153EF4A7 /* MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainTabView.swift; sourceTree = "<group>"; };
+		38F3BFFDB6551D9EDF6BE7D6 /* MultiRegionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MultiRegionTests.swift; sourceTree = "<group>"; };
+		3CAF6F06430D06D2B2797156 /* MaimaiAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaimaiAPI.swift; sourceTree = "<group>"; };
+		3DF9B43FC6BA01B124E77E98 /* Checklist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Checklist.swift; sourceTree = "<group>"; };
+		3ECAD3A556698E3D49F7707B /* CrashReportStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashReportStore.swift; sourceTree = "<group>"; };
+		402A10509369B69F29C09498 /* shared_test_vectors */ = {isa = PBXFileReference; lastKnownFileType = folder; name = shared_test_vectors; path = ../shared_test_vectors; sourceTree = SOURCE_ROOT; };
+		44136864FEE13EBAB8BEF264 /* CoverZoomView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoverZoomView.swift; sourceTree = "<group>"; };
+		45069F8DF13330D5E6B664AB /* songdata_seed.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = songdata_seed.json; sourceTree = "<group>"; };
+		465EF344EC96D7106782C04D /* ScoreRecommendView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreRecommendView.swift; sourceTree = "<group>"; };
+		49B6E81075269C0099A4CE38 /* TrophyMetadataCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrophyMetadataCache.swift; sourceTree = "<group>"; };
+		4C333DD47FE1592D9A77B99B /* SongData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongData.swift; sourceTree = "<group>"; };
+		5434989BA2D63EB4AD779E66 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		5691A6267E59618127CCDCD5 /* SongDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongDetailView.swift; sourceTree = "<group>"; };
+		592D70D3A89AFEF6008E26B9 /* CircleB50SyncCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CircleB50SyncCacheTests.swift; sourceTree = "<group>"; };
+		5AC1C4293280D67AFC7AFC88 /* RecordModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordModels.swift; sourceTree = "<group>"; };
+		5EA556C26C29FD8C2BDF720E /* Base.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Base.xcconfig; sourceTree = "<group>"; };
+		64BE754BFA70233920AF8259 /* ImageLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageLoader.swift; sourceTree = "<group>"; };
+		65CD6F45CB57EFA015202F06 /* ArchiveSourceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveSourceTests.swift; sourceTree = "<group>"; };
+		6760AE334287FB8708B68676 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = AppIcon.icon; sourceTree = "<group>"; };
+		6940C69847C30217126E4820 /* cn_2027_ds_fallback.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = cn_2027_ds_fallback.json; sourceTree = "<group>"; };
+		6AE48F29EB347D184AF4154D /* Feedback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Feedback.swift; sourceTree = "<group>"; };
+		6C2ECD1F289E32028F5FC38F /* SyncSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncSafetyTests.swift; sourceTree = "<group>"; };
+		6FBF27DDE555B75356F95163 /* SongCardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongCardRenderer.swift; sourceTree = "<group>"; };
+		70EABC77C74D00B91512F1E9 /* RecordRepository.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordRepository.swift; sourceTree = "<group>"; };
+		71E97AE6A3BA14B37E0211B2 /* plate_rules_seed.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = plate_rules_seed.json; sourceTree = "<group>"; };
+		7348C86AD5610DDBFEE83289 /* Best50Renderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Best50Renderer.swift; sourceTree = "<group>"; };
+		77560CD3B5EC6C8108939B2E /* SongListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongListView.swift; sourceTree = "<group>"; };
+		7B3A290E60E003F33905CACD /* Forms.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Forms.swift; sourceTree = "<group>"; };
+		7CBABD2A5136CF7B5C1BA6EC /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		7D40387A7D69C693879F071B /* CourseCheckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourseCheckView.swift; sourceTree = "<group>"; };
+		83EB6D812DB93015668290C1 /* PlayerDecorationAndBest50FontTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerDecorationAndBest50FontTests.swift; sourceTree = "<group>"; };
+		86F83B98ACB4E89D9F3F4FAC /* CNDirectSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CNDirectSyncEngine.swift; sourceTree = "<group>"; };
+		88BF26A3457C65B4B0918291 /* Best50Fonts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Best50Fonts.swift; sourceTree = "<group>"; };
+		8B703B6D61B451E59EE4395E /* ScoreRecommender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreRecommender.swift; sourceTree = "<group>"; };
+		8E0A531407B65B026A9B7E69 /* SyncCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncCoordinator.swift; sourceTree = "<group>"; };
+		8FAEAE4D828E5BEAD5449E58 /* VersionCheckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VersionCheckView.swift; sourceTree = "<group>"; };
+		8FFFF4E30A959CA09DF52D2F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		9AC2D494C40ACAD5493B4A63 /* StarfoldTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = StarfoldTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		9F5F86E1C5672F25182C215B /* PreferenceKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreferenceKeys.swift; sourceTree = "<group>"; };
+		A0D7928AA3569776AA642816 /* LevelCheckView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelCheckView.swift; sourceTree = "<group>"; };
+		A1C30413FA8F72B2F1AC199C /* SyncServiceConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncServiceConfig.swift; sourceTree = "<group>"; };
+		A5236CA2F47215AD941CFC56 /* Yuri-YuzuChaN-maimaiDX-MIT.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Yuri-YuzuChaN-maimaiDX-MIT.txt"; sourceTree = "<group>"; };
+		A565CC48D2D76111D698E215 /* SignedEnvelopeVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignedEnvelopeVerifier.swift; sourceTree = "<group>"; };
+		A6CF30A92BEF1496F79B6641 /* ProjectLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectLinks.swift; sourceTree = "<group>"; };
+		A852F0AE909B03A2C18AF245 /* Best50RendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Best50RendererTests.swift; sourceTree = "<group>"; };
+		AE2E3EED99D1E6C8DBCA53E6 /* Extensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Extensions.swift; sourceTree = "<group>"; };
+		B3C8DEB8A491446171A8EEA6 /* LoginSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginSheet.swift; sourceTree = "<group>"; };
+		B5AFC74679E7D5A8C53BB15C /* CourseModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourseModels.swift; sourceTree = "<group>"; };
+		B5D544410C3FF33576DCF7FC /* LXNSModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LXNSModels.swift; sourceTree = "<group>"; };
+		BD69FD57036439919D9E53FE /* GRDB-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "GRDB-LICENSE.txt"; sourceTree = "<group>"; };
+		BF3E09C74E898B9E88B6C0D4 /* FeedbackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedbackService.swift; sourceTree = "<group>"; };
+		BF878F0A4D47568A0297EADD /* CourseCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CourseCatalogTests.swift; sourceTree = "<group>"; };
+		BFDCF3C4D12642F3BF4CBD8A /* Badges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Badges.swift; sourceTree = "<group>"; };
+		C3F137088AEB58393C56C270 /* ScoreProfileAndLXNSTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreProfileAndLXNSTests.swift; sourceTree = "<group>"; };
+		C5129179CC21134082840228 /* UIKitBridges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UIKitBridges.swift; sourceTree = "<group>"; };
+		C7E2AC1208AB61466DAB8D14 /* B50Assets */ = {isa = PBXFileReference; lastKnownFileType = folder; name = B50Assets; path = Starfold/Resources/B50Assets; sourceTree = SOURCE_ROOT; };
+		C992382D16E677F496FE9D44 /* ScoreRecommenderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreRecommenderTests.swift; sourceTree = "<group>"; };
+		CCFA0C73DEB7E637A55DFA86 /* ArchiveDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveDatabase.swift; sourceTree = "<group>"; };
+		CF62BA3CAE9E0C3E835D984F /* SyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncModels.swift; sourceTree = "<group>"; };
+		CF898FF049DD630C1BD0D212 /* IdentityDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdentityDetailView.swift; sourceTree = "<group>"; };
+		D526CCE34DBB96207AFFBFA0 /* EdgeServiceConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeServiceConfig.swift; sourceTree = "<group>"; };
+		D84E90455BEE7D080833E7E9 /* DirectSyncConfigService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectSyncConfigService.swift; sourceTree = "<group>"; };
+		DB2F35D6BE5F743505D6067A /* Buttons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Buttons.swift; sourceTree = "<group>"; };
+		DDDDBA76F9369230B987E8AB /* CN2027Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CN2027Tests.swift; sourceTree = "<group>"; };
+		E00A27CD9CC917D997AAFFFB /* MaimaiConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaimaiConstants.swift; sourceTree = "<group>"; };
+		E38E45A81059DEAA9B2ABEF0 /* ScoreSyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScoreSyncEngine.swift; sourceTree = "<group>"; };
+		E3B4308C88466A787D9F63B4 /* AppIconPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconPicker.swift; sourceTree = "<group>"; };
+		E43928B958E2D5CBD1827D51 /* BootstrapService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BootstrapService.swift; sourceTree = "<group>"; };
+		E555D9895317FB73777D6FA4 /* AccountManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountManagementView.swift; sourceTree = "<group>"; };
+		E73B1A7707DEBEB5142CC50B /* Containers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Containers.swift; sourceTree = "<group>"; };
+		E7885C42009BFA97EE1B08EC /* CatalogPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogPolicy.swift; sourceTree = "<group>"; };
+		E87996B8955984DE1262D064 /* AppIconTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIconTests.swift; sourceTree = "<group>"; };
+		E8878FF9862C0558C7DFE297 /* RatingCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RatingCalculator.swift; sourceTree = "<group>"; };
+		E90EFCA673A93B97FF2900D8 /* SyncEngineAndIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngineAndIdentityTests.swift; sourceTree = "<group>"; };
+		E9BF371850566BDAF955E0E9 /* Starfold.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Starfold.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		EAE1658506CBCD6730419E4A /* PrivacyPolicyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivacyPolicyView.swift; sourceTree = "<group>"; };
+		F36F69AC3E467F932CA9349F /* ArchiveMigration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveMigration.swift; sourceTree = "<group>"; };
+		F402634ACB968DEF0CA9C08A /* SongCardRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongCardRendererTests.swift; sourceTree = "<group>"; };
+		FFB724875D177C42AA4471CB /* SongFilterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SongFilterTests.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		9163F5C8A028566C532F7077 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2033EBB7C09BAEB6A5B595E4 /* GRDB in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		2FB0E701345A666B65CDD5A6 /* Components */ = {
+			isa = PBXGroup;
+			children = (
+				E3B4308C88466A787D9F63B4 /* AppIconPicker.swift */,
+				BFDCF3C4D12642F3BF4CBD8A /* Badges.swift */,
+				DB2F35D6BE5F743505D6067A /* Buttons.swift */,
+				3DF9B43FC6BA01B124E77E98 /* Checklist.swift */,
+				E73B1A7707DEBEB5142CC50B /* Containers.swift */,
+				6AE48F29EB347D184AF4154D /* Feedback.swift */,
+				7B3A290E60E003F33905CACD /* Forms.swift */,
+				20C42A6BA814C2F3FB4626A4 /* RatingTierTable.swift */,
+			);
+			path = Components;
+			sourceTree = "<group>";
+		};
+		47E3FB96E8148C294556A0A2 /* Starfold */ = {
+			isa = PBXGroup;
+			children = (
+				5434989BA2D63EB4AD779E66 /* Info.plist */,
+				7CBABD2A5136CF7B5C1BA6EC /* PrivacyInfo.xcprivacy */,
+				154D4AC364A1207C2E07A9E2 /* StarfoldApp.swift */,
+				ED5D0C9352BB3A3664506292 /* Bridges */,
+				2FB0E701345A666B65CDD5A6 /* Components */,
+				9429092051AAAFE8FABFA95F /* Models */,
+				528FE394B6031A8AB650706C /* Resources */,
+				6342B18D575F18799F0D6D3C /* Services */,
+				CE4C346E463B914F6F25F13D /* Theme */,
+				CFFF549CF003311470A5F437 /* Views */,
+			);
+			path = Starfold;
+			sourceTree = "<group>";
+		};
+		4A0EAC601BC91E339F054FC0 /* Licenses */ = {
+			isa = PBXGroup;
+			children = (
+				A5236CA2F47215AD941CFC56 /* Yuri-YuzuChaN-maimaiDX-MIT.txt */,
+			);
+			path = Licenses;
+			sourceTree = "<group>";
+		};
+		528FE394B6031A8AB650706C /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				6760AE334287FB8708B68676 /* AppIcon.icon */,
+				8FFFF4E30A959CA09DF52D2F /* Assets.xcassets */,
+				6940C69847C30217126E4820 /* cn_2027_ds_fallback.json */,
+				06DA111A63D8F19934B43682 /* courses_cn_2027.json */,
+				BD69FD57036439919D9E53FE /* GRDB-LICENSE.txt */,
+				71E97AE6A3BA14B37E0211B2 /* plate_rules_seed.json */,
+				45069F8DF13330D5E6B664AB /* songdata_seed.json */,
+				A80CC72F949A21ED58B444BE /* Fonts */,
+				4A0EAC601BC91E339F054FC0 /* Licenses */,
+			);
+			path = Resources;
+			sourceTree = "<group>";
+		};
+		6342B18D575F18799F0D6D3C /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				03FBF46A7913122B7E7393F4 /* AccountCredentialStore.swift */,
+				CCFA0C73DEB7E637A55DFA86 /* ArchiveDatabase.swift */,
+				F36F69AC3E467F932CA9349F /* ArchiveMigration.swift */,
+				88BF26A3457C65B4B0918291 /* Best50Fonts.swift */,
+				7348C86AD5610DDBFEE83289 /* Best50Renderer.swift */,
+				E43928B958E2D5CBD1827D51 /* BootstrapService.swift */,
+				E7885C42009BFA97EE1B08EC /* CatalogPolicy.swift */,
+				86F83B98ACB4E89D9F3F4FAC /* CNDirectSyncEngine.swift */,
+				3ECAD3A556698E3D49F7707B /* CrashReportStore.swift */,
+				0E4AC324E3EA3D0251F2DAF8 /* DataStore.swift */,
+				2346BD37B1712AA2DA278F99 /* DirectArchive.swift */,
+				D84E90455BEE7D080833E7E9 /* DirectSyncConfigService.swift */,
+				D526CCE34DBB96207AFFBFA0 /* EdgeServiceConfig.swift */,
+				BF3E09C74E898B9E88B6C0D4 /* FeedbackService.swift */,
+				64BE754BFA70233920AF8259 /* ImageLoader.swift */,
+				26371741F48AF4F4540E6ED3 /* LXNSCatalogConverter.swift */,
+				3CAF6F06430D06D2B2797156 /* MaimaiAPI.swift */,
+				9F5F86E1C5672F25182C215B /* PreferenceKeys.swift */,
+				70EABC77C74D00B91512F1E9 /* RecordRepository.swift */,
+				8B703B6D61B451E59EE4395E /* ScoreRecommender.swift */,
+				E38E45A81059DEAA9B2ABEF0 /* ScoreSyncEngine.swift */,
+				A565CC48D2D76111D698E215 /* SignedEnvelopeVerifier.swift */,
+				6FBF27DDE555B75356F95163 /* SongCardRenderer.swift */,
+				0A5FA1469A91EF0F1BAF730D /* SongFilter.swift */,
+				1606373817BE6A863EC3975A /* SourceSample.swift */,
+				8E0A531407B65B026A9B7E69 /* SyncCoordinator.swift */,
+				2152F54FBF334E60C1196372 /* SyncDiagnostics.swift */,
+				175D4929E6745BCFEA8C5C45 /* SyncHistoryStore.swift */,
+				A1C30413FA8F72B2F1AC199C /* SyncServiceConfig.swift */,
+				49B6E81075269C0099A4CE38 /* TrophyMetadataCache.swift */,
+				1C21B9429DA7782D62ECA39C /* ZetarakuCatalogConverter.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
+		9429092051AAAFE8FABFA95F /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				B5AFC74679E7D5A8C53BB15C /* CourseModels.swift */,
+				0A33206619F3F7FD8CEEBFB7 /* DifficultyType.swift */,
+				AE2E3EED99D1E6C8DBCA53E6 /* Extensions.swift */,
+				B5D544410C3FF33576DCF7FC /* LXNSModels.swift */,
+				E00A27CD9CC917D997AAFFFB /* MaimaiConstants.swift */,
+				A6CF30A92BEF1496F79B6641 /* ProjectLinks.swift */,
+				E8878FF9862C0558C7DFE297 /* RatingCalculator.swift */,
+				5AC1C4293280D67AFC7AFC88 /* RecordModels.swift */,
+				4C333DD47FE1592D9A77B99B /* SongData.swift */,
+				CF62BA3CAE9E0C3E835D984F /* SyncModels.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		9FBAF01D60F9E2C63323FDBB /* StarfoldTests */ = {
+			isa = PBXGroup;
+			children = (
+				E87996B8955984DE1262D064 /* AppIconTests.swift */,
+				65CD6F45CB57EFA015202F06 /* ArchiveSourceTests.swift */,
+				A852F0AE909B03A2C18AF245 /* Best50RendererTests.swift */,
+				592D70D3A89AFEF6008E26B9 /* CircleB50SyncCacheTests.swift */,
+				DDDDBA76F9369230B987E8AB /* CN2027Tests.swift */,
+				BF878F0A4D47568A0297EADD /* CourseCatalogTests.swift */,
+				38F3BFFDB6551D9EDF6BE7D6 /* MultiRegionTests.swift */,
+				83EB6D812DB93015668290C1 /* PlayerDecorationAndBest50FontTests.swift */,
+				1CA9840333E298A20F399732 /* RatingCalculatorTests.swift */,
+				C3F137088AEB58393C56C270 /* ScoreProfileAndLXNSTests.swift */,
+				C992382D16E677F496FE9D44 /* ScoreRecommenderTests.swift */,
+				F402634ACB968DEF0CA9C08A /* SongCardRendererTests.swift */,
+				FFB724875D177C42AA4471CB /* SongFilterTests.swift */,
+				E90EFCA673A93B97FF2900D8 /* SyncEngineAndIdentityTests.swift */,
+				6C2ECD1F289E32028F5FC38F /* SyncSafetyTests.swift */,
+			);
+			path = StarfoldTests;
+			sourceTree = "<group>";
+		};
+		A80CC72F949A21ED58B444BE /* Fonts */ = {
+			isa = PBXGroup;
+			children = (
+				2530641B01DA6DE31A97A2C4 /* Torus-SemiBold.otf */,
+			);
+			path = Fonts;
+			sourceTree = "<group>";
+		};
+		A9E2C5A632CF3597FCDEC140 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				E9BF371850566BDAF955E0E9 /* Starfold.app */,
+				9AC2D494C40ACAD5493B4A63 /* StarfoldTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		CE4C346E463B914F6F25F13D /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				3581CCDFBB1046CF3C84B8EC /* AppTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		CFFF549CF003311470A5F437 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				E555D9895317FB73777D6FA4 /* AccountManagementView.swift */,
+				7D40387A7D69C693879F071B /* CourseCheckView.swift */,
+				44136864FEE13EBAB8BEF264 /* CoverZoomView.swift */,
+				CF898FF049DD630C1BD0D212 /* IdentityDetailView.swift */,
+				A0D7928AA3569776AA642816 /* LevelCheckView.swift */,
+				B3C8DEB8A491446171A8EEA6 /* LoginSheet.swift */,
+				35C29935116A33D6153EF4A7 /* MainTabView.swift */,
+				EAE1658506CBCD6730419E4A /* PrivacyPolicyView.swift */,
+				12F44383CB3A3BB384A1B81C /* RatingCalculatorView.swift */,
+				081D8853E4CB738B644F87F3 /* RatingToolsView.swift */,
+				465EF344EC96D7106782C04D /* ScoreRecommendView.swift */,
+				24AB1599AF485BF3A931A0BD /* SearchFilterSheet.swift */,
+				10B953E227290124DAF69345 /* SettingsView.swift */,
+				5691A6267E59618127CCDCD5 /* SongDetailView.swift */,
+				77560CD3B5EC6C8108939B2E /* SongListView.swift */,
+				8FAEAE4D828E5BEAD5449E58 /* VersionCheckView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		D55B417A365143E956F95FF1 /* shared_archive */ = {
+			isa = PBXGroup;
+			children = (
+				104508DD876A3BE19B509E27 /* player_fields_v1.json */,
+			);
+			name = shared_archive;
+			path = ../shared_archive;
+			sourceTree = "<group>";
+		};
+		DE7D8F26B8F1DDF1B51EACCA = {
+			isa = PBXGroup;
+			children = (
+				C7E2AC1208AB61466DAB8D14 /* B50Assets */,
+				402A10509369B69F29C09498 /* shared_test_vectors */,
+				E67B71D93B6B936223F2059A /* Config */,
+				D55B417A365143E956F95FF1 /* shared_archive */,
+				47E3FB96E8148C294556A0A2 /* Starfold */,
+				9FBAF01D60F9E2C63323FDBB /* StarfoldTests */,
+				A9E2C5A632CF3597FCDEC140 /* Products */,
+			);
+			indentWidth = 4;
+			sourceTree = "<group>";
+			tabWidth = 4;
+			usesTabs = 0;
+		};
+		E67B71D93B6B936223F2059A /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				5EA556C26C29FD8C2BDF720E /* Base.xcconfig */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		ED5D0C9352BB3A3664506292 /* Bridges */ = {
+			isa = PBXGroup;
+			children = (
+				C5129179CC21134082840228 /* UIKitBridges.swift */,
+			);
+			path = Bridges;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BDDF8130C6F769F1BDC42DCD /* StarfoldTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C5121D7876F4FBC56AEFFF7E /* Build configuration list for PBXNativeTarget "StarfoldTests" */;
+			buildPhases = (
+				C76B02DDE862E2488EFEAD96 /* Sources */,
+				6B3863C9D1440470BD44590B /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				13FF0668E0DA0606DB9EFA69 /* PBXTargetDependency */,
+			);
+			name = StarfoldTests;
+			packageProductDependencies = (
+			);
+			productName = StarfoldTests;
+			productReference = 9AC2D494C40ACAD5493B4A63 /* StarfoldTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		EB369F9257825D37A2C51694 /* Starfold */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 5DF66455377CE4D71729635F /* Build configuration list for PBXNativeTarget "Starfold" */;
+			buildPhases = (
+				1E2E97CFE210171583AED98A /* Sources */,
+				AFED636A131F765BCB19CBEA /* Resources */,
+				9163F5C8A028566C532F7077 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = Starfold;
+			packageProductDependencies = (
+				1ADCC611F013DB645ACCF9CF /* GRDB */,
+			);
+			productName = Starfold;
+			productReference = E9BF371850566BDAF955E0E9 /* Starfold.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		814342488001EC6A53638B42 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					BDDF8130C6F769F1BDC42DCD = {
+						DevelopmentTeam = D5F492VR43;
+						ProvisioningStyle = Automatic;
+					};
+					EB369F9257825D37A2C51694 = {
+						DevelopmentTeam = D5F492VR43;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = F8B63FBBDAF6B7CA55ECE4EC /* Build configuration list for PBXProject "Starfold" */;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				"zh-Hans",
+			);
+			mainGroup = DE7D8F26B8F1DDF1B51EACCA;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				853403D2831AB2DDCA29D77D /* XCRemoteSwiftPackageReference "GRDB.swift" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A9E2C5A632CF3597FCDEC140 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				EB369F9257825D37A2C51694 /* Starfold */,
+				BDDF8130C6F769F1BDC42DCD /* StarfoldTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6B3863C9D1440470BD44590B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5AE024C8D55EBB54172AD483 /* shared_test_vectors in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AFED636A131F765BCB19CBEA /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				91869A40A0AE1060E6232C07 /* AppIcon.icon in Resources */,
+				E6D04B10694EEF546AC2FB16 /* Assets.xcassets in Resources */,
+				AEB8099C2A3BA76DFA6DF128 /* B50Assets in Resources */,
+				7BF2472D49CEA01BD71CA32A /* GRDB-LICENSE.txt in Resources */,
+				A52DE102E116373651043987 /* PrivacyInfo.xcprivacy in Resources */,
+				9F9F98E173816295402E9B5C /* Torus-SemiBold.otf in Resources */,
+				B67BC32C5BE106C79494ADC8 /* Yuri-YuzuChaN-maimaiDX-MIT.txt in Resources */,
+				0399FAD3E06B37326BF625B3 /* cn_2027_ds_fallback.json in Resources */,
+				258FDA0A894D31E52B6C92DC /* courses_cn_2027.json in Resources */,
+				B96029F28CC6265A6FA7ACC0 /* plate_rules_seed.json in Resources */,
+				BD451FF13842131893859C1E /* player_fields_v1.json in Resources */,
+				0A1657EC5279316943D732AE /* songdata_seed.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		1E2E97CFE210171583AED98A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C20B57AE5515F0A316C9907E /* AccountCredentialStore.swift in Sources */,
+				2DEE9D0A93953F0E083DFDE7 /* AccountManagementView.swift in Sources */,
+				22AC3BF8D0DCA7306892D572 /* AppIconPicker.swift in Sources */,
+				6AFDAD036C3DFE556A034FEF /* AppTheme.swift in Sources */,
+				39DDD721264A218AC3E9F9C3 /* ArchiveDatabase.swift in Sources */,
+				01B052FA61C5867902B4F442 /* ArchiveMigration.swift in Sources */,
+				9CB3A06C3EA1D6250BF3D0D8 /* Badges.swift in Sources */,
+				6FB3951F5E6532C91B0B6CAC /* Best50Fonts.swift in Sources */,
+				BE0306931CF46063312280BC /* Best50Renderer.swift in Sources */,
+				30ABB7E3613E6E9F2E442B19 /* BootstrapService.swift in Sources */,
+				251396772BED097BF3CA737C /* Buttons.swift in Sources */,
+				ECC5E058BCDCF4C5972B4571 /* CNDirectSyncEngine.swift in Sources */,
+				14902C9CF699847F3D4A331B /* CatalogPolicy.swift in Sources */,
+				D53D29BDB8E5A887EEA8CC1C /* Checklist.swift in Sources */,
+				1A3B86852B9862E63951D4F0 /* Containers.swift in Sources */,
+				D74C567D83A09F8F096A96E6 /* CourseCheckView.swift in Sources */,
+				61F0C917F3456D1DDF181DF6 /* CourseModels.swift in Sources */,
+				3D40544E6AC415ECB662CCD4 /* CoverZoomView.swift in Sources */,
+				DDF2C0CB3A9E196A5CA8F8D7 /* CrashReportStore.swift in Sources */,
+				00486B9BEE0DF86A6A42975A /* DataStore.swift in Sources */,
+				F7A263354BE643922EE35AEA /* DifficultyType.swift in Sources */,
+				592DA6C988F5500C7FE87E7E /* DirectArchive.swift in Sources */,
+				5BD0669CFFB5DCC107685A69 /* DirectSyncConfigService.swift in Sources */,
+				4D0864FB1D43C2043DA380C6 /* EdgeServiceConfig.swift in Sources */,
+				B62D30B5616F6EDE184CCD3A /* Extensions.swift in Sources */,
+				39309407B96F23CF94101C82 /* Feedback.swift in Sources */,
+				A4C96E92A451279E8F9006C5 /* FeedbackService.swift in Sources */,
+				9584953195F717E54D37C9D1 /* Forms.swift in Sources */,
+				370117BD7D0BEBED9E8DB268 /* IdentityDetailView.swift in Sources */,
+				F0ADBC057027CB6C97CEF1DF /* ImageLoader.swift in Sources */,
+				53638B19D22532CC00845AC9 /* LXNSCatalogConverter.swift in Sources */,
+				20046F757C0C559F5B868EF1 /* LXNSModels.swift in Sources */,
+				E2C2148DA0BBEE65A2F3383A /* LevelCheckView.swift in Sources */,
+				ECC1FFE03EDA9E631199319A /* LoginSheet.swift in Sources */,
+				6C776BF8051D300A9E8D56FC /* MaimaiAPI.swift in Sources */,
+				B72403866136B49C487D1FBB /* MaimaiConstants.swift in Sources */,
+				3C33256CBC1C03C5FAFD4D71 /* MainTabView.swift in Sources */,
+				E50FD830ECA1DA041B6860C9 /* PreferenceKeys.swift in Sources */,
+				7DD660BDC6D5ADD6F1E392C8 /* PrivacyPolicyView.swift in Sources */,
+				C28D348CACBEBC8B6EECC9AA /* ProjectLinks.swift in Sources */,
+				AAE135A29CCEA1B1ABF1D6F8 /* RatingCalculator.swift in Sources */,
+				44F920E8A3FCC701D447B0A0 /* RatingCalculatorView.swift in Sources */,
+				0E32860D726F938B1377F818 /* RatingTierTable.swift in Sources */,
+				93D9F3859A34D7761EAC72A8 /* RatingToolsView.swift in Sources */,
+				62928A56A3A337D2395A548B /* RecordModels.swift in Sources */,
+				80BF76E61CD666DD3C69EB8C /* RecordRepository.swift in Sources */,
+				67959B940CF19ECB880946C4 /* ScoreRecommendView.swift in Sources */,
+				9A4D60FB46FBAE8B527B7CB9 /* ScoreRecommender.swift in Sources */,
+				5F9B3C04D4F1DE7D32B6BB9E /* ScoreSyncEngine.swift in Sources */,
+				255F95F84DFB768FE82A512B /* SearchFilterSheet.swift in Sources */,
+				80C750468E3F24BFE0059756 /* SettingsView.swift in Sources */,
+				01B32CA4ADDAE735D99CD2B1 /* SignedEnvelopeVerifier.swift in Sources */,
+				D536C90247B39131ADCAA8F8 /* SongCardRenderer.swift in Sources */,
+				7C7091AE33E6157BE3710088 /* SongData.swift in Sources */,
+				1D0635AD94F70A69C9B45205 /* SongDetailView.swift in Sources */,
+				220F4242DEE06A1FE28E5E5E /* SongFilter.swift in Sources */,
+				9F20688B1AF0D57287B7F8F5 /* SongListView.swift in Sources */,
+				84D9D26059ADFBE96D9904F9 /* SourceSample.swift in Sources */,
+				9DC3700C358BF37A739C9966 /* StarfoldApp.swift in Sources */,
+				62AF1869A0FBDE20B8B6539D /* SyncCoordinator.swift in Sources */,
+				517847BB977C272E07B3F933 /* SyncDiagnostics.swift in Sources */,
+				064C87A486998E1EF5233B85 /* SyncHistoryStore.swift in Sources */,
+				02F69BADD71E5AC737533CA1 /* SyncModels.swift in Sources */,
+				4A97B534B17FF2DCFDB3D2A2 /* SyncServiceConfig.swift in Sources */,
+				19FF0BE3AA0BA86D3DEF8044 /* TrophyMetadataCache.swift in Sources */,
+				80A5D67EE0936B6C18514B09 /* UIKitBridges.swift in Sources */,
+				B3230F385D70A837D08C6D3E /* VersionCheckView.swift in Sources */,
+				8A031FAACFB53099D7D177BE /* ZetarakuCatalogConverter.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C76B02DDE862E2488EFEAD96 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D77494AB530F8E3A4618B2E7 /* AppIconTests.swift in Sources */,
+				454F68832C22DBD3710A5F70 /* ArchiveSourceTests.swift in Sources */,
+				9E4F4C196F28F1716ABB4843 /* Best50RendererTests.swift in Sources */,
+				AED986FE562D8E4C1BBE9681 /* CN2027Tests.swift in Sources */,
+				EEC216DE4D35B616DF75EB51 /* CircleB50SyncCacheTests.swift in Sources */,
+				955560FFC71770F0F352F510 /* CourseCatalogTests.swift in Sources */,
+				3DF9EC560EE2C866FDE7F10D /* MultiRegionTests.swift in Sources */,
+				BDAD576E23ADC7A0A56CC07B /* PlayerDecorationAndBest50FontTests.swift in Sources */,
+				19DA2DEEBF784ACF513069EC /* RatingCalculatorTests.swift in Sources */,
+				944C0FA0BDDA0B0CAEF07BCB /* ScoreProfileAndLXNSTests.swift in Sources */,
+				D0A18CE58A64DE04757D42CC /* ScoreRecommenderTests.swift in Sources */,
+				D7329DA1EDDD90A488A0B71B /* SongCardRendererTests.swift in Sources */,
+				9FE94307349386E72654517E /* SongFilterTests.swift in Sources */,
+				CCC3D849FEB0503FCA3B73C2 /* SyncEngineAndIdentityTests.swift in Sources */,
+				2BE8E79F5AFA135801BC0E55 /* SyncSafetyTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		13FF0668E0DA0606DB9EFA69 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = EB369F9257825D37A2C51694 /* Starfold */;
+			targetProxy = B37B7245EE9B34D7C219C1B4 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		26E96BA19C15E380565B1AE5 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 5EA556C26C29FD8C2BDF720E /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 14;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = D5F492VR43;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				MARKETING_VERSION = 1.3.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.10;
+			};
+			name = Debug;
+		};
+		5A1D7DDB17868CF9B9585EBE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APP_DISPLAY_NAME = Starfold;
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "Kaleido PinkNote Sky Double Gold Blueprint Rainbow";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEBUG_SYNC_SERVICE_ACCESS_KEY = "$(SYNC_SERVICE_ACCESS_KEY)";
+				DEBUG_SYNC_SERVICE_HOST = "$(SYNC_SERVICE_HOST)";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Starfold/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.0xsr.maimaidata;
+				PRODUCT_NAME = Starfold;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A9314CAA87EABDF75BE71A65 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.0xsr.maimaidata.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Starfold.app/Starfold";
+			};
+			name = Debug;
+		};
+		B9CE933CB34505C0530B0965 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 5EA556C26C29FD8C2BDF720E /* Base.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 14;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = D5F492VR43;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LM_SKIP_METADATA_EXTRACTION = YES;
+				MARKETING_VERSION = 1.3.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.10;
+			};
+			name = Release;
+		};
+		EA14AED5AEB94FD5866E951C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APP_DISPLAY_NAME = Starfold;
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "Kaleido PinkNote Sky Double Gold Blueprint Rainbow";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_OPTIMIZATION = space;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				DEBUG_SYNC_SERVICE_ACCESS_KEY = "";
+				DEBUG_SYNC_SERVICE_HOST = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Starfold/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.0xsr.maimaidata;
+				PRODUCT_NAME = Starfold;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		FB5571668CA9AA093857844B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.0xsr.maimaidata.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Starfold.app/Starfold";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		5DF66455377CE4D71729635F /* Build configuration list for PBXNativeTarget "Starfold" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5A1D7DDB17868CF9B9585EBE /* Debug */,
+				EA14AED5AEB94FD5866E951C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C5121D7876F4FBC56AEFFF7E /* Build configuration list for PBXNativeTarget "StarfoldTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A9314CAA87EABDF75BE71A65 /* Debug */,
+				FB5571668CA9AA093857844B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F8B63FBBDAF6B7CA55ECE4EC /* Build configuration list for PBXProject "Starfold" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				26E96BA19C15E380565B1AE5 /* Debug */,
+				B9CE933CB34505C0530B0965 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		853403D2831AB2DDCA29D77D /* XCRemoteSwiftPackageReference "GRDB.swift" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/groue/GRDB.swift.git";
+			requirement = {
+				kind = exactVersion;
+				version = 7.12.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		1ADCC611F013DB645ACCF9CF /* GRDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 853403D2831AB2DDCA29D77D /* XCRemoteSwiftPackageReference "GRDB.swift" */;
+			productName = GRDB;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 814342488001EC6A53638B42 /* Project object */;
+}

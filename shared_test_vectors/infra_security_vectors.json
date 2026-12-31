@@ -193,8 +193,8 @@
       "expected": "Failed to connect to [HOST_REDACTED] after 5000ms"
     },
     {
-      "input": "MaimaiData http=200 error_code=NETWORK_TIMEOUT",
-      "expected": "MaimaiData http=200 error_code=NETWORK_TIMEOUT"
+      "input": "Starfold http=200 error_code=NETWORK_TIMEOUT",
+      "expected": "Starfold http=200 error_code=NETWORK_TIMEOUT"
     }
   ]
 }

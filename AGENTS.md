@@ -1,25 +1,16 @@
-# MaimaiData 双端原生协同开发总规范 (Dual-Native Anti-Drift Guide)
+# Starfold 双端开发
 
-本目录承载舞萌 DX 查分与曲库工具的双端纯原生工程：
-- **iOS 端 (SwiftUI)**：`./MaimaiData-iOS/`（详见 `./MaimaiData-iOS/AGENTS.md`）
-- **Android 端 (Jetpack Compose)**：`./MaimaiData-Android/`（详见 `./MaimaiData-Android/AGENTS.md`）
-- **共享业务与接口契约**：`./SHARED_SPEC.md`
+[SwiftUI](Starfold-iOS/AGENTS.md) 与 [Jetpack Compose](Starfold-Android/AGENTS.md) 各自实现同一套功能。业务规则见 [共享规范](SHARED_SPEC.md)。
 
-业务硬契约以 `SHARED_SPEC.md` 为准，平台规范以两端 `AGENTS.md` 为准；页面现状以双端源码为准，不在此复述页面结构。
+1. 改页面或服务前，直接对照两端对应源码，核对组件层级、文案、字段顺序和行为。分工时也要明确要求每位执行者逐块读两端源码。
+2. 除非用户明确指定单端特性，功能、文案和规则在同一轮同步交付。数据源、节流、算分、筛选或牌子规则变化时，同步更新共享规范和双端测试。
+3. 页面只组装状态和界面。通用控件先复用，新增或修改时下沉到两端组件层。计算、排序、解析放在模型或服务层，补单元测试。
+4. 配色、字号、间距和圆角用主题定义。检查浅色、深色及无障碍标签。内嵌行分隔线通栏，选中态不单独加圆角。
+5. 中文输入时，关键词不参与筛选摘要的激活判断。页面重绘不取消同步，旧缓存不得覆盖新结果。渲染只读缓存的 B35/B15，成绩、曲库或区服变化时才重算。
 
----
+## 验证
 
-## 防偏移铁律（任何新需求或 Bug 修复必读）
+应用变更须在两个工程目录分别执行以下命令，零警告通过。设备测试只用已连接的真机，缺少设备时停止对应测试并说明。使用合成数据，不提交凭据、个人档案或本地配置。
 
-由于双端采用 **SwiftUI + Jetpack Compose 1:1 镜像同构架构**（不共享编译期二进制，但双端对应源码与边缘服务按目录、命名与职责一一对应），后续任何迭代**必须严格执行以下流程，严禁凭记忆单边脑补**：
-
-1. **改前双端对照阅读**：
-   - 修改任意页面或服务前，**必须同时读取** `MaimaiData-iOS` 与 `MaimaiData-Android` 中对应的同名源码文件（例如改详情页时必须同时读取 `SongDetailView.swift` 与 `SongDetailView.kt`），确认当前卡片层级、分段栏文案、字段顺序完全一致后再动手。
-   - 若调用子 Agent 分工，必须在 Prompt 中明确要求子 Agent **直接读取另一端对应源码逐块对齐**，禁止在 Prompt 中用模糊摘要代替源码对照。
-2. **公共组件先行**：
-   - 新增或改造跨页面控件（如卡片、内嵌行、胶囊按钮、滑条 `AppSlider`、输入框等）必须下沉至双端各自的 `Components/` / `components/`，严禁在单个 `Views/` 页面手写一次性样式。
-3. **同回合双端同步交付与测试**：
-   - 除非用户明确指定“只改单端平台特性”，否则所有功能增删、文案微调、算分/筛选/牌子规则变更必须在同一回合同步落地双端，并分别执行：
-     - iOS：`xcodebuild test` 零警告通过
-     - Android：`./gradlew testDebugUnitTest assembleDebug` 零警告通过
-   - 若涉及数据源、节流阈值、算分公式或牌子规则变更，同步更新 `./SHARED_SPEC.md` 与双端对等的单元测试用例。
+- iOS（Xcode 26+）在 `Starfold-iOS/` 运行 `xcodebuild test -project Starfold.xcodeproj -scheme Starfold -destination 'platform=iOS,id=<设备 ID>'`
+- Android（JDK 17 或 21，SDK 35）在 `Starfold-Android/` 运行 `./gradlew testDebugUnitTest assembleDebug`
