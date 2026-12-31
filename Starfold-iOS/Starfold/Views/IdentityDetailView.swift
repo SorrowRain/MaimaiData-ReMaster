@@ -4,6 +4,10 @@ struct IdentityDetailRoute: Hashable {
     let identityId: String
 }
 
+private struct PlayerArchiveRoute: Hashable {
+    let identityId: String
+}
+
 struct IdentityDetailView: View {
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -39,6 +43,14 @@ struct IdentityDetailView: View {
             if let identity {
                 VStack(spacing: AppTheme.cardSpacing) {
                     summaryCard(identity)
+                    AppCard {
+                        AppInsetGroup {
+                            NavigationLink(value: PlayerArchiveRoute(identityId: normalizedId)) {
+                                AppInsetRow(icon: "chart.bar.fill", title: "游玩档案", subtitle: "Rating 走势、常玩谱面与成绩变化")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                     syncSection(identity)
                     channelsSection(identity)
                     b50NameSection(identity)
@@ -61,6 +73,9 @@ struct IdentityDetailView: View {
         .sensoryFeedback(.selection, trigger: store.activeIdentityId)
         .navigationTitle("档案详情")
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(for: PlayerArchiveRoute.self) { route in
+            PlayerArchiveView(identityId: route.identityId)
+        }
         .statusToast(toast)
         .onAppear {
             if let identity {

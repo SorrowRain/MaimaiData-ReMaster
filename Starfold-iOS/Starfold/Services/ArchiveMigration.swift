@@ -15,9 +15,7 @@ final class ArchiveMigration {
     private func ensureDirectory() throws {
         var url = root
         try files.createDirectory(at: url, withIntermediateDirectories: true)
-        guard try files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
-            throw Failure.unreadable
-        }
+        guard try directoryExists(url) else { throw Failure.unreadable }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try url.setResourceValues(values)
@@ -92,11 +90,44 @@ final class ArchiveMigration {
         return (bases.flatMap(matching), Array(matching("history_identity_\(owner).jsonl").reversed()))
     }
 
+    private func archiveNames(_ owner: String) throws -> Set<String> {
+        let names = Set(try contents(root).map(\.lastPathComponent))
+        guard !names.contains("reset"), !names.contains(owner + ".delete") else { throw Failure.unreadable }
+        return names
+    }
+
+    /// Only an absent directory is empty. A symlink or an inaccessible path must fail closed.
+    private func directoryExists(_ url: URL) throws -> Bool {
+        do {
+            guard try files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
+                throw Failure.unreadable
+            }
+            return true
+        } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { return false }
+    }
+
+    /// Publication, recovery and retirement of old files belong to the normal open path.
+    func openPublished(_ identityId: String) throws -> ArchiveDatabase? {
+        let owner = try checked(identityId)
+        let names: Set<String> = try directoryExists(root) ? archiveNames(owner) : []
+        let target = path(owner + ".sqlite")
+        guard names.contains(target.lastPathComponent) else {
+            guard !names.contains(where: { $0.hasPrefix(owner + ".") }) else { throw Failure.unreadable }
+            guard try directoryExists(directory) else { return nil }
+            let source = try legacy(owner)
+            guard source.scores.isEmpty, source.history.isEmpty else { throw Failure.unreadable }
+            return nil
+        }
+        guard names.contains(owner + ".ready") else { throw Failure.unreadable }
+        let db = try ArchiveDatabase(regularFile(target), create: false, readOnly: true)
+        _ = try verify(db, owner: owner, published: true, recover: false)
+        return db
+    }
+
     func open(_ identityId: String, create: Bool = false, recover: Bool = false) throws -> ArchiveDatabase? {
         let owner = try checked(identityId)
         try ensureDirectory()
-        let names = Set(try contents(root).map(\.lastPathComponent))
-        guard !names.contains("reset"), !names.contains(owner + ".delete") else { throw Failure.unreadable }
+        let names = try archiveNames(owner)
         let ready = owner + ".ready"
         let target = path(owner + ".sqlite")
         if !names.contains(target.lastPathComponent) {
@@ -111,6 +142,15 @@ final class ArchiveMigration {
         }
 
         let db = try ArchiveDatabase(regularFile(target), create: false)
+        let state = try verify(db, owner: owner, published: names.contains(ready), recover: recover)
+        checkedGenerations.insert(state.token)
+        if !names.contains(ready) { try marker(ready, state.token) }
+        if state.needsCleanup { cleanup(db, owner: owner) }
+        return db
+    }
+
+    private func verify(_ db: ArchiveDatabase, owner: String, published: Bool, recover: Bool) throws
+        -> (token: String, needsCleanup: Bool) {
         guard try db.scalar("PRAGMA user_version") == "1" else { throw Failure.unreadable }
         let rows = try db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive")
         guard rows.count == 1, rows[0][0] == owner, let generation = rows[0][1],
@@ -118,16 +158,15 @@ final class ArchiveMigration {
               rows[0][3] == "0" || rows[0][3] == "1" else { throw Failure.unreadable }
         let pending = rows[0][3] == "1"
         let token = owner + ":" + generation
-        if names.contains(ready), try String(contentsOf: regularFile(path(ready)), encoding: .utf8) != token {
+        if published, try String(contentsOf: regularFile(path(owner + ".ready")), encoding: .utf8) != token {
             throw Failure.unreadable
         }
-        if !checkedGenerations.contains(token) || !names.contains(ready) || pending {
+        if !checkedGenerations.contains(token) || !published || pending {
             guard try db.scalar("PRAGMA quick_check(1)") == "ok" else { throw Failure.unreadable }
-            checkedGenerations.insert(token)
         }
         // A crash can leave a durable marker but an unfinished cleanup. Verify the
         // published data again before removing the last recoverable legacy file.
-        if !names.contains(ready) || pending {
+        if !published || pending {
             try verifyHistory(db)
             if count >= 0 { _ = try RecordRepository.readScores(db) }
         }
@@ -137,9 +176,7 @@ final class ArchiveMigration {
             else { throw Failure.unreadable }
             guard recover else { throw Failure.corrupt }
         }
-        if !names.contains(ready) { try marker(ready, token) }
-        if count >= 0 && pending { cleanup(db, owner: owner) }
-        return db
+        return (token, count >= 0 && pending)
     }
 
     private func verifyHistory(_ db: ArchiveDatabase) throws {

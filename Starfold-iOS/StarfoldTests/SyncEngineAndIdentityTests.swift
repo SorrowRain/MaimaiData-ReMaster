@@ -1385,12 +1385,17 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         try store.save(reduced, for: PlayerIdentity(id: id), ticket: SyncGenerations().capture(id), mode: .full, time: 600,
                        observations: [sample], songs: [:])
         XCTAssertTrue(try store.loadHistory(for: PlayerIdentity(id: id)).isEmpty)
+        let pending = try store.loadPlayerArchive(PlayerIdentity(id: id))
+        XCTAssertTrue(pending.history.isEmpty)
         try store.prepare(PlayerIdentity(id: id), songs: songsById)
         try store.prepare(PlayerIdentity(id: id), songs: songsById)
         let entries = try store.loadHistory(for: PlayerIdentity(id: id))
         XCTAssertEqual(entries.map(\.timestampEpochMs), [500, 600])
         XCTAssertEqual(entries.map(\.isBadgeBaseline), [true, false])
         XCTAssertEqual(entries.map(\.cnRating), [914, 280])
+        let prepared = try store.loadPlayerArchive(PlayerIdentity(id: id))
+        XCTAssertEqual(prepared.history, entries)
+        XCTAssertEqual(prepared.changes, pending.changes)
         XCTAssertEqual(try store.load(PlayerIdentity(id: id)), reduced)
     }
 

@@ -16,11 +16,15 @@ import java.util.concurrent.CancellationException
  * transaction, atomic rename and independent cutover marker are durable, in that order. */
 internal class ArchiveMigration(
     private val directory: File,
-    private val connect: (File, Boolean) -> ArchiveDatabase
+    private val connect: (File, Boolean) -> ArchiveDatabase,
+    // Injected JVM connections use the same read-only SQL boundary.
+    private val connectReadOnly: (File) -> ArchiveDatabase = { file ->
+        connect(file, false).onOpen { it.run("PRAGMA query_only=ON") }
+    }
 ) {
     constructor(context: android.content.Context) : this(context.filesDir, { file, create ->
         AndroidArchiveDatabase(context, file, create)
-    })
+    }, ::ReadOnlyArchiveDatabase)
 
     private val root = File(directory, "ScoreArchives")
     private val checkedGenerations = hashSetOf<String>()
@@ -82,11 +86,38 @@ internal class ArchiveMigration(
         return Legacy(bases.flatMap(::matching), matching("history_identity_$owner.jsonl").asReversed())
     }
 
+    private fun archiveNames(owner: String): Set<String> {
+        val names = contents(root).mapTo(hashSetOf()) { it.name }
+        if ("reset" in names || "$owner.delete" in names) throw Failure.Unreadable()
+        return names
+    }
+
+    /** Publication, recovery and retirement of old files belong to the normal open path. */
+    fun openPublished(identityId: String): ArchiveDatabase? {
+        val owner = checked(identityId)
+        val names = when {
+            Files.notExists(root.toPath(), NOFOLLOW_LINKS) -> emptySet()
+            Files.isDirectory(root.toPath(), NOFOLLOW_LINKS) -> archiveNames(owner)
+            else -> throw Failure.Unreadable()
+        }
+        val target = path("$owner.sqlite")
+        if (target.name !in names) {
+            if (names.any { it.startsWith("$owner.") }) throw Failure.Unreadable()
+            if (Files.notExists(directory.toPath(), NOFOLLOW_LINKS)) return null
+            val source = legacy(owner)
+            if (source.scores.isNotEmpty() || source.history.isNotEmpty()) throw Failure.Unreadable()
+            return null
+        }
+        if ("$owner.ready" !in names) throw Failure.Unreadable()
+        return connectReadOnly(regularFile(target)).onOpen { db ->
+            verify(db, owner, published = true, recover = false)
+        }
+    }
+
     fun open(identityId: String, create: Boolean = false, recover: Boolean = false): ArchiveDatabase? {
         val owner = checked(identityId)
         ensureDirectory()
-        val names = contents(root).mapTo(hashSetOf()) { it.name }
-        if ("reset" in names || "$owner.delete" in names) throw Failure.Unreadable()
+        val names = archiveNames(owner)
         val ready = "$owner.ready"
         val target = path("$owner.sqlite")
         if (target.name !in names) {
@@ -99,41 +130,43 @@ internal class ArchiveMigration(
             Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
         }
 
-        val db = connect(regularFile(target), false)
-        try {
-            if (db.scalar("PRAGMA user_version") != "1") throw Failure.Unreadable()
-            val row = db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive").single()
-            val generation = row[1]!!
-            val count = row[2]!!.toInt()
-            if (row[0] != owner || checked(generation) != generation || (row[3] != "0" && row[3] != "1")) {
-                throw Failure.Unreadable()
-            }
-            val pending = row[3] == "1"
-            val token = "$owner:$generation"
-            if (ready in names && regularFile(path(ready)).readText() != token) throw Failure.Unreadable()
-            if (token !in checkedGenerations || ready !in names || pending) {
-                if (db.scalar("PRAGMA quick_check(1)") != "ok") throw Failure.Unreadable()
-                checkedGenerations.add(token)
-            }
-            // A crash can leave a durable marker but an unfinished cleanup. Verify the
-            // published data again before removing the last recoverable legacy file.
-            if (ready !in names || pending) {
-                verifyHistory(db)
-                if (count >= 0) RecordRepository.readScores(db)
-            }
-            if (count < 0) {
-                if (count != -1 || !pending || db.scalar("SELECT 1 FROM display_scores LIMIT 1") != null ||
-                    db.scalar("SELECT 1 FROM legacy_files WHERE name NOT GLOB 'history_identity_*' AND damaged>0 LIMIT 1") != "1"
-                ) throw Failure.Unreadable()
-                if (!recover) throw Failure.Corrupt()
-            }
-            if (ready !in names) marker(ready, token)
-            if (count >= 0 && pending) cleanup(db, owner)
-            return db
-        } catch (error: Throwable) {
-            db.close()
-            throw error
+        return connect(regularFile(target), false).onOpen { db ->
+            val state = verify(db, owner, ready in names, recover)
+            checkedGenerations.add(state.token)
+            if (ready !in names) marker(ready, state.token)
+            if (state.needsCleanup) cleanup(db, owner)
         }
+    }
+
+    private data class Verified(val token: String, val needsCleanup: Boolean)
+
+    private fun verify(db: ArchiveDatabase, owner: String, published: Boolean, recover: Boolean): Verified {
+        if (db.scalar("PRAGMA user_version") != "1") throw Failure.Unreadable()
+        val row = db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive").single()
+        val generation = row[1]!!
+        val count = row[2]!!.toInt()
+        if (row[0] != owner || checked(generation) != generation || (row[3] != "0" && row[3] != "1")) {
+            throw Failure.Unreadable()
+        }
+        val pending = row[3] == "1"
+        val token = "$owner:$generation"
+        if (published && regularFile(path("$owner.ready")).readText() != token) throw Failure.Unreadable()
+        if (token !in checkedGenerations || !published || pending) {
+            if (db.scalar("PRAGMA quick_check(1)") != "ok") throw Failure.Unreadable()
+        }
+        // A crash can leave a durable marker but an unfinished cleanup. Verify the
+        // published data again before removing the last recoverable legacy file.
+        if (!published || pending) {
+            verifyHistory(db)
+            if (count >= 0) RecordRepository.readScores(db)
+        }
+        if (count < 0) {
+            if (count != -1 || !pending || db.scalar("SELECT 1 FROM display_scores LIMIT 1") != null ||
+                db.scalar("SELECT 1 FROM legacy_files WHERE name NOT GLOB 'history_identity_*' AND damaged>0 LIMIT 1") != "1"
+            ) throw Failure.Unreadable()
+            if (!recover) throw Failure.Corrupt()
+        }
+        return Verified(token, count >= 0 && pending)
     }
 
     private fun verifyHistory(db: ArchiveDatabase) {
@@ -268,5 +301,15 @@ internal class ArchiveMigration(
         }
         for (file in contents(root)) if (file.name != "reset") remove(file)
         remove(path("reset"))
+    }
+}
+
+private inline fun ArchiveDatabase.onOpen(block: (ArchiveDatabase) -> Unit): ArchiveDatabase {
+    try {
+        block(this)
+        return this
+    } catch (error: Throwable) {
+        close()
+        throw error
     }
 }

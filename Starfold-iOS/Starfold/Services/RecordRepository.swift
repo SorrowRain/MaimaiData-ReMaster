@@ -111,6 +111,14 @@ final class RecordRepository: @unchecked Sendable {
         }
     }
 
+    func loadPlayerArchive(_ identity: PlayerIdentity) throws -> PlayerArchiveSnapshot {
+        try serialized {
+            guard let db = try storage.openPublished(identity.id) else { return .empty }
+            try validate(db, identity: identity)
+            return try PlayerArchiveReader.read(db, identity: identity)
+        }
+    }
+
     func prepare(_ identity: PlayerIdentity, songs: [Int: SongData]) throws {
         try serialized {
             guard let db = try storage.open(identity.id), !songs.isEmpty else { return }
@@ -172,6 +180,9 @@ final class RecordRepository: @unchecked Sendable {
                 }
             }
             if recovering { storage.cleanup(db, owner: owner) }
+            // Index creation is a separate SQLite transaction. A full disk may prevent
+            // this optimization, but must never roll back or mask the score commit.
+            try? db.run(ArchiveSQL.indexScoreEnds)
             return records
         }
     }

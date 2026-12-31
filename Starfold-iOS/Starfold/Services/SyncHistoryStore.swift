@@ -6,10 +6,11 @@ enum SyncHistoryStore {
     static let limit = 100
     private static let rules = "cn-b50-2027-ap1-v1"
 
-    static func read(_ db: ArchiveDatabase, owner: String) throws -> [SyncHistoryEntry] {
+    static func read(_ db: ArchiveDatabase, owner: String, validRatingsOnly: Bool = false) throws -> [SyncHistoryEntry] {
+        let condition = validRatingsOnly ? "cn>=0 AND b35>=0 AND b15>=0" : "cn IS NOT NULL"
         let rows = try db.rows("""
             SELECT observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline FROM batches
-            WHERE cn IS NOT NULL ORDER BY seq DESC LIMIT ?
+            WHERE \(condition) ORDER BY seq DESC LIMIT ?
             """, [limit])
         return try rows.reversed().map { row in
             guard let time = Int64(row[0] ?? ""), let mode = SyncMode(rawValue: row[1] ?? ""),

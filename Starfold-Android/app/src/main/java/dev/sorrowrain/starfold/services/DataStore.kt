@@ -1448,12 +1448,23 @@ class DataStore(context: Context) {
         }
     }
 
+    // A committed sync, completed migration or rating backfill need not change identity metadata.
+    internal var archiveRevisions by mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+
+    private fun didUpdateArchive(id: String) {
+        if (credentialStoreLoadFailed || identities.none { it.id == id }) return
+        archiveRevisions = archiveRevisions.filterKeys { key -> identities.any { it.id == key } } +
+            (id to ((archiveRevisions[id] ?: 0) + 1))
+    }
+
     private fun prepareArchives(songs: Map<Int, SongData>) {
         if (credentialStoreLoadFailed) return
         val players = identities
         storeScope.launch(Dispatchers.IO) {
             for (player in players) {
                 runCatchingCancellable { recordRepository.prepare(player, songs) }
+                    .onSuccess { withContext(Dispatchers.Main.immediate) { didUpdateArchive(player.id) } }
                     .onFailure { SyncDiagnostics.record(operation = "archive", message = "档案迁移或历史补算未完成，已保留原数据") }
             }
         }
@@ -3253,6 +3264,23 @@ class DataStore(context: Context) {
 
     private fun pureCNSongsLookup(): Map<Int, SongData> = cnSongsById
 
+    // A profile can be opened without switching the active player or catalog.
+    internal val archiveSongs: Map<Int, SongData> get() = cnSongsById
+
+    internal suspend fun playerArchive(identityId: String): PlayerArchiveSnapshot = withContext(Dispatchers.Main.immediate) {
+        val id = identityId.lowercase(Locale.ROOT)
+        if (credentialStoreLoadFailed) throw RecordRepository.Failure.Unreadable()
+        val identity = identities.firstOrNull { it.id == id } ?: throw RecordRepository.Failure.Unreadable()
+        val permit = coordinator.generations.capture(id)
+        val snapshot = withContext(Dispatchers.IO) {
+            permit.check(id)
+            recordRepository.loadPlayerArchive(identity)
+        }
+        permit.check(id)
+        if (credentialStoreLoadFailed || identity !in identities) throw CancellationException("档案已变更")
+        snapshot
+    }
+
     private fun scoreImportSongLookup(): Map<Int, SongData> {
         val merged = HashMap<Int, SongData>(songsById.size + cnSongsById.size)
         merged.putAll(songsById)
@@ -3286,6 +3314,7 @@ class DataStore(context: Context) {
         val catalog = cnSongsById
         val committed = withContext(Dispatchers.IO) {
             recordRepository.save(fetched, player, permit, syncMode, syncedAt, observations, catalog, hasMemoryRecords)
+                .also { storeScope.launch { didUpdateArchive(lower) } }
         }
         if (catalog.isEmpty() && cnSongsById.isNotEmpty()) prepareArchives(cnSongsById)
         updateIdentity(lower) { identity ->

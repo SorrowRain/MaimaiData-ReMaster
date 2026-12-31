@@ -131,6 +131,9 @@ data class RouteIdentityDetail(
 )
 
 @Serializable
+private data class RoutePlayerArchive(val identityId: String)
+
+@Serializable
 data object RouteCatalogDataSettings
 
 @Serializable
@@ -418,8 +421,13 @@ fun MainTabView() {
                 val route = backStackEntry.toRoute<RouteIdentityDetail>()
                 IdentityDetailScreen(
                     identityId = route.identityId,
+                    onOpenArchive = { navController.navigate(RoutePlayerArchive(route.identityId)) },
                     onBack = navigateBack
                 )
+            }
+
+            composable<RoutePlayerArchive> { entry ->
+                PlayerArchiveScreen(entry.toRoute<RoutePlayerArchive>().identityId, onBack = navigateBack)
             }
 
             composable<RouteCatalogDataSettings> {

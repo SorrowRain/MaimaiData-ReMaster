@@ -115,6 +115,13 @@ internal class RecordRepository private constructor(private val storage: Archive
         }.orEmpty()
     }
 
+    fun loadPlayerArchive(identity: PlayerIdentity): PlayerArchiveSnapshot = serialized {
+        storage.openPublished(identity.id)?.use { db ->
+            validate(db, identity)
+            PlayerArchiveReader.read(db, identity)
+        } ?: PlayerArchiveSnapshot.empty
+    }
+
     fun prepare(identity: PlayerIdentity, songs: Map<Int, SongData>) {
         serialized {
             storage.open(identity.id)?.use { db ->
@@ -172,6 +179,12 @@ internal class RecordRepository private constructor(private val storage: Archive
                 if (revision != null) SyncHistoryStore.complete(db, seq, records, songs, revision)
             }
             if (recovering) storage.cleanup(db, owner)
+            // A separate autocommit keeps index creation off the score transaction.
+            try {
+                db.run(ArchiveSQL.indexScoreEnds)
+            } catch (_: Exception) {
+                // Scores are already durable. Retry the optional index on the next sync.
+            }
             records
         }
     }

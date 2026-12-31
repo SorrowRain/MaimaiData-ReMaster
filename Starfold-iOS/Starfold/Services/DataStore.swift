@@ -1363,14 +1363,27 @@ final class DataStore {
         }.value
     }
 
+    // A committed sync, completed migration or rating backfill need not change identity metadata.
+    private(set) var archiveRevisions = [String: Int]()
+
+    private func didUpdateArchive(_ id: String) {
+        guard !credentialStoreLoadFailed, identities.contains(where: { $0.id == id }) else { return }
+        archiveRevisions = archiveRevisions.filter { key, _ in identities.contains { $0.id == key } }
+        archiveRevisions[id, default: 0] &+= 1
+    }
+
     private func prepareArchives(songs: [Int: SongData]) {
         guard !credentialStoreLoadFailed else { return }
         let players = identities
         let repository = recordRepository
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .utility) { [weak self] in
             for player in players {
-                do { try repository.prepare(player, songs: songs) }
-                catch { SyncDiagnostics.shared.record(operation: "archive", message: "档案迁移或历史补算未完成，已保留原数据") }
+                do {
+                    try repository.prepare(player, songs: songs)
+                    await self?.didUpdateArchive(player.id)
+                } catch {
+                    SyncDiagnostics.shared.record(operation: "archive", message: "档案迁移或历史补算未完成，已保留原数据")
+                }
             }
         }
     }
@@ -2935,6 +2948,27 @@ final class DataStore {
         cnSongsById
     }
 
+    // The profile being inspected can differ from the active one. Never use
+    // the current player's in-memory scores or the selected overseas catalog.
+    var archiveSongs: [Int: SongData] { cnSongsById }
+
+    func playerArchive(for identityId: String) async throws -> PlayerArchiveSnapshot {
+        let id = identityId.lowercased()
+        guard !credentialStoreLoadFailed, let identity = identities.first(where: { $0.id == id }) else {
+            throw RecordRepository.Failure.unreadable
+        }
+        let permit = coordinator.generations.capture(id)
+        let repository = recordRepository
+        let snapshot = try await Task.detached(priority: .userInitiated) {
+            try permit.check(id)
+            return try repository.loadPlayerArchive(identity)
+        }.value
+        try Task.checkCancellation()
+        try permit.check(id)
+        guard !credentialStoreLoadFailed, identities.contains(identity) else { throw CancellationError() }
+        return snapshot
+    }
+
     private func scoreImportSongLookup() -> [Int: SongData] {
         var map = songsById
         if !cnSongsById.isEmpty {
@@ -2973,6 +3007,7 @@ final class DataStore {
             try repository.save(fetched, for: player, ticket: current, mode: syncMode, time: syncedAt,
                                 observations: observations, songs: catalog, hasMemoryRecords: hasMemoryRecords)
         }.value
+        didUpdateArchive(lower)
         if catalog.isEmpty && !cnSongsById.isEmpty { prepareArchives(songs: cnSongsById) }
         try updateSyncedIdentity(lower) { identity in
             update(&identity)

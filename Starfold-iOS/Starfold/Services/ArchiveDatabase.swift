@@ -9,14 +9,17 @@ struct ArchiveDatabase {
     private let queue: DatabaseQueue
     private let transactionDB: Database?
 
-    init(_ url: URL, create: Bool) throws {
+    init(_ url: URL, create: Bool, readOnly: Bool = false) throws {
         guard create || FileManager.default.fileExists(atPath: url.path) else {
             throw RecordRepository.Failure.unreadable
         }
         var config = Configuration()
+        config.readonly = readOnly
         config.busyMode = .timeout(2.5)
         config.foreignKeysEnabled = true
-        config.prepareDatabase { db in try db.execute(sql: "PRAGMA synchronous=FULL") }
+        if !readOnly {
+            config.prepareDatabase { db in try db.execute(sql: "PRAGMA synchronous=FULL") }
+        }
         queue = try DatabaseQueue(path: url.path, configuration: config)
         transactionDB = nil
     }
@@ -78,6 +81,9 @@ struct ArchiveDatabase {
 }
 
 enum ArchiveSQL {
+    // Existing v1 archives acquire this optional index only after a successful score commit.
+    static let indexScoreEnds = "CREATE INDEX IF NOT EXISTS score_end_sequence ON display_scores(end_seq)"
+
     static let schema = [
         "CREATE TABLE archive(owner TEXT PRIMARY KEY, generation TEXT NOT NULL, current_count INTEGER NOT NULL, cleanup_pending INTEGER NOT NULL)",
         "CREATE TABLE legacy_files(name TEXT PRIMARY KEY, valid INTEGER NOT NULL, damaged INTEGER NOT NULL, baselines INTEGER NOT NULL)",

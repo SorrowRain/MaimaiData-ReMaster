@@ -2,6 +2,7 @@ package dev.sorrowrain.starfold.services
 
 import android.content.Context
 import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
@@ -80,13 +81,7 @@ internal class AndroidArchiveDatabase(context: Context, file: File, create: Bool
         if (args.isEmpty()) db.execSQL(sql) else db.execSQL(sql, args)
     }
 
-    override fun rows(sql: String, vararg args: String) = db.query(sql, args).use { cursor ->
-        buildList {
-            while (cursor.moveToNext()) add(List(cursor.columnCount) {
-                if (cursor.getType(it) == Cursor.FIELD_TYPE_FLOAT) cursor.getDouble(it).toString() else cursor.getString(it)
-            })
-        }
-    }
+    override fun rows(sql: String, vararg args: String) = db.query(sql, args).readRows()
 
     override fun begin() = db.beginTransaction()
     override fun commit() {
@@ -97,7 +92,33 @@ internal class AndroidArchiveDatabase(context: Context, file: File, create: Bool
     override fun close() = helper.close()
 }
 
+/** A helper's readableDatabase can open writable and run migrations. The platform
+ * default corruption handler also deletes files, so explicitly fail closed here. */
+internal class ReadOnlyArchiveDatabase(file: File) : ArchiveDatabase {
+    private val db = SQLiteDatabase.openDatabase(
+        file.absolutePath, null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+    ) { throw RecordRepository.Failure.Unreadable() }
+
+    override fun rows(sql: String, vararg args: String) = db.rawQuery(sql, args).readRows()
+    override fun run(sql: String, vararg args: Any?) = throw RecordRepository.Failure.Unreadable()
+    override fun begin() = throw RecordRepository.Failure.Unreadable()
+    override fun commit() = throw RecordRepository.Failure.Unreadable()
+    override fun rollback() = throw RecordRepository.Failure.Unreadable()
+    override fun close() = db.close()
+}
+
+private fun Cursor.readRows() = use { cursor ->
+    buildList {
+        while (cursor.moveToNext()) add(List(cursor.columnCount) {
+            if (cursor.getType(it) == Cursor.FIELD_TYPE_FLOAT) cursor.getDouble(it).toString() else cursor.getString(it)
+        })
+    }
+}
+
 internal object ArchiveSQL {
+    // Existing v1 archives acquire this optional index only after a successful score commit.
+    const val indexScoreEnds = "CREATE INDEX IF NOT EXISTS score_end_sequence ON display_scores(end_seq)"
+
     val schema = listOf(
         "CREATE TABLE archive(owner TEXT PRIMARY KEY, generation TEXT NOT NULL, current_count INTEGER NOT NULL, cleanup_pending INTEGER NOT NULL)",
         "CREATE TABLE legacy_files(name TEXT PRIMARY KEY, valid INTEGER NOT NULL, damaged INTEGER NOT NULL, baselines INTEGER NOT NULL)",
