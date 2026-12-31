@@ -54,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -115,6 +116,7 @@ import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.RatingCalculator
 import dev.sorrowrain.starfold.models.ResolvedChart
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.bridges.PhotoPreviewDialog
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.RatingGainTier
@@ -384,9 +386,10 @@ fun SongDetailScreen(
     }
 
     if (showSongCardPreview) {
+        // Match the iOS sheet's snapshot while the catalog updates in the background.
         SongCardPreviewDialog(
-            song = song,
-            initialChartIndex = activeChart?.index ?: song.resolvedCharts.lastOrNull()?.index ?: 0,
+            song = remember(song.id) { song },
+            initialChartIndex = remember(song.id) { activeChart?.index ?: song.resolvedCharts.lastOrNull()?.index ?: 0 },
             onDismiss = { showSongCardPreview = false },
             onSavedToast = { msg -> toastState.show(msg) },
             onError = { err -> errorMessage = err }
@@ -415,7 +418,8 @@ private fun SongHeroHeaderCard(
     val bpm = if (song.basicInfo.bpm > 0) song.basicInfo.bpm.toString() else "—"
     val category = MaimaiConstants.shortGenreDisplayName(song.basicInfo.genre)
     val id = song.id.takeIf { song.numericId > 0 }
-    var ambientCover by remember(song.id, song.coverCacheKey) { mutableStateOf<Bitmap?>(null) }
+    val revision by CatalogAssetChanges.coverRevision.collectAsState()
+    var ambientCover by remember(song.id, song.remoteCoverName, song.preferRemoteCover, revision) { mutableStateOf<Bitmap?>(null) }
 
     Box(
         modifier = Modifier
@@ -635,6 +639,17 @@ private fun difficultyLongName(difficulty: DifficultyType): String = when (diffi
     DifficultyType.UNKNOWN -> "?"
 }
 
+// Key retries by the last miss so incoming revisions never interrupt a render in progress.
+internal data class SongCardPreviewRequest(val index: Int, val retryAfter: Long?)
+
+internal fun songCardPreviewRequest(
+    selectedIndex: Int, renderedIndex: Int?, missingRevision: Long?, coverRevision: Long
+): SongCardPreviewRequest? = when {
+    selectedIndex != renderedIndex -> SongCardPreviewRequest(selectedIndex, null)
+    missingRevision != null && missingRevision != coverRevision -> SongCardPreviewRequest(selectedIndex, missingRevision)
+    else -> null
+}
+
 @Composable
 private fun SongCardPreviewDialog(
     song: SongData,
@@ -647,7 +662,7 @@ private fun SongCardPreviewDialog(
     val context = LocalContext.current
     val chartsDesc = remember(song) { song.resolvedCharts.reversed() }
 
-    val fitDiffs = remember(song.id, store.chartStats) {
+    val fitDiffs = remember(song.id) {
         if (!song.isUtage && song.numericId > 0) {
             val map = HashMap<Int, Double>()
             store.chartStats[song.numericId]?.forEachIndexed { idx, entry ->
@@ -661,32 +676,33 @@ private fun SongCardPreviewDialog(
 
     var selectedChartIndex by rememberSaveable(song.id, initialChartIndex) { mutableIntStateOf(initialChartIndex) }
     val region = store.serverRegion
-    var renderedCard by remember(song, region, fitDiffs) { mutableStateOf<SongCardRenderer.RenderResult?>(null) }
-    var notice by remember(song.id) { mutableStateOf<String?>(null) }
+    val revision = CatalogAssetChanges.coverRevision.collectAsState().value
+    var renderedCard by remember(song, region) { mutableStateOf<SongCardRenderer.RenderResult?>(null) }
+    var missingRevision by remember(song, region) { mutableStateOf<Long?>(null) }
+    val request = songCardPreviewRequest(selectedChartIndex, renderedCard?.renderedChartIndex, missingRevision, revision)
 
-    val requestedIndex = selectedChartIndex
-    LaunchedEffect(song, requestedIndex, region, fitDiffs) {
+    LaunchedEffect(song, region, request) {
+        if (request == null) return@LaunchedEffect
+        val requestedIndex = request.index
         val previous = renderedCard
-        if (previous?.renderedChartIndex == requestedIndex) return@LaunchedEffect
         try {
             val result = SongCardRenderer.render(
                 context = context,
                 song = song,
                 selectedChartIndex = requestedIndex,
                 region = region,
-                fitDiffsByIndex = fitDiffs,
-                preloadedCover = previous?.coverImage
+                fitDiffsByIndex = fitDiffs
             )
             if (requestedIndex != selectedChartIndex) return@LaunchedEffect
             // Published bitmaps can still be in use by Compose or an in-flight share/save.
             // Drop the reference and let the last consumer release the pixels.
+            missingRevision = if (result.usedFallbackCover) revision else null
+            if (request.retryAfter != null && result.usedFallbackCover) return@LaunchedEffect
             renderedCard = result
-            if (result.usedFallbackCover && notice == null) {
-                notice = "封面加载超时，已使用占位图"
-            }
         } catch (err: Throwable) {
             if (err is kotlinx.coroutines.CancellationException) throw err
             if (requestedIndex != selectedChartIndex) return@LaunchedEffect
+            if (request.retryAfter != null) missingRevision = revision
             if (previous == null) onDismiss() else selectedChartIndex = previous.renderedChartIndex
             onError(err.message ?: "生成曲目卡片失败")
         }
@@ -700,7 +716,7 @@ private fun SongCardPreviewDialog(
         fileNamePrefix = prefix,
         onDismiss = onDismiss,
         renderProgress = if (prefix == null && renderedCard != null) "切换难度…" else null,
-        notice = notice,
+        notice = if (renderedCard?.usedFallbackCover == true) "封面加载超时，已使用占位图" else null,
         bottomAccessory = if (chartsDesc.size > 1) {
             {
                 PreviewDifficultyPicker(

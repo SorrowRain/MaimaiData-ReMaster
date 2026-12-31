@@ -329,7 +329,7 @@ struct SongCoverBadgeView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)
         ZStack(alignment: .bottomTrailing) {
-            CoverImageView(song: song, displaySize: size.dimension, onAmbientCover: onAmbientCover)
+            CoverImageView(song: song, upgradeToOriginal: size == .hero, onAmbientCover: onAmbientCover)
                 .frame(width: size.dimension, height: size.dimension)
                 .clipShape(shape)
                 .overlay(
@@ -350,9 +350,11 @@ struct SongCoverBadgeView: View {
 struct PlayerAvatarView: View {
     let identity: PlayerIdentity?
 
-    @State private var image: UIImage?
+    @ObservedObject var assetChanges = CatalogAssetChanges.shared
+    @State private var loadedIcon: (key: CatalogImageRequest<Int?>, image: UIImage)?
 
     var body: some View {
+        let key = CatalogImageRequest(identity: identity?.resolvedIconId, revision: assetChanges.iconRevision)
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous)
         ZStack {
             shape.fill(AppTheme.accent.opacity(0.12))
@@ -367,8 +369,8 @@ struct PlayerAvatarView: View {
                     .foregroundStyle(AppTheme.accentText)
             }
 
-            if let image {
-                Image(uiImage: image)
+            if let loadedIcon, loadedIcon.key == key {
+                Image(uiImage: loadedIcon.image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
                     .frame(width: 48, height: 48)
@@ -379,20 +381,15 @@ struct PlayerAvatarView: View {
         .frame(width: 48, height: 48)
         .clipShape(shape)
         .accessibilityHidden(true)
-        .task(id: identity?.resolvedIconId) {
+        .task(id: key) {
             guard !Task.isCancelled else { return }
-            guard let iconId = identity?.resolvedIconId, iconId > 0 else {
-                image = nil
+            guard let iconId = key.identity, iconId > 0 else {
+                loadedIcon = nil
                 return
             }
-            if let mem = CoverImageCache.shared.cachedMemoryPlayerIcon(for: iconId) {
-                image = mem
-                return
-            }
-            image = nil
             let fetched = await CoverImageCache.shared.loadPlayerIcon(iconId: iconId)
             guard !Task.isCancelled else { return }
-            image = fetched
+            loadedIcon = fetched.map { (key, $0) }
         }
     }
 }

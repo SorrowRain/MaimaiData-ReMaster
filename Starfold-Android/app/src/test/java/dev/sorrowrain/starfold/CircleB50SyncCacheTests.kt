@@ -269,15 +269,12 @@ class CircleB50SyncCacheTests {
     fun testCoverThumbnailsKeepExportCacheKeysSeparate() {
         val key = "jacket_remote_sample"
         assertEquals(key, CoverImageManager.coverMemoryKey(key, 0))
-        assertFalse(CoverImageManager.coverMemoryKey(key, null) == key)
         assertFalse(CoverImageManager.coverMemoryKey(key, 200) == key)
         assertFalse(CoverImageManager.coverMemoryKey(key, 200) == CoverImageManager.coverMemoryKey(key, 336))
     }
 
     @Test
-    fun testCoverImageManagerPlateAndIconKeysAndURLs() {
-        assertEquals("player_plate_550101", CoverImageManager.playerPlateCacheKey(550101))
-        assertEquals("player_icon_42", CoverImageManager.playerIconCacheKey(42))
+    fun testCoverImageManagerPlateAndIconFallbackURLs() {
         assertEquals(
             listOf("https://assets2.lxns.net/maimai/plate/550101.png"),
             CoverImageManager.playerPlateURLs(550101)
@@ -286,8 +283,6 @@ class CircleB50SyncCacheTests {
             listOf("https://assets2.lxns.net/maimai/icon/42.png"),
             CoverImageManager.playerIconURLs(42)
         )
-        // Keys must stay isolated from each other and from song covers.
-        assertFalse(CoverImageManager.playerPlateCacheKey(42) == CoverImageManager.playerIconCacheKey(42))
     }
 
     // MARK: - TrophyMetadataCache persistence

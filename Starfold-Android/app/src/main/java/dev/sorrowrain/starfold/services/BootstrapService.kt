@@ -6,12 +6,12 @@ import android.util.AtomicFile
 import dev.sorrowrain.starfold.BuildConfig
 import dev.sorrowrain.starfold.models.AppReleaseInfo
 import dev.sorrowrain.starfold.models.VersionString
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -30,6 +30,35 @@ import java.time.ZoneOffset
 import java.time.temporal.IsoFields
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+
+/** The first resume belongs to the cold launch. Only later resumes use the two-hour interval. */
+internal enum class AppBootstrapPhase {
+    IDLE, STARTING, READY;
+
+    fun foregroundUpdateDue(lastCheckMs: Long, nowMs: Long): Boolean =
+        this == READY && (lastCheckMs <= 0L || nowMs - lastCheckMs !in 0L until TimeUnit.HOURS.toMillis(2))
+}
+
+/** Announcements and the update check share one result, including its online provenance. */
+internal class BootstrapRequest<T : Any>(private val fetch: suspend () -> T) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var pending: Deferred<T>? = null
+
+    suspend fun refresh(cached: () -> T?): T {
+        val task = synchronized(this) {
+            pending?.takeUnless { it.isCompleted } ?: run {
+                cached()?.let { return it }
+                scope.async { fetch() }.also { next ->
+                    pending = next
+                    next.invokeOnCompletion {
+                        synchronized(this) { if (pending === next) pending = null }
+                    }
+                }
+            }
+        }
+        return task.await()
+    }
+}
 
 @Serializable
 data class BootstrapPayload(
@@ -83,7 +112,7 @@ class BootstrapService(
     data class ReleaseCheck(val release: AppReleaseInfo, val source: ReleaseSource)
 
     private val cacheFile = AtomicFile(File(directory, "bootstrap_envelope_v1.json"))
-    private val mutex = Mutex()
+    private val request = BootstrapRequest { fetch() }
     private val client = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build()
     @Volatile private var cached: Cached? = loadVerifiedDisk()
 
@@ -109,12 +138,12 @@ class BootstrapService(
 
     private suspend fun refresh(force: Boolean, maxCacheAgeSec: Long = 21_600): Refresh {
         if (!config.isConfigured) return Refresh(null, confirmedOnline = false)
-        return mutex.withLock {
+        return request.refresh {
             val elapsed = System.currentTimeMillis() - prefs.getLong(PreferenceKeys.bootstrapLastCheck, 0L)
             val current = cached
             if (!force && current != null && elapsed >= 0 && elapsed / 1000 < maxCacheAgeSec) {
                 Refresh(current.payload, confirmedOnline = false)
-            } else withContext(Dispatchers.IO) { fetch() }
+            } else null
         }
     }
 

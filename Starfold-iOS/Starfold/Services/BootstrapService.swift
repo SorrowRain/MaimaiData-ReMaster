@@ -1,5 +1,17 @@
 import Foundation
 
+/// The first active event belongs to the cold launch. Later events use the last
+/// successful check, even when the app was backgrounded during initialization.
+enum AppBootstrapPhase {
+    case idle, starting, ready
+
+    func foregroundUpdateDue(lastCheck: TimeInterval?, now: TimeInterval) -> Bool {
+        guard self == .ready else { return false }
+        guard let lastCheck, lastCheck > 0 else { return true }
+        return !(0..<(2 * 3600.0)).contains(now - lastCheck)
+    }
+}
+
 struct BootstrapPayload: Decodable {
     var minSupportedVersion: String? = nil
     var disabledFeatures: [String] = []

@@ -6,14 +6,11 @@ import dev.sorrowrain.starfold.models.ProjectLinks
 import dev.sorrowrain.starfold.models.ChartStatsResponse
 import dev.sorrowrain.starfold.models.DivingFishUploadRecordDTO
 import dev.sorrowrain.starfold.models.LXNSAPIEnvelope
-import dev.sorrowrain.starfold.models.LXNSAliasListResponse
 import dev.sorrowrain.starfold.models.LXNSConfiguration
 import dev.sorrowrain.starfold.models.LXNSOAuthErrorResponse
 import dev.sorrowrain.starfold.models.LXNSOAuthTokenResponse
-import dev.sorrowrain.starfold.models.LXNSPlateListResponse
 import dev.sorrowrain.starfold.models.LXNSPlayer
 import dev.sorrowrain.starfold.models.LXNSScore
-import dev.sorrowrain.starfold.models.LXNSSongListResponse
 import dev.sorrowrain.starfold.models.LXNSUploadScoreDTO
 import dev.sorrowrain.starfold.models.LXNSUploadScoresRequest
 import dev.sorrowrain.starfold.models.LXNSUserInfo
@@ -23,10 +20,16 @@ import dev.sorrowrain.starfold.models.SyncBackendBindRequest
 import dev.sorrowrain.starfold.models.SyncBackendErrorEnvelope
 import dev.sorrowrain.starfold.models.SyncBackendFullRequest
 import dev.sorrowrain.starfold.models.SyncBackendResponse
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -161,11 +164,6 @@ object MaimaiAPI {
         .callTimeout(60, TimeUnit.SECONDS)
         .build()
 
-    data class RawZetarakuCatalog(
-        val rawBytes: ByteArray,
-        val catalog: ZetarakuCatalog
-    )
-
     data class RawChartStats(
         val rawBytes: ByteArray,
         val stats: ChartStatsResponse
@@ -176,68 +174,24 @@ object MaimaiAPI {
         val scores: List<LXNSScore>
     )
 
-    // 1. CN Public Catalog, Aliases & Plates (LXNS Official Public API)
-
-    suspend fun fetchLXNSSongCatalog(): LXNSSongListResponse {
-        val bytes = performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/song/list?notes=true")
-        return withContext(Dispatchers.Default) {
-            json.decodeFromString(bytes.toString(Charsets.UTF_8))
+    // Public catalog origins, only used when a signed projection is unavailable.
+    internal suspend fun fetchPublicData(key: CatalogSync.Key): ByteArray {
+        val url = when (key) {
+            CatalogSync.Key.SONGS -> return performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/song/list?notes=true")
+            CatalogSync.Key.ALIASES -> return performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/alias/list")
+            CatalogSync.Key.PLATE -> return performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/plate/list")
+            CatalogSync.Key.ZETARAKU -> ZETARAKU_DATA_URL
+            CatalogSync.Key.DXRATING -> DX_DATA_URL
+            CatalogSync.Key.STATS -> "$DIVING_FISH_BASE/api/maimaidxprober/chart_stats"
+            CatalogSync.Key.MUSIC -> "$DIVING_FISH_BASE/api/maimaidxprober/music_data"
         }
-    }
-
-    suspend fun fetchLXNSAliases(): LXNSAliasListResponse {
-        val bytes = performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/alias/list")
-        return withContext(Dispatchers.Default) {
-            json.decodeFromString(bytes.toString(Charsets.UTF_8))
-        }
-    }
-
-    suspend fun fetchLXNSPlates(): LXNSPlateListResponse {
-        val bytes = performLXNSGetWithRetry("${LXNSConfiguration.API_BASE}/maimai/plate/list")
-        return withContext(Dispatchers.Default) {
-            json.decodeFromString(bytes.toString(Charsets.UTF_8))
-        }
-    }
-
-    // 2. JP / INTL Catalog & Diving-Fish Fit Stats
-
-    suspend fun fetchZetarakuCatalog(): RawZetarakuCatalog {
+        val divingFish = key == CatalogSync.Key.STATS || key == CatalogSync.Key.MUSIC
         val request = Request.Builder()
-            .url(ZETARAKU_DATA_URL)
-            .header("User-Agent", APP_USER_AGENT)
+            .url(url)
+            .header("User-Agent", if (divingFish) DIVING_FISH_UA else APP_USER_AGENT)
             .get()
             .build()
-        val (_, bytes) = executeAndRead(request, validate2xx = true)
-        val decoded = withContext(Dispatchers.Default) {
-            json.decodeFromString<ZetarakuCatalog>(bytes.toString(Charsets.UTF_8))
-        }
-        return RawZetarakuCatalog(rawBytes = bytes, catalog = decoded)
-    }
-
-    suspend fun fetchDXDataIdMap(): DXDataIdMap {
-        val request = Request.Builder()
-            .url(DX_DATA_URL)
-            .header("User-Agent", APP_USER_AGENT)
-            .get()
-            .build()
-        val (_, bytes) = executeAndRead(request, validate2xx = true)
-        return withContext(Dispatchers.Default) {
-            val rawCatalog = json.decodeFromString<DXDataRawCatalog>(bytes.toString(Charsets.UTF_8))
-            DXDataIdMap.extract(rawCatalog)
-        }
-    }
-
-    suspend fun fetchChartStats(): RawChartStats {
-        val request = Request.Builder()
-            .url("$DIVING_FISH_BASE/api/maimaidxprober/chart_stats")
-            .header("User-Agent", DIVING_FISH_UA)
-            .get()
-            .build()
-        val (_, bytes) = executeAndRead(request, validate2xx = true)
-        val decoded = withContext(Dispatchers.Default) {
-            json.decodeFromString<ChartStatsResponse>(bytes.toString(Charsets.UTF_8))
-        }
-        return RawChartStats(rawBytes = bytes, stats = decoded)
+        return executeAndRead(request, validate2xx = true).second
     }
 
     // 3. Diving-Fish Authentication & Full Records
@@ -639,25 +593,19 @@ object MaimaiAPI {
 
     // 6. Third-Party Prober Writeback & Diving-Fish Titles
 
-    suspend fun fetchDivingFishMusicTitles(): Map<Int, String> {
-        val request = Request.Builder()
-            .url("$DIVING_FISH_BASE/api/maimaidxprober/music_data")
-            .header("User-Agent", DIVING_FISH_UA)
-            .get()
-            .build()
-        val (_, bytes) = executeAndRead(request, validate2xx = true)
-        return withContext(Dispatchers.Default) {
-            val arr = json.parseToJsonElement(bytes.toString(Charsets.UTF_8)) as? JsonArray
-                ?: return@withContext emptyMap()
-            val result = HashMap<Int, String>(arr.size)
-            for (elem in arr) {
-                val obj = elem.jsonObject
-                val idVal = obj["id"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: continue
-                val titleVal = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } ?: continue
-                result[idVal] = titleVal
-            }
-            result
+    suspend fun fetchDivingFishMusicTitles(): Map<Int, String> = CatalogSync().musicTitles().value
+
+    internal fun decodeDivingFishMusicTitles(bytes: ByteArray): Map<Int, String> {
+        val arr = json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonArray
+            ?: return emptyMap()
+        val result = HashMap<Int, String>(arr.size)
+        for (elem in arr) {
+            val obj = elem.jsonObject
+            val idVal = obj["id"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: continue
+            val titleVal = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() } ?: continue
+            result[idVal] = titleVal
         }
+        return result
     }
 
     suspend fun uploadDivingFishRecordsByCookie(records: List<DivingFishUploadRecordDTO>, cookie: String) {
@@ -745,14 +693,36 @@ object MaimaiAPI {
         validateUploadBody(bytes)
     }
 
-    /**
-     * Fetches public trophy metadata over the shared session and persists
-     * a successful result into `TrophyMetadataCache`. Returns `null` on any
-     * failure (invalid id, non-2xx, timeout, undecodable payload, or a
-     * payload for a different trophy id); callers fall back to cache/defaults.
-     */
+    // A shared CDN transfer can outlive a render. Bound only this caller's
+    // wait and commit nothing from a late result after the deadline.
+    private val trophyScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Renderer checks the persistent cache first. Fall back to the original per-ID endpoint. */
     suspend fun fetchLXNSTrophy(context: android.content.Context, id: Int, deadlineNanos: Long): Pair<String, String>? {
         if (id <= 0) return null
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+        if (remaining <= 0L) return null
+        val lookup = trophyScope.async {
+            val release = CatalogCDN.release()
+            ensureActive()
+            val bytes = CatalogCDN.dataset("trophy", release)
+            ensureActive()
+            CatalogSync.trophy(id, bytes)
+        }
+        val signed = try {
+            withTimeoutOrNull(minOf(remaining, 4_000L)) { lookup.await() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } finally {
+            lookup.cancel()
+        }
+        if (signed != null) {
+            withContext(Dispatchers.IO) { TrophyMetadataCache.shared(context).store(signed.name, signed.color, id) }
+            return signed.name to signed.color
+        }
+        if (deadlineNanos <= System.nanoTime()) return null
         val request = Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/maimai/trophy/$id")
             .header("User-Agent", APP_USER_AGENT)
@@ -791,7 +761,7 @@ object MaimaiAPI {
             val name = trophy.name?.trim().orEmpty()
             if (name.isEmpty()) return null
             val color = trophy.color?.trim().orEmpty()
-            TrophyMetadataCache.shared(context).store(name, color, id)
+            withContext(Dispatchers.IO) { TrophyMetadataCache.shared(context).store(name, color, id) }
             name to color
         } catch (error: kotlinx.coroutines.CancellationException) {
             throw error

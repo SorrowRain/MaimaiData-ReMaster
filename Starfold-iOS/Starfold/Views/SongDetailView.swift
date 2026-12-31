@@ -26,7 +26,8 @@ struct SongDetailView: View {
     @State private var songCardPreview: SongCardPreviewModel?
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
-    @State private var ambientCover: (song: SongData, image: UIImage)?
+    @ObservedObject private var assetChanges = CatalogAssetChanges.shared
+    @State private var ambientCover: (song: SongData, revision: Int64, image: UIImage)?
 
     init(song: SongData, initialDifficulty: DifficultyType? = nil) {
         _currentSong = State(initialValue: song)
@@ -124,14 +125,11 @@ struct SongDetailView: View {
         let initialChartIndex = chartsDesc.isEmpty
             ? (song.resolvedCharts.last?.index ?? 0)
             : chartsDesc[min(selectedChartIndex, chartsDesc.count - 1)].index
-        // Always pass the original full-resolution cached cover — never the downscaled ambient blur!
-        let preloadedCover = CoverImageCache.shared.cachedMemoryImage(for: song)
         let model = SongCardPreviewModel(
             song: song,
             initialChartIndex: initialChartIndex,
             region: store.serverRegion,
-            fitDiffsByIndex: fitDiffs,
-            preloadedCover: preloadedCover
+            fitDiffsByIndex: fitDiffs
         )
         songCardPreview = model
     }
@@ -153,6 +151,7 @@ struct SongDetailView: View {
 
     private var headerCard: some View {
         let song = currentSong
+        let revision = assetChanges.coverRevision
         let counterpart = store.counterpartSong(for: song)
         let genre = MaimaiConstants.genreColors(for: song.basicInfo.genre).bg
         let isDark = colorScheme == .dark
@@ -169,7 +168,7 @@ struct SongDetailView: View {
                         song: song,
                         size: .hero,
                         showCornerTypeBadge: true,
-                        onAmbientCover: { ambientCover = (song, $0) }
+                        onAmbientCover: { ambientCover = (song, revision, $0) }
                     )
                 }
                 .buttonStyle(.plain)
@@ -213,7 +212,7 @@ struct SongDetailView: View {
         .background {
             ZStack {
                 surface
-                if let ambientCover, ambientCover.song.id == song.id,
+                if let ambientCover, ambientCover.revision == revision, ambientCover.song.id == song.id,
                    ambientCover.song.remoteCoverName == song.remoteCoverName,
                    ambientCover.song.preferRemoteCover == song.preferRemoteCover {
                     GeometryReader { geometry in
@@ -966,6 +965,22 @@ private struct ChartToleranceCard: View {
     }
 }
 
+// Key retries by the last miss so incoming revisions never interrupt a render in progress.
+struct SongCardPreviewRequest: Equatable {
+    let index: Int
+    let retryAfter: Int64?
+
+    init?(selectedIndex: Int, renderedIndex: Int?, missingRevision: Int64?, coverRevision: Int64) {
+        index = selectedIndex
+        if renderedIndex == selectedIndex {
+            guard let missingRevision, missingRevision != coverRevision else { return nil }
+            retryAfter = missingRevision
+        } else {
+            retryAfter = nil
+        }
+    }
+}
+
 @MainActor
 @Observable
 private final class SongCardPreviewModel: Identifiable {
@@ -976,67 +991,66 @@ private final class SongCardPreviewModel: Identifiable {
 
     var selectedChartIndex: Int
     private(set) var renderedCard: SongCardRenderer.RenderResult?
-    var cachedCover: UIImage?
-    var notice: String?
+    private(set) var missingRevision: Int64?
 
     init(
         song: SongData,
         initialChartIndex: Int,
         region: MaimaiConstants.ServerRegion,
-        fitDiffsByIndex: [Int: Double],
-        preloadedCover: UIImage?
+        fitDiffsByIndex: [Int: Double]
     ) {
         self.song = song
         self.selectedChartIndex = initialChartIndex
         self.region = region
         self.fitDiffsByIndex = fitDiffsByIndex
-        self.cachedCover = preloadedCover
     }
 
-    func renderCard() async {
-        let requestedIndex = selectedChartIndex
-        guard renderedCard?.renderedChartIndex != requestedIndex else { return }
+    func renderCard(_ request: SongCardPreviewRequest, revision: Int64) async {
+        let requestedIndex = request.index
+        guard !Task.isCancelled, selectedChartIndex == requestedIndex else { return }
         let result = await SongCardRenderer.render(
             song: song,
             selectedChartIndex: requestedIndex,
             region: region,
-            fitDiffsByIndex: fitDiffsByIndex,
-            preloadedCover: cachedCover
+            fitDiffsByIndex: fitDiffsByIndex
         )
         guard !Task.isCancelled, selectedChartIndex == requestedIndex else { return }
-        if let cover = result.coverImage {
-            cachedCover = cover
-        }
+        missingRevision = result.usedFallbackCover ? revision : nil
+        if request.retryAfter != nil && result.usedFallbackCover { return }
         renderedCard = result
-        if result.usedFallbackCover && notice == nil {
-            notice = "封面加载超时，已使用占位图"
-        }
     }
 }
 
 private struct SongCardPreviewView: View {
     @Bindable var model: SongCardPreviewModel
+    @ObservedObject var assetChanges = CatalogAssetChanges.shared
 
     private var chartsDesc: [ResolvedChart] {
         Array(model.song.resolvedCharts.reversed())
     }
 
     var body: some View {
+        let card = model.renderedCard
+        let revision = assetChanges.coverRevision
+        let request = SongCardPreviewRequest(
+            selectedIndex: model.selectedChartIndex, renderedIndex: card?.renderedChartIndex,
+            missingRevision: model.missingRevision, coverRevision: revision
+        )
         let prefix = SongCardRenderer.exportFilePrefix(
             for: model.song, selectedChartIndex: model.selectedChartIndex,
-            renderedChartIndex: model.renderedCard?.renderedChartIndex
+            renderedChartIndex: card?.renderedChartIndex
         )
 
         PhotoPreviewScaffold(
             title: "分享曲目卡片",
-            image: model.renderedCard?.image,
+            image: card?.image,
             imagePadding: AppTheme.Space.m,
             accessibilityLabel: "\(model.song.title) 曲目卡片，可双击或双指缩放",
             shareAccessibilityLabel: "分享曲目卡片",
             saveAccessibilityLabel: "保存曲目卡片到相册",
             fileNamePrefix: prefix ?? Bundle.appDisplayName,
-            renderProgress: prefix == nil && model.renderedCard != nil ? "切换难度…" : nil,
-            notice: model.notice
+            renderProgress: prefix == nil && card != nil ? "切换难度…" : nil,
+            notice: card?.usedFallbackCover == true ? "封面加载超时，已使用占位图" : nil
         ) {
             VStack(spacing: AppTheme.Space.m) {
                 ProgressView()
@@ -1058,8 +1072,8 @@ private struct SongCardPreviewView: View {
                 .padding(.bottom, AppTheme.Space.s)
             }
         }
-        .task(id: model.selectedChartIndex) {
-            await model.renderCard()
+        .task(id: request) {
+            if let request { await model.renderCard(request, revision: revision) }
         }
     }
 }

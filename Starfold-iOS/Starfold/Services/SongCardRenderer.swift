@@ -92,19 +92,12 @@ enum SongCardRenderer {
         fitDiffsByIndex: [Int: Double],
         preloadedCover: UIImage? = nil
     ) async -> RenderResult {
-        var cover = preloadedCover ?? CoverImageCache.shared.cachedMemoryImage(for: song)
-        var usedFallback = false
-
-        if cover == nil {
-            let fetched = await loadCoverWithTimeout(song: song, seconds: 4)
-            if let fetched {
-                cover = fetched
-            } else {
-                usedFallback = true
-            }
+        let capturedCover: UIImage?
+        if let preloadedCover {
+            capturedCover = preloadedCover
+        } else {
+            capturedCover = await loadCoverWithTimeout(song: song)
         }
-
-        let capturedCover = cover
         let image = await Task.detached(priority: .userInitiated) {
             drawSongCard(
                 song: song,
@@ -119,17 +112,23 @@ enum SongCardRenderer {
             image: image,
             renderedChartIndex: selectedChartIndex,
             coverImage: capturedCover,
-            usedFallbackCover: usedFallback
+            usedFallbackCover: capturedCover == nil
         )
     }
 
-    private static func loadCoverWithTimeout(song: SongData, seconds: Int) async -> UIImage? {
-        await withTaskGroup(of: UIImage?.self) { group in
+    private static func loadCoverWithTimeout(song: SongData) async -> UIImage? {
+        let deadline = ContinuousClock.now + .seconds(4)
+        return await withTaskGroup(of: UIImage?.self) { group in
             group.addTask {
                 await CoverImageCache.shared.loadCover(song: song, coalescing: false)
             }
             group.addTask {
-                try? await Task.sleep(for: .seconds(seconds))
+                try? await Task.sleep(until: deadline - .milliseconds(500), clock: .continuous)
+                guard !Task.isCancelled else { return nil }
+                return await CoverImageCache.shared.catalogThumbnail(for: song)
+            }
+            group.addTask {
+                try? await Task.sleep(until: deadline, clock: .continuous)
                 return nil
             }
             let first = await group.next() ?? nil

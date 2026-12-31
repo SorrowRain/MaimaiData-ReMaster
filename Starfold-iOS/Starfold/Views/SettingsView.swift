@@ -199,10 +199,6 @@ private struct SettingsNoticesModifier: ViewModifier {
 private struct CatalogDataSettingsView: View {
     @Environment(DataStore.self) private var store
     @State private var toast = ToastState()
-    @State private var cacheSizeText = "计算中…"
-    @State private var isClearingCache = false
-    @State private var cacheReadRevision = 0
-    @State private var confirmClearCache = false
 
     var body: some View {
         ScrollView {
@@ -230,15 +226,7 @@ private struct CatalogDataSettingsView: View {
                         }
                     }
                 }
-                AppCard {
-                    AppInsetGroup {
-                        AppInsetRow(title: "曲绘缓存", subtitle: "当前占用 \(cacheSizeText)", monospacedSubtitle: true) {
-                            AppInlineButton(title: "清除", tint: AppTheme.destructive, isLoading: isClearingCache) {
-                                confirmClearCache = true
-                            }
-                        }
-                    }
-                }
+                CatalogResourcesView(toast: toast)
             }
             .padding(.horizontal, AppTheme.pagePadding)
             .padding(.vertical, AppTheme.Space.m)
@@ -247,34 +235,6 @@ private struct CatalogDataSettingsView: View {
         .navigationTitle("曲库与数据")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(SettingsNoticesModifier(toast: toast, isActive: true))
-        .task { await refreshCacheSize() }
-        .alert("清除曲绘缓存？", isPresented: $confirmClearCache) {
-            Button("取消", role: .cancel) {}
-            Button("清除", role: .destructive) { Task { await clearCache() } }
-        } message: {
-            Text("已下载的曲绘将被移除，之后浏览时会重新下载。成绩与收藏不会受影响。")
-        }
-    }
-
-    private func refreshCacheSize() async {
-        let revision = cacheReadRevision
-        let bytes = await Task.detached(priority: .utility) { CoverImageCache.shared.cacheSizeBytes() }.value
-        guard !Task.isCancelled, !isClearingCache, cacheReadRevision == revision else { return }
-        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-    }
-
-    private func clearCache() async {
-        guard !isClearingCache else { return }
-        isClearingCache = true
-        cacheReadRevision &+= 1
-        defer { isClearingCache = false }
-        let bytes = await Task.detached(priority: .utility) {
-            CoverImageCache.shared.clearCache()
-            SyncDiagnostics.shared.record(operation: "action", message: "清除封面磁盘缓存")
-            return CoverImageCache.shared.cacheSizeBytes()
-        }.value
-        cacheSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        toast.show("封面缓存已清除")
     }
 }
 

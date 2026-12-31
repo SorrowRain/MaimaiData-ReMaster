@@ -82,6 +82,8 @@ final class SongCardRendererTests: XCTestCase {
                 page(detail: false)
                     .navigationDestination(isPresented: $showDetail) { page(detail: true) }
             }
+            // Request SwiftUI's accessibility tree even when VoiceOver is off on the test device.
+            .environment(\.accessibilityEnabled, true)
         }
 
         private func page(detail: Bool) -> some View {
@@ -109,7 +111,13 @@ final class SongCardRendererTests: XCTestCase {
             let host = Host(rootView: ToolbarStack(isFavorite: active) { taps.append($0) })
             host.overrideUserInterfaceStyle = active ? .dark : .light
             let window = try await mount(host)
-            defer { window.isHidden = true }
+            let previousKeyWindow = window.windowScene?.keyWindow
+            window.windowLevel = .normal
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                previousKeyWindow?.makeKey()
+            }
 
             func navigationController(in parent: UIViewController) -> UINavigationController? {
                 if let nav = parent as? UINavigationController { return nav }
@@ -141,7 +149,7 @@ final class SongCardRendererTests: XCTestCase {
                 let detail = depth == 2
                 let favoriteLabel = detail ? (active ? "取消收藏" : "收藏歌曲") : (active ? "取消收藏筛选" : "仅显示收藏歌曲")
                 let favoriteValue = detail ? "" : (active ? "已开启" : "未开启")
-                let (favorite, action) = try toolbarButtons(
+                let (favorite, action) = try await toolbarButtons(
                     in: nav.navigationBar, favoriteLabel: favoriteLabel, favoriteValue: favoriteValue,
                     actionLabel: detail ? "分享曲目卡片" : "筛选"
                 )
@@ -162,15 +170,8 @@ final class SongCardRendererTests: XCTestCase {
         return grouped.isEmpty ? (item.rightBarButtonItems ?? []) : grouped
     }
 
-    @available(iOS 26.0, *)
     @MainActor
-    private func toolbarButtons(in bar: UINavigationBar, favoriteLabel: String, favoriteValue: String,
-                                actionLabel: String) throws -> (NSObject, NSObject) {
-        let item = try XCTUnwrap(bar.topItem)
-        let trailing = trailingButtons(of: item)
-        XCTAssertEqual(trailing.count, 1)
-        XCTAssertTrue(try XCTUnwrap(trailing.first).hidesSharedBackground)
-
+    private func accessibleButtons(in bar: UINavigationBar) -> [NSObject] {
         // SwiftUI may expose virtual accessibility elements instead of native UIButtons.
         var seen = Set<ObjectIdentifier>()
         var buttons: [NSObject] = []
@@ -182,7 +183,7 @@ final class SongCardRendererTests: XCTestCase {
             if let view = object as? UIView {
                 for child in view.subviews where !child.isHidden { collect(child) }
             }
-            if let children = object.accessibilityElements as? [NSObject] {
+            if let children = object.accessibilityElements as? [NSObject], !children.isEmpty {
                 children.forEach { collect($0) }
             } else {
                 let count = object.accessibilityElementCount()
@@ -194,9 +195,34 @@ final class SongCardRendererTests: XCTestCase {
             }
         }
         collect(bar)
+        return buttons
+    }
+
+    @available(iOS 26.0, *)
+    @MainActor
+    private func toolbarButtons(in bar: UINavigationBar, favoriteLabel: String, favoriteValue: String,
+                                actionLabel: String) async throws -> (NSObject, NSObject) {
+        // The toolbar's hosting view can publish its virtual children after viewDidAppear
+        // or after the navigation controller has finished its transition.
+        let deadline = ContinuousClock.now + .seconds(3)
+        var buttons: [NSObject] = []
+        while true {
+            bar.window?.layoutIfNeeded()
+            buttons = accessibleButtons(in: bar)
+            if [favoriteLabel, actionLabel].allSatisfy({ label in
+                buttons.contains { $0.accessibilityLabel == label && !$0.accessibilityFrame.isEmpty }
+            }) || ContinuousClock.now >= deadline { break }
+            try await Task.sleep(for: .milliseconds(16))
+        }
+
+        let item = try XCTUnwrap(bar.topItem)
+        let trailing = trailingButtons(of: item)
+        XCTAssertEqual(trailing.count, 1)
+        XCTAssertTrue(try XCTUnwrap(trailing.first).hidesSharedBackground)
         let labels = buttons.compactMap(\.accessibilityLabel)
-        let favorite = try XCTUnwrap(buttons.first { $0.accessibilityLabel == favoriteLabel }, "Found buttons: \(labels)")
-        let secondary = try XCTUnwrap(buttons.first { $0.accessibilityLabel == actionLabel }, "Found buttons: \(labels)")
+        let expected = "Expected \(favoriteLabel) and \(actionLabel), found buttons: \(labels)"
+        let favorite = try XCTUnwrap(buttons.first { $0.accessibilityLabel == favoriteLabel }, expected)
+        let secondary = try XCTUnwrap(buttons.first { $0.accessibilityLabel == actionLabel }, expected)
         XCTAssertFalse(favorite === secondary)
         XCTAssertEqual(favorite.accessibilityValue ?? "", favoriteValue)
         for button in [favorite, secondary] {
@@ -274,6 +300,26 @@ final class SongCardRendererTests: XCTestCase {
         XCTAssertEqual(SongCardRenderer.resolvedSelectedChart(for: song, preferredIndex: 2)?.difficulty, .expert)
         XCTAssertEqual(SongCardRenderer.resolvedSelectedChart(for: song, preferredIndex: 4)?.difficulty, .remaster)
         XCTAssertEqual(SongCardRenderer.resolvedSelectedChart(for: song, preferredIndex: 99)?.difficulty, .remaster)
+    }
+
+    func testSongCardPreviewKeepsRealCoverAndRetriesOnlyAfterAMiss() {
+        func request(_ rendered: Int?, _ missing: Int64?, _ revision: Int64) -> SongCardPreviewRequest? {
+            SongCardPreviewRequest(selectedIndex: 3, renderedIndex: rendered,
+                                   missingRevision: missing, coverRevision: revision)
+        }
+        let initial = request(nil, nil, 0)
+        XCTAssertEqual(initial?.index, 3)
+        XCTAssertEqual(initial, request(nil, nil, 1)) // Don't interrupt the initial render.
+        XCTAssertNil(request(3, nil, 1))
+        XCTAssertNil(request(3, nil, 2))
+        XCTAssertEqual(request(4, nil, 2), initial) // Explicit difficulty switch.
+        XCTAssertNil(request(3, 0, 0))
+        let retry = request(3, 0, 1)
+        XCTAssertEqual(retry?.retryAfter, 0)
+        XCTAssertNotEqual(initial, retry)
+        XCTAssertEqual(retry, request(3, 0, 2)) // Coalesce updates during the retry.
+        XCTAssertNil(request(3, 1, 1))
+        XCTAssertEqual(request(3, 1, 2)?.retryAfter, 1)
     }
 
     func testExportOnlyNamesTheLastSuccessfullyRenderedDifficulty() {

@@ -240,15 +240,11 @@ final class CircleB50SyncCacheTests: XCTestCase {
         XCTAssertEqual(full.size, CGSize(width: 800, height: 400))
     }
 
-    func testCoverImageCachePlateAndIconKeysAndURLs() {
-        XCTAssertEqual(CoverImageCache.playerPlateCacheKey(for: 550101), "player_plate_550101")
-        XCTAssertEqual(CoverImageCache.playerIconCacheKey(for: 42), "player_icon_42")
+    func testCoverImageCachePlateAndIconFallbackURLs() {
         XCTAssertEqual(CoverImageCache.playerPlateURLs(for: 550101).map(\.absoluteString),
                        ["https://assets2.lxns.net/maimai/plate/550101.png"])
         XCTAssertEqual(CoverImageCache.playerIconURLs(for: 42).map(\.absoluteString),
                        ["https://assets2.lxns.net/maimai/icon/42.png"])
-        // Keys must stay isolated from each other and from song covers.
-        XCTAssertNotEqual(CoverImageCache.playerPlateCacheKey(for: 42), CoverImageCache.playerIconCacheKey(for: 42))
     }
 
     func testCoverImageCacheDecorationLoadRejectsNonPositiveIds() async {

@@ -15,6 +15,16 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(DataStore.recordSyncFailureMessage(MaimaiAPIError.unauthorized("请重新登录")), "请重新登录")
     }
 
+    func testFirstForegroundDoesNotDuplicateColdLaunchUpdate() {
+        XCTAssertFalse(AppBootstrapPhase.idle.foregroundUpdateDue(lastCheck: nil, now: 10_000))
+        XCTAssertFalse(AppBootstrapPhase.starting.foregroundUpdateDue(lastCheck: 1, now: 10_000))
+        let ready = AppBootstrapPhase.ready
+        XCTAssertTrue(ready.foregroundUpdateDue(lastCheck: nil, now: 10_000))
+        XCTAssertFalse(ready.foregroundUpdateDue(lastCheck: 2_801, now: 10_000))
+        XCTAssertTrue(ready.foregroundUpdateDue(lastCheck: 2_800, now: 10_000))
+        XCTAssertTrue(ready.foregroundUpdateDue(lastCheck: 10_001, now: 10_000))
+    }
+
     func testBootstrapReleaseBuildCompatibilityAndMerge() throws {
         let oldPayload = #"{"latestRelease":{"version":"1.2.4","notes":"old"}}"#
         let newPayload = #"{"latestRelease":{"version":"1.2.4","notes":"new","build":11}}"#
@@ -1494,9 +1504,6 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(PlayerIdentity.avatarInitial(for: "🎵music"), "🎵")
         XCTAssertEqual(PlayerIdentity.avatarInitial(for: "123abc"), "1")
 
-        // Avatar CDN URL and isolated cache key never collide with jacket keys.
-        XCTAssertEqual(CoverImageCache.playerIconCacheKey(for: 42), "player_icon_42")
-        XCTAssertNotEqual(CoverImageCache.playerIconCacheKey(for: 42), "jacket_42")
         XCTAssertEqual(CoverImageCache.playerIconURL(for: 42)?.absoluteString, "https://assets2.lxns.net/maimai/icon/42.png")
     }
 

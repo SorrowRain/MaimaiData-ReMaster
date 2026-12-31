@@ -115,47 +115,31 @@ data class SongData(
             )
         }
 
-    /**
-     * Ordered CDN cover URLs: domestic LXNS / Diving-Fish for CN-indexed songs,
-     * with Zetaraku CloudFront cover CDN directly for JP/INTL-exclusive songs (and as fallback).
-     */
-    val coverCandidateUrls: List<String>
-        get() {
-            if (numericId <= 0) {
-                return listOfNotNull(zetarakuCoverUrl(remoteCoverName))
-            }
-            val urls = mutableListOf<String>()
-            if (preferRemoteCover == true) {
-                zetarakuCoverUrl(remoteCoverName)?.let { urls += it }
-            }
-            urls += "https://assets2.lxns.net/maimai/jacket/$baseJacketId.png"
-            val paddedFull = String.format(Locale.US, "%05d", numericId)
-            urls += "https://www.diving-fish.com/covers/$paddedFull.png"
-            if (baseJacketId != numericId) {
-                val paddedBase = String.format(Locale.US, "%05d", baseJacketId)
-                urls += "https://www.diving-fish.com/covers/$paddedBase.png"
-            }
-            if (preferRemoteCover != true) {
-                zetarakuCoverUrl(remoteCoverName)?.let { urls += it }
-            }
-            return urls
+    /** The overseas index uses the complete file name, including its extension. */
+    val coverFileName: String?
+        get() = remoteCoverName?.takeIf { name ->
+            name.isNotEmpty() && name != "." && name != ".." &&
+                name.none { it == '/' || it == '\\' || it.isISOControl() }
         }
 
-    val coverCacheKey: String
+    /** Overseas-only IDs (including derived Utage IDs) are not a domestic artwork mapping. */
+    val domesticJacketId: Int?
+        get() = if (numericId > 0 && preferRemoteCover != true) baseJacketId else null
+
+    /** Legacy candidates are only consulted after the catalog misses. */
+    val coverCandidateUrls: List<String>
         get() {
-            if (numericId > 0 && preferRemoteCover != true) {
-                return "jacket_$baseJacketId"
+            val jacketId = domesticJacketId ?: return listOfNotNull(zetarakuCoverUrl(coverFileName))
+            val urls = mutableListOf<String>()
+            urls += "https://assets2.lxns.net/maimai/jacket/$jacketId.png"
+            val paddedFull = String.format(Locale.US, "%05d", numericId)
+            urls += "https://www.diving-fish.com/covers/$paddedFull.png"
+            if (jacketId != numericId) {
+                val paddedBase = String.format(Locale.US, "%05d", jacketId)
+                urls += "https://www.diving-fish.com/covers/$paddedBase.png"
             }
-            val remote = remoteCoverName?.takeIf { it.isNotEmpty() }
-            if (remote != null) {
-                val sanitized = remote.replace("/", "_")
-                val stem = sanitized.substringBeforeLast('.')
-                return "jacket_remote_${stem.ifEmpty { sanitized }}"
-            }
-            if (numericId > 0) {
-                return "jacket_$baseJacketId"
-            }
-            return "jacket_$id"
+            zetarakuCoverUrl(coverFileName)?.let { urls += it }
+            return urls
         }
 
     @Serializable

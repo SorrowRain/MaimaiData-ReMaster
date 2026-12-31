@@ -19,6 +19,9 @@ final class DataStore {
     private var zetarakuCatalog: ZetarakuCatalog?
     private var dxDataIdMap: DXDataIdMap?
     private var regionEpoch = 0
+    private var projectionEpoch = 0
+    @ObservationIgnored private var activeCatalogBatch: CatalogSync?
+    @ObservationIgnored private var pendingUnknownSongs = CatalogSync.PendingSongs()
     private(set) var chartStats: [Int: [ChartStatEntry]] = [:]
     private(set) var chartDiffStats: [String: ChartDiffStat] = [:]
     private(set) var records: [ProberRecord] = [] {
@@ -32,13 +35,26 @@ final class DataStore {
             rebuildBest50Summary()
         }
     }
-    private struct B50RenderSignature: Equatable {
+    struct B50RenderSignature: Equatable {
         let b35: [ProberRecord]
         let b15: [ProberRecord]
         let region: MaimaiConstants.ServerRegion
         let playerName: String
         let decoration: PlayerDecoration
+        let identityId: String?
         let catalogRevision: Int
+        let assetRevision: Int64
+
+        // A render can itself publish the first readable asset index.
+        func canDisplay(for current: B50RenderSignature) -> Bool {
+            identityId == current.identityId && region == current.region && catalogRevision == current.catalogRevision
+                && playerName == current.playerName && decoration == current.decoration
+                && b35 == current.b35 && b15 == current.b15
+        }
+
+        func canReuse(for current: B50RenderSignature, missingCoverCount: Int) -> Bool {
+            missingCoverCount == 0 && assetRevision == current.assetRevision && canDisplay(for: current)
+        }
     }
 
     enum B50RenderOutcome {
@@ -56,7 +72,8 @@ final class DataStore {
     private var b50RenderSignature: B50RenderSignature {
         B50RenderSignature(b35: best50Summary.b35, b15: best50Summary.b15, region: serverRegion,
                            playerName: activeB50PlayerName, decoration: activeIdentity?.resolvedDecoration ?? PlayerDecoration(),
-                           catalogRevision: catalogRevision)
+                           identityId: activeIdentityId, catalogRevision: catalogRevision,
+                           assetRevision: CatalogAssetChanges.shared.revision)
     }
 
     func renderBest50(forceRefresh: Bool) async -> B50RenderOutcome? {
@@ -64,11 +81,11 @@ final class DataStore {
         let signature = b50RenderSignature
         let total = signature.b35.count + signature.b15.count
         guard total > 0 else { return nil }
-        if !forceRefresh, let cached = b50RenderCache, cached.key == signature {
+        if !forceRefresh, let cached = b50RenderCache,
+           cached.key.canReuse(for: signature, missingCoverCount: cached.result.missingCoverCount) {
             return .ready(cached.result)
         }
         let frozenSongs = songsById
-        let identityId = activeIdentityId
         b50RenderEpoch += 1
         let epoch = b50RenderEpoch
         isRenderingB50 = true
@@ -87,13 +104,18 @@ final class DataStore {
                 reportB50Progress(completed: completed, total: total, epoch: epoch)
             }
             guard !Task.isCancelled, b50RenderEpoch == epoch, let result else { return nil }
-            let isCurrent = b50RenderSignature == signature && activeIdentityId == identityId
-            if isCurrent, let identityId, let trophyId = signature.decoration.positiveTrophyId,
+            let current = b50RenderSignature
+            guard signature.canDisplay(for: current) else {
+                b50RenderCache = nil
+                return .stale
+            }
+            if let identityId = signature.identityId, let trophyId = signature.decoration.positiveTrophyId,
                let trophy = result.trophyBackfill {
                 backfillTrophyMetadata(identityId: identityId, trophyId: trophyId, name: trophy.name, color: trophy.color)
             }
-            b50RenderCache = (isCurrent ? b50RenderSignature : signature, result)
-            return isCurrent ? .ready(result) : .stale
+            b50RenderCache = signature.canReuse(for: current, missingCoverCount: result.missingCoverCount)
+                ? (signature, result) : nil
+            return .ready(result)
         }
         b50RenderTask = task
         return await task.value
@@ -191,12 +213,6 @@ final class DataStore {
     }
 
     private enum SyncPolicy {
-        static let catalogAutoRefresh: TimeInterval = 7 * 24 * 3600
-        static let catalogManualCooldown: TimeInterval = 10 * 60
-        static let unknownSongCatalogCooldown: TimeInterval = 12 * 3600
-        static let statsAutoRefresh: TimeInterval = 5 * 24 * 3600
-        static let statsManualCooldown: TimeInterval = 5 * 60
-        static let appUpdateCheckInterval: TimeInterval = 2 * 3600
         static let bootstrapDelaySeconds: Int = 3
         static let oauthExpiryBufferSeconds: TimeInterval = 30
     }
@@ -412,7 +428,7 @@ final class DataStore {
 
     private typealias Keys = PreferenceKeys
 
-    private var didBootstrap = false
+    private var bootstrapPhase = AppBootstrapPhase.idle
 
     private var appSupportDir: URL {
         Self.resolveAppSupportDir()
@@ -428,6 +444,7 @@ final class DataStore {
 
     private var cachedSongsURL: URL { appSupportDir.appendingPathComponent("songdata.json") }
     private var cachedPlatesURL: URL { appSupportDir.appendingPathComponent("plate_rules.json") }
+    private var cachedOverseasURL: URL { appSupportDir.appendingPathComponent("catalog_overseas.json") }
     private var cachedZetarakuURL: URL { appSupportDir.appendingPathComponent("zetaraku_data.json") }
     private var cachedDXDataIdMapURL: URL { appSupportDir.appendingPathComponent("dxdata_id_map.json") }
     private var cachedStatsURL: URL { appSupportDir.appendingPathComponent("chart_stats.json") }
@@ -520,6 +537,9 @@ final class DataStore {
     private func loadLocalCaches() async {
         let songsURL = cachedSongsURL
         let platesURL = cachedPlatesURL
+        let overseasURL = cachedOverseasURL
+        let expectsPair = UserDefaults.standard.object(forKey: CatalogSyncTarget.overseas.versionKey) != nil
+            || UserDefaults.standard.object(forKey: CatalogSyncTarget.overseas.originKey) != nil
         let zetarakuURL = cachedZetarakuURL
         let dxIdMapURL = cachedDXDataIdMapURL
         let statsURL = cachedStatsURL
@@ -528,8 +548,6 @@ final class DataStore {
 
         let caches = await Task.detached(priority: .userInitiated) { () -> LocalCaches in
             var cache = LocalCaches()
-            cache.firstInstall = !FileManager.default.fileExists(atPath: songsURL.path)
-                && !FileManager.default.fileExists(atPath: platesURL.path)
             if let data = try? Data(contentsOf: songsURL),
                let songs = try? JSONDecoder().decode([SongData].self, from: data), !songs.isEmpty {
                 cache.songs = songs
@@ -548,11 +566,11 @@ final class DataStore {
                 cache.plates = plates
                 cache.plateSeed = data
             }
-            cache.zetaraku = Self.loadZetarakuCache(from: zetarakuURL)
-            if let data = try? Data(contentsOf: dxIdMapURL),
-               let ids = try? JSONDecoder().decode(DXDataIdMap.self, from: data), !ids.idsByKey.isEmpty {
-                cache.dxIdMap = ids
-            }
+            let overseas = CatalogSync.localOverseas(pair: overseasURL, legacySongs: zetarakuURL,
+                                                      legacyMap: dxIdMapURL, expectsPair: expectsPair)
+            cache.zetaraku = overseas.catalog
+            cache.dxIdMap = overseas.idMap
+            cache.overseasNeedsRefresh = overseas.needsRefresh
             if let data = try? Data(contentsOf: statsURL),
                let stats = try? JSONDecoder().decode(ChartStatsResponse.self, from: data), CatalogPolicy.usableStats(stats) > 0 {
                 cache.stats = stats
@@ -560,17 +578,13 @@ final class DataStore {
             return cache
         }.value
 
-        let firstInstall = caches.firstInstall && !UserDefaults.standard.bool(forKey: Keys.catalogInitialized)
-            && lastCNCatalogSync == nil && lastAliasSync == nil && lastPlateSync == nil
-        UserDefaults.standard.set(true, forKey: Keys.catalogInitialized)
         if caches.songSeed != nil || caches.songs == nil {
             lastCNCatalogSync = nil
             lastAliasSync = nil
-            lastUnknownSongCatalogRefreshDate = nil
         }
         if caches.songs?.contains(where: { $0.alias?.isEmpty == false }) != true { lastAliasSync = nil }
         if caches.plateSeed != nil || caches.plates == nil { lastPlateSync = nil }
-        if caches.zetaraku == nil { lastZetarakuSync = nil }
+        if caches.overseasNeedsRefresh { lastZetarakuSync = nil }
         if caches.stats == nil { lastChartStatsSync = nil }
         plateCatalog = caches.plates
         zetarakuCatalog = caches.zetaraku
@@ -598,49 +612,41 @@ final class DataStore {
         if let currentIdentityId, activeIdentityId == currentIdentityId && recordsEpoch == 0 {
             await restoreArchive(currentIdentityId, epoch: 0)
         }
-        // Seed usability must not depend on free disk space. Only a pristine
-        // installation receives the initial quiet period, never a cache repair.
-        if let seed = caches.songSeed, await Self.cacheSeed(seed, to: songsURL), firstInstall {
-            lastCNCatalogSync = Date()
-            if cnSongs.contains(where: { $0.alias?.isEmpty == false }) { lastAliasSync = Date() }
-        }
-        if let seed = caches.plateSeed, await Self.cacheSeed(seed, to: platesURL), firstInstall {
-            lastPlateSync = Date()
-        }
+        // Seeds are immediately usable but never count as successful remote refreshes.
+        if let seed = caches.songSeed { await Self.cacheSeed(seed, to: songsURL) }
+        if let seed = caches.plateSeed { await Self.cacheSeed(seed, to: platesURL) }
         isLoadingLocalData = false
-        prefetchBest50Covers()
     }
 
-    nonisolated private static func cacheSeed(_ data: Data, to file: URL) async -> Bool {
+    nonisolated private static func cacheSeed(_ data: Data, to file: URL) async {
         do {
             try data.write(to: file, options: .atomic)
-            return true
         } catch {
             SyncDiagnostics.shared.record(operation: "catalog_sync", message: "内置数据缓存写入失败，继续使用内存数据")
-            return false
         }
     }
 
     func bootstrap() async {
-        guard !didBootstrap else { return }
-        didBootstrap = true
+        guard bootstrapPhase == .idle else { return }
+        bootstrapPhase = .starting
         await loadLocalCaches()
 
-        // If the active region is JP/INTL and has never cached Zetaraku yet, pull it once so the song list isn't empty.
-        // A legacy `dxdata_id_map.json` without historical constants also
-        // triggers one backfill pull so JP/INTL `oldDs` can be rebuilt.
-        if serverRegion != .cn && (zetarakuCatalog == nil || dxDataIdMap?.versionConstantsByKey == nil) {
-            await syncZetarakuCatalog()
-        }
+        // Warm the public pack only. Per-song fallbacks run on explicit display or export.
+        prepareCatalogAssets(for: serverRegion)
+        let batch = CatalogSync()
+        Task { await syncCatalogs(batch: batch, force: false, notifySettings: false) }
+        Task { await syncStats(batch: batch, force: false, notifySettings: false) }
 
-        // Defer low-frequency periodic checks so app launch never bursts upstream APIs.
-        let needsReleaseDateBackfill = !cnSongs.isEmpty && cnSongs.allSatisfy { $0.releaseDate == nil }
+        // Only the unrelated bootstrap and app-update checks are delayed.
         try? await Task.sleep(for: .seconds(SyncPolicy.bootstrapDelaySeconds))
         async let edgeBootstrapCheck: Void = refreshBootstrapIfNeeded()
-        async let periodicCatalogCheck: Void = syncAllCatalogsAndRules(force: needsReleaseDateBackfill)
-        async let periodicStatsCheck: Void = refreshChartStatsIfStale(force: false)
         async let periodicAppUpdateCheck: Void = checkAppUpdateIfNeeded(manual: false, ignoreInterval: true)
-        _ = await (periodicCatalogCheck, periodicStatsCheck, periodicAppUpdateCheck, edgeBootstrapCheck)
+        _ = await (periodicAppUpdateCheck, edgeBootstrapCheck)
+        bootstrapPhase = .ready
+    }
+
+    private func prepareCatalogAssets(for region: MaimaiConstants.ServerRegion) {
+        Task(priority: .utility) { await CatalogAssets.shared.prepare(overseas: region != .cn) }
     }
 
     func refreshBootstrapIfNeeded(force: Bool = false) async {
@@ -663,6 +669,10 @@ final class DataStore {
 
     func checkAppUpdateIfNeeded(manual: Bool, ignoreInterval: Bool = false) async {
         guard !isCheckingAppUpdate else { return }
+        if !manual && !ignoreInterval {
+            let last = UserDefaults.standard.object(forKey: Keys.appUpdateCheck) as? TimeInterval
+            guard bootstrapPhase.foregroundUpdateDue(lastCheck: last, now: Date().timeIntervalSince1970) else { return }
+        }
         let channel = IOSInstallChannel.current
         if channel == .appStore {
             if manual { appUpdateToast = "请前往 App Store 检查更新" }
@@ -675,18 +685,6 @@ final class DataStore {
             await refreshBootstrapIfNeeded()
             return
         }
-        if !manual {
-            if !ignoreInterval {
-                let ud = UserDefaults.standard
-                if let lastTs = ud.object(forKey: Keys.appUpdateCheck) as? TimeInterval {
-                    let elapsed = Date().timeIntervalSince1970 - lastTs
-                    if elapsed >= 0 && elapsed < SyncPolicy.appUpdateCheckInterval {
-                        return
-                    }
-                }
-            }
-        }
-
         let start = startDiagnostic("update_check", "开始检查更新（\(manual ? "手动" : "自动")）")
         isCheckingAppUpdate = true
         defer { isCheckingAppUpdate = false }
@@ -753,23 +751,17 @@ final class DataStore {
         pendingAppUpdate = nil
     }
 
+    nonisolated private static let cnProjection = CatalogPolicy.CNProjection {
+        LXNSCatalogConverter.loadCN2027DSFallback()
+    }
+
     @discardableResult
     private func storeCNBaseline(_ rawList: [SongData]) async -> SongSnapshot {
         let zCatalog = zetarakuCatalog
-        let fallback = LXNSCatalogConverter.loadCN2027DSFallback()
-        // Cached CN catalogs may carry `isNew` computed by a pre-1.60 build
-        // (which cleared 2026 out of B15 once LXNS listed 26000). Normalize
-        // from song versions on every load so stale caches self-heal.
-        let normalizedList = LXNSCatalogConverter.normalizedCNB15Flags(rawList)
         let (rawSnapshot, displaySnapshot) = await Task.detached(priority: .userInitiated) { () -> (SongSnapshot, SongSnapshot) in
-            let withUtageMeta = ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(normalizedList, from: zCatalog)
-            // `cnSongs` keeps the raw LXNS baseline (so the next LXNS sync can
-            // still promote 2026 constants into `oldDs`), while the returned
-            // CN display snapshot overlays the bundled 2027 fallback constants
-            // until LXNS itself reaches version 26000.
-            let raw = Self.buildSnapshotSync(from: withUtageMeta)
-            let displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(to: withUtageMeta, fallback: fallback)
-            let display = Self.buildSnapshotSync(from: displayList)
+            let baseline = Self.cnProjection.baseline(rawList, overseas: zCatalog)
+            let raw = Self.buildSnapshotSync(from: baseline)
+            let display = Self.buildSnapshotSync(from: Self.cnProjection.display(baseline))
             return (raw, display)
         }.value
         cnSongs = rawSnapshot.songs
@@ -780,6 +772,7 @@ final class DataStore {
 
     private func applySnapshot(_ snapshot: SongSnapshot, epoch: Int? = nil) {
         if let epoch, regionEpoch != epoch { return }
+        projectionEpoch &+= 1
         songs = snapshot.songs
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
@@ -789,21 +782,23 @@ final class DataStore {
     }
 
     private func applySongs(_ list: [SongData], epoch: Int? = nil) async {
-        // Only used to re-apply the raw CN baseline on region switch, so the
-        // same 2027 fallback overlay as `storeCNBaseline` must be applied here.
-        let displayList = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(
-            to: list,
-            fallback: LXNSCatalogConverter.loadCN2027DSFallback()
-        )
-        let snapshot = await Self.buildSnapshot(from: displayList)
+        projectionEpoch &+= 1
+        let projection = projectionEpoch
+        let snapshot = await Task.detached(priority: .userInitiated) {
+            Self.buildSnapshotSync(from: Self.cnProjection.display(list))
+        }.value
+        guard projection == projectionEpoch else { return }
         applySnapshot(snapshot, epoch: epoch)
     }
 
+    @discardableResult
     private func applyZetarakuCatalog(
         _ catalog: ZetarakuCatalog,
         for region: MaimaiConstants.ServerRegion,
         epoch: Int? = nil
-    ) async {
+    ) async -> Int? {
+        projectionEpoch &+= 1
+        let projection = projectionEpoch
         let cnRef = cnSongs
         let idMap = dxDataIdMap
         let (snapshot, migrations) = await Task.detached(priority: .userInitiated) { () -> (SongSnapshot, [(legacyId: String, resolvedId: String)]) in
@@ -815,9 +810,11 @@ final class DataStore {
             )
             return (Self.buildSnapshotSync(from: output.songs), output.migratedIdPairs)
         }.value
-        if let epoch, regionEpoch != epoch { return }
+        if let epoch, regionEpoch != epoch { return nil }
+        guard projection == projectionEpoch else { return nil }
         migrateFavoriteIdsIfNeeded(migrations)
         applySnapshot(snapshot, epoch: epoch)
+        return projectionEpoch
     }
 
     /// Smoothly upgrades any favorited temporary key (`zeta_dx_*`) to its official numeric ID once online `dxdata` provides it.
@@ -833,12 +830,6 @@ final class DataStore {
         if changed {
             favoriteIds = updated
         }
-    }
-
-    private static func buildSnapshot(from list: [SongData]) async -> SongSnapshot {
-        await Task.detached(priority: .userInitiated) {
-            buildSnapshotSync(from: list)
-        }.value
     }
 
     nonisolated private static func buildSnapshotSync(from list: [SongData]) -> SongSnapshot {
@@ -898,6 +889,7 @@ final class DataStore {
         regionEpoch += 1
         let epoch = regionEpoch
         serverRegion = newRegion
+        prepareCatalogAssets(for: newRegion)
         syncNotice = nil
 
         switch newRegion {
@@ -906,7 +898,6 @@ final class DataStore {
         case .intl, .jp:
             if let catalog = zetarakuCatalog {
                 await applyZetarakuCatalog(catalog, for: newRegion, epoch: epoch)
-                await refreshZetarakuIfStale()
             } else {
                 songs = []
                 songsById = [:]
@@ -914,95 +905,147 @@ final class DataStore {
                 catalogRegion = newRegion
                 catalogRevision &+= 1
                 rebuildPlateScopeCache()
-                await loadOrFetchZetaraku(for: newRegion, epoch: epoch)
             }
+            if regionEpoch == epoch { await refreshZetarakuIfStale() }
         }
-        guard regionEpoch == epoch else { return }
-        prefetchBest50Covers()
     }
 
-    nonisolated private static func loadZetarakuCache(from url: URL) -> ZetarakuCatalog? {
-        guard let data = try? Data(contentsOf: url),
-              let catalog = try? JSONDecoder().decode(ZetarakuCatalog.self, from: data),
-              CatalogPolicy.acceptsZetaraku(catalog, replacing: nil) else { return nil }
-        return catalog
+    private func catalogLastSync(_ target: CatalogSyncTarget) -> Date? {
+        switch target {
+        case .songs: return cnSongs.isEmpty ? nil : lastCNCatalogSync
+        case .aliases: return cnSongs.isEmpty ? nil : lastAliasSync
+        case .plate: return plateCatalog == nil ? nil : lastPlateSync
+        case .overseas: return zetarakuCatalog == nil ? nil : lastZetarakuSync
+        case .stats: return chartStats.isEmpty ? nil : lastChartStatsSync
+        }
     }
 
-    private func loadOrFetchZetaraku(for region: MaimaiConstants.ServerRegion, epoch: Int) async {
-        let zURL = cachedZetarakuURL
-        let idURL = cachedDXDataIdMapURL
-        let (diskCatalog, diskIdMap) = await Task.detached(priority: .userInitiated, operation: { () -> (ZetarakuCatalog?, DXDataIdMap?) in
-            let z = Self.loadZetarakuCache(from: zURL)
-            let m = (try? Data(contentsOf: idURL)).flatMap { try? JSONDecoder().decode(DXDataIdMap.self, from: $0) }
-            return (z, m)
-        }).value
-        if let diskIdMap, !diskIdMap.idsByKey.isEmpty, dxDataIdMap == nil {
-            dxDataIdMap = diskIdMap
+    private func catalogAttempt(_ target: CatalogSyncTarget) -> Date? {
+        (UserDefaults.standard.object(forKey: target.retryKey) as? Double).map(Date.init(timeIntervalSince1970:))
+    }
+
+    private func catalogMode(_ target: CatalogSyncTarget, now: Date, force: Bool = false,
+                             backfill: Bool = false, unknownSong: Bool = false) -> CatalogSyncMode? {
+        let defaults = UserDefaults.standard
+        return target.mode(lastSync: catalogLastSync(target),
+                           signedVersion: Int64(defaults.integer(forKey: target.versionKey)),
+                           originVersion: (defaults.object(forKey: target.originKey) as? NSNumber)?.int64Value,
+                           attempted: catalogAttempt(target), now: now, force: force,
+                           backfill: backfill, unknownSong: unknownSong)
+    }
+
+    private func showCatalogRetryIfNeeded(_ targets: [CatalogSyncTarget], now: Date, notifySettings: Bool) -> Bool {
+        let seconds = targets.map {
+            CatalogSyncTarget.retrySeconds(attempted: catalogAttempt($0), lastSync: catalogLastSync($0), now: now)
+        }.max() ?? 0
+        guard seconds > 0 else { return false }
+        if notifySettings {
+            catalogSyncToast = "更新未完成，请在 \(seconds) 秒后重试。"
+        } else {
+            syncNotice = DataSyncNotice(kind: targets.first == .stats ? .stats : .songs,
+                                        message: "更新未完成，失败后请等待 30 秒再重试。")
         }
-        if let diskCatalog {
-            guard regionEpoch == epoch else { return }
-            zetarakuCatalog = diskCatalog
-            await applyZetarakuCatalog(diskCatalog, for: region, epoch: epoch)
-            await refreshZetarakuIfStale()
-            return
+        return true
+    }
+
+    private func recordCatalogAttempt(_ target: CatalogSyncTarget) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: target.retryKey)
+    }
+
+    private func commitCatalogSync(_ target: CatalogSyncTarget, source: CatalogSyncSource) {
+        let now = Date()
+        let defaults = UserDefaults.standard
+        let label: String
+        switch source {
+        case .signed(let version):
+            defaults.set(version, forKey: target.versionKey)
+            defaults.removeObject(forKey: target.originKey)
+            label = "CDN \(version)"
+        case .origin(let observed):
+            defaults.set(observed, forKey: target.originKey)
+            defaults.removeObject(forKey: target.versionKey)
+            label = "原站"
         }
-        guard regionEpoch == epoch else { return }
-        lastZetarakuSync = nil
-        await syncZetarakuCatalog()
+        defaults.removeObject(forKey: target.retryKey)
+        switch target {
+        case .songs: lastCNCatalogSync = now
+        case .aliases: lastAliasSync = now
+        case .plate: lastPlateSync = now
+        case .overseas: lastZetarakuSync = now
+        case .stats: lastChartStatsSync = now
+        }
+        SyncDiagnostics.shared.record(operation: "catalog_sync", message: "已保存 \(target.rawValue)（\(label)）")
     }
 
     func refreshCatalog(force: Bool) async {
         await syncAllCatalogsAndRules(force: force)
     }
 
-    /// Unified full catalog & rules sync (LXNS CN songs + aliases + plates, plus Zetaraku JP/INTL catalog + DXData IDs)
-    /// with strict multi-layer throttling:
-    /// - Cold install uses bundled seeds without hitting upstream servers;
-    /// - Automatic periodic sync runs at most once every 7 days;
-    /// - Manual "检查更新" enforces a 10-minute cooldown when all local caches are already fresh.
     func syncAllCatalogsAndRules(force: Bool = false, notifySettings: Bool = false) async {
+        await syncCatalogs(batch: CatalogSync(force: force), force: force, notifySettings: notifySettings)
+    }
+
+    private func syncCatalogs(batch: CatalogSync, force: Bool, notifySettings: Bool) async {
         guard !isSyncingSongs, !isLoadingLocalData else { return }
         let now = Date()
-        let interval = force ? SyncPolicy.catalogManualCooldown : SyncPolicy.catalogAutoRefresh
-        func stale(_ stamp: Date?) -> Bool { CatalogPolicy.needsRefresh(stamp, now: now, interval: interval) }
-        let needSongs = cnSongs.isEmpty || stale(lastCNCatalogSync)
-        let needAliases = cnSongs.isEmpty || stale(lastAliasSync)
-        let needPlates = plateCatalog == nil || stale(lastPlateSync)
-        let needZetaraku = (force || serverRegion != .cn || zetarakuCatalog != nil) && stale(lastZetarakuSync)
-        guard needSongs || needAliases || needPlates || needZetaraku else {
+        if force && showCatalogRetryIfNeeded([.songs, .aliases, .plate, .overseas], now: now, notifySettings: notifySettings) {
+            return
+        }
+        let songMode = catalogMode(.songs, now: now, force: force, backfill: cnSongs.allSatisfy { $0.releaseDate == nil })
+        let aliasMode = catalogMode(.aliases, now: now, force: force)
+        let plateMode = catalogMode(.plate, now: now, force: force)
+        let includeOverseas = force || serverRegion != .cn || zetarakuCatalog != nil
+        let overseasMode = includeOverseas ? catalogMode(
+            .overseas, now: now, force: force, backfill: serverRegion != .cn && dxDataIdMap?.versionConstantsByKey == nil
+        ) : nil
+        guard songMode != nil || aliasMode != nil || plateMode != nil || overseasMode != nil else {
             if notifySettings { catalogSyncToast = "当前已是最新数据" }
             return
         }
 
         let start = startDiagnostic("catalog_sync", "开始曲库同步（\(force ? "手动" : "自动")，区服：\(serverRegion.rawValue)）")
-        async let cnOutcome = performLXNSCatalogSync(songs: needSongs, aliases: needAliases, plates: needPlates)
-        async let zOutcome: Error? = needZetaraku ? performZetarakuSync() : nil
-        let (cnResult, zErr) = await (cnOutcome, zOutcome)
+        // Reserve both projections until the final snapshot has been published.
+        activeCatalogBatch = batch
+        isFetchingCNSongs = true
+        if overseasMode != nil { isFetchingZetaraku = true }
+        let previousPlate = plateCatalog
+        let (cnResult, zErr, earlyProjection) = await CatalogSync.syncRegions(
+            overseasMode: overseasMode,
+            cn: { await self.performLXNSCatalogSync(batch, songs: songMode, aliases: aliasMode, plates: plateMode) },
+            overseas: { await self.performZetarakuSync(batch, mode: $0) },
+            publishIfEmpty: {
+                guard let catalog = self.zetarakuCatalog, CatalogSync.Overseas.needsFirstProjection(
+                    region: self.serverRegion, displayedRegion: self.catalogRegion, songs: self.songs
+                ) else { return nil }
+                return await self.applyZetarakuCatalog(catalog, for: self.serverRegion, epoch: self.regionEpoch)
+            }
+        )
         let cnErr = cnResult.error
 
-        // Build CN baseline once after both LXNS and Zetaraku/DXData have settled, then apply active region once.
-        let cnSource = cnResult.songs ?? cnSongs
-        let cnSnapshot: SongSnapshot? = cnSource.isEmpty ? nil : await storeCNBaseline(cnSource)
-        switch serverRegion {
-        case .cn:
-            if let cnSnapshot {
+        // A failed refresh must not re-apply an old snapshot over a newer projection.
+        let updatedOverseas = overseasMode != nil && zErr == nil
+        if cnResult.songs != nil || updatedOverseas {
+            let cnSource = cnResult.songs ?? cnSongs
+            let cnSnapshot: SongSnapshot? = cnSource.isEmpty ? nil : await storeCNBaseline(cnSource)
+            if serverRegion == .cn, let cnSnapshot {
                 applySnapshot(cnSnapshot, epoch: regionEpoch)
-            } else {
-                rebuildPlateScopeCache()
-            }
-        case .intl, .jp:
-            if let catalog = zetarakuCatalog {
+            } else if serverRegion != .cn, let catalog = zetarakuCatalog,
+                      cnResult.songs != nil || earlyProjection != projectionEpoch {
                 await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
             } else {
                 rebuildPlateScopeCache()
             }
+        } else if plateCatalog != previousPlate {
+            rebuildPlateScopeCache()
         }
 
         if let cnErr { recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: cnErr, since: start, message: "曲库同步失败") }
         if let zErr { recordDiagnosticFailure(operation: "catalog_sync", error: zErr, since: start, message: "外服曲库同步失败") }
-        let updated = serverRegion == .cn ? cnResult.primaryUpdated : needZetaraku && zErr == nil
+        let updated = serverRegion == .cn ? cnResult.primaryUpdated : updatedOverseas
         if updated && syncNotice?.kind == .songs { syncNotice = nil }
-        let regionError = serverRegion == .cn ? (needSongs && !cnResult.primaryUpdated ? cnErr : nil) : zErr
+        let regionError = serverRegion == .cn
+            ? (songMode?.allowOrigin == true && !cnResult.primaryUpdated ? cnErr : nil)
+            : (overseasMode?.allowOrigin == true ? zErr : nil)
         if cnErr == nil && zErr == nil {
             finishDiagnostic("catalog_sync", "曲库同步完成（曲目=\(songs.count)）", since: start)
             if notifySettings { catalogSyncToast = "已更新至最新数据" }
@@ -1010,6 +1053,10 @@ final class DataStore {
             if notifySettings { catalogSyncMessage = "部分数据同步失败：\(err.localizedDescription)" }
             showCatalogFailure(err, regionFetchFailed: regionError != nil)
         }
+        activeCatalogBatch = nil
+        isFetchingCNSongs = false
+        if overseasMode != nil { isFetchingZetaraku = false }
+        await drainUnknownSongs()
     }
 
     private func showCatalogFailure(_ error: Error, regionFetchFailed: Bool) {
@@ -1021,23 +1068,13 @@ final class DataStore {
     }
 
     private func refreshZetarakuIfStale() async {
-        // A cached DXDataIdMap from an older build lacks historical
-        // constants (`versionConstantsByKey == nil`); switching to JP/INTL
-        // then falls through to one dxdata backfill pull + rebuild instead
-        // of serving JP/INTL songs without previous-version constants.
-        if let last = lastZetarakuSync,
-           Date().timeIntervalSince(last) < SyncPolicy.catalogAutoRefresh,
-           zetarakuCatalog != nil,
-           dxDataIdMap?.versionConstantsByKey != nil {
-            return
-        }
-        await syncZetarakuCatalog()
-    }
-
-    private func syncZetarakuCatalog() async {
+        guard !isLoadingLocalData, !isFetchingZetaraku, serverRegion != .cn,
+              let mode = catalogMode(.overseas, now: Date(), backfill: dxDataIdMap?.versionConstantsByKey == nil) else { return }
+        isFetchingZetaraku = true
+        defer { isFetchingZetaraku = false }
         let start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：\(serverRegion.rawValue)）")
-        let err = await performZetarakuSync()
-        if let catalog = zetarakuCatalog, serverRegion != .cn {
+        let err = await performZetarakuSync(activeCatalogBatch ?? CatalogSync(), mode: mode)
+        if err == nil, let catalog = zetarakuCatalog, serverRegion != .cn {
             await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
         }
         if let err {
@@ -1046,157 +1083,116 @@ final class DataStore {
             finishDiagnostic("catalog_sync", "外服曲库同步完成（曲目=\(songs.count)）", since: start)
         }
         if serverRegion != .cn {
-            if let err { showCatalogFailure(err, regionFetchFailed: true) }
-            else if syncNotice?.kind == .songs { syncNotice = nil }
+            if let err {
+                if mode.allowOrigin { showCatalogFailure(err, regionFetchFailed: true) }
+            } else if syncNotice?.kind == .songs { syncNotice = nil }
         }
     }
 
-    private func performZetarakuSync() async -> Error? {
-        guard !isFetchingZetaraku else { return nil }
-        isFetchingZetaraku = true
-        defer { isFetchingZetaraku = false }
-
-        async let zetarakuTask: Result<(raw: Data, catalog: ZetarakuCatalog), Error> = {
-            do {
-                return .success(try await MaimaiAPI.fetchZetarakuCatalog())
-            } catch {
-                return .failure(error)
-            }
-        }()
-        async let dxIdTask = fetchCatalogSupplement("曲目 ID 映射") { try await MaimaiAPI.fetchDXDataIdMap() }
-
-        let (zResult, fetchedIdMap) = await (zetarakuTask, dxIdTask)
-
-        switch zResult {
-        case .success(let (raw, decoded)):
-            let previous = zetarakuCatalog
-            let url = cachedZetarakuURL
-            let idMapURL = cachedDXDataIdMapURL
-            let idMap = fetchedIdMap.flatMap {
-                CatalogPolicy.accepts($0.idsByKey.count, replacing: dxDataIdMap?.idsByKey.count ?? 0) ? $0 : nil
-            }
-            do {
-                try await Task.detached(priority: .utility) {
-                    guard CatalogPolicy.acceptsZetaraku(decoded, replacing: previous) else {
-                        throw MaimaiAPIError.invalidPayload("外服曲库为空或异常缩减")
-                    }
-                    try raw.write(to: url, options: .atomic)
-                    if let idMap, let encoded = try? JSONEncoder().encode(idMap) {
-                        try? encoded.write(to: idMapURL, options: .atomic)
-                    }
-                }.value
-                if let idMap { dxDataIdMap = idMap }
-                zetarakuCatalog = decoded
-                lastZetarakuSync = Date()
-                return nil
-            } catch { return error }
-        case .failure(let error):
+    private func performZetarakuSync(_ batch: CatalogSync, mode: CatalogSyncMode?) async -> Error? {
+        guard let mode else { return nil }
+        recordCatalogAttempt(.overseas)
+        do {
+            let download = try await batch.overseas(replacing: zetarakuCatalog, previousMap: dxDataIdMap, mode: mode)
+            try await CatalogSync.persist(download.value, to: cachedOverseasURL)
+            dxDataIdMap = download.value.idMap
+            zetarakuCatalog = download.value.catalog
+            commitCatalogSync(.overseas, source: download.source)
+            return nil
+        } catch {
+            recordCatalogAttempt(.overseas)
             return error
         }
     }
 
-    private func performLXNSCatalogSync(songs: Bool = true, aliases: Bool = false,
-                                        plates: Bool = false) async -> (songs: [SongData]?, error: Error?, primaryUpdated: Bool) {
-        guard songs || aliases || plates, !isFetchingCNSongs else { return (nil, nil, false) }
-        isFetchingCNSongs = true
-        defer { isFetchingCNSongs = false }
-
-        // Keep LXNS requests sequential. Failed supplements must not advance
-        // their own timestamps or discard a successful primary download.
+    private func performLXNSCatalogSync(
+        _ batch: CatalogSync, songs: CatalogSyncMode?,
+        aliases: CatalogSyncMode? = nil, plates: CatalogSyncMode? = nil, unknownSongIDs: Set<Int> = []
+    ) async -> (songs: [SongData]?, error: Error?, primaryUpdated: Bool) {
+        // Keep LXNS requests sequential. Aliases and songs share a file but
+        // each has its own validation, completion receipt and retry clock.
         var failure: Error?
         var pending = cnSongs
-        var gotSongs = false
-        var gotAliases = false
+        var receipts: [(CatalogSyncTarget, CatalogSyncSource)] = []
         var persisted: [SongData]?
-        if songs {
+        if let songs {
+            recordCatalogAttempt(.songs)
             do {
-                let response = try await MaimaiAPI.fetchLXNSSongCatalog()
-                let baseline = pending
-                let converted = await Task.detached(priority: .userInitiated) {
-                    LXNSCatalogConverter.convertCatalog(songResponse: response, aliasResponse: nil, existingBaseline: baseline)
-                }.value
-                let previous = baseline.compactMap { Int($0.basicInfo.version) }.max() ?? 0
-                let newest = converted.songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
-                guard CatalogPolicy.accepts(converted.songs.count, replacing: baseline.count),
-                      CatalogPolicy.acceptsVersion(min(newest, converted.latestMajorVersion), replacing: previous) else {
-                    throw MaimaiAPIError.invalidPayload("国服曲库为空、版本回退或异常缩减，已保留原有曲库")
-                }
-                pending = converted.songs
-                gotSongs = true
-            } catch { failure = error }
+                let download = try await batch.songs(replacing: pending, mode: songs, unknownSongIDs: unknownSongIDs)
+                pending = download.value
+                receipts.append((.songs, download.source))
+            } catch {
+                recordCatalogAttempt(.songs)
+                failure = error
+            }
         }
-        if aliases, !pending.isEmpty {
+        if let aliases, !pending.isEmpty {
+            recordCatalogAttempt(.aliases)
             do {
-                let response = try await MaimaiAPI.fetchLXNSAliases()
-                pending = try CatalogPolicy.applying(response, to: pending)
-                gotAliases = true
-            } catch { failure = failure ?? error }
+                let download = try await batch.aliases(for: pending, mode: aliases)
+                pending = download.value
+                receipts.append((.aliases, download.source))
+            } catch {
+                recordCatalogAttempt(.aliases)
+                failure = failure ?? error
+            }
         }
-        if gotSongs || gotAliases {
+        if !receipts.isEmpty {
             do {
-                let url = cachedSongsURL
-                try await Task.detached(priority: .utility) { [pending] in
-                    try JSONEncoder().encode(pending).write(to: url, options: .atomic)
-                }.value
+                try await CatalogSync.persist(pending, to: cachedSongsURL)
                 persisted = pending
-                if gotSongs { lastCNCatalogSync = Date() }
-                if gotAliases { lastAliasSync = Date() }
-            } catch { failure = failure ?? error }
+                for (target, source) in receipts { commitCatalogSync(target, source: source) }
+            } catch {
+                for (target, _) in receipts { recordCatalogAttempt(target) }
+                failure = failure ?? error
+            }
         }
-        if plates {
+        if let plates {
+            recordCatalogAttempt(.plate)
             do {
-                let response = try await MaimaiAPI.fetchLXNSPlates()
-                let catalog = LXNSCatalogConverter.extractPlateCatalog(from: response)
-                guard CatalogPolicy.accepts(catalog.groups.count, replacing: plateCatalog?.groups.count ?? 0) else {
-                    throw MaimaiAPIError.invalidPayload("牌子规则为空或异常缩减，已保留原有规则")
-                }
-                try JSONEncoder().encode(catalog).write(to: cachedPlatesURL, options: .atomic)
-                plateCatalog = catalog
-                lastPlateSync = Date()
-            } catch { failure = failure ?? error }
+                let download = try await batch.plates(replacing: plateCatalog?.groups.count ?? 0, mode: plates)
+                try await CatalogSync.persist(download.value, to: cachedPlatesURL)
+                plateCatalog = download.value
+                commitCatalogSync(.plate, source: download.source)
+            } catch {
+                recordCatalogAttempt(.plate)
+                failure = failure ?? error
+            }
         }
-        return (persisted, failure, gotSongs && persisted != nil)
-    }
-
-    private func fetchCatalogSupplement<T>(_ label: String, channel: String? = nil,
-                                           _ work: () async throws -> T) async -> T? {
-        let start = DispatchTime.now().uptimeNanoseconds
-        do { return try await work() }
-        catch {
-            recordDiagnosticFailure(operation: "catalog_sync", channel: channel, error: error,
-                                    since: start, message: "\(label)同步失败")
-            return nil
-        }
+        return (persisted, failure, persisted != nil && receipts.contains { $0.0 == .songs })
     }
 
     func refreshChartStatsIfStale(force: Bool = false, notifySettings: Bool = false) async {
-        guard !isSyncingStats else { return }
-        if force {
-            if let last = lastChartStatsSync, Date().timeIntervalSince(last) < SyncPolicy.statsManualCooldown, !chartStats.isEmpty {
-                if notifySettings { catalogSyncToast = "当前已是最新数据" }
-                return
-            }
-        } else {
-            if let last = lastChartStatsSync, Date().timeIntervalSince(last) < SyncPolicy.statsAutoRefresh, !chartStats.isEmpty {
-                return
-            }
+        await syncStats(batch: CatalogSync(force: force), force: force, notifySettings: notifySettings)
+    }
+
+    private func syncStats(batch: CatalogSync, force: Bool, notifySettings: Bool) async {
+        guard !isSyncingStats, !isLoadingLocalData else { return }
+        let now = Date()
+        if force && showCatalogRetryIfNeeded([.stats], now: now, notifySettings: notifySettings) { return }
+        guard let mode = catalogMode(.stats, now: now, force: force) else {
+            if notifySettings { catalogSyncToast = "当前已是最新数据" }
+            return
         }
         let start = startDiagnostic("stats_sync", "开始拟合定数同步（\(force ? "手动" : "自动")，区服：\(serverRegion.rawValue)）")
         isSyncingStats = true
         defer { isSyncingStats = false }
         do {
-            let (raw, decoded) = try await MaimaiAPI.fetchChartStats()
-            guard CatalogPolicy.accepts(CatalogPolicy.usableStats(decoded), replacing: chartStats.count) else {
-                throw MaimaiAPIError.invalidPayload("拟合数据为空或异常缩减，已保留原有数据")
-            }
-            try raw.write(to: cachedStatsURL, options: .atomic)
-            lastChartStatsSync = Date()
-            applyChartStats(decoded)
+            recordCatalogAttempt(.stats)
+            let download = try await batch.stats(replacing: CatalogPolicy.usableStats(chartStats), mode: mode)
+            let url = cachedStatsURL
+            try await Task.detached(priority: .utility) {
+                try download.value.raw.write(to: url, options: .atomic)
+            }.value
+            commitCatalogSync(.stats, source: download.source)
+            applyChartStats(download.value.stats)
             finishDiagnostic("stats_sync", "拟合定数同步完成（条目=\(chartStats.values.reduce(0) { $0 + $1.count })）", since: start)
             if notifySettings { catalogSyncToast = "拟合定数已刷新" }
             if syncNotice?.kind == .stats { syncNotice = nil }
         } catch {
+            recordCatalogAttempt(.stats)
             recordDiagnosticFailure(operation: "stats_sync", error: error, since: start, message: "拟合定数同步失败")
+            guard mode.allowOrigin else { return }
             if notifySettings { catalogSyncMessage = "拟合定数获取失败：\(error.localizedDescription)" }
             syncNotice = DataSyncNotice(
                 kind: .stats,
@@ -2997,31 +2993,42 @@ final class DataStore {
             recordsEpoch += 1
             isRestoringCachedRecords = false
             setRecordsSnapshot(committed, ownerIdentityId: lower)
-            prefetchBest50Covers()
         }
     }
 
-    /// Triggers at most one 12h-throttled LXNS catalog refresh when newly released CN songs appear in synced records.
-    private func refreshCNCatalogIfUnknownSongsFound(in syncedRecords: [ProberRecord], for identityId: String) async {
-        guard !syncedRecords.isEmpty,
-              !isFetchingCNSongs,
-              syncedRecords.contains(where: { $0.songId > 0 && cnSongsById[$0.songId] == nil }) else {
-            return
-        }
-        if let lastAttempt = lastUnknownSongCatalogRefreshDate,
-           Date().timeIntervalSince(lastAttempt) < SyncPolicy.unknownSongCatalogCooldown {
-            return
-        }
+    private var unknownSongScope: CatalogSync.PendingSongs.Scope? {
+        guard let activeIdentityId, recordsOwnerIdentityId == activeIdentityId else { return nil }
+        return .init(identityId: activeIdentityId, identityEpoch: identitySelectionEpoch, regionEpoch: regionEpoch)
+    }
 
+    private func refreshCNCatalogIfUnknownSongsFound(in syncedRecords: [ProberRecord], for identityId: String) async {
+        guard !syncedRecords.isEmpty, !isLoadingLocalData, let scope = unknownSongScope,
+              scope.identityId == identityId.lowercased(),
+              CatalogSyncTarget.unknownSongDue(attempted: lastUnknownSongCatalogRefreshDate, now: Date()) else { return }
+        pendingUnknownSongs.enqueue(syncedRecords, scope: scope, known: cnSongsById)
+        await drainUnknownSongs()
+    }
+
+    private func drainUnknownSongs() async {
+        let scope = unknownSongScope
+        let unknownSongIDs = pendingUnknownSongs.take(
+            scope: scope, records: records, known: cnSongsById, busy: isFetchingCNSongs
+        )
+        guard let scope, !unknownSongIDs.isEmpty, !Task.isCancelled else { return }
+        let now = Date()
+        guard CatalogSyncTarget.unknownSongDue(attempted: lastUnknownSongCatalogRefreshDate, now: now),
+              let mode = catalogMode(.songs, now: now, force: true, unknownSong: true) else { return }
+        lastUnknownSongCatalogRefreshDate = now
         let start = startDiagnostic("catalog_sync", "开始国服曲库同步（自动，区服：cn）", channel: "lxns")
-        let result = await performLXNSCatalogSync()
+        isFetchingCNSongs = true
+        defer { isFetchingCNSongs = false }
+        let result = await performLXNSCatalogSync(CatalogSync(force: true), songs: mode, unknownSongIDs: unknownSongIDs)
         if let error = result.error {
             recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: error, since: start, message: "国服曲库同步失败")
         } else {
             finishDiagnostic("catalog_sync", "国服曲库同步完成（曲目=\(result.songs?.count ?? 0)）", since: start, channel: "lxns")
         }
         guard let fetchedSongs = result.songs, !fetchedSongs.isEmpty else { return }
-        lastUnknownSongCatalogRefreshDate = Date()
 
         let cnSnapshot = await storeCNBaseline(fetchedSongs)
         if serverRegion == .cn {
@@ -3030,7 +3037,7 @@ final class DataStore {
             await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
         }
 
-        if activeIdentityId == identityId.lowercased() {
+        if scope == unknownSongScope {
             let lookup = scoreImportSongLookup()
             let reprojected = records.map { rec -> ProberRecord in
                 if let song = lookup[rec.songId] {
@@ -3038,18 +3045,7 @@ final class DataStore {
                 }
                 return rec
             }
-            setRecordsSnapshot(reprojected, ownerIdentityId: identityId)
-        }
-    }
-
-    private func prefetchBest50Covers() {
-        let split = best50Summary
-        let b50Songs = (split.b35 + split.b15).compactMap { songsById[$0.songId] }
-        guard !b50Songs.isEmpty else { return }
-        Task(priority: .utility) {
-            for song in b50Songs {
-                _ = await CoverImageCache.shared.loadCover(song: song, maxPixelSize: 200)
-            }
+            setRecordsSnapshot(reprojected, ownerIdentityId: scope.identityId)
         }
     }
 
@@ -3076,7 +3072,6 @@ final class DataStore {
         switch result {
         case .success(let restored):
             setRecordsSnapshot(restored, ownerIdentityId: id)
-            prefetchBest50Covers()
         case .failure(let error):
             lastSyncFailure = (id, error.localizedDescription)
         }
@@ -3230,7 +3225,7 @@ final class DataStore {
 }
 
 private struct LocalCaches {
-    var firstInstall = false
+    var overseasNeedsRefresh = false
     var songSeed: Data?
     var plateSeed: Data?
     var songs: [SongData]?

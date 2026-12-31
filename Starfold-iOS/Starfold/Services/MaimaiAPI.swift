@@ -124,70 +124,32 @@ enum MaimaiAPI {
         defaults.set(true, forKey: key)
     }
 
-    // MARK: - 1. CN Public Catalog, Aliases & Plates (LXNS Official Public API)
+    // MARK: - Public catalog origins (only used when a signed projection is unavailable)
 
-    static func fetchLXNSSongCatalog() async throws -> LXNSSongListResponse {
-        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/song/list?notes=true") else {
-            throw MaimaiAPIError.invalidURL
+    static func fetchPublicData(_ key: CatalogSync.Key) async throws -> Data {
+        let url: URL
+        var agent = appUserAgent
+        switch key {
+        case .songs, .aliases, .plate:
+            let path = key == .songs ? "song/list?notes=true" : (key == .aliases ? "alias/list" : "plate/list")
+            guard let endpoint = URL(string: "\(LXNSConfiguration.apiBase)/maimai/\(path)") else {
+                throw MaimaiAPIError.invalidURL
+            }
+            return try await performLXNSGETWithRetry(url: endpoint)
+        case .zetaraku:
+            url = zetarakuDataURL
+        case .dxrating:
+            url = dxDataURL
+        case .stats, .music:
+            let path = key == .stats ? "chart_stats" : "music_data"
+            url = URL(string: "\(divingFishBase)/api/maimaidxprober/\(path)")!
+            agent = divingFishUA
         }
-        let data = try await performLXNSGETWithRetry(url: url)
-        return try await Task.detached(priority: .utility) {
-            try JSONDecoder().decode(LXNSSongListResponse.self, from: data)
-        }.value
-    }
-
-    static func fetchLXNSAliases() async throws -> LXNSAliasListResponse {
-        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/alias/list") else {
-            throw MaimaiAPIError.invalidURL
-        }
-        let data = try await performLXNSGETWithRetry(url: url)
-        return try await Task.detached(priority: .utility) {
-            try JSONDecoder().decode(LXNSAliasListResponse.self, from: data)
-        }.value
-    }
-
-    static func fetchLXNSPlates() async throws -> LXNSPlateListResponse {
-        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/plate/list") else {
-            throw MaimaiAPIError.invalidURL
-        }
-        let data = try await performLXNSGETWithRetry(url: url)
-        return try await Task.detached(priority: .utility) {
-            try JSONDecoder().decode(LXNSPlateListResponse.self, from: data)
-        }.value
-    }
-
-    // MARK: - 2. JP / INTL Catalog & Diving-Fish Fit Stats
-
-    static func fetchZetarakuCatalog() async throws -> (raw: Data, catalog: ZetarakuCatalog) {
-        var req = URLRequest(url: zetarakuDataURL)
-        req.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        try validateHTTP(resp, data: data)
-        let decoded = try await Task.detached(priority: .utility) {
-            try JSONDecoder().decode(ZetarakuCatalog.self, from: data)
-        }.value
-        return (data, decoded)
-    }
-
-    static func fetchDXDataIdMap() async throws -> DXDataIdMap {
-        var req = URLRequest(url: dxDataURL)
-        req.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        try validateHTTP(resp, data: data)
-        return try await Task.detached(priority: .utility) {
-            let rawCatalog = try JSONDecoder().decode(DXDataRawCatalog.self, from: data)
-            return DXDataIdMap.extract(from: rawCatalog)
-        }.value
-    }
-
-    static func fetchChartStats() async throws -> (raw: Data, stats: ChartStatsResponse) {
-        let url = URL(string: "\(divingFishBase)/api/maimaidxprober/chart_stats")!
-        var req = URLRequest(url: url)
-        req.setValue(divingFishUA, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        try validateHTTP(resp, data: data)
-        let decoded = try JSONDecoder().decode(ChartStatsResponse.self, from: data)
-        return (data, decoded)
+        var request = URLRequest(url: url)
+        request.setValue(agent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        try validateHTTP(response, data: data)
+        return data
     }
 
     // MARK: - 3. Diving-Fish Authentication & Full Records
@@ -516,42 +478,39 @@ enum MaimaiAPI {
     // MARK: - 6. Third-Party Prober Writeback & Diving-Fish Titles
 
     static func fetchDivingFishMusicTitles() async throws -> [Int: String] {
-        let url = URL(string: "\(divingFishBase)/api/maimaidxprober/music_data")!
-        var req = URLRequest(url: url)
-        req.setValue(divingFishUA, forHTTPHeaderField: "User-Agent")
-        let (data, resp) = try await session.data(for: req)
-        try validateHTTP(resp, data: data)
-        return try await Task.detached(priority: .utility) {
-            struct MusicTitleItem: Decodable {
-                let idValue: Int?
-                let title: String
+        try await CatalogSync().musicTitles().value
+    }
 
-                enum CodingKeys: String, CodingKey {
-                    case id, title
-                }
+    static func decodeDivingFishMusicTitles(_ data: Data) throws -> [Int: String] {
+        struct MusicTitleItem: Decodable {
+            let idValue: Int?
+            let title: String
 
-                init(from decoder: Decoder) throws {
-                    let c = try decoder.container(keyedBy: CodingKeys.self)
-                    self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
-                    if let s = try? c.decode(String.self, forKey: .id) {
-                        self.idValue = Int(s)
-                    } else if let n = try? c.decode(Int.self, forKey: .id) {
-                        self.idValue = n
-                    } else {
-                        self.idValue = nil
-                    }
+            enum CodingKeys: String, CodingKey {
+                case id, title
+            }
+
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+                if let s = try? c.decode(String.self, forKey: .id) {
+                    self.idValue = Int(s)
+                } else if let n = try? c.decode(Int.self, forKey: .id) {
+                    self.idValue = n
+                } else {
+                    self.idValue = nil
                 }
             }
-            let items = try JSONDecoder().decode([MusicTitleItem].self, from: data)
-            var out: [Int: String] = [:]
-            out.reserveCapacity(items.count)
-            for item in items {
-                if let songId = item.idValue, !item.title.isEmpty {
-                    out[songId] = item.title
-                }
+        }
+        let items = try JSONDecoder().decode([MusicTitleItem].self, from: data)
+        var out: [Int: String] = [:]
+        out.reserveCapacity(items.count)
+        for item in items {
+            if let songId = item.idValue, !item.title.isEmpty {
+                out[songId] = item.title
             }
-            return out
-        }.value
+        }
+        return out
     }
 
     static func uploadDivingFishRecords(_ records: [DivingFishUploadRecordDTO], cookie: String) async throws {
@@ -793,12 +752,44 @@ enum MaimaiAPI {
         }
     }
 
-    /// Fetches public trophy metadata over the shared session and persists
-    /// a successful result into `TrophyMetadataCache`. Returns `nil` on any
-    /// failure (invalid id, non-2xx, timeout, undecodable payload, or a
-    /// payload for a different trophy id); callers fall back to cache/defaults.
+    /// A shared CDN transfer can outlive an individual render. Stop waiting
+    /// after 4 s and leave 8 s for the original endpoint. Only the caller
+    /// commits a result, so a late transfer cannot overwrite its fallback.
+    private static func signedTrophy(_ id: Int) async -> TrophyMetadata? {
+        let (results, continuation) = AsyncStream<TrophyMetadata>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let lookup = Task(priority: .utility) {
+            defer { continuation.finish() }
+            do {
+                let release = try await CatalogCDN.shared.release()
+                try Task.checkCancellation()
+                let data = try await CatalogCDN.shared.dataset("trophy", in: release)
+                try Task.checkCancellation()
+                if let metadata = try CatalogSync.trophy(id, in: data) { continuation.yield(metadata) }
+            } catch { return }
+        }
+        let deadline = Task {
+            try? await Task.sleep(for: .seconds(4))
+            continuation.finish()
+        }
+        defer {
+            lookup.cancel()
+            deadline.cancel()
+        }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    /// The renderer checks its persistent cache first. Resolve only the requested
+    /// ID from the public list, with the original per-ID endpoint as fallback.
     static func fetchLXNSTrophy(id: Int) async -> (name: String, color: String)? {
-        guard id > 0, let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/trophy/\(id)") else { return nil }
+        guard id > 0 else { return nil }
+        let signed = await signedTrophy(id)
+        guard !Task.isCancelled else { return nil }
+        if let signed {
+            TrophyMetadataCache.shared.store(name: signed.name, color: signed.color, for: id)
+            return (name: signed.name, color: signed.color)
+        }
+        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/maimai/trophy/\(id)") else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 8)
         request.httpMethod = "GET"
         request.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
@@ -829,14 +820,7 @@ enum MaimaiAPI {
 // MARK: - Player Decoration Trophy Metadata (persistent cache)
 
 extension PlayerDecoration {
-    /// Fetches public trophy metadata (`name` / `color`) for a trophy id from the
-    /// LXNS public endpoint over the shared `MaimaiAPI` session (no throwaway
-    /// ephemeral session, no credential header). A successful fetch is written
-    /// to `TrophyMetadataCache` so later renders/backfills reuse it offline.
-    /// Cache-first lookup is the caller's job (`Best50Renderer`); this
-    /// function always attempts the network fetch and falls back to `nil`
-    /// on invalid id, non-2xx, timeout, undecodable payload, or a payload
-    /// for a different trophy id.
+    /// Cache-first lookup is the caller's job. Successful lookups are saved for offline renders.
     static func fetchTrophy(id: Int) async -> (name: String, color: String)? {
         await MaimaiAPI.fetchLXNSTrophy(id: id)
     }

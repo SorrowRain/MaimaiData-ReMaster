@@ -26,6 +26,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -39,6 +41,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -51,14 +54,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
-import coil3.request.ImageRequest
-import coil3.request.crossfade
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerIdentity
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.CoverImageView
 import dev.sorrowrain.starfold.theme.AppDenseFontScale
@@ -504,6 +505,7 @@ fun SongCoverBadgeView(
                 .fillMaxSize()
                 .border(strokeWidth, strokeColor, shape),
             contentScale = ContentScale.Crop,
+            upgradeToOriginal = hero,
             onAmbientCover = onAmbientCover
         )
 
@@ -558,25 +560,22 @@ fun PlayerAvatarView(
 
         if (iconId != null) {
             val context = LocalContext.current
-            val cacheKey = CoverImageManager.playerIconCacheKey(iconId)
-            val request = remember(context, cacheKey) {
-                ImageRequest.Builder(context)
-                    .data(CoverImageManager.playerIconUrl(iconId))
-                    .memoryCacheKey(cacheKey)
-                    .diskCacheKey(CoverImageManager.candidateDiskKey(cacheKey, CoverImageManager.playerIconUrl(iconId)))
-                    .crossfade(true)
-                    .build()
+            val revision by CatalogAssetChanges.iconRevision.collectAsState()
+            var icon by remember(context, iconId, revision) { mutableStateOf<Bitmap?>(null) }
+            LaunchedEffect(context, iconId, revision) {
+                icon = CoverImageManager.loadPlayerIconBitmap(context, iconId)
             }
-            AsyncImage(
-                model = request,
-                imageLoader = CoverImageManager.imageLoader(context),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(shape)
-                    .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), shape)
-            )
+            icon?.let { bitmap ->
+                Image(
+                    bitmap = remember(bitmap) { bitmap.asImageBitmap() },
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(shape)
+                        .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), shape)
+                )
+            }
         }
     }
 }

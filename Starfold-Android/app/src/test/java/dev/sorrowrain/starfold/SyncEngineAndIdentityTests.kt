@@ -34,6 +34,8 @@ import dev.sorrowrain.starfold.models.SyncPlan
 import dev.sorrowrain.starfold.models.WritebackChannelStatus
 import dev.sorrowrain.starfold.models.WritebackSummary
 import dev.sorrowrain.starfold.services.AppAnnouncement
+import dev.sorrowrain.starfold.services.AppBootstrapPhase
+import dev.sorrowrain.starfold.services.BootstrapRequest
 import dev.sorrowrain.starfold.services.BootstrapService
 import dev.sorrowrain.starfold.services.CNDirectSyncEngine
 import dev.sorrowrain.starfold.services.CNDirectSyncError
@@ -61,6 +63,9 @@ import dev.sorrowrain.starfold.services.SyncGenerations
 import dev.sorrowrain.starfold.services.SyncServiceConfig
 import dev.sorrowrain.starfold.services.recordSyncFailureMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -96,6 +101,40 @@ class SyncEngineAndIdentityTests {
         assertNull(recordSyncFailureMessage(MaimaiAPIException.SyncInProgress()))
         assertNull(recordSyncFailureMessage(MaimaiAPIException.BackendError(409, "SYNC_IN_PROGRESS", "busy")))
         assertEquals("请重新登录", recordSyncFailureMessage(MaimaiAPIException.Unauthorized("请重新登录")))
+    }
+
+    @Test
+    fun testFirstForegroundDoesNotDuplicateColdLaunchUpdate() {
+        assertFalse(AppBootstrapPhase.IDLE.foregroundUpdateDue(0, 10_000_000))
+        assertFalse(AppBootstrapPhase.STARTING.foregroundUpdateDue(1, 10_000_000))
+        val ready = AppBootstrapPhase.READY
+        assertTrue(ready.foregroundUpdateDue(0, 10_000_000))
+        assertFalse(ready.foregroundUpdateDue(2_801_000, 10_000_000))
+        assertTrue(ready.foregroundUpdateDue(2_800_000, 10_000_000))
+        assertTrue(ready.foregroundUpdateDue(10_001_000, 10_000_000))
+    }
+
+    @Test
+    fun testConcurrentBootstrapSharesLiveAndOfflineResultEvenWhenOneCallerLeaves() = runBlocking {
+        for (online in listOf(true, false)) {
+            val response = CompletableDeferred<Boolean>()
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            val request = BootstrapRequest {
+                calls.incrementAndGet()
+                response.await()
+            }
+            val announcements = async(start = CoroutineStart.UNDISPATCHED) { request.refresh { null } }
+            val update = async(start = CoroutineStart.UNDISPATCHED) { request.refresh { !online } }
+            val other = async(start = CoroutineStart.UNDISPATCHED) { request.refresh { null } }
+            announcements.cancel()
+            response.complete(online)
+            assertEquals(online, update.await())
+            assertEquals(online, other.await())
+            assertEquals(1, calls.get())
+            assertEquals(!online, request.refresh { !online })
+            assertEquals(online, request.refresh { null })
+            assertEquals(2, calls.get())
+        }
     }
 
     @Test
@@ -1536,9 +1575,6 @@ class SyncEngineAndIdentityTests {
         assertEquals("🎵", PlayerIdentity.avatarInitialFor("🎵music"))
         assertEquals("1", PlayerIdentity.avatarInitialFor("123abc"))
 
-        // Avatar CDN URL and isolated cache key never collide with jacket keys.
-        assertEquals("player_icon_42", CoverImageManager.playerIconCacheKey(42))
-        assertFalse(CoverImageManager.playerIconCacheKey(42) == "jacket_42")
         assertEquals("https://assets2.lxns.net/maimai/icon/42.png", CoverImageManager.playerIconUrl(42))
     }
 

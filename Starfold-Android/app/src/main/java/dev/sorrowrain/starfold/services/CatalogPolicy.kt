@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold.services
 
+import dev.sorrowrain.starfold.models.ChartStatEntry
 import dev.sorrowrain.starfold.models.ChartStatsResponse
 import dev.sorrowrain.starfold.models.LXNSAliasListResponse
 import dev.sorrowrain.starfold.models.MaimaiConstants
@@ -19,6 +20,19 @@ internal object CatalogPolicy {
     fun cnB15Minimum(version: Int): Int {
         val major = cnMajor(version)
         return if (major >= 26_000) major - 500 else major
+    }
+
+    // Load the immutable table once on the snapshot worker. Keep the corrected
+    // display constants out of the baseline used for the next oldDs migration.
+    class CNProjection(loadFallback: () -> CN2027DSFallback?) {
+        private val fallback = loadFallback()
+
+        fun baseline(songs: List<SongData>, overseas: ZetarakuCatalog?): List<SongData> {
+            val normalized = LXNSCatalogConverter.normalizedCNB15Flags(songs)
+            return ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(normalized, overseas)
+        }
+
+        fun display(baseline: List<SongData>) = LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(baseline, fallback)
     }
 
     fun acceptsVersion(next: Int, previous: Int): Boolean = next > 0 && cnMajor(next) >= cnMajor(previous)
@@ -47,8 +61,15 @@ internal object CatalogPolicy {
         return "${region.shortName}曲库获取失败，$hint。\n$detail"
     }
 
-    fun usableStats(response: ChartStatsResponse): Int =
-        response.charts.count { it.key.toIntOrNull() != null && it.value.isNotEmpty() }
+    // Preserve difficulty slots, but never count a placeholder-only song as a measurement.
+    private fun hasFit(entries: List<ChartStatEntry>) =
+        entries.any { entry -> entry.fitDiff?.let { it.isFinite() && it > 0.0 } == true }
+
+    fun usableStats(charts: Map<Int, List<ChartStatEntry>>) = charts.count { it.key > 0 && hasFit(it.value) }
+
+    fun usableStats(response: ChartStatsResponse) = response.charts.mapNotNull { (key, entries) ->
+        key.toIntOrNull()?.takeIf { it > 0 && hasFit(entries) }
+    }.toSet().size
 
     /** Aliases share the song file but can be retried without requesting songs again. */
     fun applying(response: LXNSAliasListResponse, songs: List<SongData>): List<SongData> {

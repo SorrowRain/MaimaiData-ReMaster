@@ -446,6 +446,21 @@ fun ZoomableBitmapPreview(
     }
 }
 
+internal data class PreviewSaveTarget<T : Any>(val image: T, val prefix: String)
+
+// One permission result consumes exactly the image and name selected at tap time.
+internal class PendingPreviewSave<T : Any> {
+    private var target: PreviewSaveTarget<T>? = null
+
+    fun begin(request: PreviewSaveTarget<T>): Boolean {
+        if (target != null) return false
+        target = request
+        return true
+    }
+
+    fun take(): PreviewSaveTarget<T>? = target.also { target = null }
+}
+
 /**
  * Full-screen edge-to-edge black photo preview dialog supporting `1.0x`–`4.5x` pinch-to-zoom,
  * pan, double-tap `1x`/`2.5x` toggle, top bar close button, bottom **保存相册** / **分享** actions,
@@ -456,6 +471,7 @@ fun PhotoPreviewDialog(
     title: String,
     bitmap: Bitmap?,
     songForCover: SongData? = null,
+    coverRevision: Long = 0,
     fileNamePrefix: String? = null,
     onDismiss: () -> Unit,
     onRegenerate: (() -> Unit)? = null,
@@ -475,7 +491,7 @@ fun PhotoPreviewDialog(
     var isSharing by remember { mutableStateOf(false) }
 
     val effectiveBitmap = bitmap ?: fallbackBitmap
-    // Share, save and delayed permission callbacks must all observe the same render gate.
+    // Gate new actions only. A pending permission request already owns its export target.
     val exportBitmap = effectiveBitmap?.takeIf { renderProgress == null }
     val resolvedFilePrefix = fileNamePrefix ?: if (songForCover != null) {
         "${BuildConfig.APP_NAME}_Cover_${songForCover.id}"
@@ -484,25 +500,31 @@ fun PhotoPreviewDialog(
     }
     LaunchedEffect(bitmap) { notice?.let { dialogToast.show(it, durationMs = 2200L) } }
 
-    fun performSave(target: Bitmap) {
-        if (isSaving) return
-        isSaving = true
+    // Keep large bitmaps out of saved instance state and release them with this dialog.
+    val pendingSave = remember { PendingPreviewSave<Bitmap>() }
+    DisposableEffect(pendingSave) {
+        onDispose { pendingSave.take() }
+    }
+
+    fun saveFailed(message: String) {
+        isSaving = false
+        dialogToast.show(message, isError = true, durationMs = 2500L)
+        onError(message)
+    }
+
+    fun performSave(target: PreviewSaveTarget<Bitmap>) {
         scope.launch {
             try {
                 MediaStoreSaver.saveBitmapToGallery(
                     context = context,
-                    bitmap = target,
-                    displayNamePrefix = resolvedFilePrefix
+                    bitmap = target.image,
+                    displayNamePrefix = target.prefix
                 ).fold(
                     onSuccess = {
                         dialogToast.show("已保存到系统相册", durationMs = 2200L)
                         onSavedToast("已保存到系统相册")
                     },
-                    onFailure = { err ->
-                        val msg = err.message ?: "保存相册失败"
-                        dialogToast.show(msg, isError = true, durationMs = 2500L)
-                        onError(msg)
-                    }
+                    onFailure = { err -> saveFailed(err.message ?: "保存相册失败") }
                 )
             } finally {
                 isSaving = false
@@ -513,16 +535,15 @@ fun PhotoPreviewDialog(
     val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) {
-            exportBitmap?.let(::performSave)
-        } else {
-            val msg = "请在系统设置中允许存储权限以保存图片"
-            dialogToast.show(msg, isError = true, durationMs = 2500L)
-            onError(msg)
+        val target = pendingSave.take()
+        when {
+            !granted -> saveFailed("请在系统设置中允许存储权限以保存图片")
+            target == null || target.image.isRecycled -> saveFailed("待保存的图片已失效，请重新保存")
+            else -> performSave(target)
         }
     }
 
-    LaunchedEffect(bitmap, songForCover?.id) {
+    LaunchedEffect(bitmap, songForCover?.id, coverRevision) {
         if (bitmap == null && songForCover != null && fallbackBitmap == null) {
             isLoadingCover = true
             try {
@@ -726,15 +747,26 @@ fun PhotoPreviewDialog(
 
                     Button(
                         onClick = {
-                            val target = exportBitmap ?: return@Button
+                            if (isSaving) return@Button
+                            val target = PreviewSaveTarget(exportBitmap ?: return@Button, resolvedFilePrefix)
                             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
                                 ContextCompat.checkSelfPermission(
                                     context,
                                     Manifest.permission.WRITE_EXTERNAL_STORAGE
                                 ) != PackageManager.PERMISSION_GRANTED
                             ) {
-                                legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                if (!pendingSave.begin(target)) return@Button
+                                isSaving = true
+                                try {
+                                    legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                } catch (err: RuntimeException) {
+                                    pendingSave.take()
+                                    isSaving = false
+                                    if (err is CancellationException) throw err
+                                    saveFailed(err.message ?: "无法申请存储权限")
+                                }
                             } else {
+                                isSaving = true
                                 performSave(target)
                             }
                         },

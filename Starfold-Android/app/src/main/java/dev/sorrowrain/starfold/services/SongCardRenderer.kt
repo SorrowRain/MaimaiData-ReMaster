@@ -123,18 +123,12 @@ object SongCardRenderer {
         preloadedCover: Bitmap? = null
     ): RenderResult {
         val appContext = context.applicationContext
-        var cover = preloadedCover
-        var usedFallback = false
-
-        if (cover == null) {
+        val cover = preloadedCover ?: run {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
-            val fetched = withTimeoutOrNull(4_000L) {
-                CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 0, deadlineNanos = deadline)
-            }
-            if (fetched != null) {
-                cover = fetched
-            } else {
-                usedFallback = true
+            withTimeoutOrNull(4_000L) {
+                withTimeoutOrNull(3_500L) {
+                    CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 0, deadlineNanos = deadline)
+                } ?: CoverImageManager.catalogThumbnail(appContext, song)
             }
         }
 
@@ -170,7 +164,7 @@ object SongCardRenderer {
                 image = checkNotNull(output),
                 renderedChartIndex = selectedChartIndex,
                 coverImage = cover,
-                usedFallbackCover = usedFallback
+                usedFallbackCover = cover == null
             )
         } catch (t: Throwable) {
             output?.recycle()

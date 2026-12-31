@@ -3,17 +3,15 @@ import SwiftUI
 struct CoverZoomView: View {
     let song: SongData
 
-    @State private var loadedImage: UIImage?
+    @ObservedObject var assetChanges = CatalogAssetChanges.shared
+    @State private var loadedImage: (sources: [CatalogImageSource], image: UIImage)?
     @State private var isLoading = true
 
-    private var activeImage: UIImage? {
-        loadedImage ?? CoverImageCache.shared.cachedMemoryImage(for: song)
-    }
-
     var body: some View {
+        let key = CatalogImageRequest(identity: CatalogImageSource.covers(for: song), revision: assetChanges.coverRevision)
         PhotoPreviewScaffold(
             title: song.title,
-            image: activeImage,
+            image: loadedImage?.sources == key.identity ? loadedImage?.image : nil,
             imagePadding: AppTheme.Space.l,
             accessibilityLabel: "\(song.title) 封面，可双击或双指缩放",
             shareAccessibilityLabel: "分享封面",
@@ -22,13 +20,14 @@ struct CoverZoomView: View {
         ) {
             coverPlaceholder
         }
-        .task(id: song.coverCandidateURLs) {
-            guard !Task.isCancelled else { return }
+        .task(id: key) {
+            // Retry a missing cover on repair, but keep a valid preview stable while zooming or saving.
+            guard !Task.isCancelled, loadedImage?.sources != key.identity else { return }
             isLoading = true
             loadedImage = nil
             let fetched = await CoverImageCache.shared.loadCover(song: song)
             guard !Task.isCancelled else { return }
-            loadedImage = fetched
+            loadedImage = fetched.map { (key.identity, $0) }
             isLoading = false
         }
     }

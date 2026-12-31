@@ -3,7 +3,6 @@ package dev.sorrowrain.starfold.views
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.text.format.Formatter
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +39,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -67,7 +65,6 @@ import dev.sorrowrain.starfold.bridges.ExternalLinkLauncher
 import dev.sorrowrain.starfold.components.copyOnLongPress
 import dev.sorrowrain.starfold.components.AppCapsuleLabel
 import dev.sorrowrain.starfold.components.AppCard
-import dev.sorrowrain.starfold.components.AppConfirmDialog
 import dev.sorrowrain.starfold.components.AppErrorDialog
 import dev.sorrowrain.starfold.components.AppIconPicker
 import dev.sorrowrain.starfold.components.AppIconPreview
@@ -96,7 +93,6 @@ import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.components.rememberToastState
 import dev.sorrowrain.starfold.components.rememberAppIconState
 import dev.sorrowrain.starfold.services.AppIconChoice
-import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.CrashReportStore
 import dev.sorrowrain.starfold.services.EdgeServiceConfig
 import dev.sorrowrain.starfold.services.FeedbackCategory
@@ -109,9 +105,7 @@ import dev.sorrowrain.starfold.theme.AppSurfaceLevel
 import dev.sorrowrain.starfold.theme.AppTheme
 import dev.sorrowrain.starfold.theme.LocalSurfaceLevel
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen(
@@ -193,21 +187,7 @@ private fun SettingsNotices(toastState: ToastState) {
 @Composable
 fun CatalogDataSettingsScreen(onBack: () -> Unit, actionScope: CoroutineScope) {
     val store = LocalDataStore.current
-    val context = LocalContext.current
     val toastState = rememberToastState()
-    var cacheBytes by remember { mutableStateOf<Long?>(null) }
-    var isClearingCache by remember { mutableStateOf(false) }
-    var cacheReadRevision by remember { mutableIntStateOf(0) }
-    var confirmClearCache by rememberSaveable { mutableStateOf(false) }
-    val formattedCacheSize = remember(context, cacheBytes) {
-        cacheBytes?.let { Formatter.formatFileSize(context, it) } ?: "计算中…"
-    }
-
-    LaunchedEffect(context) {
-        val revision = cacheReadRevision
-        val bytes = withContext(Dispatchers.IO) { CoverImageManager.cacheSizeBytes(context) }
-        if (!isClearingCache && cacheReadRevision == revision) cacheBytes = bytes
-    }
 
     AppPageBackground {
         Scaffold(
@@ -239,47 +219,13 @@ fun CatalogDataSettingsScreen(onBack: () -> Unit, actionScope: CoroutineScope) {
                             })
                         }
                     }
-                    AppCard {
-                        AppInsetGroup {
-                            AppInsetRow(title = "曲绘缓存", subtitle = "当前占用 $formattedCacheSize", monospacedSubtitle = true, trailing = {
-                                AppInlineButton(title = "清除", tint = AppTheme.destructive, isLoading = isClearingCache,
-                                    onClick = { confirmClearCache = true })
-                            })
-                        }
-                    }
+                    CatalogResourcesView(actionScope, toastState)
                 }
                 StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
             }
         }
     }
     SettingsNotices(toastState)
-
-    if (confirmClearCache) {
-        AppConfirmDialog(
-            title = "清除曲绘缓存？",
-            message = "已下载的曲绘将被移除，之后浏览时会重新下载。成绩与收藏不会受影响。",
-            confirmText = "清除",
-            isDestructive = true,
-            onDismiss = { confirmClearCache = false },
-            onConfirm = {
-                confirmClearCache = false
-                isClearingCache = true
-                cacheReadRevision += 1
-                actionScope.launch {
-                    try {
-                        cacheBytes = withContext(Dispatchers.IO) {
-                            CoverImageManager.clearCache(context)
-                            SyncDiagnostics.record(operation = "action", message = "清除封面磁盘缓存")
-                            CoverImageManager.cacheSizeBytes(context)
-                        }
-                        toastState.show("封面缓存已清除")
-                    } finally {
-                        isClearingCache = false
-                    }
-                }
-            }
-        )
-    }
 }
 
 @Composable

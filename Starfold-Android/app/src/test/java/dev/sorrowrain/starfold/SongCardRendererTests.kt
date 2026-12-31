@@ -2,12 +2,18 @@ package dev.sorrowrain.starfold
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
+import dev.sorrowrain.starfold.bridges.PendingPreviewSave
+import dev.sorrowrain.starfold.bridges.PreviewSaveTarget
 import dev.sorrowrain.starfold.bridges.clampPanOffset
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.SongData
 import dev.sorrowrain.starfold.services.SongCardRenderer
+import dev.sorrowrain.starfold.views.songCardPreviewRequest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,6 +56,43 @@ class SongCardRendererTests {
         assertEquals(DifficultyType.EXPERT, SongCardRenderer.resolvedSelectedChart(song, 2)?.difficulty)
         assertEquals(DifficultyType.REMASTER, SongCardRenderer.resolvedSelectedChart(song, 4)?.difficulty)
         assertEquals(DifficultyType.REMASTER, SongCardRenderer.resolvedSelectedChart(song, 99)?.difficulty)
+    }
+
+    @Test
+    fun songCardPreviewKeepsRealCoverAndRetriesOnlyAfterAMiss() {
+        fun request(rendered: Int?, missing: Long?, revision: Long) =
+            songCardPreviewRequest(3, rendered, missing, revision)
+
+        val initial = request(null, null, 0)
+        assertEquals(3, initial?.index)
+        assertEquals(initial, request(null, null, 1)) // Don't interrupt the initial render.
+        assertNull(request(3, null, 1))
+        assertNull(request(3, null, 2))
+        assertEquals(request(4, null, 2), initial) // Explicit difficulty switch.
+        assertNull(request(3, 0, 0))
+        val retry = request(3, 0, 1)
+        assertEquals(0L, retry?.retryAfter)
+        assertNotEquals(initial, retry)
+        assertEquals(retry, request(3, 0, 2)) // Coalesce updates during the retry.
+        assertNull(request(3, 1, 1))
+        assertEquals(1L, request(3, 1, 2)?.retryAfter)
+    }
+
+    @Test
+    fun legacySaveHoldsOriginalImageAndPrefixUntilConsumedOrDiscarded() {
+        val pending = PendingPreviewSave<Any>()
+        val original = PreviewSaveTarget(Any(), "first")
+        val replacement = PreviewSaveTarget(Any(), "second")
+        assertTrue(pending.begin(original))
+        assertFalse(pending.begin(replacement))
+        val granted = pending.take()
+        assertSame(original.image, granted?.image)
+        assertEquals("first", granted?.prefix)
+        assertNull(pending.take())
+        assertTrue(pending.begin(replacement))
+        pending.take() // Permission denied, launch failed or preview disposed.
+        assertNull(pending.take())
+        assertTrue(pending.begin(original))
     }
 
     @Test

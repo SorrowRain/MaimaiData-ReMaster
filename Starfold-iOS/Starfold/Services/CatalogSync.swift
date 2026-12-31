@@ -1,0 +1,329 @@
+import Foundation
+
+/// An origin download may already contain changes missing from a signed
+/// publication. Only a newer release may supersede it, even on manual refresh.
+struct CatalogSyncMode: Equatable, Sendable {
+    let allowOrigin: Bool
+    let signedVersion: Int64
+    let originThrough: Int64?
+
+    static let refresh = Self(allowOrigin: true, signedVersion: 0, originThrough: nil)
+    static let signedOnly = Self(allowOrigin: false, signedVersion: 0, originThrough: nil)
+
+    func accepts(_ version: Int64, verifiedAt: Int64? = nil) -> Bool {
+        guard version > 0, version >= signedVersion else { return false }
+        // A newer manifest can reuse a stale object when its source was unavailable.
+        guard let originThrough else { return true }
+        guard let verifiedAt else { return false }
+        return version > originThrough && verifiedAt > originThrough
+    }
+}
+
+enum CatalogSyncSource: Equatable, Sendable {
+    case signed(Int64)
+    case origin(observedVersion: Int64)
+}
+
+enum CatalogSyncTarget: String, Sendable {
+    case songs, aliases, plate, overseas, stats
+
+    var retryKey: String { "catalog_retry_\(rawValue)" }
+    var versionKey: String { "catalog_signed_version_\(rawValue)" }
+    var originKey: String { "catalog_origin_version_\(rawValue)" }
+    private var cooldown: TimeInterval { self == .stats ? 5 * 60 : 10 * 60 }
+    private var interval: TimeInterval { (self == .stats ? 5 : 7) * 24 * 3600 }
+    static let failureRetry: TimeInterval = 30
+
+    static func unknownSongDue(attempted: Date?, now: Date) -> Bool {
+        CatalogPolicy.needsRefresh(attempted, now: now, interval: 12 * 3600)
+    }
+
+    static func retrySeconds(attempted: Date?, lastSync: Date?, now: Date) -> Int {
+        guard let attempted, lastSync.map({ attempted > $0 }) ?? true,
+              !CatalogPolicy.needsRefresh(attempted, now: now, interval: failureRetry) else { return 0 }
+        return Int(ceil(failureRetry - now.timeIntervalSince(attempted)))
+    }
+
+    func mode(lastSync: Date?, signedVersion: Int64 = 0, originVersion: Int64? = nil, attempted: Date?,
+              now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false) -> CatalogSyncMode? {
+        let retry = force && !unknownSong ? Self.failureRetry : cooldown
+        guard CatalogPolicy.needsRefresh(attempted, now: now, interval: retry) else { return nil }
+        if originVersion != nil && !CatalogPolicy.needsRefresh(lastSync, now: now, interval: cooldown) { return nil }
+        let refresh = unknownSong || CatalogPolicy.needsRefresh(
+            lastSync, now: now, interval: force || backfill ? cooldown : interval
+        )
+        guard refresh || (!force && (signedVersion == 0 || originVersion != nil)) else { return nil }
+
+        // Only downloads made by this code have an origin marker. In particular
+        // a pre-upgrade seed timestamp must not impose a publication-version floor.
+        var through = originVersion
+        if let originVersion, let lastSync, lastSync <= now, lastSync.timeIntervalSince1970 > 0 {
+            through = max(originVersion, Int64(lastSync.timeIntervalSince1970))
+        }
+        return CatalogSyncMode(allowOrigin: refresh, signedVersion: signedVersion, originThrough: through)
+    }
+}
+
+/// One instance per refresh. Every consumer, including concurrent stats and
+/// overseas requests, observes the same signed manifest or the same failure.
+struct CatalogSync: Sendable {
+    enum Key: String, Sendable {
+        case songs, aliases, plate, zetaraku, dxrating, stats, music
+
+        func verifiedAt(in release: CatalogRelease) -> Int64? {
+            switch self {
+            case .zetaraku, .dxrating:
+                guard let songs = release.verifiedAt[Key.zetaraku.rawValue],
+                      let mapping = release.verifiedAt[Key.dxrating.rawValue] else { return nil }
+                return min(songs, mapping)
+            default:
+                return release.verifiedAt[rawValue]
+            }
+        }
+    }
+
+    struct Download<Value: Sendable>: Sendable {
+        let value: Value
+        let source: CatalogSyncSource
+        var version: Int64? {
+            if case .signed(let version) = source { return version }
+            return nil
+        }
+    }
+
+    /// The joined lookup and the songs must survive a restart as one unit.
+    struct Overseas: Codable, Sendable {
+        let catalog: ZetarakuCatalog
+        let idMap: DXDataIdMap
+
+        static func needsFirstProjection(region: MaimaiConstants.ServerRegion,
+                                         displayedRegion: MaimaiConstants.ServerRegion?, songs: [SongData]) -> Bool {
+            region != .cn && (region != displayedRegion || !songs.contains { $0.isDisabled != true })
+        }
+    }
+
+    /// The CN branch may still be waiting for aliases or plates when the overseas pair is ready.
+    @MainActor
+    static func syncRegions<CN: Sendable>(
+        overseasMode: CatalogSyncMode?,
+        cn: @MainActor @Sendable () async -> CN,
+        overseas: @MainActor (CatalogSyncMode) async -> Error?,
+        publishIfEmpty: @MainActor () async -> Int?
+    ) async -> (CN, Error?, Int?) {
+        async let result = cn()
+        guard let overseasMode else { return (await result, nil, nil) }
+        let error = await overseas(overseasMode)
+        let projection = error == nil ? await publishIfEmpty() : nil
+        return (await result, error, projection)
+    }
+
+    /// Keep only candidate IDs. A later full sync can remove scores while a catalog batch runs.
+    struct PendingSongs {
+        struct Scope: Equatable {
+            let identityId: String
+            let identityEpoch: Int
+            let regionEpoch: Int
+        }
+
+        private var owner: Scope?
+        private var ids = Set<Int>()
+
+        mutating func enqueue(_ records: [ProberRecord], scope: Scope, known: [Int: SongData]) {
+            if owner != scope { ids.removeAll() }
+            owner = scope
+            for record in records where record.songId > 0 && known[record.songId] == nil {
+                ids.insert(record.songId)
+            }
+        }
+
+        mutating func take(scope: Scope?, records: [ProberRecord], known: [Int: SongData], busy: Bool = false) -> Set<Int> {
+            guard !busy else { return [] }
+            defer { self = Self() }
+            guard let scope, scope == owner, !ids.isEmpty else { return [] }
+            return Set(records.lazy.map(\.songId).filter { [ids] in ids.contains($0) && known[$0] == nil })
+        }
+    }
+
+    private actor Pin {
+        private var request: Task<CatalogRelease, Error>?
+
+        func resolve(_ fetch: @escaping @Sendable () async throws -> CatalogRelease) async throws -> CatalogRelease {
+            if let request { return try await request.value }
+            let task = Task { try await fetch() }
+            request = task
+            return try await task.value
+        }
+    }
+
+    typealias Reader = @Sendable (Key) async throws -> Data
+    private let pin = Pin()
+    private let release: @Sendable () async throws -> CatalogRelease
+    private let dataset: @Sendable (String, CatalogRelease) async throws -> Data
+    private let direct: Reader
+
+    init(force: Bool = false,
+         release: @escaping @Sendable (Bool) async throws -> CatalogRelease = { try await CatalogCDN.shared.release(force: $0) },
+         dataset: @escaping @Sendable (String, CatalogRelease) async throws -> Data = { try await CatalogCDN.shared.dataset($0, in: $1) },
+         direct: @escaping Reader = { try await MaimaiAPI.fetchPublicData($0) }) {
+        self.release = { try await release(force) }
+        self.dataset = dataset
+        self.direct = direct
+    }
+
+    /// Fall back on transport, decoding or semantic rejection. Persistence
+    /// happens outside this scope, so a disk failure never starts more downloads.
+    private func load<T: Sendable>(_ mode: CatalogSyncMode, _ read: @Sendable (@escaping Reader) async throws -> T)
+        async throws -> Download<T> {
+        try Task.checkCancellation()
+        var observed = max(mode.signedVersion, mode.originThrough ?? 0)
+        do {
+            let snapshot = try await pin.resolve(release)
+            try Task.checkCancellation()
+            observed = max(observed, snapshot.configVersion)
+            let value = try await read { key in
+                guard mode.accepts(snapshot.configVersion, verifiedAt: key.verifiedAt(in: snapshot)) else {
+                    throw MaimaiAPIError.invalidPayload("镜像尚未核验更新的数据，已保留本地数据")
+                }
+                return try await dataset(key.rawValue, snapshot)
+            }
+            return Download(value: value, source: .signed(snapshot.configVersion))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            guard mode.allowOrigin else { throw error }
+            return Download(value: try await read(direct), source: .origin(observedVersion: observed))
+        }
+    }
+
+    func songs(replacing baseline: [SongData], mode: CatalogSyncMode = .refresh,
+               unknownSongIDs: Set<Int> = []) async throws -> Download<[SongData]> {
+        let decode: @Sendable (@escaping Reader) async throws -> [SongData] = { read in
+            let response = try JSONDecoder().decode(LXNSSongListResponse.self, from: try await read(.songs))
+            let converted = LXNSCatalogConverter.convertCatalog(
+                songResponse: response, aliasResponse: nil, existingBaseline: baseline
+            )
+            let previous = baseline.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+            let newest = converted.songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+            guard !response.versions.isEmpty,
+                  CatalogPolicy.accepts(converted.songs.count, replacing: baseline.count),
+                  CatalogPolicy.cnMajor(newest) == CatalogPolicy.cnMajor(converted.latestMajorVersion),
+                  CatalogPolicy.acceptsVersion(newest, replacing: previous),
+                  CatalogPolicy.acceptsVersion(converted.latestMajorVersion, replacing: previous) else {
+                throw MaimaiAPIError.invalidPayload("国服曲库为空、版本回退或异常缩减，已保留原有曲库")
+            }
+            guard unknownSongIDs.isEmpty || converted.songs.contains(where: { unknownSongIDs.contains($0.numericId) }) else {
+                throw MaimaiAPIError.invalidPayload("曲库尚未收录待确认曲目，已保留原有曲库")
+            }
+            return converted.songs
+        }
+        let candidate = try await load(mode, decode)
+        guard !unknownSongIDs.isEmpty, mode.allowOrigin, let version = candidate.version else { return candidate }
+        let missing = unknownSongIDs.subtracting(candidate.value.lazy.map(\.numericId))
+        guard !missing.isEmpty else { return candidate }
+
+        // A partly useful mirror can still be better than the origin. Never
+        // discard a resolved ID, or issue a second origin request after fallback.
+        do {
+            try Task.checkCancellation()
+            let replacement = try await decode(direct)
+            let remaining = unknownSongIDs.subtracting(replacement.lazy.map(\.numericId))
+            guard remaining.isStrictSubset(of: missing) else { return candidate }
+            return Download(value: replacement, source: .origin(observedVersion: version))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return candidate
+        }
+    }
+
+    func aliases(for songs: [SongData], mode: CatalogSyncMode = .refresh) async throws -> Download<[SongData]> {
+        try await load(mode) { read in
+            let response = try JSONDecoder().decode(LXNSAliasListResponse.self, from: try await read(.aliases))
+            return try CatalogPolicy.applying(response, to: songs)
+        }
+    }
+
+    func plates(replacing count: Int, mode: CatalogSyncMode = .refresh) async throws -> Download<CNPlateCatalog> {
+        try await load(mode) { read in
+            let response = try JSONDecoder().decode(LXNSPlateListResponse.self, from: try await read(.plate))
+            let catalog = LXNSCatalogConverter.extractPlateCatalog(from: response)
+            guard CatalogPolicy.accepts(catalog.groups.count, replacing: count) else {
+                throw MaimaiAPIError.invalidPayload("牌子规则为空或异常缩减，已保留原有规则")
+            }
+            return catalog
+        }
+    }
+
+    func stats(replacing count: Int, mode: CatalogSyncMode = .refresh)
+        async throws -> Download<(raw: Data, stats: ChartStatsResponse)> {
+        try await load(mode) { read in
+            let raw = try await read(.stats)
+            let stats = try JSONDecoder().decode(ChartStatsResponse.self, from: raw)
+            guard CatalogPolicy.accepts(CatalogPolicy.usableStats(stats), replacing: count) else {
+                throw MaimaiAPIError.invalidPayload("拟合数据为空或异常缩减，已保留原有数据")
+            }
+            return (raw, stats)
+        }
+    }
+
+    func overseas(replacing previous: ZetarakuCatalog?, previousMap: DXDataIdMap?,
+                  mode: CatalogSyncMode = .refresh) async throws -> Download<Overseas> {
+        try await load(mode) { read in
+            // A failure on either side retries BOTH against the original sources.
+            async let songs = read(.zetaraku)
+            async let mapping = read(.dxrating)
+            let catalog = try JSONDecoder().decode(ZetarakuCatalog.self, from: try await songs)
+            let dx = try JSONDecoder().decode(DXDataRawCatalog.self, from: try await mapping)
+            let idMap = DXDataIdMap.extract(from: dx)
+            let previousHistory = previousMap?.versionConstantsByKey?.count ?? 0
+            guard CatalogPolicy.acceptsZetaraku(catalog, replacing: previous),
+                  CatalogPolicy.accepts(idMap.idsByKey.count, replacing: previousMap?.idsByKey.count ?? 0),
+                  previousHistory == 0 || CatalogPolicy.accepts(idMap.versionConstantsByKey?.count ?? 0, replacing: previousHistory) else {
+                throw MaimaiAPIError.invalidPayload("外服曲库或曲目 ID 映射为空或异常缩减")
+            }
+            return Overseas(catalog: catalog, idMap: idMap)
+        }
+    }
+
+    func musicTitles() async throws -> Download<[Int: String]> {
+        try await load(.refresh) { read in
+            let titles = try MaimaiAPI.decodeDivingFishMusicTitles(try await read(.music))
+            guard !titles.isEmpty else { throw MaimaiAPIError.invalidPayload("水鱼曲名列表为空") }
+            return titles
+        }
+    }
+
+    static func trophy(_ id: Int, in data: Data) throws -> TrophyMetadata? {
+        struct Response: Decodable { let trophies: [LXNSTrophy] }
+        guard id > 0,
+              let item = try JSONDecoder().decode(Response.self, from: data).trophies.first(where: { $0.id == id }),
+              let name = item.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+        return TrophyMetadata(name: name, color: item.color?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+    }
+
+    static func persist<T: Encodable & Sendable>(_ value: T, to url: URL) async throws {
+        try await Task.detached(priority: .utility) {
+            try JSONEncoder().encode(value).write(to: url, options: .atomic)
+        }.value
+    }
+
+    /// Keep the separate legacy files read-only. An interrupted or invalid
+    /// replacement cannot combine one new half with a stale half.
+    static func localOverseas(pair: URL, legacySongs: URL, legacyMap: URL, expectsPair: Bool = false)
+        -> (catalog: ZetarakuCatalog?, idMap: DXDataIdMap?, needsRefresh: Bool) {
+        let decoder = JSONDecoder()
+        if let data = try? Data(contentsOf: pair),
+           let cached = try? decoder.decode(Overseas.self, from: data),
+           CatalogPolicy.acceptsZetaraku(cached.catalog, replacing: nil), !cached.idMap.idsByKey.isEmpty {
+            return (cached.catalog, cached.idMap, false)
+        }
+        guard let raw = try? Data(contentsOf: legacySongs),
+              let songs = try? decoder.decode(ZetarakuCatalog.self, from: raw),
+              CatalogPolicy.acceptsZetaraku(songs, replacing: nil) else { return (nil, nil, true) }
+        let map = (try? Data(contentsOf: legacyMap)).flatMap { try? decoder.decode(DXDataIdMap.self, from: $0) }
+        let ids = map.flatMap { $0.idsByKey.isEmpty ? nil : $0 }
+        return (songs, ids, expectsPair || ids == nil || FileManager.default.fileExists(atPath: pair.path))
+    }
+}

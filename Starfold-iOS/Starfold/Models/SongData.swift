@@ -142,38 +142,46 @@ struct SongData: Codable, Identifiable, Hashable {
         }
     }
 
-    /// Ordered CDN cover URLs: domestic LXNS / Diving-Fish for CN-indexed songs,
-    /// with Zetaraku CloudFront cover CDN directly for JP/INTL-exclusive songs (and as fallback).
+    /// The overseas index uses the complete file name, including its extension.
+    var coverFileName: String? {
+        guard let name = remoteCoverName, !name.isEmpty, name != ".", name != "..",
+              !name.contains("/"), !name.contains("\\"),
+              name.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return name
+    }
+
+    /// Overseas-only IDs (including derived Utage IDs) are not a domestic artwork mapping.
+    var domesticJacketId: Int? { numericId > 0 && preferRemoteCover != true ? baseJacketId : nil }
+
+    /// Legacy candidates are only consulted after the catalog misses.
     var coverCandidateURLs: [URL] {
-        guard numericId > 0 else {
-            return [Self.zetarakuCoverURL(for: remoteCoverName)].compactMap { $0 }
+        guard let jacketId = domesticJacketId else {
+            return [Self.zetarakuCoverURL(for: coverFileName)].compactMap { $0 }
         }
         var urls: [URL] = []
-        if preferRemoteCover == true, let remoteURL = Self.zetarakuCoverURL(for: remoteCoverName) {
-            urls.append(remoteURL)
-        }
-        if let lxns = URL(string: "https://assets2.lxns.net/maimai/jacket/\(baseJacketId).png") {
+        if let lxns = URL(string: "https://assets2.lxns.net/maimai/jacket/\(jacketId).png") {
             urls.append(lxns)
         }
         let paddedFull = String(format: "%05d", numericId)
         if let dfFull = URL(string: "https://www.diving-fish.com/covers/\(paddedFull).png") {
             urls.append(dfFull)
         }
-        if baseJacketId != numericId {
-            let paddedBase = String(format: "%05d", baseJacketId)
+        if jacketId != numericId {
+            let paddedBase = String(format: "%05d", jacketId)
             if let dfBase = URL(string: "https://www.diving-fish.com/covers/\(paddedBase).png") {
                 urls.append(dfBase)
             }
         }
-        if preferRemoteCover != true, let remoteURL = Self.zetarakuCoverURL(for: remoteCoverName) {
+        if let remoteURL = Self.zetarakuCoverURL(for: coverFileName) {
             urls.append(remoteURL)
         }
         return urls
     }
 
     private static func zetarakuCoverURL(for fileName: String?) -> URL? {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "%"))
         guard let fileName, !fileName.isEmpty,
-              let encoded = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+              let encoded = fileName.addingPercentEncoding(withAllowedCharacters: allowed) else {
             return nil
         }
         return URL(string: "https://dp4p6x0xfi5o9.cloudfront.net/maimai/img/cover/\(encoded)")

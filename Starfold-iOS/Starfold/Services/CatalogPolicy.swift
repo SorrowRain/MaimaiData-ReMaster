@@ -10,6 +10,25 @@ enum CatalogPolicy {
         return major >= 26_000 ? major - 500 : major
     }
 
+    /// Load the immutable table once on the snapshot worker. Keep the corrected
+    /// display constants out of the baseline used for the next oldDs migration.
+    struct CNProjection: Sendable {
+        private let fallback: CN2027DSFallback?
+
+        init(loadFallback: () -> CN2027DSFallback?) {
+            fallback = loadFallback()
+        }
+
+        func baseline(_ songs: [SongData], overseas: ZetarakuCatalog?) -> [SongData] {
+            let normalized = LXNSCatalogConverter.normalizedCNB15Flags(songs)
+            return ZetarakuCatalogConverter.enrichCNSongsWithUtageMetadata(normalized, from: overseas)
+        }
+
+        func display(_ baseline: [SongData]) -> [SongData] {
+            LXNSCatalogConverter.applyCN2027DSFallbackIfNeeded(to: baseline, fallback: fallback)
+        }
+    }
+
     static func acceptsVersion(_ next: Int, replacing previous: Int) -> Bool {
         next > 0 && cnMajor(next) >= cnMajor(previous)
     }
@@ -41,8 +60,24 @@ enum CatalogPolicy {
         return "\(region.shortName)曲库获取失败，\(hint)。\n\(detail)"
     }
 
+    /// Keep placeholder difficulties in their original slots, but only count
+    /// song rows with an actual finite, positive measurement toward the guard.
+    static func usableStats(_ charts: [Int: [ChartStatEntry]]) -> Int {
+        charts.lazy.filter { $0.key > 0 && hasFit($0.value) }.count
+    }
+
     static func usableStats(_ response: ChartStatsResponse) -> Int {
-        response.charts.lazy.filter { Int($0.key) != nil && !$0.value.isEmpty }.count
+        Set(response.charts.compactMap { key, entries -> Int? in
+            guard let id = Int(key), id > 0, hasFit(entries) else { return nil }
+            return id
+        }).count
+    }
+
+    private static func hasFit(_ entries: [ChartStatEntry]) -> Bool {
+        entries.contains { entry in
+            guard let fit = entry.fitDiff else { return false }
+            return fit.isFinite && fit > 0
+        }
     }
 
     /// Aliases share the song file but can be retried without requesting songs again.
