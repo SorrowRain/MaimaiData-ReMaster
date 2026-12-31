@@ -200,7 +200,7 @@ private fun TierRankSprite(
             } else {
                 Image(
                     painter = painterResource(resId),
-                    contentDescription = row.rate.uppercase(),
+                    contentDescription = row.rate.uppercase().replace("P", "+"),
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
                         .height(18.dp)

@@ -1,9 +1,13 @@
 import AuthenticationServices
+import CoreImage
 import CryptoKit
+import ImageIO
 import Photos
+import PhotosUI
 import Security
 import SwiftUI
 import UIKit
+import Vision
 import VisionKit
 
 /// Owns a shareable lossless export. ShareSheet's completion captures it while the system is using it.
@@ -320,6 +324,83 @@ enum PKCEHelper {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// Only the selected asset is loaded. ImageIO applies EXIF orientation while downsampling;
+/// no full-size UIImage or original photo is retained by the form.
+enum AlbumQRReader {
+    static func payloads(from item: PhotosPickerItem) async throws -> [String] {
+        guard let data = try await item.loadTransferable(type: Data.self) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) { try detect(in: data) }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    static func detect(in data: Data) throws -> [String] {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = metadata[kCGImagePropertyPixelWidth] as? Int,
+              let height = metadata[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else { throw CocoaError(.fileReadCorruptFile) }
+        // Bound decoded memory, but keep enough resolution across a scrolling screenshot.
+        let aspect = Double(max(width, height)) / Double(min(width, height))
+        let edge = min(12_288, Int(sqrt(4_194_304 * aspect)))
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), edge),
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { throw CocoaError(.fileReadCorruptFile) }
+
+        let short = min(image.width, image.height)
+        let long = max(image.width, image.height)
+        guard short >= 21 else { return [] }
+        if long <= short * 2 { return try scan(image) }
+        // Overlap by a full short edge so a QR straddling a tile boundary is still visible.
+        var values: [String] = []
+        var start = 0
+        while true {
+            try Task.checkCancellation()
+            let rect = image.height > image.width
+                ? CGRect(x: 0, y: start, width: short, height: short * 2)
+                : CGRect(x: start, y: 0, width: short * 2, height: short)
+            if let tile = image.cropping(to: rect) {
+                values += try autoreleasepool { try scan(tile) }
+            }
+            if start + short * 2 >= long { break }
+            start = min(start + short, long - short * 2)
+        }
+        return values
+    }
+
+    private static func scan(_ image: CGImage) throws -> [String] {
+        try Task.checkCancellation()
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        var codes: [String] = []
+        do {
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            codes = request.results?.compactMap(\.payloadStringValue) ?? []
+            if (try? CNDirectSyncEngine.normalizedScannedQRCode(codes, clockSkew: 0)) != nil { return codes }
+        } catch {
+            // A Vision request can fail for an otherwise decodable image.
+            try Task.checkCancellation()
+        }
+        let fallback = CIDetector(ofType: CIDetectorTypeQRCode, context: nil,
+                                  options: [CIDetectorAccuracy: CIDetectorAccuracyHigh])
+        let additional = fallback?.features(in: CIImage(cgImage: image)).compactMap {
+            ($0 as? CIQRCodeFeature)?.messageString
+        } ?? []
+        return codes + additional
     }
 }
 

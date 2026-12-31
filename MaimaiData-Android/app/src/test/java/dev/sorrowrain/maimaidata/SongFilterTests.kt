@@ -5,13 +5,50 @@ import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
 import dev.sorrowrain.maimaidata.models.SongSortOption
 import dev.sorrowrain.maimaidata.services.SongFilter
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SongFilterTests {
+
+    @Test
+    fun testSnapshotWithholdsCountsAndNavigationUntilTheEntireQueryMatches() = runBlocking {
+        val songs = fixtures()
+        val criteria = SongFilterCriteria(keyword = "first", onlyFavorites = true)
+        val original = SongFilter.Query(7, criteria, MaimaiConstants.ServerRegion.CN, setOf("1"))
+        val displayed = SongFilter.Snapshot(original, original.results(songs))
+        assertEquals(1, displayed.currentCount(original))
+        val keyword = original.copy(criteria = criteria.copy(keyword = "beta"))
+        val otherRegion = original.copy(region = MaimaiConstants.ServerRegion.JP)
+        for (next in listOf(
+            keyword, original.copy(criteria = criteria.copy(sortOption = SongSortOption.MASTER_DESC)),
+            original.copy(criteria = criteria.copy(selectedLevel = "13+")),
+            original.copy(criteria = criteria.copy(onlyFavorites = false)), original.copy(favoriteIds = emptySet()),
+            original.copy(revision = 8), otherRegion
+        )) {
+            assertNull(displayed.currentCount(next))
+        }
+        assertEquals(listOf("1"), displayed.songs.map { it.id })
+        assertNull(otherRegion.matchingCatalog(MaimaiConstants.ServerRegion.CN))
+        assertNull(displayed.currentCount(otherRegion.matchingCatalog(MaimaiConstants.ServerRegion.CN)))
+        assertEquals(otherRegion, otherRegion.matchingCatalog(MaimaiConstants.ServerRegion.JP))
+        val empty = SongFilter.Snapshot(keyword, keyword.results(songs))
+        assertEquals(0, empty.currentCount(keyword))
+    }
+
+    @Test
+    fun testBackgroundQueryMatchesResultsAndCount() = runBlocking {
+        val songs = fixtures()
+        val query = SongFilter.Query(1, SongFilterCriteria(keyword = "first"), MaimaiConstants.ServerRegion.CN, emptySet())
+        val results = query.results(songs)
+        assertEquals(SongFilter.apply(songs, query.criteria), results)
+        assertEquals(results.size, query.count(songs))
+        assertEquals(1, results.size)
+    }
 
     @Test
     fun testLiveMatchCountAndResetKeepTheKeywordOnly() {

@@ -173,6 +173,36 @@ class ScoreRecommenderTests {
     // MARK: - Default target
 
     @Test
+    fun testIndexedPlanningMatchesSnapshotsAcrossBucketsAndFilters() {
+        val songs = listOf(makeSong(123), makeSong(456, isNew = true))
+        val records = songs.map { makeRecord(it.numericId, 3, 12.0, 98.0) }
+        val catalog = songs.associateBy { it.numericId }
+        val index = records.associateBy { "${it.songId}_3" }
+        val best = Best50Summary(listOf(records[0]), listOf(records[1]))
+        val region = MaimaiConstants.ServerRegion.CN
+        for (bucket in RecommendBucket.entries) {
+            for (filter in RecommendPlayFilter.entries) {
+                val expected = recommend(songs, records, best, bucket, playFilter = filter, excludedKeys = setOf("123_2"))
+                assertEquals(expected, ScoreRecommender.recommend(
+                    songs = songs, recordsByKey = index, best50 = best, chartStats = emptyMap(), region = region,
+                    bucket = bucket, targetAchievement = RecommendTarget.SSS, playFilter = filter,
+                    excludedKeys = setOf("123_2"), catalogIndex = catalog
+                ))
+            }
+            assertEquals(
+                ScoreRecommender.resolvePinnedEntries(index.keys, songs, records, best, region, bucket, RecommendTarget.SSS),
+                ScoreRecommender.resolvePinnedEntries(index.keys, catalog, index, best, region, bucket, RecommendTarget.SSS)
+            )
+        }
+        for (song in songs) {
+            val expected = ScoreRecommender.pushPotential(song, records, best)
+            assertNotNull(expected)
+            assertEquals(expected, ScoreRecommender.pushPotential(song, index, best))
+            assertEquals(expected, ScoreRecommender.pushPotential(song, emptyMap(), best))
+        }
+    }
+
+    @Test
     fun testDefaultTargetFollowsB50AverageAchievement() {
         fun summary(achievements: List<Double>): Best50Summary = Best50Summary(
             b35 = achievements.mapIndexed { offset, achi ->
@@ -676,6 +706,23 @@ class ScoreRecommenderTests {
     }
 
     // MARK: - Plan status keys
+
+    @Test
+    fun testDiscoveryExclusionIsIdempotentWhileRowIsStillVisible() {
+        for (initial in RecommendPlanStatus.entries) {
+            var status = initial
+            var updates = 0
+            repeat(2) {
+                status.exclusionChange?.let {
+                    status = it
+                    updates++
+                }
+            }
+            assertEquals(RecommendPlanStatus.EXCLUDED, status)
+            assertNull(status.exclusionChange)
+            assertEquals(if (initial == RecommendPlanStatus.EXCLUDED) 0 else 1, updates)
+        }
+    }
 
     @Test
     fun testChartPlanKeyAndPlanStatusRawValues() {

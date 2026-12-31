@@ -4,6 +4,7 @@ struct SearchFilterSheet: View {
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Binding var criteria: SongFilterCriteria
+    @State private var countResult: (query: SongFilter.Query, count: Int)?
 
     @State private var draft: SongFilterCriteria = SongFilterCriteria()
     /// Index into `MaimaiConstants.allLevels` (0 = "ALL"/Off, 1...23 = "1"..."15" including "+")
@@ -26,8 +27,9 @@ struct SearchFilterSheet: View {
     }
 
     var body: some View {
-        let matchCount = store.songMatchCount(criteria: SongFilter.prunedCriteria(draft, for: store.serverRegion))
-        let applyTitle = "应用筛选（\(matchCount) 首）"
+        let query = store.songFilterQuery(SongFilter.prunedCriteria(draft, for: store.serverRegion))
+        let songs = store.songs
+        let applyTitle = countResult.flatMap { $0.query == query ? "应用筛选（\($0.count) 首）" : nil } ?? "应用筛选"
         let isLevel15 = currentLevelIndex > 0 && baseIntegerLevel >= MaimaiConstants.maxLevelInteger
 
         NavigationStack {
@@ -180,6 +182,13 @@ struct SearchFilterSheet: View {
                     .padding(.bottom, AppTheme.Space.s)
                 }
                 .background(AppTheme.Palette.sheetBackground)
+            }
+            .task(id: query) {
+                guard let query else { return }
+                let count = await query.count(in: songs)
+                guard !Task.isCancelled,
+                      query == store.songFilterQuery(SongFilter.prunedCriteria(draft, for: store.serverRegion)) else { return }
+                countResult = (query, count)
             }
             .onAppear {
                 draft = SongFilter.prunedCriteria(criteria, for: store.serverRegion)

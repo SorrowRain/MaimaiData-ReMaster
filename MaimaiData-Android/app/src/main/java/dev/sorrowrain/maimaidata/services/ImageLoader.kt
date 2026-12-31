@@ -251,6 +251,14 @@ object CoverImageManager {
             null
         }
 
+    // Coil sizes UI images to layout constraints. Only a full-resolution request
+    // may occupy the original's memory key. All variants share the same disk bytes.
+    internal fun coverMemoryKey(diskKey: String, targetPx: Int?): String = when {
+        targetPx == null -> "display:$diskKey"
+        targetPx > 0 -> "thumb:$targetPx:$diskKey"
+        else -> diskKey
+    }
+
     suspend fun loadCoverBitmap(
         context: Context,
         song: SongData,
@@ -262,7 +270,7 @@ object CoverImageManager {
         val urls = song.coverCandidateUrls
         if (urls.isEmpty()) return@withContext null
 
-        val memKey = if (targetPx > 0) "${song.coverCacheKey}_thumb_$targetPx" else song.coverCacheKey
+        val memKey = coverMemoryKey(song.coverCacheKey, targetPx)
         for (url in urls) {
             try {
                 val requestBuilder = ImageRequest.Builder(appContext)
@@ -351,7 +359,7 @@ fun CoverImageView(
     val request = remember(context, currentUrl, song.coverCacheKey, needsAmbientCover) {
         ImageRequest.Builder(context)
             .data(currentUrl)
-            .memoryCacheKey(song.coverCacheKey)
+            .memoryCacheKey(CoverImageManager.coverMemoryKey(song.coverCacheKey, targetPx = null))
             .diskCacheKey(song.coverCacheKey)
             .apply { if (needsAmbientCover) allowHardware(false) }
             .crossfade(true)

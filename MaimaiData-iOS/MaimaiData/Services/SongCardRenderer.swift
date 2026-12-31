@@ -16,9 +16,12 @@ import UIKit
 enum SongCardRenderer {
     static let logicalWidth: CGFloat = 390
     static let outputScale: CGFloat = 3
+    static let topInset: CGFloat = 32
+    static let footerInset: CGFloat = 24
 
     struct RenderResult {
         let image: UIImage
+        let renderedChartIndex: Int
         let coverImage: UIImage?
         let usedFallbackCover: Bool
     }
@@ -32,6 +35,13 @@ enum SongCardRenderer {
     /// Resolves the active chart to feature on the card (defaults to highest difficulty if index not found).
     static func resolvedSelectedChart(for song: SongData, preferredIndex: Int) -> ResolvedChart? {
         song.resolvedCharts.first(where: { $0.index == preferredIndex }) ?? song.resolvedCharts.last
+    }
+
+    /// A pending selection must never name the pixels from the preceding render.
+    static func exportFilePrefix(for song: SongData, selectedChartIndex: Int, renderedChartIndex: Int?) -> String? {
+        guard let renderedChartIndex, renderedChartIndex == selectedChartIndex else { return nil }
+        let chart = resolvedSelectedChart(for: song, preferredIndex: renderedChartIndex)
+        return "ReMaiData_Song_\(song.id)" + (chart.map { "_\($0.difficulty.shortName)" } ?? "")
     }
 
     /// Six core Rating tiers (`SSS+` down to `S`) shown in the 3×2 grid.
@@ -106,6 +116,7 @@ enum SongCardRenderer {
 
         return RenderResult(
             image: image,
+            renderedChartIndex: selectedChartIndex,
             coverImage: capturedCover,
             usedFallbackCover: usedFallback
         )
@@ -254,14 +265,14 @@ enum SongCardRenderer {
 
         let footerH: CGFloat = 20
 
-        var totalH: CGFloat = pad + heroCardH
+        var totalH: CGFloat = topInset + heroCardH
         if diffRowH > 0 { totalH += cardGap + diffRowH }
         if chartInfoCardH > 0 { totalH += cardGap + chartInfoCardH }
         if notesCardH > 0 { totalH += cardGap + notesCardH }
         if toleranceCardH > 0 { totalH += cardGap + toleranceCardH }
         if ratingCardH > 0 { totalH += cardGap + ratingCardH }
         if aliasCardH > 0 { totalH += cardGap + aliasCardH }
-        totalH += cardGap + footerH + pad
+        totalH += cardGap + footerH + footerInset
 
         let canvasSize = CGSize(width: logicalWidth, height: ceil(totalH))
         let format = UIGraphicsImageRendererFormat()
@@ -283,7 +294,7 @@ enum SongCardRenderer {
             UIColor(hex: 0xEEF0F5).setFill()
             cg.fill(CGRect(origin: .zero, size: canvasSize))
 
-            var cursorY = pad
+            var cursorY = topInset
 
             // 2. Hero Card (1:1 pixel match with SongHeroHeaderCard)
             let heroRect = CGRect(x: pad, y: cursorY, width: contentW, height: heroCardH)
@@ -319,9 +330,9 @@ enum SongCardRenderer {
                 )
             }
 
-            // Horizontal white wash (exact 0 -> 0.70 matching SongHeroHeaderCard)
+            // Horizontal white wash (exact 0.22 -> 0.70 matching SongHeroHeaderCard)
             let whiteWashColors = [
-                UIColor.white.withAlphaComponent(0.0).cgColor,
+                UIColor.white.withAlphaComponent(0.22).cgColor,
                 UIColor.white.withAlphaComponent(0.70).cgColor
             ] as CFArray
             if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: whiteWashColors, locations: [0, 1]) {
@@ -381,7 +392,7 @@ enum SongCardRenderer {
                 }
             }
 
-            // Title & Artist (matching AppTheme.heroSecondaryText = 0x5F6368)
+            // Title & Artist (matching AppTheme.heroSecondaryText = 0x414753)
             let textX = coverRect.maxX + 12
             var textY = cursorY + cardPad + (heroTopH - heroTextBlockH) / 2
             for line in titleLines {
@@ -390,7 +401,7 @@ enum SongCardRenderer {
             }
             textY += 4
             for line in artistLines {
-                drawText(line, at: CGPoint(x: textX, y: textY), font: heroArtistFont, color: UIColor(hex: 0x5F6368))
+                drawText(line, at: CGPoint(x: textX, y: textY), font: heroArtistFont, color: UIColor(hex: 0x414753))
                 textY += artistLineH
             }
 
@@ -420,7 +431,7 @@ enum SongCardRenderer {
             ]
             for (idx, col) in heroCols.enumerated() {
                 let colRect = CGRect(x: metaRect.minX + CGFloat(idx) * metaColW, y: metaRect.minY, width: metaColW, height: metaStripH)
-                drawCenteredText(col.0, in: CGRect(x: colRect.minX + 4, y: colRect.minY + 7, width: colRect.width - 8, height: 14), font: metaTitleFont, color: UIColor(hex: 0x5F6368))
+                drawCenteredText(col.0, in: CGRect(x: colRect.minX + 4, y: colRect.minY + 7, width: colRect.width - 8, height: 14), font: metaTitleFont, color: UIColor(hex: 0x414753))
                 let valStr = Best50Renderer.truncatedText(col.1, font: col.2, maxWidth: colRect.width - 10)
                 drawCenteredText(valStr, in: CGRect(x: colRect.minX + 4, y: colRect.minY + 24, width: colRect.width - 8, height: 21), font: col.2, color: UIColor(hex: 0x121826))
             }

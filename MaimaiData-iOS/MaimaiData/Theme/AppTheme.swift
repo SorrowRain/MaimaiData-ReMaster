@@ -21,8 +21,24 @@ enum AppTheme {
     static let favoritePink = Palette.noteBreak
     static let destructive = Color(.systemRed)
     static let warning = Color(.systemOrange)
+    static let warningText = Color.adaptive(light: Color(hex: 0x92400E), dark: Color(hex: 0xFBBF24))
     /// Secondary text over the Song Detail hero composition (artist, metadata labels).
-    static let heroSecondaryText = Color.adaptive(light: Color(hex: 0x5F6368), dark: Color(hex: 0xC8CAD0))
+    static let heroSecondaryText = Color.adaptive(light: Color(hex: 0x414753), dark: Color(hex: 0xE3E6ED))
+
+    /// Choose the higher-contrast ink on an opaque sRGB domain color.
+    static func textOnSolid(_ fill: Color) -> Color {
+        let color = fill.resolve(in: EnvironmentValues())
+        let luminance = 0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        return luminance > 0.179 ? .black : .white
+    }
+
+    /// Keep the original hue, with enough contrast on a lightly tinted capsule.
+    static func textOnTint(_ tint: Color, isDark: Bool) -> Color {
+        if isDark { return tint.brightened(toAtLeast: 1, maxSaturation: 0.42) }
+        let color = tint.resolve(in: EnvironmentValues())
+        let scale = 0.42 / max(0.42, color.red, color.green, color.blue)
+        return Color(red: Double(color.red * scale), green: Double(color.green * scale), blue: Double(color.blue * scale))
+    }
 
     static func cardSurfaceColor(isDark: Bool, surfaceLevel: AppSurfaceLevel, useRaisedSurface: Bool = false) -> Color {
         if !isDark { return Palette.surfaceLight }

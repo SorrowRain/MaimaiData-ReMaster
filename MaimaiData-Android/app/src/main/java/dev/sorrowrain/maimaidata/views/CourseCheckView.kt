@@ -57,6 +57,7 @@ import dev.sorrowrain.maimaidata.components.AppMetricStrip
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSegmentedPager
 import dev.sorrowrain.maimaidata.components.AppTopBar
+import dev.sorrowrain.maimaidata.components.shouldStackHeader
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.ChartTypeBadge
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
@@ -346,9 +347,9 @@ fun CourseCheckScreen(
                                 }
                             }
 
-                            val headerText: @Composable () -> Unit = {
+                            val headerText: @Composable (Modifier) -> Unit = { headerModifier ->
                                 Column(
-                                    modifier = Modifier.weight(1f),
+                                    modifier = headerModifier,
                                     verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     statusText(course)?.let { text ->
@@ -370,7 +371,7 @@ fun CourseCheckScreen(
                                 }
                             }
 
-                            if (LocalDensity.current.fontScale >= 1.2f) {
+                            if (shouldStackHeader(LocalDensity.current.fontScale)) {
                                 Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -381,7 +382,7 @@ fun CourseCheckScreen(
                                         Box(modifier = Modifier.weight(1f))
                                         pickerMenu()
                                     }
-                                    headerText()
+                                    headerText(Modifier.fillMaxWidth())
                                 }
                             } else {
                                 Row(
@@ -390,7 +391,7 @@ fun CourseCheckScreen(
                                     horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                                 ) {
                                     plateView()
-                                    headerText()
+                                    headerText(Modifier.weight(1f))
                                     pickerMenu()
                                 }
                             }

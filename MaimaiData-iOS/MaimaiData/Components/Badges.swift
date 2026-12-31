@@ -77,7 +77,7 @@ struct AppCapsuleLabel: View {
         .foregroundStyle(
             useNeutral
                 ? Color.secondary
-                : (isDark ? tint.brightened(toAtLeast: 1.0, maxSaturation: 0.5) : tint)
+                : AppTheme.textOnTint(tint, isDark: isDark)
         )
         .contentShape(Capsule())
     }
@@ -122,7 +122,7 @@ struct AppValueBadge: View {
         let isDark = colorScheme == .dark
         Text(text)
             .font(AppTheme.Typography.captionMetaBold)
-            .foregroundStyle(isActive ? AppTheme.accentText : .secondary)
+            .foregroundStyle(isActive ? AppTheme.textOnTint(AppTheme.accent, isDark: isDark) : .secondary)
             .lineLimit(1)
             .minimumScaleFactor(0.8)
             .padding(.horizontal, 6)
@@ -330,7 +330,7 @@ struct SongCoverBadgeView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)
         ZStack(alignment: .bottomTrailing) {
-            CoverImageView(song: song, onAmbientCover: onAmbientCover)
+            CoverImageView(song: song, displaySize: size.dimension, onAmbientCover: onAmbientCover)
                 .frame(width: size.dimension, height: size.dimension)
                 .clipShape(shape)
                 .overlay(
@@ -423,7 +423,7 @@ struct FilterCapsuleChip: View {
         let strokeColor: Color = isSelected
             ? Color.clear
             : (isDark ? Color.white.opacity(0.14) : AppTheme.Palette.hairline.opacity(0.08))
-        let textColor: Color = isSelected ? .white : .primary
+        let textColor: Color = isSelected ? AppTheme.textOnSolid(selectedColor) : .primary
 
         Button(action: action) {
             Text(title)

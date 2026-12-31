@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,6 +40,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
 import dev.sorrowrain.maimaidata.components.AppCard
+import dev.sorrowrain.maimaidata.components.AppDeferredScrollScaffold
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppInlineButton
@@ -89,6 +94,9 @@ import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * Shared bucket/target session between Level 1 （规划清单） and Level 2
@@ -101,9 +109,20 @@ class ScoreRecommendSessionState {
     var didResolveDefaultTarget by mutableStateOf(false)
 }
 
+private val scoreRecommendSessionSaver = listSaver<ScoreRecommendSessionState, Any>(
+    save = { listOf(it.bucket.name, it.target.name, it.didResolveDefaultTarget) },
+    restore = { saved ->
+        ScoreRecommendSessionState().apply {
+            bucket = RecommendBucket.valueOf(saved[0] as String)
+            target = RecommendTarget.valueOf(saved[1] as String)
+            didResolveDefaultTarget = saved[2] as Boolean
+        }
+    }
+)
+
 @Composable
 fun rememberScoreRecommendSessionState(): ScoreRecommendSessionState =
-    remember { ScoreRecommendSessionState() }
+    rememberSaveable(saver = scoreRecommendSessionSaver) { ScoreRecommendSessionState() }
 
 // MARK: - Level 1: wishlist （规划清单）
 
@@ -188,8 +207,8 @@ fun ScoreRecommendScreen(
                         ) { pageBucket ->
                             val pageEntries = remember(
                                 store.recommendPinnedKeys,
-                                store.songs,
-                                store.records,
+                                store.songsById,
+                                store.recordsByKey,
                                 store.best50Summary,
                                 store.serverRegion,
                                 pageBucket,
@@ -197,8 +216,8 @@ fun ScoreRecommendScreen(
                             ) {
                                 ScoreRecommender.resolvePinnedEntries(
                                     pinnedKeys = store.recommendPinnedKeys,
-                                    songs = store.songs,
-                                    records = store.records,
+                                    songsById = store.songsById,
+                                    recordsByKey = store.recordsByKey,
                                     best50 = store.best50Summary,
                                     region = store.serverRegion,
                                     bucket = pageBucket,
@@ -305,7 +324,7 @@ fun ScoreRecommendScreen(
                                                 // Sibling remove button: never conflicts with the row tap.
                                                 Box(
                                                     modifier = Modifier
-                                                        .size(width = 30.dp, height = 34.dp)
+                                                        .size(48.dp)
                                                         .clip(RoundedCornerShape(AppTheme.Radius.tile))
                                                         .clickable(role = Role.Button) {
                                                             store.toggleRecommendPinned(
@@ -370,23 +389,56 @@ fun ScoreRecommendDiscoveryScreen(
 ) {
     val store = LocalDataStore.current
     val toastState = rememberToastState()
-    var playFilter by remember { mutableStateOf(RecommendPlayFilter.ALL) }
+    var playFilter by rememberSaveable { mutableStateOf(RecommendPlayFilter.ALL) }
     var showExcludedSheet by remember { mutableStateOf(false) }
 
     val bucket = session.bucket
     val target = session.target
+    val songs = store.songs
+    val catalog = store.songsById
+    val records = store.recordsByKey
+    val best50 = store.best50Summary
+    val stats = store.chartStats
+    val diffStats = store.chartDiffStats
+    val region = store.serverRegion
+    val excluded = store.recommendExcludedKeys
+    val scrollState = rememberScrollState()
+    // Pinning and switching buckets reuse the same result. Keep the old viewport in place
+    // while replacing an excluded row. Account, chart or filter changes clear it immediately.
+    val groups = remember(
+        store.activeIdentityId, songs, catalog, records, best50, stats, diffStats, region, target, playFilter
+    ) { mutableStateOf<Map<RecommendBucket, List<Pair<RecommendTier, List<ScoreRecommendation>>>>?>(null) }
+    val filter = playFilter
+    LaunchedEffect(groups, excluded) {
+        groups.value = withContext(Dispatchers.Default) {
+            RecommendBucket.entries.associateWith { page ->
+                ensureActive()
+                ScoreRecommender.groupedByTier(
+                    ScoreRecommender.recommend(
+                        songs = songs, recordsByKey = records, best50 = best50,
+                        chartStats = stats, diffStats = diffStats, region = region,
+                        bucket = page, targetAchievement = target, playFilter = filter,
+                        excludedKeys = excluded, catalogIndex = catalog
+                    )
+                )
+            }
+        }
+    }
 
     AppPageBackground {
         Box(modifier = Modifier.fillMaxSize()) {
-            Scaffold(
-                topBar = { AppTopBar(title = "系统推荐", onBack = onBack) },
-                containerColor = Color.Transparent
-            ) { innerPadding ->
+            AppDeferredScrollScaffold(
+                title = "系统推荐",
+                onBack = onBack,
+                scrollState = scrollState,
+                data = groups.value.takeUnless { store.isLoadingLocalData || (songs.isEmpty() && store.isSyncingSongs) },
+                loadingMessage = "正在生成推荐…"
+            ) { innerPadding, state, readyGroups ->
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(state)
                         .padding(vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
@@ -399,110 +451,87 @@ fun ScoreRecommendDiscoveryScreen(
                         title = { it.title },
                         horizontalPadding = AppTheme.pagePadding
                     ) { pageBucket ->
-                        val pageRecommendations = remember(
-                            store.songs,
-                            store.records,
-                            store.best50Summary,
-                            store.chartStats,
-                            store.chartDiffStats,
-                            store.serverRegion,
-                            pageBucket,
-                            target,
-                            playFilter,
-                            store.recommendExcludedKeys
-                        ) {
-                            ScoreRecommender.recommend(
-                                songs = store.songs,
-                                records = store.records,
-                                best50 = store.best50Summary,
-                                chartStats = store.chartStats,
-                                diffStats = store.chartDiffStats,
-                                region = store.serverRegion,
-                                bucket = pageBucket,
-                                targetAchievement = target,
-                                playFilter = playFilter,
-                                excludedKeys = store.recommendExcludedKeys
-                            )
-                        }
+                        val tierGroups = readyGroups.getValue(pageBucket)
                         Column(verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
 
-                    // 筛选条件 card
-                    AppSectionCard(
-                        title = "筛选条件",
-                        subtitle = recommendBucketSummary(pageBucket, store.best50Summary),
-                        trailing = {
-                            RecommendTargetMenu(
-                                target = target,
-                                onTargetChange = { session.target = it }
-                            )
-                        }
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                        ) {
-                            AppSegmentedControl(
-                                options = RecommendPlayFilter.entries.map { it.title },
-                                selectedIndex = RecommendPlayFilter.entries.indexOf(playFilter).coerceAtLeast(0),
-                                onSelect = { index ->
-                                    playFilter = RecommendPlayFilter.entries[index]
-                                }
-                            )
-                            if (store.recommendExcludedKeys.isNotEmpty()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                                ) {
-                                    Text(
-                                        text = "已排除 ${store.recommendExcludedKeys.size} 首",
-                                        style = AppTheme.AppTypography.caption,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                            // 筛选条件 card
+                            AppSectionCard(
+                                title = "筛选条件",
+                                subtitle = recommendBucketSummary(pageBucket, store.best50Summary),
+                                trailing = {
+                                    RecommendTargetMenu(
+                                        target = target,
+                                        onTargetChange = { session.target = it }
                                     )
-                                    AppInlineButton(title = "排除列表") {
-                                        showExcludedSheet = true
+                                }
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalAlignment = Alignment.End,
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                ) {
+                                    AppSegmentedControl(
+                                        options = RecommendPlayFilter.entries.map { it.title },
+                                        selectedIndex = RecommendPlayFilter.entries.indexOf(playFilter).coerceAtLeast(0),
+                                        onSelect = { index ->
+                                            playFilter = RecommendPlayFilter.entries[index]
+                                        }
+                                    )
+                                    if (store.recommendExcludedKeys.isNotEmpty()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                        ) {
+                                            Text(
+                                                text = "已排除 ${store.recommendExcludedKeys.size} 首",
+                                                style = AppTheme.AppTypography.caption,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            AppInlineButton(title = "排除列表") {
+                                                showExcludedSheet = true
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    if (pageRecommendations.isEmpty()) {
-                        AppSectionCard(title = "暂无推荐") {
-                            AppInsetGroup {
-                                Text(
-                                    text = "切换游玩状态或目标达成率试试",
-                                    style = AppTheme.AppTypography.caption,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = AppTheme.Space.m)
-                                )
-                            }
-                        }
-                    } else {
-                        ScoreRecommender.groupedByTier(pageRecommendations).forEach { (tier, items) ->
-                            RecommendTierCard(
-                                tier = tier,
-                                items = items,
-                                onOpenSong = onOpenSong,
-                                onTogglePinned = { item, isPinned ->
-                                    store.toggleRecommendPinned(
-                                        songId = item.song.numericId,
-                                        difficultyIndex = item.difficultyIndex
-                                    )
-                                    toastState.show(if (isPinned) "已移出规划清单" else "已加入规划清单")
-                                },
-                                onToggleExcluded = { item ->
-                                    store.toggleRecommendExcluded(
-                                        songId = item.song.numericId,
-                                        difficultyIndex = item.difficultyIndex
-                                    )
-                                    toastState.show("已移入排除列表")
+                            if (tierGroups.isEmpty()) {
+                                AppSectionCard(title = "暂无推荐") {
+                                    AppInsetGroup {
+                                        Text(
+                                            text = "切换游玩状态或目标达成率试试",
+                                            style = AppTheme.AppTypography.caption,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = AppTheme.Space.m)
+                                        )
+                                    }
                                 }
-                            )
-                        }
+                            } else {
+                                tierGroups.forEach { (tier, items) ->
+                                    RecommendTierCard(
+                                        tier = tier,
+                                        items = items,
+                                        onOpenSong = onOpenSong,
+                                        onTogglePinned = { item, isPinned ->
+                                            store.toggleRecommendPinned(
+                                                songId = item.song.numericId,
+                                                difficultyIndex = item.difficultyIndex
+                                            )
+                                            toastState.show(if (isPinned) "已移出规划清单" else "已加入规划清单")
+                                        },
+                                        onExclude = { item ->
+                                            val id = item.song.numericId
+                                            val index = item.difficultyIndex
+                                            store.recommendPlanStatus(id, index).exclusionChange?.let { change ->
+                                                store.setRecommendPlanStatus(change, id, index)
+                                                toastState.show("已移入排除列表")
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -527,7 +556,7 @@ private fun RecommendTierCard(
     items: List<ScoreRecommendation>,
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit,
     onTogglePinned: (ScoreRecommendation, Boolean) -> Unit,
-    onToggleExcluded: (ScoreRecommendation) -> Unit
+    onExclude: (ScoreRecommendation) -> Unit
 ) {
     val store = LocalDataStore.current
 
@@ -538,13 +567,14 @@ private fun RecommendTierCard(
         AppInsetGroup {
             Column {
                 items.forEachIndexed { index, item ->
-                    val isPinned = store.recommendPlanStatus(
+                    val status = store.recommendPlanStatus(
                         songId = item.song.numericId,
                         difficultyIndex = item.difficultyIndex
-                    ) == RecommendPlanStatus.PINNED
+                    )
+                    val isPinned = status == RecommendPlanStatus.PINNED
+                    val canExclude = status.exclusionChange != null
 
                     Row(
-                        modifier = Modifier.padding(end = AppTheme.Space.s),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                     ) {
@@ -563,11 +593,11 @@ private fun RecommendTierCard(
                                 }
                         )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                             // Bookmark (sibling button, in-place highlight toggle)
                             Box(
                                 modifier = Modifier
-                                    .size(width = 30.dp, height = 34.dp)
+                                    .size(48.dp)
                                     .clip(RoundedCornerShape(AppTheme.Radius.tile))
                                     .clickable(role = Role.Button) { onTogglePinned(item, isPinned) }
                                     .clearAndSetSemantics {
@@ -589,11 +619,11 @@ private fun RecommendTierCard(
                             // Exclude (sibling button)
                             Box(
                                 modifier = Modifier
-                                    .size(width = 30.dp, height = 34.dp)
+                                    .size(48.dp)
                                     .clip(RoundedCornerShape(AppTheme.Radius.tile))
-                                    .clickable(role = Role.Button) { onToggleExcluded(item) }
+                                    .clickable(enabled = canExclude, role = Role.Button) { onExclude(item) }
                                     .clearAndSetSemantics {
-                                        contentDescription = "不再推荐"
+                                        contentDescription = if (canExclude) "不再推荐" else "已排除"
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -882,6 +912,7 @@ private sealed interface RecommendTrailing {
 /// cover on the leading side, title + difficulty constant + player's own
 /// achievement & rank badge in the middle, and projected Ra gain (or 已达标)
 /// on the trailing side.
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecommendChartRow(
     song: SongData,
@@ -936,9 +967,9 @@ private fun RecommendChartRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
             ) {
                 DifficultyLevelBadge(
                     difficulty = difficulty,

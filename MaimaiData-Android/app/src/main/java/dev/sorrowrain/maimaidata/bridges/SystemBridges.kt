@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -40,11 +42,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -81,7 +81,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -114,7 +113,9 @@ import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.SongData
+import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
 import dev.sorrowrain.maimaidata.services.CoverImageManager
+import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -122,10 +123,15 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.multi.qrcode.QRCodeMultiReader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -434,9 +440,7 @@ fun ZoomableBitmapPreview(
             bitmap = imageBitmap,
             contentDescription = contentDescription,
             contentScale = ContentScale.Fit,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(AppTheme.Space.m)
+            modifier = Modifier.fillMaxSize()
         )
     }
 }
@@ -470,6 +474,8 @@ fun PhotoPreviewDialog(
     var isSharing by remember { mutableStateOf(false) }
 
     val effectiveBitmap = bitmap ?: fallbackBitmap
+    // Share, save and delayed permission callbacks must all observe the same render gate.
+    val exportBitmap = effectiveBitmap?.takeIf { renderProgress == null }
     val resolvedFilePrefix = fileNamePrefix ?: if (songForCover != null) {
         "MaimaiData_Cover_${songForCover.id}"
     } else {
@@ -507,7 +513,7 @@ fun PhotoPreviewDialog(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            effectiveBitmap?.let(::performSave)
+            exportBitmap?.let(::performSave)
         } else {
             val msg = "请在系统设置中允许存储权限以保存图片"
             dialogToast.show(msg, isError = true, durationMs = 2500L)
@@ -533,90 +539,13 @@ fun PhotoPreviewDialog(
     }
 
     FullScreenBlackDialog(onDismissRequest = onDismiss) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black)
+        // Reserve the measured toolbars and system cutouts outside the zoomable viewport.
+        Column(
+            Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.safeDrawing)
         ) {
-            // Zoomable center viewport
-            when {
-                effectiveBitmap != null -> {
-                    ZoomableBitmapPreview(
-                        bitmap = effectiveBitmap,
-                        contentDescription = "$title，可双击或双指缩放",
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-                isLoadingCover || songForCover == null -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                    ) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.5.dp,
-                            modifier = Modifier.size(32.dp)
-                        )
-                        Text(
-                            text = if (songForCover != null) "正在加载曲绘…" else "正在加载图片…",
-                            style = AppTheme.AppTypography.caption,
-                            color = Color.White.copy(alpha = 0.75f)
-                        )
-                    }
-                }
-                else -> {
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.BrokenImage,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.55f),
-                            modifier = Modifier.size(40.dp)
-                        )
-                        Text(
-                            text = "曲绘加载失败，请检查网络连接",
-                            style = AppTheme.AppTypography.caption,
-                            color = Color.White.copy(alpha = 0.75f)
-                        )
-                    }
-                }
-            }
-
-            if (renderProgress != null) {
-                Surface(
-                    modifier = Modifier.align(Alignment.Center),
-                    shape = RoundedCornerShape(AppTheme.Radius.inset),
-                    color = Color.Black.copy(alpha = 0.75f),
-                    contentColor = Color.White
-                ) {
-                    Column(
-                        modifier = Modifier.padding(AppTheme.Space.m),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
-                        Text(renderProgress, style = AppTheme.AppTypography.captionMono)
-                    }
-                }
-            }
-
-            // Top bar with subtle gradient scrim + title + close button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.TopCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
-                        )
-                    )
-                    .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
-                    )
                     .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
@@ -657,20 +586,84 @@ fun PhotoPreviewDialog(
                 }
             }
 
-            // Bottom overlay: optional accessory bar + 保存相册 & 分享 buttons
+            Box(
+                Modifier.weight(1f).fillMaxWidth()
+                    .padding(horizontal = AppTheme.Space.m)
+                    .padding(top = AppTheme.Space.l, bottom = AppTheme.Space.m)
+            ) {
+                when {
+                    effectiveBitmap != null -> {
+                        ZoomableBitmapPreview(
+                            bitmap = effectiveBitmap,
+                            contentDescription = "$title，可双击或双指缩放",
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    isLoadingCover || songForCover == null -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+                        ) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(32.dp)
+                            )
+                            Text(
+                                text = if (songForCover != null) "正在加载曲绘…" else "正在加载图片…",
+                                style = AppTheme.AppTypography.caption,
+                                color = Color.White.copy(alpha = 0.75f)
+                            )
+                        }
+                    }
+                    else -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BrokenImage,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Text(
+                                text = "曲绘加载失败，请检查网络连接",
+                                style = AppTheme.AppTypography.caption,
+                                color = Color.White.copy(alpha = 0.75f)
+                            )
+                        }
+                    }
+                }
+
+                if (renderProgress != null) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.Center),
+                        shape = RoundedCornerShape(AppTheme.Radius.inset),
+                        color = Color.Black.copy(alpha = 0.75f),
+                        contentColor = Color.White
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(AppTheme.Space.m),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        ) {
+                            CircularProgressIndicator(color = Color.White, modifier = Modifier.size(24.dp))
+                            Text(renderProgress, style = AppTheme.AppTypography.captionMono)
+                        }
+                    }
+                }
+
+                StatusToastHost(toastState = dialogToast, modifier = Modifier.align(Alignment.BottomCenter))
+            }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.84f))
-                        )
-                    )
-                    .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                    )
-                    .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
+                    .padding(horizontal = AppTheme.pagePadding)
+                    .padding(bottom = AppTheme.Space.m),
                 verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
             ) {
                 bottomAccessory?.invoke()
@@ -680,119 +673,108 @@ fun PhotoPreviewDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                 ) {
-                OutlinedButton(
-                    onClick = {
-                        val target = effectiveBitmap ?: return@OutlinedButton
-                        isSharing = true
-                        scope.launch {
-                            try {
-                                ShareBridge.shareBitmapAsync(
-                                    context = context,
-                                    bitmap = target,
-                                    fileNamePrefix = resolvedFilePrefix
-                                ).onFailure { err ->
-                                    val msg = err.message ?: "分享失败"
-                                    dialogToast.show(msg, isError = true, durationMs = 2500L)
-                                    onError(msg)
+                    OutlinedButton(
+                        onClick = {
+                            val target = exportBitmap ?: return@OutlinedButton
+                            isSharing = true
+                            scope.launch {
+                                try {
+                                    ShareBridge.shareBitmapAsync(
+                                        context = context,
+                                        bitmap = target,
+                                        fileNamePrefix = resolvedFilePrefix
+                                    ).onFailure { err ->
+                                        val msg = err.message ?: "分享失败"
+                                        dialogToast.show(msg, isError = true, durationMs = 2500L)
+                                        onError(msg)
+                                    }
+                                } finally {
+                                    isSharing = false
                                 }
-                            } finally {
-                                isSharing = false
                             }
-                        }
-                    },
-                    enabled = effectiveBitmap != null && !isSharing && renderProgress == null,
-                    shape = RoundedCornerShape(AppTheme.Radius.button),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = Color.White.copy(alpha = 0.12f),
-                        contentColor = Color.White,
-                        disabledContainerColor = Color.White.copy(alpha = 0.05f),
-                        disabledContentColor = Color.White.copy(alpha = 0.40f)
-                    ),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
-                    contentPadding = PaddingValues(horizontal = AppTheme.Space.l, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        },
+                        enabled = exportBitmap != null && !isSharing,
+                        shape = RoundedCornerShape(AppTheme.Radius.button),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = Color.White.copy(alpha = 0.12f),
+                            contentColor = Color.White,
+                            disabledContainerColor = Color.White.copy(alpha = 0.05f),
+                            disabledContentColor = Color.White.copy(alpha = 0.40f)
+                        ),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                        contentPadding = PaddingValues(horizontal = AppTheme.Space.l, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Share,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = "分享",
-                            style = AppTheme.AppTypography.songTitle
-                        )
-                    }
-                }
-
-                Button(
-                    onClick = {
-                        val target = effectiveBitmap ?: return@Button
-                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
-                            ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.WRITE_EXTERNAL_STORAGE
-                            ) != PackageManager.PERMISSION_GRANTED
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                         ) {
-                            legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                        } else {
-                            performSave(target)
-                        }
-                    },
-                    enabled = effectiveBitmap != null && !isSaving && renderProgress == null,
-                    shape = RoundedCornerShape(AppTheme.Radius.button),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AppTheme.accent,
-                        contentColor = Color.White,
-                        disabledContainerColor = AppTheme.accent.copy(alpha = 0.45f),
-                        disabledContentColor = Color.White.copy(alpha = 0.70f)
-                    ),
-                    contentPadding = PaddingValues(horizontal = AppTheme.Space.l, vertical = 0.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .defaultMinSize(minHeight = 48.dp)
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                    ) {
-                        if (isSaving) {
-                            CircularProgressIndicator(
-                                color = Color.White,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
                             Icon(
-                                imageVector = Icons.Rounded.Download,
+                                imageVector = Icons.Rounded.Share,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
+                            Text(
+                                text = "分享",
+                                style = AppTheme.AppTypography.songTitle
+                            )
                         }
-                        Text(
-                            text = "保存相册",
-                            style = AppTheme.AppTypography.songTitle
-                        )
+                    }
+
+                    Button(
+                        onClick = {
+                            val target = exportBitmap ?: return@Button
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                ) != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                            } else {
+                                performSave(target)
+                            }
+                        },
+                        enabled = exportBitmap != null && !isSaving,
+                        shape = RoundedCornerShape(AppTheme.Radius.button),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AppTheme.accent,
+                            contentColor = Color.White,
+                            disabledContainerColor = AppTheme.accent.copy(alpha = 0.45f),
+                            disabledContentColor = Color.White.copy(alpha = 0.70f)
+                        ),
+                        contentPadding = PaddingValues(horizontal = AppTheme.Space.l, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                        ) {
+                            if (isSaving) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Text(
+                                text = "保存相册",
+                                style = AppTheme.AppTypography.songTitle
+                            )
+                        }
                     }
                 }
-                }
             }
-
-            // Internal overlay toast above the bottom action bar so feedback is visible inside the Dialog window
-            StatusToastHost(
-                toastState = dialogToast,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .windowInsetsPadding(
-                        WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
-                    )
-                    .padding(bottom = if (bottomAccessory != null) 128.dp else 72.dp)
-            )
         }
     }
 }
@@ -873,7 +855,7 @@ private fun FullScreenBlackDialog(
     }
 }
 
-private fun clampPanOffset(
+internal fun clampPanOffset(
     rawX: Float,
     rawY: Float,
     scale: Float,
@@ -901,6 +883,137 @@ private fun ensureSoftwareBitmap(bitmap: Bitmap): Bitmap {
 private fun sanitizeFilePrefix(raw: String): String {
     val cleaned = raw.replace(Regex("[^A-Za-z0-9_\\-]"), "_").trim('_')
     return cleaned.ifEmpty { "MaimaiData" }
+}
+
+/** Uses the photo picker grant only. The URI and decoded QR contents never enter saved state. */
+@Composable
+fun rememberQRPhotoPicker(
+    onSelected: () -> Unit,
+    onScan: (List<String>?) -> Unit,
+    onLaunchError: () -> Unit
+): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        onSelected()
+        scope.launch {
+            val codes = try {
+                AlbumQRReader.payloads(context, uri)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            onScan(codes)
+        }
+    }
+    return {
+        try {
+            launcher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } catch (_: Exception) {
+            onLaunchError()
+        }
+    }
+}
+
+internal object AlbumQRReader {
+    private const val MAX_PIXELS = 4_194_304L
+    private const val MAX_EDGE = 12_288
+
+    internal fun sampleSize(width: Int, height: Int): Int {
+        require(width > 0 && height > 0)
+        var sample = 1
+        while (maxOf(width, height) / sample > MAX_EDGE ||
+            (width.toLong() / sample) * (height.toLong() / sample) > MAX_PIXELS
+        ) sample *= 2
+        return sample
+    }
+
+    suspend fun payloads(context: Context, uri: Uri): List<String> = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = sampleSize(bounds.outWidth, bounds.outHeight)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        ensureActive()
+        val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+            ?: throw IOException("无法读取图片")
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixels = try {
+            ensureActive()
+            require(width.toLong() * height <= MAX_PIXELS + MAX_EDGE * 2)
+            IntArray(width * height).also { bitmap.getPixels(it, 0, width, 0, 0, width, height) }
+        } finally {
+            bitmap.recycle()
+        }
+        withContext(Dispatchers.Default) { detect(pixels, width, height) }
+    }
+
+    // ZXing ignores alpha. Composite transparent pixels onto white first, then black for white ink.
+    internal suspend fun detect(pixels: IntArray, width: Int, height: Int): List<String> {
+        val hasAlpha = pixels.any { it ushr 24 != 255 }
+        val hints = mapOf(
+            DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+            DecodeHintType.TRY_HARDER to true
+        )
+        val reader = MultiFormatReader().apply { setHints(hints) }
+        val short = minOf(width, height)
+        val result = linkedSetOf<String>()
+        // A future timestamp needs the signed skew at submission. Keep looking for
+        // a definite match, preserving all other candidates for the final diagnostic.
+        fun accept(text: String): Boolean {
+            if (!result.add(text)) return false
+            return try {
+                CNDirectSyncEngine.parseQRCode(text, clockSkew = 0)
+                true
+            } catch (_: MaimaiAPIException.BackendError) {
+                false
+            }
+        }
+        for (matte in if (hasAlpha) intArrayOf(255, 0) else intArrayOf(255)) {
+            currentCoroutineContext().ensureActive()
+            val rgb = if (!hasAlpha) pixels else IntArray(pixels.size) { i ->
+                val color = pixels[i]
+                val alpha = color ushr 24
+                val gray = ((color shr 16 and 255) + 2 * (color shr 8 and 255) + (color and 255)) / 4
+                val luminance = (gray * alpha + matte * (255 - alpha)) / 255
+                luminance * 0x010101
+            }
+            val full = RGBLuminanceSource(width, height, rgb)
+            val areas = if (width == height) listOf(full) else listOf(
+                full, full.crop((width - short) / 2, (height - short) / 2, short, short)
+            )
+            for (area in areas) {
+                for (inverted in listOf(false, true)) {
+                    val source = if (inverted) area.invert() else area
+                    for (hybrid in listOf(true, false)) {
+                        currentCoroutineContext().ensureActive()
+                        val image = BinaryBitmap(if (hybrid) HybridBinarizer(source) else GlobalHistogramBinarizer(source))
+                        try {
+                            if (accept(reader.decodeWithState(image).text)) return result.toList()
+                        } catch (_: NotFoundException) {
+                            // Multiple nearby codes may confuse the single-code finder.
+                        } finally {
+                            reader.reset()
+                        }
+                        currentCoroutineContext().ensureActive()
+                        try {
+                            for (code in QRCodeMultiReader().decodeMultiple(image, hints)) {
+                                if (accept(code.text)) return result.toList()
+                            }
+                        } catch (_: NotFoundException) {
+                            // Keep a single-code result, or try the next contrast treatment.
+                        }
+                    }
+                }
+            }
+        }
+        return result.toList()
+    }
 }
 
 @Composable

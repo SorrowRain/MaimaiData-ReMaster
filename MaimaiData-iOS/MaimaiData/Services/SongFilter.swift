@@ -10,6 +10,40 @@ struct KeywordMatchRank: Equatable {
 
 /// Pure filtering/sorting logic for the song list (no store state), so it can be unit tested.
 enum SongFilter {
+    /// Rows may stay mounted while the next query runs. Only a matching snapshot
+    /// can supply a count (including zero) or an interactive result.
+    struct Snapshot {
+        let query: Query
+        let songs: [SongData]
+
+        func currentCount(for current: Query?) -> Int? {
+            query == current ? songs.count : nil
+        }
+    }
+
+    /// A cheap task key. The catalog is captured separately so comparing queries
+    /// never traverses it. The nonisolated async work runs off the main actor.
+    struct Query: Equatable {
+        let revision: Int
+        let criteria: SongFilterCriteria
+        let region: MaimaiConstants.ServerRegion
+        let favoriteIds: Set<String>
+
+        func matchingCatalog(_ catalogRegion: MaimaiConstants.ServerRegion) -> Self? {
+            region == catalogRegion ? self : nil
+        }
+
+        func results(in songs: [SongData]) async -> [SongData] {
+            guard !Task.isCancelled else { return [] }
+            return SongFilter.apply(criteria, to: songs, favoriteIds: favoriteIds, region: region)
+        }
+
+        func count(in songs: [SongData]) async -> Int {
+            guard !Task.isCancelled else { return 0 }
+            return SongFilter.matchCount(criteria, in: songs, favoriteIds: favoriteIds, region: region)
+        }
+    }
+
     static func prunedCriteria(
         _ criteria: SongFilterCriteria,
         for region: MaimaiConstants.ServerRegion

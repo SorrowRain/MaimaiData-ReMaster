@@ -1,6 +1,16 @@
 import Observation
 import SwiftUI
 
+/// Adjacent glass controls keep independent outlines even during navigation transitions.
+@available(iOS 26.0, *)
+struct AppIsolatedGlassContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        GlassEffectContainer(spacing: 0) { content() }
+    }
+}
+
 extension View {
     /// The single adaptive glass helper: Liquid Glass on iOS 26+, material (plus tint) before that.
     /// This is the only place in the app that calls `glassEffect`.
@@ -53,11 +63,18 @@ extension View {
 
     /// Bottom glass toast overlay bound to a race-free `ToastState`.
     func statusToast(_ toast: ToastState) -> some View {
-        overlay(alignment: .bottom) {
-            if let message = toast.text {
-                StatusToast(text: message, isError: toast.isError)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+        overlay(alignment: .bottom) { StatusToastHost(toast: toast) }
+    }
+}
+
+/// Keep Observation reads local so showing and dismissing a toast never rebuilds the page.
+private struct StatusToastHost: View {
+    let toast: ToastState
+
+    var body: some View {
+        if let message = toast.text {
+            StatusToast(text: message, isError: toast.isError)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 }
@@ -94,7 +111,7 @@ struct StatusToast: View {
     var body: some View {
         HStack(spacing: AppTheme.Space.s) {
             Image(systemName: isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? AppTheme.warning : AppTheme.accentText)
+                .foregroundStyle(isError ? AppTheme.warningText : AppTheme.accentText)
             Text(text)
                 .font(AppTheme.Typography.inlineAction)
                 .multilineTextAlignment(.center)
@@ -124,7 +141,7 @@ struct SyncStatusBanner: View {
                                 .foregroundStyle(.secondary)
                         } else if let notice = store.syncNotice {
                             Image(systemName: "wifi.exclamationmark")
-                                .foregroundStyle(AppTheme.warning)
+                                .foregroundStyle(AppTheme.warningText)
                                 .accessibilityHidden(true)
                             Text(notice.message)
                                 .font(AppTheme.Typography.caption)
@@ -183,7 +200,7 @@ struct AppNoticeBanner: View {
     private var tint: Color {
         switch announcement.level {
         case "critical": AppTheme.destructive
-        case "warning": AppTheme.warning
+        case "warning": AppTheme.warningText
         default: AppTheme.accentText
         }
     }
@@ -274,10 +291,10 @@ struct SyncHealthLine: View {
             return (text, AppTheme.destructive, false, onRetry ?? onOpenIdentity)
         }
         guard let identity else { return ("尚未同步", .secondary, false, nil) }
-        if !identity.hasAnyChannel { return ("未绑定数据源", AppTheme.warning, false, onOpenIdentity) }
+        if !identity.hasAnyChannel { return ("未绑定数据源", AppTheme.warningText, false, onOpenIdentity) }
         let lastSync = identity.lastSyncText() ?? "尚未同步"
         if identity.needsLXNSReauthForWrite {
-            return ("\(lastSync) · 上传需重新登录", AppTheme.warning, false, onOpenIdentity)
+            return ("\(lastSync) · 上传需重新登录", AppTheme.warningText, false, onOpenIdentity)
         }
         return (lastSync, .secondary, false, nil)
     }

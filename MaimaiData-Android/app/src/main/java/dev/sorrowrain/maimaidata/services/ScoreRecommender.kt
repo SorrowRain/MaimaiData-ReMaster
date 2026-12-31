@@ -62,7 +62,10 @@ enum class RecommendPlayFilter(val title: String) {
 enum class RecommendPlanStatus {
     NONE,
     PINNED,
-    EXCLUDED
+    EXCLUDED;
+
+    // Discovery only adds exclusions. A repeated tap has no write or toast.
+    val exclusionChange: RecommendPlanStatus? get() = EXCLUDED.takeUnless { this == it }
 }
 
 /// Tier band of a recommendation score, from easiest to push to most challenging.
@@ -215,7 +218,7 @@ object ScoreRecommender {
 
     fun recommend(
         songs: List<SongData>,
-        recordsByKey: Map<String, ProberRecord>,
+        records: List<ProberRecord>,
         best50: Best50Summary,
         chartStats: Map<Int, List<ChartStatEntry>>,
         diffStats: Map<String, ChartDiffStat> = emptyMap(),
@@ -229,7 +232,7 @@ object ScoreRecommender {
         limit: Int = 30
     ): List<ScoreRecommendation> = recommend(
         songs = songs,
-        records = recordsByKey.values.toList(),
+        recordsByKey = indexRecordsByKey(records),
         best50 = best50,
         chartStats = chartStats,
         diffStats = diffStats,
@@ -245,7 +248,7 @@ object ScoreRecommender {
 
     fun recommend(
         songs: List<SongData>,
-        records: List<ProberRecord>,
+        recordsByKey: Map<String, ProberRecord>,
         best50: Best50Summary,
         chartStats: Map<Int, List<ChartStatEntry>>,
         diffStats: Map<String, ChartDiffStat> = emptyMap(),
@@ -256,12 +259,12 @@ object ScoreRecommender {
         maxDeltaRa: Int = 5,
         playFilter: RecommendPlayFilter = RecommendPlayFilter.ALL,
         excludedKeys: Set<String> = emptySet(),
-        limit: Int = 30
+        limit: Int = 30,
+        catalogIndex: Map<Int, SongData>? = null
     ): List<ScoreRecommendation> {
         if (limit <= 0) return emptyList()
 
-        val songsById = indexSongsById(songs)
-        val recordsByKey = indexRecordsByKey(records)
+        val songsById = catalogIndex ?: indexSongsById(songs)
         val bucketCtx = makeBucketContext(bucket, best50)
         val bucketRecords = bucketCtx.records
         val isBucketFull = bucketCtx.isFull
@@ -287,7 +290,7 @@ object ScoreRecommender {
             medianDsList = (best50.b35 + best50.b15).mapNotNull(::resolvedDs)
         }
         if (medianDsList.isEmpty()) {
-            medianDsList = records.mapNotNull(::resolvedDs)
+            medianDsList = recordsByKey.values.mapNotNull(::resolvedDs)
         }
         val medianDs = medianOf(medianDsList) ?: 10.5
 
@@ -470,8 +473,20 @@ object ScoreRecommender {
         bucket: RecommendBucket,
         targetAchievement: RecommendTarget
     ): List<PinnedChartEntry> {
-        val songsById = indexSongsById(songs)
-        val recordsByKey = indexRecordsByKey(records)
+        return resolvePinnedEntries(
+            pinnedKeys, indexSongsById(songs), indexRecordsByKey(records), best50, region, bucket, targetAchievement
+        )
+    }
+
+    fun resolvePinnedEntries(
+        pinnedKeys: Set<String>,
+        songsById: Map<Int, SongData>,
+        recordsByKey: Map<String, ProberRecord>,
+        best50: Best50Summary,
+        region: MaimaiConstants.ServerRegion,
+        bucket: RecommendBucket,
+        targetAchievement: RecommendTarget
+    ): List<PinnedChartEntry> {
         val bucketCtx = makeBucketContext(bucket, best50)
 
         val entries = mutableListOf<PinnedChartEntry>()
@@ -595,17 +610,25 @@ object ScoreRecommender {
         records: List<ProberRecord>,
         best50: Best50Summary
     ): PushPotential? {
+        return pushPotential(song, indexRecordsByKey(records), best50)
+    }
+
+    fun pushPotential(
+        song: SongData,
+        recordsByKey: Map<String, ProberRecord>,
+        best50: Best50Summary
+    ): PushPotential? {
         val candidates = planEligibleCharts(song)
         if (candidates.isEmpty()) return null
 
         val bucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
         val bucketCtx = makeBucketContext(bucket, best50)
-        val songRecords = (records + bucketCtx.records).filter {
-            it.songId == song.numericId && !it.isUtage
-        }
 
         val charts = candidates.map { chart ->
-            val record = songRecords.firstOrNull { it.levelIndex == chart.index }
+            val key = chartPlanKey(song.numericId, chart.index)
+            val record = recordsByKey[key]?.takeUnless { it.isUtage } ?: bucketCtx.records.firstOrNull {
+                it.songId == song.numericId && it.levelIndex == chart.index && !it.isUtage
+            }
             val baseline = bucketBaselineRating(song, chart.index, best50)
             val currentAchi = record?.let { (it.achievements * 10_000.0).roundToInt() }
             val levelTenths = (chart.ds * 10.0).roundToInt()

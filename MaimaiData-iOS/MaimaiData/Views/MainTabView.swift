@@ -135,7 +135,7 @@ private struct AppUpdateSheet: View {
         VStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
             HStack(spacing: AppTheme.Space.s) {
                 Image(systemName: "arrow.down.circle.fill")
-                    .font(.title3)
+                    .font(AppTheme.Typography.heroTitle)
                     .foregroundStyle(AppTheme.accentText(for: .sheet))
 
                 Text("发现新版本")

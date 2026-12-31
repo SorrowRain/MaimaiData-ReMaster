@@ -59,7 +59,6 @@ import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
-import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CoverImageView
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
@@ -142,10 +141,8 @@ fun AppCapsuleLabel(
 
     val fgColor = if (resolvedNeutral) {
         MaterialTheme.colorScheme.onSurfaceVariant
-    } else if (isDark) {
-        tint.brightened(minimumBrightness = 1.0f, maxSaturation = 0.50f)
     } else {
-        tint
+        AppTheme.textOnTint(tint, isDark)
     }
 
     val bgColor = if (resolvedNeutral) {
@@ -235,7 +232,7 @@ fun AppValueBadge(
         MaterialTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.10f else 0.06f)
     }
     val fgColor = if (isActive) {
-        AppTheme.accentText
+        AppTheme.textOnTint(AppTheme.accent, isDark)
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -606,7 +603,7 @@ fun FilterCapsuleChip(
     } else {
         MaterialTheme.colorScheme.outlineVariant
     }
-    val contentTextColor = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface
+    val contentTextColor = if (isSelected) AppTheme.textOnSolid(tint) else MaterialTheme.colorScheme.onSurface
 
     Box(
         modifier = modifier

@@ -2,6 +2,49 @@ import XCTest
 @testable import MaimaiData
 
 final class SongFilterTests: XCTestCase {
+    func testSnapshotWithholdsCountsAndNavigationUntilTheEntireQueryMatches() async throws {
+        let songs = try fixtures()
+        let criteria = SongFilterCriteria(keyword: "first", onlyFavorites: true)
+        func query(_ filters: SongFilterCriteria, revision: Int = 7, region: MaimaiConstants.ServerRegion = .cn,
+                   favorites: Set<String> = ["1"]) -> SongFilter.Query {
+            SongFilter.Query(revision: revision, criteria: filters, region: region, favoriteIds: favorites)
+        }
+        let original = query(criteria)
+        let displayed = SongFilter.Snapshot(query: original, songs: await original.results(in: songs))
+        XCTAssertEqual(displayed.currentCount(for: original), 1)
+        var keyword = criteria
+        keyword.keyword = "beta"
+        var sort = criteria
+        sort.sortOption = .masterDesc
+        var level = criteria
+        level.selectedLevel = "13+"
+        var favorites = criteria
+        favorites.onlyFavorites = false
+        let otherRegion = query(criteria, region: .jp)
+        for next in [query(keyword), query(sort), query(level), query(favorites), query(criteria, favorites: []),
+                     query(criteria, revision: 8), otherRegion] {
+            XCTAssertNil(displayed.currentCount(for: next))
+        }
+        XCTAssertEqual(displayed.songs.map(\.id), ["1"])
+        XCTAssertNil(otherRegion.matchingCatalog(.cn))
+        XCTAssertNil(displayed.currentCount(for: otherRegion.matchingCatalog(.cn)))
+        XCTAssertEqual(otherRegion.matchingCatalog(.jp), otherRegion)
+        let next = query(keyword)
+        let empty = SongFilter.Snapshot(query: next, songs: await next.results(in: songs))
+        XCTAssertEqual(empty.currentCount(for: next), 0)
+    }
+
+    func testBackgroundQueryMatchesResultsAndCount() async throws {
+        let songs = try fixtures()
+        let query = SongFilter.Query(revision: 1, criteria: SongFilterCriteria(keyword: "first"),
+                                     region: .cn, favoriteIds: [])
+        let results = await query.results(in: songs)
+        let count = await query.count(in: songs)
+        XCTAssertEqual(results, SongFilter.apply(query.criteria, to: songs, favoriteIds: []))
+        XCTAssertEqual(count, results.count)
+        XCTAssertEqual(count, 1)
+    }
+
     func testLiveMatchCountAndResetKeepTheKeywordOnly() throws {
         let songs = try fixtures()
         let draft = SongFilterCriteria(keyword: "first", selectedGenres: ["舞萌"], onlyFavorites: true, sortOption: .masterDesc)

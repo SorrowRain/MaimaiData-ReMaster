@@ -15,6 +15,8 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import dev.sorrowrain.maimaidata.models.brightened
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.PlatformTextStyle
@@ -82,13 +84,21 @@ object AppTheme {
     val warningText: Color
         @Composable
         @ReadOnlyComposable
-        get() = if (LocalIsDarkTheme.current) warningDark else warning
+        get() = if (LocalIsDarkTheme.current) warningDark else Color(0xFF92400E)
 
     /** Secondary text over the Song Detail hero composition (artist, metadata labels). */
     val heroSecondaryText: Color
         @Composable
         @ReadOnlyComposable
-        get() = if (LocalIsDarkTheme.current) Color(0xFFC8CAD0) else Color(0xFF5F6368)
+        get() = if (LocalIsDarkTheme.current) Color(0xFFE3E6ED) else Color(0xFF414753)
+
+    fun textOnSolid(fill: Color): Color = if (fill.luminance() > 0.179f) Color.Black else Color.White
+
+    fun textOnTint(tint: Color, isDark: Boolean): Color {
+        if (isDark) return tint.brightened(minimumBrightness = 1f, maxSaturation = 0.42f)
+        val scale = 0.42f / maxOf(0.42f, tint.red, tint.green, tint.blue)
+        return Color(red = tint.red * scale, green = tint.green * scale, blue = tint.blue * scale)
+    }
 
     object Palette {
         // Notes

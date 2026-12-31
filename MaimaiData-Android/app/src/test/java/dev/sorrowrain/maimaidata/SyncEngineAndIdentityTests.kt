@@ -1,5 +1,9 @@
 package dev.sorrowrain.maimaidata
 
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import dev.sorrowrain.maimaidata.bridges.AlbumQRReader
+import dev.sorrowrain.maimaidata.views.PlayerQRInput
 import dev.sorrowrain.maimaidata.models.ChannelBindingStatus
 import dev.sorrowrain.maimaidata.models.DivingFishBinding
 import dev.sorrowrain.maimaidata.models.DivingFishUploadRecordDTO
@@ -46,6 +50,7 @@ import dev.sorrowrain.maimaidata.services.SyncHistoryStore
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import dev.sorrowrain.maimaidata.services.recordSyncFailureMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -255,6 +260,116 @@ class SyncEngineAndIdentityTests {
     }
 
     @Test
+    fun testAlbumQRReaderHandlesTransparencyInversionAndLongScreenshots() = runBlocking {
+        val payload = "0123456789abcdef".repeat(4)
+        val code = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 280, 280)
+        val width = 420
+        val height = 1_760
+        for ((ink, paper) in listOf(0xff000000.toInt() to 0, -1 to 0xff000000.toInt(), -1 to 0)) {
+            val pixels = IntArray(width * height) { paper }
+            for (y in 0 until code.height) {
+                for (x in 0 until code.width) {
+                    if (code[x, y]) pixels[(y + 1_340) * width + x + 70] = ink
+                }
+            }
+            val values = AlbumQRReader.detect(pixels, width, height)
+            assertEquals(payload.uppercase(), CNDirectSyncEngine.normalizedScannedQRCode(values))
+        }
+        assertTrue(AlbumQRReader.detect(IntArray(256 * 256) { -1 }, 256, 256).isEmpty())
+        assertEquals(1, AlbumQRReader.sampleSize(1_024, 2_048))
+        assertEquals(4, AlbumQRReader.sampleSize(8_192, 8_192))
+        assertEquals(4, AlbumQRReader.sampleSize(1_080, 30_000))
+    }
+
+    @Test
+    fun testAlbumReaderReturnsSyncCodeAlongsideUnrelatedCode() = runBlocking {
+        val payload = "0123456789abcdef".repeat(4)
+        val width = 720
+        val pixels = IntArray(width * 360) { -1 }
+        listOf("unrelated", payload).forEachIndexed { index, text ->
+            val code = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 320, 320)
+            for (y in 0 until code.height) {
+                for (x in 0 until code.width) {
+                    if (code[x, y]) pixels[(y + 20) * width + x + 20 + index * 360] = 0xff000000.toInt()
+                }
+            }
+        }
+        val values = AlbumQRReader.detect(pixels, width, 360)
+        assertEquals(payload.uppercase(), CNDirectSyncEngine.normalizedScannedQRCode(values))
+    }
+
+    @Test
+    fun testAlbumSearchContinuesAfterNormalCodeToInvertedPlayerOrExpiredCode() = runBlocking {
+        val hash = "A".repeat(64)
+        val expired = "MAID000101080000$hash"
+        val width = 720
+        val black = 0xff000000.toInt()
+        for ((normal, payload) in listOf("unrelated" to hash, "unrelated" to expired, expired to hash)) {
+            val pixels = IntArray(width * 360) { if (it % width < 360) -1 else black }
+            listOf(normal, payload).forEachIndexed { index, text ->
+                val code = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 320, 320)
+                for (y in 0 until code.height) {
+                    for (x in 0 until code.width) {
+                        if (code[x, y]) pixels[(y + 20) * width + x + 20 + index * 360] = if (index == 0) black else -1
+                    }
+                }
+            }
+            val codes = AlbumQRReader.detect(pixels, width, 360)
+            assertTrue(normal in codes)
+            assertTrue(payload in codes)
+            val input = PlayerQRInput.scanned(codes)
+            if (payload == hash) {
+                assertEquals(hash, input.submittableText)
+            } else {
+                assertNull(input.submittableText)
+                assertTrue(input.errorMessage?.contains("过期") == true)
+            }
+        }
+    }
+
+    @Test
+    fun testNewScanReplacesPreviousPlayerEvenOnFailure() {
+        val player = "A".repeat(64)
+        val expired = "MAID000101080000$player"
+        for (codes in listOf(null, emptyList(), listOf("unrelated"), listOf(expired, "unrelated"))) {
+            var input = PlayerQRInput.scanned(listOf(player))
+            assertEquals(player, input.submittableText)
+            input = PlayerQRInput.scanned(codes)
+            assertEquals("", input.text)
+            assertNull(input.submittableText)
+            assertFalse(input.errorMessage.isNullOrBlank())
+        }
+        assertNull(PlayerQRInput(text = player, isReading = true).submittableText)
+        assertTrue(PlayerQRInput.scanned(listOf(expired, "invalid")).errorMessage?.contains("过期") == true)
+        assertEquals(player, PlayerQRInput(text = "  $player ").submittableText)
+    }
+
+    @Test
+    fun testScanDefersOnlyFutureClockPolicyUntilSubmission() {
+        val now = Instant.parse("2026-12-04T02:35:00Z")
+        val hash = "A".repeat(64)
+        val future = "SGWCMAID261204103630$hash"
+        val engine = CNDirectSyncEngine
+        val scanned = engine.normalizedScannedQRCode(listOf(future), now)
+        assertEquals(future, scanned)
+        assertEquals(future, engine.normalizedScannedQRCode(listOf("MAID261204112000$hash", future), now))
+        assertEquals(hash, engine.normalizedScannedQRCode(listOf(future, hash), now))
+        assertEquals(future, engine.parseQRCode(scanned, now, clockSkew = 90).normalizedSGWC)
+        assertEquals(future, engine.normalizedScannedQRCode(listOf(future), now, clockSkew = 90))
+        assertTrue(runCatching { engine.parseQRCode(scanned, now, clockSkew = 89) }.isFailure)
+        assertTrue(runCatching { engine.normalizedScannedQRCode(listOf(future), now, clockSkew = 89) }.isFailure)
+        assertTrue(runCatching { engine.normalizedScannedQRCode(listOf("MAID261204102459$hash"), now) }.isFailure)
+    }
+
+    @Test
+    fun testScannedQRCodeDistinguishesEmptyAndInvalidContent() {
+        for ((inputs, expected) in listOf(emptyList<String>() to "QR_NOT_FOUND", listOf("unrelated") to "INVALID_QR")) {
+            val error = runCatching { CNDirectSyncEngine.normalizedScannedQRCode(inputs) }.exceptionOrNull()
+            assertEquals(expected, (error as MaimaiAPIException.BackendError).errorCode)
+        }
+    }
+
+    @Test
     fun testCNDirectCryptoQRAndConfigVectors() {
         val v = MaimaiAPI.json.decodeFromString<DirectSyncVectors>(resolveVectorFile("direct_sync_vectors.json").readText())
         val engine = CNDirectSyncEngine
@@ -267,13 +382,22 @@ class SyncEngineAndIdentityTests {
         assertTrue(native.contentEquals(bytes(v.nativeCiphertext)))
         assertEquals(v.plaintext, decrypt(native))
         val now = Instant.parse(v.now)
+        val envelope = checkNotNull(SignedEnvelopeVerifier.verify(MaimaiAPI.json.encodeToString(v.configEnvelope).encodeToByteArray(),
+            mapOf("k1" to v.configPublicKey), "config"))
+        val config = MaimaiAPI.json.decodeFromString<DirectSyncVectors.Document>(envelope.rawSignedData.decodeToString()).payload.validated()
+        val skew = config.qrClockSkewSec
         for (qr in v.qr) {
             if (qr.error != null) {
-                val error = runCatching { engine.parseQRCode(qr.input, now) }.exceptionOrNull() as MaimaiAPIException.BackendError
+                val scanError = runCatching {
+                    engine.normalizedScannedQRCode(listOf(qr.input, "unrelated"), now, clockSkew = skew)
+                }.exceptionOrNull() as MaimaiAPIException.BackendError
+                assertEquals(qr.error, scanError.errorCode)
+                val error = runCatching { engine.parseQRCode(qr.input, now, skew) }.exceptionOrNull() as MaimaiAPIException.BackendError
                 assertEquals(400, error.statusCode)
                 assertEquals(qr.error, error.errorCode)
             } else {
-                val parsed = engine.parseQRCode(qr.input, now)
+                assertEquals(qr.normalized, engine.normalizedScannedQRCode(listOf("unrelated", qr.input), now, clockSkew = skew))
+                val parsed = engine.parseQRCode(qr.input, now, skew)
                 assertEquals(qr.normalized, parsed.normalizedSGWC)
                 assertEquals(qr.hash, parsed.qrHash)
             }
@@ -282,9 +406,6 @@ class SyncEngineAndIdentityTests {
         assertEquals(v.combo, v.combo.indices.map(engine::mapComboStatus))
         assertEquals(v.sync, v.sync.indices.map(engine::mapSyncStatus))
         for ((raw, expected) in v.achievements) assertEquals(expected, engine.scaleAchievement(raw.toInt()), 0.0)
-        val envelope = checkNotNull(SignedEnvelopeVerifier.verify(MaimaiAPI.json.encodeToString(v.configEnvelope).encodeToByteArray(),
-            mapOf("k1" to v.configPublicKey), "config"))
-        val config = MaimaiAPI.json.decodeFromString<DirectSyncVectors.Document>(envelope.rawSignedData.decodeToString()).payload.validated()
         assertEquals(7L, envelope.header.configVersion)
         assertEquals("https://example.invalid/title/", config.titleApiEndpoint)
         assertEquals(25, config.requestTimeoutSec)

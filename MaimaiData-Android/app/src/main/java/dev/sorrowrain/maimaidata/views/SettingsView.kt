@@ -143,7 +143,7 @@ fun SettingsScreen(
                     AppCard {
                         AppInsetGroup {
                             AppInsetRow(title = "曲库与数据", drawableRes = R.drawable.settings_icon_catalog, showsChevron = true,
-                                onClick = onNavigateCatalogData, trailing = { SettingsRowValue(store.serverRegion.shortName) })
+                                onClick = onNavigateCatalogData)
                             AppInsetDivider()
                             AppInsetRow(title = "支持与反馈", drawableRes = R.drawable.settings_icon_feedback, showsChevron = true,
                                 onClick = onNavigateHelp)

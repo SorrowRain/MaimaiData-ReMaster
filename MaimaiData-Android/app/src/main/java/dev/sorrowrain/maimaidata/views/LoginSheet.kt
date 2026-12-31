@@ -51,7 +51,9 @@ import dev.sorrowrain.maimaidata.components.AppErrorDialog
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
-import dev.sorrowrain.maimaidata.components.AppPasteField
+import dev.sorrowrain.maimaidata.bridges.rememberQRPhotoPicker
+import dev.sorrowrain.maimaidata.components.AppQRInputField
+import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSecureField
@@ -244,7 +246,7 @@ private fun ChannelBindFormContent(
 
     // Sensitive credentials/tokens/QR contents intentionally kept in volatile `remember`
     // so Android SavedState never serializes secrets into transaction bundles.
-    var qrContent by remember { mutableStateOf("") }
+    var qrInput by remember { mutableStateOf(PlayerQRInput()) }
     var dfPassword by remember { mutableStateOf("") }
     var dfImportToken by remember { mutableStateOf("") }
     var lxnsPersonalToken by remember { mutableStateOf("") }
@@ -285,8 +287,8 @@ private fun ChannelBindFormContent(
     }
 
     fun submitCNDirectBind() {
-        val trimmedQR = qrContent.trim()
-        if (isSubmitting || trimmedQR.isEmpty()) return
+        if (isSubmitting || store.isLoadingLocalData) return
+        val trimmedQR = qrInput.submittableText ?: return
         focusManager.clearFocus()
         scope.launch {
             isSubmitting = true
@@ -408,15 +410,16 @@ private fun ChannelBindFormContent(
             SyncChannelKind.SELF_HOSTED -> {
                 AppSectionCard(
                     title = "玩家二维码",
-                    subtitle = "用相机扫描，或在微信里长按识别后粘贴文本"
+                    subtitle = "扫码、从相册识码，或长按输入框粘贴二维码文本"
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                     ) {
-                        QRPasteInputRow(
-                            text = qrContent,
-                            onValueChange = { qrContent = it },
+                        QRInputRow(
+                            input = qrInput,
+                            enabled = !isSubmitting && !store.isLoadingLocalData,
+                            onChange = { qrInput = it },
                             onDone = { submitCNDirectBind() }
                         )
 
@@ -424,7 +427,7 @@ private fun ChannelBindFormContent(
                             title = if (isSubmitting) "正在绑定并同步…" else "绑定并同步成绩",
                             icon = Icons.Rounded.QrCode2,
                             isLoading = isSubmitting,
-                            enabled = !isSubmitting && !store.isLoadingLocalData && qrContent.isNotBlank(),
+                            enabled = !isSubmitting && !store.isLoadingLocalData && qrInput.submittableText != null,
                             onClick = { submitCNDirectBind() }
                         )
                     }
@@ -663,7 +666,7 @@ fun FullSyncSheet(
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
-    var qrContent by remember { mutableStateOf("") }
+    var qrInput by remember { mutableStateOf(PlayerQRInput()) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
@@ -673,14 +676,14 @@ fun FullSyncSheet(
     )
 
     val subtitle = if (store.identities.size > 1) {
-        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；用相机扫描，或在微信里长按识别后粘贴文本"
+        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；扫码、从相册识码，或长按输入框粘贴二维码文本"
     } else {
-        "用相机扫描，或在微信里长按识别后粘贴文本"
+        "扫码、从相册识码，或长按输入框粘贴二维码文本"
     }
 
     fun runFullSync() {
-        val trimmedQR = qrContent.trim()
-        if (isSubmitting || trimmedQR.isEmpty()) return
+        if (isSubmitting || store.isLoadingLocalData) return
+        val trimmedQR = qrInput.submittableText ?: return
         focusManager.clearFocus()
         scope.launch {
             isSubmitting = true
@@ -740,9 +743,10 @@ fun FullSyncSheet(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                     ) {
-                        QRPasteInputRow(
-                            text = qrContent,
-                            onValueChange = { qrContent = it },
+                        QRInputRow(
+                            input = qrInput,
+                            enabled = !isSubmitting && !store.isLoadingLocalData,
+                            onChange = { qrInput = it },
                             onDone = { runFullSync() }
                         )
 
@@ -750,7 +754,7 @@ fun FullSyncSheet(
                             title = if (isSubmitting) "正在完整同步…" else "开始完整同步",
                             icon = Icons.Rounded.QrCode2,
                             isLoading = isSubmitting,
-                            enabled = !isSubmitting && qrContent.isNotBlank(),
+                            enabled = !isSubmitting && !store.isLoadingLocalData && qrInput.submittableText != null,
                             onClick = { runFullSync() }
                         )
                     }
@@ -766,29 +770,55 @@ fun FullSyncSheet(
     )
 }
 
+// Never saved across processes. A scan replaces both the old text and its diagnostic.
+internal class PlayerQRInput(
+    val text: String = "",
+    val isReading: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val submittableText: String? get() = text.trim().takeIf { !isReading && it.isNotEmpty() }
+
+    companion object {
+        // null is a read failure. Cancelling the picker never invokes this callback.
+        fun scanned(codes: List<String>?): PlayerQRInput {
+            if (codes == null) return PlayerQRInput(errorMessage = "无法读取图片，请重新选择或使用相机扫码")
+            return try {
+                PlayerQRInput(text = CNDirectSyncEngine.normalizedScannedQRCode(codes))
+            } catch (e: MaimaiAPIException) {
+                PlayerQRInput(errorMessage = e.recoveryMessage)
+            }
+        }
+    }
+}
+
 @Composable
-private fun QRPasteInputRow(
-    text: String,
-    onValueChange: (String) -> Unit,
+private fun QRInputRow(
+    input: PlayerQRInput,
+    enabled: Boolean,
+    onChange: (PlayerQRInput) -> Unit,
     onDone: () -> Unit
 ) {
     var showScanner by remember { mutableStateOf(false) }
-    AppPasteField(
-        value = text,
-        onValueChange = onValueChange,
-        placeholder = "粘贴链接或 SGWCMAID 开头的文本",
-        keyboardOptions = KeyboardOptions(
-            keyboardType = KeyboardType.Uri,
-            imeAction = ImeAction.Done
-        ),
-        keyboardActions = KeyboardActions(onDone = { onDone() }),
-        onScan = { showScanner = true }
+    val pickPhoto = rememberQRPhotoPicker(
+        onSelected = { onChange(PlayerQRInput(isReading = true)) },
+        onScan = { onChange(PlayerQRInput.scanned(it)) },
+        onLaunchError = { onChange(PlayerQRInput(text = input.text, errorMessage = "无法打开相册，请使用相机扫码")) }
+    )
+    AppQRInputField(
+        value = input.text,
+        onValueChange = { onChange(PlayerQRInput(text = it)) },
+        enabled = enabled,
+        isReading = input.isReading,
+        errorMessage = input.errorMessage,
+        onDone = onDone,
+        onScan = { showScanner = true },
+        onChoosePhoto = pickPhoto
     )
     if (showScanner) {
         QRScannerDialog(
             onDismiss = { showScanner = false },
             onScan = {
-                onValueChange(it.trim())
+                onChange(PlayerQRInput.scanned(listOf(it)))
                 showScanner = false
             }
         )

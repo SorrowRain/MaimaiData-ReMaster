@@ -35,7 +35,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.Refresh
@@ -74,6 +73,7 @@ import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppFavoriteButton
+import dev.sorrowrain.maimaidata.components.AppFavoriteIcon
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
@@ -154,6 +154,15 @@ fun SongListScreen(
     }
     var isSearchFocused by remember { mutableStateOf(false) }
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
+
+    val query = store.songFilterQuery(criteria)
+    val songs = store.songs
+    var displayed by remember { mutableStateOf<SongFilter.Snapshot?>(null) }
+    LaunchedEffect(query) {
+        if (query == null || query == displayed?.query) return@LaunchedEffect
+        val matches = query.results(songs)
+        if (query == store.songFilterQuery(criteria)) displayed = SongFilter.Snapshot(query, matches)
+    }
 
     LaunchedEffect(criteria.keyword) {
         if (searchFieldValue.text != criteria.keyword) {
@@ -252,17 +261,19 @@ fun SongListScreen(
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     AnimatedContent(
-                        targetState = criteria,
-                        contentKey = { it.onlyFavorites },
+                        targetState = displayed,
+                        contentKey = { it?.query?.criteria?.onlyFavorites ?: criteria.onlyFavorites },
                         transitionSpec = {
                             val enter = fadeIn(tween(180)) +
                                 slideInVertically(tween(220)) { it / 60 }
                             enter togetherWith fadeOut(tween(180))
                         },
                         label = "Favorites filter"
-                    ) { filters ->
+                    ) { snapshot ->
                         SongListResults(
-                            criteria = filters,
+                            criteria = criteria,
+                            query = query,
+                            snapshot = snapshot,
                             isSearchFocused = isSearchFocused,
                             onUpdate = { criteria = it },
                             onRetry = { kind ->
@@ -274,7 +285,14 @@ fun SongListScreen(
                                     }
                                 }
                             },
-                            onOpenSong = onOpenSong
+                            onOpenSong = { id, difficulty ->
+                                // A tap can arrive before recomposition or on an outgoing favorite layer.
+                                if (snapshot != null && snapshot.query == store.songFilterQuery(criteria)) {
+                                    if (criteria.keyword.isNotBlank()) store.addSearchHistory(criteria.keyword)
+                                    focusManager.clearFocus()
+                                    onOpenSong(id, difficulty)
+                                }
+                            }
                         )
                     }
 
@@ -329,6 +347,8 @@ fun SongListScreen(
 @Composable
 private fun SongListResults(
     criteria: SongFilterCriteria,
+    query: SongFilter.Query?,
+    snapshot: SongFilter.Snapshot?,
     isSearchFocused: Boolean,
     onUpdate: (SongFilterCriteria) -> Unit,
     onRetry: (DataSyncNotice.Kind) -> Unit,
@@ -358,15 +378,12 @@ private fun SongListResults(
         }
     }
 
-    val displayedSongs = remember(
-        criteria,
-        store.catalogRevision,
-        store.songs,
-        store.serverRegion,
-        if (criteria.onlyFavorites) store.favoriteIds else emptySet()
-    ) {
-        store.filteredSongs(criteria)
+    // Do not measure an empty LazyColumn while restoring a position after a detail push.
+    val displayedSongs = snapshot?.songs ?: run {
+        AppLoadingState(message = "正在筛选曲目…")
+        return
     }
+    val currentCount = snapshot.currentCount(query)
 
     LazyColumn(
         state = listState,
@@ -374,26 +391,27 @@ private fun SongListResults(
         contentPadding = PaddingValues(
             start = AppTheme.pagePadding,
             end = AppTheme.pagePadding,
-            top = AppTheme.itemSpacing,
             bottom = AppTheme.Space.m
         ),
         verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
     ) {
-        store.globalAnnouncement?.let { announcement ->
-            item(key = "global_announcement") {
-                AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
-            }
-        }
-        if (store.isLoadingLocalData || store.isSyncingSongs || store.syncNotice != null) {
-            item(key = "sync_status_banner") {
-                val notice = store.syncNotice
-                if (store.isLoadingLocalData || store.isSyncingSongs) {
+        // Keep the first key even with no notices. The spacing after this slot supplies the
+        // normal top inset. Updates expand the same anchor instead of prepending a hidden item.
+        item(key = "catalog_notices") {
+            val announcement = store.globalAnnouncement
+            val notice = store.syncNotice
+            val syncing = store.isLoadingLocalData || store.isSyncingSongs
+            val hasBanner = announcement != null || syncing || notice != null
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(top = if (hasBanner) AppTheme.itemSpacing else 0.dp),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)
+            ) {
+                if (announcement != null) {
+                    AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
+                }
+                if (syncing) {
                     SyncStatusBanner(
-                        message = if (store.isLoadingLocalData) {
-                            "正在读取本地曲库…"
-                        } else {
-                            "正在同步曲库与规则…"
-                        },
+                        message = if (store.isLoadingLocalData) "正在读取本地曲库…" else "正在同步曲库与规则…",
                         isLoading = true
                     )
                 } else if (notice != null) {
@@ -411,7 +429,7 @@ private fun SongListResults(
             item(key = "active_filter_summary") {
                 ActiveFilterSummaryCard(
                     criteria = criteria,
-                    count = displayedSongs.size,
+                    count = currentCount,
                     onUpdate = onUpdate,
                     onReset = {
                         onUpdate(criteria.resettingFilters())
@@ -439,6 +457,10 @@ private fun SongListResults(
                         }
                     )
                 }
+            }
+
+            currentCount == null && displayedSongs.isEmpty() -> {
+                item(key = "filtering") { AppLoadingState(message = "正在筛选曲目…") }
             }
 
             displayedSongs.isEmpty() -> {
@@ -474,13 +496,7 @@ private fun SongListResults(
                     SongRowCard(
                         song = song,
                         isFavorite = store.isFavorite(song),
-                        onClick = {
-                            if (criteria.keyword.isNotBlank()) {
-                                store.addSearchHistory(criteria.keyword)
-                            }
-                            focusManager.clearFocus()
-                            onOpenSong(song.id, null)
-                        }
+                        onClick = if (currentCount != null) ({ onOpenSong(song.id, null) }) else null
                     )
                 }
             }
@@ -636,7 +652,7 @@ private fun RecentSearchesCard(
 @Composable
 private fun ActiveFilterSummaryCard(
     criteria: SongFilterCriteria,
-    count: Int,
+    count: Int?,
     onUpdate: (SongFilterCriteria) -> Unit,
     onReset: () -> Unit
 ) {
@@ -652,7 +668,7 @@ private fun ActiveFilterSummaryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "共 $count 首曲目",
+                    text = count?.let { "共 $it 首曲目" } ?: "筛选中…",
                     style = AppTheme.AppTypography.inlineAction,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -741,7 +757,7 @@ private fun ActiveFilterSummaryCard(
 private fun SongRowCard(
     song: SongData,
     isFavorite: Boolean,
-    onClick: () -> Unit
+    onClick: (() -> Unit)?
 ) {
     AppCard(
         padding = AppTheme.compactCardPadding,
@@ -778,10 +794,9 @@ private fun SongRowCard(
                         )
 
                         if (isFavorite) {
-                            Icon(
-                                imageVector = Icons.Rounded.Favorite,
+                            AppFavoriteIcon(
+                                checked = true,
                                 contentDescription = "已收藏",
-                                tint = AppTheme.favoritePink,
                                 modifier = Modifier
                                     .padding(top = 3.dp)
                                     .size(13.dp)

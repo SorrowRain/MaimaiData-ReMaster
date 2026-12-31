@@ -101,7 +101,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply { init(store) }
             .trustManagers.filterIsInstance<X509TrustManager>().single()
 
-    data class ParsedQR(val normalizedSGWC: String, val qrHash: String)
+    data class ParsedQR(val normalizedSGWC: String, val qrHash: String, val createdAt: Instant? = null)
 
     @Serializable private data class Lookup(val userID: Long = 0, val token: String = "", val errorID: Int = 0)
     @Serializable private data class Preview(
@@ -556,7 +556,30 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             }
         } catch (_: Exception) { throw CNDirectSyncError(CNDirectSyncError.Category.TITLE_DECRYPT) }
 
-        fun parseQRCode(raw: String, now: Instant = Instant.now(), clockSkew: Int = 60): ParsedQR {
+        // Until submission loads the signed policy, prefer a definitely valid code to a future timestamp.
+        fun normalizedScannedQRCode(candidates: List<String>, now: Instant = Instant.now(), clockSkew: Int? = null): String {
+            var failure: MaimaiAPIException.BackendError? = null
+            var pendingClockCheck: ParsedQR? = null
+            for (candidate in candidates) {
+                try {
+                    val parsed = parseQRCode(candidate, now, clockSkew)
+                    if (clockSkew == null && parsed.createdAt != null && parsed.createdAt > now) {
+                        // The nearest future timestamp requires the smallest signed allowance.
+                        if (parsed.createdAt < (pendingClockCheck?.createdAt ?: Instant.MAX)) pendingClockCheck = parsed
+                        continue
+                    }
+                    return parsed.normalizedSGWC
+                } catch (e: MaimaiAPIException.BackendError) {
+                    if (failure == null || e.errorCode == "QR_EXPIRED") failure = e
+                }
+            }
+            if (pendingClockCheck != null) return pendingClockCheck.normalizedSGWC
+            throw failure ?: MaimaiAPIException.BackendError(
+                400, "QR_NOT_FOUND", "图片中未识别到二维码，请选择清晰的玩家二维码图片"
+            )
+        }
+
+        fun parseQRCode(raw: String, now: Instant = Instant.now(), clockSkew: Int?): ParsedQR {
             val invalid = MaimaiAPIException.BackendError(400, "INVALID_QR", "二维码格式无效")
             val text = raw.trim()
             if (text.isEmpty() || text.encodeToByteArray().size > 512) throw invalid
@@ -574,10 +597,10 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             val body = maid.matchEntire(upper)?.groupValues?.get(1) ?: throw invalid
             val created = try { LocalDateTime.parse(body.substring(4, 16), timestamp).atZone(shanghai).toInstant() }
                 catch (_: Exception) { throw invalid }
-            if (now > created.plusSeconds(600) || now < created.minusSeconds(clockSkew.toLong())) {
+            if (now > created.plusSeconds(600) || (clockSkew != null && now < created.minusSeconds(clockSkew.toLong()))) {
                 throw MaimaiAPIException.BackendError(400, "QR_EXPIRED", "二维码已过期，请在微信公众号重新生成")
             }
-            return ParsedQR("SGWC$body", body.takeLast(64))
+            return ParsedQR("SGWC$body", body.takeLast(64), created)
         }
 
         /**

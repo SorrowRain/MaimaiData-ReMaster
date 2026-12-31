@@ -1,8 +1,215 @@
 import XCTest
+import SwiftUI
 import UIKit
 @testable import MaimaiData
 
 final class SongCardRendererTests: XCTestCase {
+    @MainActor
+    private final class Host<Content: View>: UIHostingController<Content> {
+        let appeared = XCTestExpectation(description: "Mounted test window")
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            appeared.fulfill()
+        }
+    }
+
+    @MainActor
+    private func mount<Content: View>(_ host: Host<Content>) async throws -> UIWindow {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue - 1)
+        window.rootViewController = host
+        window.isHidden = false
+        // Wait for UIKit to complete appearance before inspecting or detaching the host.
+        await fulfillment(of: [host.appeared], timeout: 3)
+        window.layoutIfNeeded()
+        host.view.layoutIfNeeded()
+        return window
+    }
+
+    @MainActor
+    func testLargePreviewFitsInsideToolbarAndAccessoryAndStillZooms() async throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 1400, height: 1600), format: format).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 1400, height: 1600))
+        }
+        let preview = PhotoPreviewScaffold(title: "Best 50 预览", image: image) {
+            EmptyView()
+        } bottomAccessory: {
+            Color.clear.frame(height: 44)
+        }
+        let host = Host(rootView: preview)
+        let window = try await mount(host)
+        defer { window.isHidden = true }
+
+        func descendant<T: UIView>(of view: UIView, matching predicate: (T) -> Bool) -> T? {
+            if let candidate = view as? T, predicate(candidate) { return candidate }
+            for subview in view.subviews {
+                if let match = descendant(of: subview, matching: predicate) { return match }
+            }
+            return nil
+        }
+        let scroll = try XCTUnwrap(descendant(of: host.view) { (view: UIScrollView) in view.maximumZoomScale == 4.5 })
+        let bar = try XCTUnwrap(descendant(of: host.view) { (bar: UINavigationBar) in !bar.isHidden })
+        let barBottom = bar.convert(bar.bounds, to: host.view).maxY
+        let frame = scroll.convert(scroll.bounds, to: host.view)
+        let photo = try XCTUnwrap(scroll.subviews.compactMap { $0 as? UIImageView }.first { $0.image === image })
+        XCTAssertEqual(photo.contentCompressionResistancePriority(for: .horizontal), .defaultLow)
+        XCTAssertEqual(photo.contentCompressionResistancePriority(for: .vertical), .defaultLow)
+        XCTAssertEqual(scroll.zoomScale, 1)
+        XCTAssertEqual(photo.contentMode, .scaleAspectFit)
+        XCTAssertGreaterThan(frame.width, host.view.bounds.width * 0.65)
+        XCTAssertGreaterThan(frame.height, host.view.bounds.height * 0.4)
+        XCTAssertLessThanOrEqual(frame.maxX, host.view.bounds.width - AppTheme.Space.m)
+        XCTAssertGreaterThanOrEqual(frame.minY, max(host.view.safeAreaInsets.top, barBottom) + AppTheme.Space.l - 0.5)
+        XCTAssertLessThanOrEqual(frame.maxY, host.view.bounds.height - host.view.safeAreaInsets.bottom - 44)
+        scroll.setZoomScale(2, animated: false)
+        XCTAssertEqual(scroll.zoomScale, 2)
+        XCTAssertGreaterThan(scroll.contentSize.width, frame.width)
+        XCTAssertGreaterThan(scroll.contentSize.height, frame.height)
+    }
+
+    private struct ToolbarStack: View {
+        let isFavorite: Bool
+        let record: (String) -> Void
+        @State private var showDetail = false
+
+        var body: some View {
+            NavigationStack {
+                page(detail: false)
+                    .navigationDestination(isPresented: $showDetail) { page(detail: true) }
+            }
+        }
+
+        private func page(detail: Bool) -> some View {
+            Color.clear
+                .navigationTitle(detail ? "曲目详情" : "曲库")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    AppFavoriteToolbarContent(
+                        isFavorite: isFavorite,
+                        action: detail ? .share : .filter(isActive: isFavorite),
+                        onFavorite: { record("favorite") },
+                        onAction: {
+                            record(detail ? "share" : "filter")
+                            withAnimation { showDetail.toggle() }
+                        }
+                    )
+                }
+        }
+    }
+
+    @MainActor
+    func testSongToolbarMountsIndependentAccessibleButtons() async throws {
+        for active in [false, true] {
+            var taps: [String] = []
+            let host = Host(rootView: ToolbarStack(isFavorite: active) { taps.append($0) })
+            host.overrideUserInterfaceStyle = active ? .dark : .light
+            let window = try await mount(host)
+            defer { window.isHidden = true }
+
+            func navigationController(in parent: UIViewController) -> UINavigationController? {
+                if let nav = parent as? UINavigationController { return nav }
+                for child in parent.children {
+                    if let nav = navigationController(in: child) { return nav }
+                }
+                return nil
+            }
+            let nav = try XCTUnwrap(navigationController(in: host))
+            guard #available(iOS 26.0, *) else {
+                let item = try XCTUnwrap(nav.navigationBar.topItem)
+                XCTAssertEqual(trailingButtons(of: item).count, 2)
+                continue
+            }
+            // Drive a real SwiftUI push and pop through the two action buttons.
+            for (step, depth) in [1, 2, 1].enumerated() {
+                let deadline = ContinuousClock.now + .seconds(3)
+                while nav.viewControllers.count != depth || nav.transitionCoordinator != nil {
+                    guard ContinuousClock.now < deadline else { return XCTFail("Navigation did not settle") }
+                    // Also check both incoming and outgoing items during the animation.
+                    for item in nav.navigationBar.items ?? [] {
+                        let trailing = trailingButtons(of: item)
+                        XCTAssertLessThanOrEqual(trailing.count, 1)
+                        XCTAssertTrue(trailing.allSatisfy(\.hidesSharedBackground))
+                    }
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+                window.layoutIfNeeded()
+                let detail = depth == 2
+                let favoriteLabel = detail ? (active ? "取消收藏" : "收藏歌曲") : (active ? "取消收藏筛选" : "仅显示收藏歌曲")
+                let favoriteValue = detail ? "" : (active ? "已开启" : "未开启")
+                let (favorite, action) = try toolbarButtons(
+                    in: nav.navigationBar, favoriteLabel: favoriteLabel, favoriteValue: favoriteValue,
+                    actionLabel: detail ? "分享曲目卡片" : "筛选"
+                )
+                taps.removeAll()
+                XCTAssertTrue(favorite.accessibilityActivate())
+                XCTAssertEqual(taps, ["favorite"])
+                if step < 2 {
+                    XCTAssertTrue(action.accessibilityActivate())
+                    XCTAssertEqual(taps, ["favorite", detail ? "share" : "filter"])
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func trailingButtons(of item: UINavigationItem) -> [UIBarButtonItem] {
+        let grouped = item.trailingItemGroups.flatMap(\.barButtonItems)
+        return grouped.isEmpty ? (item.rightBarButtonItems ?? []) : grouped
+    }
+
+    @available(iOS 26.0, *)
+    @MainActor
+    private func toolbarButtons(in bar: UINavigationBar, favoriteLabel: String, favoriteValue: String,
+                                actionLabel: String) throws -> (NSObject, NSObject) {
+        let item = try XCTUnwrap(bar.topItem)
+        let trailing = trailingButtons(of: item)
+        XCTAssertEqual(trailing.count, 1)
+        XCTAssertTrue(try XCTUnwrap(trailing.first).hidesSharedBackground)
+
+        // SwiftUI may expose virtual accessibility elements instead of native UIButtons.
+        var seen = Set<ObjectIdentifier>()
+        var buttons: [NSObject] = []
+        func collect(_ object: NSObject) {
+            guard seen.insert(ObjectIdentifier(object)).inserted else { return }
+            if object.isAccessibilityElement, object.accessibilityTraits.contains(.button) {
+                buttons.append(object)
+            }
+            if let view = object as? UIView {
+                for child in view.subviews where !child.isHidden { collect(child) }
+            }
+            if let children = object.accessibilityElements as? [NSObject] {
+                children.forEach { collect($0) }
+            } else {
+                let count = object.accessibilityElementCount()
+                if count > 0 && count != NSNotFound {
+                    for index in 0..<count {
+                        if let child = object.accessibilityElement(at: index) as? NSObject { collect(child) }
+                    }
+                }
+            }
+        }
+        collect(bar)
+        let labels = buttons.compactMap(\.accessibilityLabel)
+        let favorite = try XCTUnwrap(buttons.first { $0.accessibilityLabel == favoriteLabel }, "Found buttons: \(labels)")
+        let secondary = try XCTUnwrap(buttons.first { $0.accessibilityLabel == actionLabel }, "Found buttons: \(labels)")
+        XCTAssertFalse(favorite === secondary)
+        XCTAssertEqual(favorite.accessibilityValue ?? "", favoriteValue)
+        for button in [favorite, secondary] {
+            XCTAssertFalse(button.accessibilityTraits.contains(.notEnabled))
+            XCTAssertEqual(button.accessibilityFrame.width, 44, accuracy: 0.5)
+            XCTAssertEqual(button.accessibilityFrame.height, 44, accuracy: 0.5)
+        }
+        let frames = [favorite.accessibilityFrame, secondary.accessibilityFrame].sorted { $0.minX < $1.minX }
+        let gap = frames[1].minX - frames[0].maxX
+        XCTAssertGreaterThan(gap, 0)
+        XCTAssertEqual(gap, AppTheme.Space.s, accuracy: 0.5)
+        return (favorite, secondary)
+    }
 
     private func makeFiveChartSong(
         id: String = "11451",
@@ -69,6 +276,20 @@ final class SongCardRendererTests: XCTestCase {
         XCTAssertEqual(SongCardRenderer.resolvedSelectedChart(for: song, preferredIndex: 99)?.difficulty, .remaster)
     }
 
+    func testExportOnlyNamesTheLastSuccessfullyRenderedDifficulty() {
+        let song = makeFiveChartSong()
+        func prefix(_ selected: Int, _ rendered: Int?) -> String? {
+            SongCardRenderer.exportFilePrefix(for: song, selectedChartIndex: selected, renderedChartIndex: rendered)
+        }
+        XCTAssertNil(prefix(3, nil))
+        let original = prefix(3, 3)
+        XCTAssertTrue(original?.hasSuffix("_" + DifficultyType.master.shortName) == true)
+        XCTAssertNil(prefix(4, 3))
+        XCTAssertNil(prefix(3, 4)) // A late result must not overwrite a rollback.
+        XCTAssertTrue(prefix(4, 4)?.hasSuffix("_" + DifficultyType.remaster.shortName) == true)
+        XCTAssertEqual(prefix(4, 4), prefix(99, 99)) // Same fallback as the actual drawing.
+    }
+
     func testRatingTierGridComputesSixTiersDescending() {
         let grid = SongCardRenderer.ratingTierGrid(for: 15.0)
         XCTAssertEqual(grid.map(\.label), ["SSS+", "SSS", "SS+", "SS", "S+", "S"])
@@ -82,7 +303,12 @@ final class SongCardRendererTests: XCTestCase {
         XCTAssertEqual(SongCardRenderer.displayAliases(for: song), ["别称A", "别称B", "别称C"])
     }
 
-    func testDrawSongCardProduces1170pxWideImageWithGaussianAmbientAndSelectedChart() {
+    func testCanvasKeepsClearanceAboveHeroAndBelowFooter() {
+        XCTAssertEqual(SongCardRenderer.topInset * SongCardRenderer.outputScale, 96)
+        XCTAssertEqual(SongCardRenderer.footerInset * SongCardRenderer.outputScale, 72)
+    }
+
+    func testDrawSongCardProduces1170pxWideImageWithGaussianAmbientAndSelectedChart() async throws {
         let song = makeFiveChartSong()
         let fitDiffs: [Int: Double] = [2: 12.71, 3: 14.62, 4: 14.91]
         let solidCover = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200)).image { ctx in
@@ -97,17 +323,33 @@ final class SongCardRendererTests: XCTestCase {
             coverImage: solidCover,
             fitDiffsByIndex: fitDiffs
         )
-        let expImg = SongCardRenderer.drawSongCard(
+        let rendered = await SongCardRenderer.render(
             song: song,
             selectedChartIndex: 2,
             region: .cn,
-            coverImage: solidCover,
-            fitDiffsByIndex: fitDiffs
+            fitDiffsByIndex: fitDiffs,
+            preloadedCover: solidCover
         )
+        let expImg = rendered.image
+        XCTAssertEqual(rendered.renderedChartIndex, 2)
+        let prefix = SongCardRenderer.exportFilePrefix(
+            for: song, selectedChartIndex: 2, renderedChartIndex: rendered.renderedChartIndex
+        )
+        XCTAssertEqual(prefix, "ReMaiData_Song_\(song.id)_\(DifficultyType.expert.shortName)")
 
         XCTAssertEqual(Int(remasImg.size.width * remasImg.scale), 1170)
         XCTAssertEqual(Int(expImg.size.width * expImg.scale), 1170)
         XCTAssertGreaterThan(remasImg.size.height, 700)
+        // A central sample in the added margin must match the outer canvas, then change inside the hero.
+        let card = try XCTUnwrap(remasImg.cgImage)
+        let pixels = try XCTUnwrap(card.dataProvider?.data) as Data
+        func sample(at y: Int) -> Data {
+            let stride = card.bitsPerPixel / 8
+            let offset = card.bytesPerRow * Int(CGFloat(y) * remasImg.scale) + (card.width / 2) * stride
+            return pixels.subdata(in: offset..<(offset + stride))
+        }
+        XCTAssertEqual(sample(at: 1), sample(at: 28))
+        XCTAssertNotEqual(sample(at: 1), sample(at: 36))
     }
 
     func testDrawSongCardHandlesUtageOverflowAliasesAndSDTheoryMax() {

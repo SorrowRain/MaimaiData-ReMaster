@@ -90,7 +90,7 @@ enum Best50Renderer {
                 let song = songsById[id]
                 return group.addTaskUnlessCancelled {
                     guard let song else { return .cover(id, nil) }
-                    return .cover(id, await CoverImageCache.shared.loadCover(song: song, coalescing: false))
+                    return .cover(id, await CoverImageCache.shared.loadCover(song: song, coalescing: false, maxPixelSize: 200))
                 }
             }
             var pending = 3
@@ -762,10 +762,10 @@ enum Best50Renderer {
         return prefix + ellipsis
     }
 
-    /// Song title truncated by actual 14px Han width (upstream-style `...`),
+    /// Song title truncated by actual 14px Han width,
     /// kept grapheme-safe. The single-argument form uses the card text width.
     static func truncatedTitle(_ title: String, font: UIFont, maxWidth: CGFloat) -> String {
-        truncatedText(title, font: font, maxWidth: maxWidth, ellipsis: "...")
+        truncatedText(title, font: font, maxWidth: maxWidth)
     }
 
     static func truncatedTitle(_ title: String) -> String {

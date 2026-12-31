@@ -30,8 +30,8 @@ struct ScoreRecommendView: View {
     private func pinnedEntries(for pageBucket: RecommendBucket) -> [PinnedChartEntry] {
         ScoreRecommender.resolvePinnedEntries(
             pinnedKeys: store.recommendPinnedKeys,
-            songs: store.songs,
-            records: store.records,
+            songsById: store.songsById,
+            recordsByKey: store.recordsByKey,
             best50: store.best50Summary,
             region: store.serverRegion,
             bucket: pageBucket,
@@ -149,7 +149,7 @@ struct ScoreRecommendView: View {
                 }
             } else {
                 AppInsetGroup {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                             HStack(spacing: AppTheme.Space.s) {
                                 NavigationLink(value: SongDetailRoute(song: entry.song, initialDifficulty: entry.difficulty)) {
@@ -175,13 +175,13 @@ struct ScoreRecommendView: View {
                                     Image(systemName: "bookmark.slash")
                                         .font(AppTheme.Typography.rowTitle)
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 30, height: 34)
+                                        .frame(width: 44, height: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("移出规划清单")
                             }
-                            .padding(.trailing, AppTheme.Space.m)
+                            .padding(.trailing, AppTheme.Space.xs)
 
                             if index < entries.count - 1 {
                                 AppInsetDivider()
@@ -208,22 +208,59 @@ struct ScoreRecommendDiscoveryView: View {
     @State private var showExcludedSheet = false
     @State private var toast = ToastState()
 
-    private func recommendations(for pageBucket: RecommendBucket) -> [ScoreRecommendation] {
-        ScoreRecommender.recommend(
-            songs: store.songs,
-            records: store.records,
-            best50: store.best50Summary,
-            chartStats: store.chartStats,
-            diffStats: store.chartDiffStats,
-            region: store.serverRegion,
-            bucket: pageBucket,
-            targetAchievement: session.target,
-            playFilter: playFilter,
-            excludedKeys: store.recommendExcludedKeys
-        )
+    /// Only inputs to the scorer participate in invalidation. A pin changes the row's
+    /// bookmark, and navigating between buckets reuses the other half of the same result.
+    private struct Query: Equatable {
+        let revision: Int
+        let identityId: String?
+        let target: RecommendTarget
+        let filter: RecommendPlayFilter
+        let exclusions: Set<String>
+    }
+
+    private typealias TierGroup = (tier: RecommendTier, items: [ScoreRecommendation])
+    @State private var cache: (query: Query, groups: [RecommendBucket: [TierGroup]])?
+
+    private var query: Query {
+        Query(revision: store.recommendationRevision, identityId: store.activeIdentityId,
+              target: session.target, filter: playFilter, exclusions: store.recommendExcludedKeys)
+    }
+
+    @MainActor
+    private func refresh(_ input: Query) async {
+        guard cache?.query != input, !Task.isCancelled else { return }
+        let songs = store.songs
+        let catalog = store.songsById
+        let records = store.recordsByKey
+        let best50 = store.best50Summary
+        let stats = store.chartStats
+        let diffStats = store.chartDiffStats
+        let region = store.serverRegion
+        let worker = Task.detached(priority: .userInitiated) {
+            var groups: [RecommendBucket: [TierGroup]] = [:]
+            for bucket in RecommendBucket.allCases {
+                guard !Task.isCancelled else { break }
+                let items = ScoreRecommender.recommend(
+                    songs: songs, recordsByKey: records, best50: best50,
+                    chartStats: stats, diffStats: diffStats, region: region,
+                    bucket: bucket, targetAchievement: input.target, playFilter: input.filter,
+                    excludedKeys: input.exclusions, catalogIndex: catalog
+                )
+                groups[bucket] = ScoreRecommender.groupedByTier(items)
+            }
+            return groups
+        }
+        let groups = await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        guard !Task.isCancelled, query == input else { return }
+        cache = (input, groups)
     }
 
     var body: some View {
+        let input = query
         ScrollView {
             AppSegmentedPager(
                 pages: RecommendBucket.allCases,
@@ -235,21 +272,30 @@ struct ScoreRecommendDiscoveryView: View {
                 VStack(spacing: AppTheme.cardSpacing) {
                     filterCard(pageBucket: pageBucket)
 
-                    let items = recommendations(for: pageBucket)
-                    if items.isEmpty {
-                        AppSectionCard(title: "暂无推荐") {
-                            AppInsetGroup {
-                                Text("切换游玩状态或目标达成率试试")
-                                    .font(AppTheme.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, AppTheme.Space.m)
+                    if let cache, cache.query.identityId == input.identityId,
+                       cache.query.revision == input.revision,
+                       cache.query.target == input.target, cache.query.filter == input.filter,
+                       let groups = cache.groups[pageBucket] {
+                        if groups.isEmpty {
+                            AppSectionCard(title: "暂无推荐") {
+                                AppInsetGroup {
+                                    Text("切换游玩状态或目标达成率试试")
+                                        .font(AppTheme.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, AppTheme.Space.m)
+                                }
+                            }
+                        } else {
+                            ForEach(groups, id: \.tier) { group in
+                                tierCard(tier: group.tier, items: group.items)
                             }
                         }
                     } else {
-                        ForEach(ScoreRecommender.groupedByTier(items), id: \.tier) { group in
-                            tierCard(tier: group.tier, items: group.items)
-                        }
+                        ProgressView("正在生成推荐…")
+                            .font(AppTheme.Typography.caption)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, AppTheme.Space.m)
                     }
                 }
             }
@@ -261,6 +307,7 @@ struct ScoreRecommendDiscoveryView: View {
         .statusToast(toast)
         .sensoryFeedback(.selection, trigger: session.target.rawValue)
         .sensoryFeedback(.selection, trigger: playFilter.rawValue)
+        .task(id: input) { await refresh(input) }
         .sheet(isPresented: $showExcludedSheet) {
             ScoreRecommendExcludedSheet(toast: toast)
         }
@@ -304,40 +351,43 @@ struct ScoreRecommendDiscoveryView: View {
             subtitle: "\(tier.subtitle) 共 \(items.count) 首"
         ) {
             AppInsetGroup {
-                VStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        let isPinned = store.recommendPlanStatus(
-                            songId: item.song.numericId,
-                            difficultyIndex: item.difficultyIndex
-                        ) == .pinned
-
-                        HStack(spacing: AppTheme.Space.s) {
-                            NavigationLink(value: SongDetailRoute(song: item.song, initialDifficulty: item.difficulty)) {
-                                RecommendChartRow(
-                                    song: item.song,
-                                    difficulty: item.difficulty,
-                                    ds: item.ds,
-                                    record: item.record,
-                                    region: store.serverRegion,
-                                    trailing: .gain(item.deltaRa),
-                                    isPinnedForVoiceOver: isPinned
-                                )
-                            }
-                            .buttonStyle(.plain)
-
-                            HStack(spacing: 2) {
-                                bookmarkButton(for: item, isPinned: isPinned)
-                                excludeButton(for: item)
-                            }
-                        }
-                        .padding(.trailing, AppTheme.Space.s)
-
-                        if index < items.count - 1 {
-                            AppInsetDivider()
-                        }
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        RecommendationRow(item: item, toast: toast, showDivider: item.id != items.last?.id)
                     }
                 }
             }
+        }
+    }
+}
+
+/// Keep observation of pin state inside the lazy rows, outside the pager and scoring work.
+private struct RecommendationRow: View {
+    @Environment(DataStore.self) private var store
+    let item: ScoreRecommendation
+    let toast: ToastState
+    let showDivider: Bool
+
+    var body: some View {
+        let status = store.recommendPlanStatus(
+            songId: item.song.numericId, difficultyIndex: item.difficultyIndex
+        )
+        let isPinned = status == .pinned
+        VStack(spacing: 0) {
+            HStack(spacing: AppTheme.Space.s) {
+                NavigationLink(value: SongDetailRoute(song: item.song, initialDifficulty: item.difficulty)) {
+                    RecommendChartRow(
+                        song: item.song, difficulty: item.difficulty, ds: item.ds,
+                        record: item.record, region: store.serverRegion, trailing: .gain(item.deltaRa),
+                        isPinnedForVoiceOver: isPinned
+                    )
+                }
+                .buttonStyle(.plain)
+
+                bookmarkButton(for: item, isPinned: isPinned)
+                excludeButton(for: item, enabled: status.exclusionChange != nil)
+            }
+            if showDivider { AppInsetDivider() }
         }
     }
 
@@ -352,7 +402,7 @@ struct ScoreRecommendDiscoveryView: View {
             Image(systemName: isPinned ? "bookmark.fill" : "bookmark")
                 .font(AppTheme.Typography.rowTitle)
                 .foregroundStyle(isPinned ? AppTheme.accentText : .secondary)
-                .frame(width: 30, height: 34)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -360,22 +410,23 @@ struct ScoreRecommendDiscoveryView: View {
         .sensoryFeedback(.impact(weight: .light), trigger: isPinned)
     }
 
-    private func excludeButton(for item: ScoreRecommendation) -> some View {
+    private func excludeButton(for item: ScoreRecommendation, enabled: Bool) -> some View {
         Button {
-            store.toggleRecommendExcluded(
-                songId: item.song.numericId,
-                difficultyIndex: item.difficultyIndex
-            )
+            let id = item.song.numericId
+            let index = item.difficultyIndex
+            guard let change = store.recommendPlanStatus(songId: id, difficultyIndex: index).exclusionChange else { return }
+            store.setRecommendPlanStatus(change, songId: id, difficultyIndex: index)
             toast.show("已移入排除列表")
         } label: {
             Image(systemName: "eye.slash")
                 .font(AppTheme.Typography.rowTitle)
                 .foregroundStyle(.secondary)
-                .frame(width: 30, height: 34)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("不再推荐")
+        .disabled(!enabled)
+        .accessibilityLabel(enabled ? "不再推荐" : "已排除")
     }
 }
 
@@ -415,10 +466,11 @@ private struct ScoreRecommendExcludedSheet: View {
     }
 
     var body: some View {
+        let entries = excludedEntries
         NavigationStack {
             ScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    if excludedEntries.isEmpty {
+                    if entries.isEmpty {
                         Text("暂无排除曲目")
                             .font(AppTheme.Typography.caption)
                             .foregroundStyle(.secondary)
@@ -427,11 +479,11 @@ private struct ScoreRecommendExcludedSheet: View {
                     } else {
                         AppSectionCard(
                             title: "已排除曲目",
-                            subtitle: "共 \(excludedEntries.count) 首"
+                            subtitle: "共 \(entries.count) 首"
                         ) {
                             AppInsetGroup {
-                                VStack(spacing: 0) {
-                                    ForEach(Array(excludedEntries.enumerated()), id: \.element.id) { index, entry in
+                                LazyVStack(spacing: 0) {
+                                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                                         HStack(spacing: AppTheme.Space.s) {
                                             RecommendChartCover(song: entry.song)
 
@@ -461,7 +513,7 @@ private struct ScoreRecommendExcludedSheet: View {
                                         .frame(maxWidth: .infinity, minHeight: AppTheme.rowMinHeight)
                                         .accessibilityElement(children: .contain)
 
-                                        if index < excludedEntries.count - 1 {
+                                        if index < entries.count - 1 {
                                             AppInsetDivider()
                                         }
                                     }
@@ -570,7 +622,7 @@ private struct RecommendChartRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                HStack(spacing: AppTheme.Space.xs) {
+                FlowLayout(spacing: AppTheme.Space.xs, lineSpacing: AppTheme.Space.xs) {
                     DifficultyLevelBadge(
                         difficulty: difficulty,
                         text: String(format: "%.1f", ds)

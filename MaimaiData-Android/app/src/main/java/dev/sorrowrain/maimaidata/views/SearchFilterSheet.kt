@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -74,10 +75,11 @@ fun SearchFilterSheet(
     val scope = rememberCoroutineScope()
     val initialPruned = remember(criteria, region) { SongFilter.prunedCriteria(criteria, region) }
     var draft by remember(initialPruned) { mutableStateOf(initialPruned) }
-    val matchCount = remember(draft, region, store.catalogRevision, store.favoriteIds) {
-        store.songMatchCount(SongFilter.prunedCriteria(draft, region))
-    }
-    val applyTitle = "应用筛选（$matchCount 首）"
+    val query = store.songFilterQuery(SongFilter.prunedCriteria(draft, region))
+    val songs = store.songs
+    var count by remember(query) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(query) { count = query?.count(songs) }
+    val applyTitle = count?.let { "应用筛选（$it 首）" } ?: "应用筛选"
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
     var levelSliderIndex by remember(initialPruned) {

@@ -1,4 +1,5 @@
 import AVFoundation
+import PhotosUI
 import VisionKit
 import SwiftUI
 import UIKit
@@ -113,7 +114,7 @@ struct ChannelBindSheet: View {
     }
 }
 
-/// Modal sheet for pasting a fresh QR text/URL to perform an authoritative Full Sync.
+/// Modal sheet for entering or scanning a fresh QR code to perform an authoritative Full Sync.
 struct FullSyncSheet: View {
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -121,15 +122,15 @@ struct FullSyncSheet: View {
     let identity: PlayerIdentity
     var onCompleted: (String) -> Void = { _ in }
 
-    @State private var qrContent: String = ""
+    @State private var qrInput = PlayerQRInput()
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
     private var cardSubtitle: String {
         if store.identities.count > 1 {
-            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记；用相机扫描，或在微信里长按识别后粘贴文本"
+            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记；扫码、从相册识码，或长按输入框粘贴二维码文本"
         }
-        return "用相机扫描，或在微信里长按识别后粘贴文本"
+        return "扫码、从相册识码，或长按输入框粘贴二维码文本"
     }
 
     var body: some View {
@@ -141,9 +142,8 @@ struct FullSyncSheet: View {
                         subtitle: cardSubtitle
                     ) {
                         VStack(spacing: AppTheme.Space.m) {
-                            QRPasteInputRow(text: $qrContent) {
-                                let trimmed = qrContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                                guard !isSubmitting, !trimmed.isEmpty else { return }
+                            QRInputRow(input: $qrInput, isSubmitting: isSubmitting) {
+                                guard !isSubmitting, qrInput.submittableText != nil else { return }
                                 KeyboardDismiss.hide()
                                 Task { await runFullSync() }
                             }
@@ -152,7 +152,7 @@ struct FullSyncSheet: View {
                                 title: isSubmitting ? "正在完整同步…" : "开始完整同步",
                                 icon: "qrcode",
                                 isLoading: isSubmitting,
-                                isDisabled: isSubmitting || qrContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                isDisabled: isSubmitting || qrInput.submittableText == nil
                             ) {
                                 KeyboardDismiss.hide()
                                 Task { await runFullSync() }
@@ -182,8 +182,7 @@ struct FullSyncSheet: View {
     }
 
     private func runFullSync() async {
-        let trimmedQR = qrContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQR.isEmpty else { return }
+        guard !isSubmitting, let trimmedQR = qrInput.submittableText else { return }
         isSubmitting = true
         defer { isSubmitting = false }
         do {
@@ -218,7 +217,7 @@ private struct ChannelBindFormView: View {
         case password
     }
 
-    @State private var qrContent: String = ""
+    @State private var qrInput = PlayerQRInput()
     @State private var dfUsername: String = ""
     @State private var dfPassword: String = ""
     @FocusState private var focusedDivingFishField: DivingFishField?
@@ -274,12 +273,11 @@ private struct ChannelBindFormView: View {
     private var cnDirectSection: some View {
         AppSectionCard(
             title: "玩家二维码",
-            subtitle: "用相机扫描，或在微信里长按识别后粘贴文本"
+            subtitle: "扫码、从相册识码，或长按输入框粘贴二维码文本"
         ) {
             VStack(spacing: AppTheme.Space.m) {
-                QRPasteInputRow(text: $qrContent) {
-                    let trimmed = qrContent.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !isSubmitting, !trimmed.isEmpty else { return }
+                QRInputRow(input: $qrInput, isSubmitting: isSubmitting) {
+                    guard !isSubmitting, qrInput.submittableText != nil else { return }
                     KeyboardDismiss.hide()
                     Task { await submitCNDirectBind() }
                 }
@@ -288,7 +286,7 @@ private struct ChannelBindFormView: View {
                     title: isSubmitting ? "正在绑定并同步…" : "绑定并同步成绩",
                     icon: "qrcode",
                     isLoading: isSubmitting,
-                    isDisabled: isSubmitting || qrContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    isDisabled: isSubmitting || qrInput.submittableText == nil
                 ) {
                     KeyboardDismiss.hide()
                     Task { await submitCNDirectBind() }
@@ -400,8 +398,7 @@ private struct ChannelBindFormView: View {
     // MARK: - Actions
 
     private func submitCNDirectBind() async {
-        let trimmedQR = qrContent.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQR.isEmpty else { return }
+        guard !isSubmitting, let trimmedQR = qrInput.submittableText else { return }
         isSubmitting = true
         defer { isSubmitting = false }
         do {
@@ -619,28 +616,72 @@ private struct ChannelSecondaryAuthView: View {
     }
 }
 
-private struct QRPasteInputRow: View {
+/// Replacing the entire value keeps text, submission eligibility and the diagnostic in sync.
+struct PlayerQRInput {
+    var text = ""
+    var isReading = false
+    var errorMessage: String?
+
+    var submittableText: String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isReading || trimmed.isEmpty ? nil : trimmed
+    }
+
+    // Called only for an actual scan or photo selection. nil means a failed image read.
+    static func scanned(_ codes: [String]?) -> Self {
+        guard let codes else { return Self(errorMessage: "无法读取图片，请重新选择或使用相机扫码") }
+        do {
+            return Self(text: try CNDirectSyncEngine.normalizedScannedQRCode(codes))
+        } catch let error as MaimaiAPIError {
+            return Self(errorMessage: error.recoveryMessage)
+        } catch {
+            return Self(errorMessage: "二维码格式无效，请重新扫码")
+        }
+    }
+}
+
+private struct QRInputRow: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
-    @Binding var text: String
-    var onSubmit: (() -> Void)? = nil
+    @Binding var input: PlayerQRInput
+    let isSubmitting: Bool
+    let onSubmit: () -> Void
     @State private var showScanner = false
     @State private var cameraAvailable: Bool?
     @State private var cameraPermissionDenied = false
-
+    @State private var showPhotos = false
+    @State private var photo: PhotosPickerItem?
     var body: some View {
-        AppPasteField(
-            placeholder: "粘贴链接或 SGWCMAID 开头的文本",
-            text: $text,
+        AppQRInputField(
+            text: Binding(get: { input.text }, set: { input = PlayerQRInput(text: $0) }),
+            isReading: input.isReading,
+            errorMessage: input.errorMessage,
             onSubmit: onSubmit,
-            onScan: { showScanner = true }
+            onScan: { showScanner = true },
+            onChoosePhoto: { showPhotos = true }
         )
+        .disabled(isSubmitting)
+        .photosPicker(isPresented: $showPhotos, selection: Binding(
+            get: { photo },
+            set: { selection in
+                guard let selection else { return } // Cancelling keeps the previous input.
+                input = PlayerQRInput(isReading: true)
+                photo = selection
+            }
+        ), matching: .images)
+        .task(id: photo) {
+            guard let selection = photo else { return }
+            let codes = try? await AlbumQRReader.payloads(from: selection)
+            guard photo == selection else { return }
+            photo = nil
+            input = Task.isCancelled ? PlayerQRInput() : .scanned(codes)
+        }
         .sheet(isPresented: $showScanner) {
             NavigationStack {
                 ZStack {
                     if cameraAvailable == true {
                         QRScannerView(onScan: { result in
-                            text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                            input = .scanned([result])
                             showScanner = false
                         }, onUnavailable: { cameraAvailable = false })
                     } else if cameraAvailable == false {

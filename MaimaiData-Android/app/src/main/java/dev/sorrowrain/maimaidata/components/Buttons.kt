@@ -53,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -69,22 +70,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
+import dev.sorrowrain.maimaidata.models.ResolvedChart
+import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
-import kotlin.math.abs
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 /**
  * Clean Material 3 filled primary button (`48.dp` standard height, `52.dp` input companion height).
@@ -362,6 +366,16 @@ private fun TintedActionCapsuleSurface(
 }
 
 @Composable
+fun AppFavoriteIcon(checked: Boolean, modifier: Modifier = Modifier, contentDescription: String? = null) {
+    Icon(
+        imageVector = if (checked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+        contentDescription = contentDescription,
+        tint = if (checked) AppTheme.favoritePink else MaterialTheme.colorScheme.onSurface,
+        modifier = modifier
+    )
+}
+
+@Composable
 fun AppFavoriteButton(
     checked: Boolean,
     contentDescription: String,
@@ -392,11 +406,7 @@ fun AppFavoriteButton(
                 scaleY = scale.value
             }
         ) { selected ->
-            Icon(
-                imageVector = if (selected) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                contentDescription = null,
-                tint = if (selected) AppTheme.favoritePink else MaterialTheme.colorScheme.onSurface
-            )
+            AppFavoriteIcon(checked = selected)
         }
     }
 }
@@ -457,20 +467,95 @@ fun AppCircleIconButton(
     }
 }
 
+/** Both states reserve the four-character action width, including at larger font scales. */
+@Composable
+fun ProfileSelectionPill(isCurrent: Boolean, name: String, enabled: Boolean, onSelect: () -> Unit) {
+    val style = AppTheme.AppTypography.inlineAction
+    val interactive = if (isCurrent) Modifier else Modifier
+        .semantics { contentDescription = "将 $name 设为当前档案" }
+        .clickable(enabled = enabled, role = Role.Button, onClick = onSelect)
+    Box(
+        modifier = Modifier.clip(CircleShape)
+            .alpha(if (isCurrent || enabled) 1f else 0.45f)
+            .background(if (isCurrent) AppTheme.accent else Color.Transparent, CircleShape)
+            .border(1.dp, if (isCurrent) Color.Transparent else AppTheme.accentText.copy(alpha = 0.55f), CircleShape)
+            .then(interactive)
+            .defaultMinSize(minHeight = 32.dp)
+            .padding(horizontal = AppTheme.Space.m, vertical = AppTheme.Space.s),
+        contentAlignment = Alignment.Center
+    ) {
+        // Measure the longer label with the active font, including any fallback and tracking.
+        Text(
+            text = "设为当前",
+            style = style,
+            color = if (isCurrent) Color.Transparent else AppTheme.accentText,
+            maxLines = 1,
+            modifier = if (isCurrent) Modifier.clearAndSetSemantics {} else Modifier
+        )
+        if (isCurrent) Text(text = "当前", style = style, color = Color.White, maxLines = 1)
+    }
+}
+
+/** Dark-only rail for full-screen chart previews. The entire cell is a touch target. */
+@Composable
+fun PreviewDifficultyPicker(
+    charts: List<ResolvedChart>,
+    selectedIndex: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit
+) {
+    AppDenseFontScale {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .background(AppTheme.Palette.raisedDark.copy(alpha = 0.8f), CircleShape)
+                .border(1.dp, Color.White.copy(alpha = 0.12f), CircleShape)
+                .padding(horizontal = AppTheme.Space.xs)
+                .selectableGroup(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            charts.forEach { chart ->
+                val selected = chart.index == selectedIndex
+                val label = if (chart.recordLevelIndex >= 10) {
+                    "${chart.kanji ?: "宴"} ${chart.index + 1}P"
+                } else chart.difficulty.shortName
+                Box(
+                    modifier = Modifier.weight(1f)
+                        .clip(CircleShape)
+                        .selectable(selected, enabled = enabled, role = Role.Tab) {
+                            if (!selected) onSelect(chart.index)
+                        }
+                        .semantics { contentDescription = "$label，等级 ${chart.level}" }
+                        .padding(vertical = AppTheme.Space.xs)
+                        .background(if (selected) chart.difficulty.boardMainColor else Color.Transparent, CircleShape)
+                        .defaultMinSize(minHeight = 40.dp)
+                        .padding(horizontal = AppTheme.Space.xs),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AppAutoShrinkText(
+                        text = label,
+                        style = AppTheme.AppTypography.captionBold,
+                        color = if (selected) AppTheme.Palette.pageDark else Color.White.copy(alpha = 0.78f)
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun AppSegmentedTrack(
     segmentCount: Int,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    selectionPosition: Float? = null,
-    content: @Composable (index: Int, selectionPosition: Float) -> Unit
+    selectionPosition: (() -> Float)? = null,
+    content: @Composable (index: Int) -> Unit
 ) {
-    val position = selectionPosition ?: animateFloatAsState(
+    val animatedPosition = animateFloatAsState(
         targetValue = selectedIndex.toFloat(),
         animationSpec = tween(durationMillis = 200),
         label = "Segment selection"
-    ).value
+    )
     val shape = RoundedCornerShape(AppTheme.Radius.tile)
     val thumbColor = if (LocalIsDarkTheme.current) {
         AppTheme.Palette.raisedDark
@@ -484,7 +569,11 @@ fun AppSegmentedTrack(
             Box(modifier = Modifier.matchParentSize()) {
                 Box(
                     modifier = Modifier
-                        .offset(x = segmentWidth * position)
+                        .offset {
+                            // Observe the per-frame pager offset only during placement.
+                            val position = selectionPosition?.invoke() ?: animatedPosition.value
+                            IntOffset((segmentWidth * position).roundToPx(), 0)
+                        }
                         .width(segmentWidth)
                         .fillMaxHeight()
                         .shadow(1.dp, shape)
@@ -510,7 +599,7 @@ fun AppSegmentedTrack(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        content(index, position)
+                        content(index)
                     }
                 }
             }
@@ -518,23 +607,33 @@ fun AppSegmentedTrack(
     }
 }
 
+internal fun segmentHighlightIndex(position: Float, segmentCount: Int): Int =
+    position.roundToInt().coerceIn(0, segmentCount - 1)
+
 @Composable
 fun AppSegmentedControl(
     options: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    selectionPosition: Float? = null
+    selectionPosition: (() -> Float)? = null
 ) {
+    if (options.isEmpty()) return
     val scheme = MaterialTheme.colorScheme
+    // Only a half-page crossing invalidates the label colors. The thumb still
+    // follows the fractional position during placement, and semantics use the settled page.
+    val highlightedIndex by remember(selectionPosition, selectedIndex, options.size) {
+        derivedStateOf {
+            segmentHighlightIndex(selectionPosition?.invoke() ?: selectedIndex.toFloat(), options.size)
+        }
+    }
     AppSegmentedTrack(
         segmentCount = options.size,
         selectedIndex = selectedIndex,
         onSelect = onSelect,
         modifier = modifier,
         selectionPosition = selectionPosition
-    ) { index, position ->
-        val weight = (1f - abs(position - index)).coerceIn(0f, 1f)
+    ) { index ->
         Box(
             modifier = Modifier.defaultMinSize(minHeight = 36.dp),
             contentAlignment = Alignment.Center
@@ -542,7 +641,7 @@ fun AppSegmentedControl(
             Text(
                 text = options[index],
                 style = AppTheme.AppTypography.inlineAction,
-                color = lerp(scheme.onSurfaceVariant, scheme.onSurface, weight),
+                color = if (index == highlightedIndex) scheme.onSurface else scheme.onSurfaceVariant,
                 maxLines = 1,
                 softWrap = false
             )
@@ -611,7 +710,7 @@ fun <T> AppSegmentedPager(
         AppSegmentedControl(
             options = pages.map(title),
             selectedIndex = pagerState.settledPage,
-            selectionPosition = pagerState.currentPage + pagerState.currentPageOffsetFraction,
+            selectionPosition = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
             onSelect = { page ->
                 if (page != latestSelectedIndex) {
                     latestOnSelect(page)

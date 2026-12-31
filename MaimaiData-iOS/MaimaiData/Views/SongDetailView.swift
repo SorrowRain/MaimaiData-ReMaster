@@ -79,25 +79,12 @@ struct SongDetailView: View {
         .navigationTitle("曲目详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    store.toggleFavorite(currentSong)
-                } label: {
-                    Image(systemName: isFav ? "heart.fill" : "heart")
-                        .foregroundStyle(isFav ? AppTheme.favoritePink : .primary)
-                        .symbolEffect(.bounce, value: isFav)
-                }
-                .sensoryFeedback(.impact(weight: .light), trigger: isFav)
-                .accessibilityLabel(isFav ? "取消收藏" : "收藏歌曲")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    openSongCardPreview()
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .accessibilityLabel("分享曲目卡片")
-            }
+            AppFavoriteToolbarContent(
+                isFavorite: isFav,
+                action: .share,
+                onFavorite: { store.toggleFavorite(currentSong) },
+                onAction: { openSongCardPreview() }
+            )
         }
         .sensoryFeedback(.selection, trigger: selectedChartIndex)
         .sensoryFeedback(.selection, trigger: currentSong.id)
@@ -245,7 +232,7 @@ struct SongDetailView: View {
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
-                LinearGradient(colors: [surface.opacity(0), surface.opacity(0.7)], startPoint: .leading, endPoint: .trailing)
+                LinearGradient(colors: [surface.opacity(0.22), surface.opacity(0.7)], startPoint: .leading, endPoint: .trailing)
             }
             .clipShape(shape)
         }
@@ -525,7 +512,7 @@ struct SongDetailView: View {
     @ViewBuilder
     private func pushPlannerCard(eligibleCharts: [ResolvedChart]) -> some View {
         let potential: PushPotential? = store.isLoggedIn
-            ? ScoreRecommender.pushPotential(for: currentSong, records: store.records, best50: store.best50Summary)
+            ? ScoreRecommender.pushPotential(for: currentSong, recordsByKey: store.recordsByKey, best50: store.best50Summary)
             : nil
 
         AppSectionCard(title: "推分规划") {
@@ -988,10 +975,9 @@ private final class SongCardPreviewModel: Identifiable {
     let fitDiffsByIndex: [Int: Double]
 
     var selectedChartIndex: Int
-    var image: UIImage?
+    private(set) var renderedCard: SongCardRenderer.RenderResult?
     var cachedCover: UIImage?
     var notice: String?
-    var isRendering: Bool = true
 
     init(
         song: SongData,
@@ -1008,23 +994,23 @@ private final class SongCardPreviewModel: Identifiable {
     }
 
     func renderCard() async {
-        isRendering = true
+        let requestedIndex = selectedChartIndex
+        guard renderedCard?.renderedChartIndex != requestedIndex else { return }
         let result = await SongCardRenderer.render(
             song: song,
-            selectedChartIndex: selectedChartIndex,
+            selectedChartIndex: requestedIndex,
             region: region,
             fitDiffsByIndex: fitDiffsByIndex,
             preloadedCover: cachedCover
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, selectedChartIndex == requestedIndex else { return }
         if let cover = result.coverImage {
             cachedCover = cover
         }
-        image = result.image
+        renderedCard = result
         if result.usedFallbackCover && notice == nil {
             notice = "封面加载超时，已使用占位图"
         }
-        isRendering = false
     }
 }
 
@@ -1036,17 +1022,20 @@ private struct SongCardPreviewView: View {
     }
 
     var body: some View {
-        let activeChart = SongCardRenderer.resolvedSelectedChart(for: model.song, preferredIndex: model.selectedChartIndex)
-        let suffix = activeChart.map { "_\($0.difficulty.shortName)" } ?? ""
+        let prefix = SongCardRenderer.exportFilePrefix(
+            for: model.song, selectedChartIndex: model.selectedChartIndex,
+            renderedChartIndex: model.renderedCard?.renderedChartIndex
+        )
 
         PhotoPreviewScaffold(
             title: "分享曲目卡片",
-            image: model.image,
+            image: model.renderedCard?.image,
             imagePadding: AppTheme.Space.m,
             accessibilityLabel: "\(model.song.title) 曲目卡片，可双击或双指缩放",
             shareAccessibilityLabel: "分享曲目卡片",
             saveAccessibilityLabel: "保存曲目卡片到相册",
-            fileNamePrefix: "ReMaiData_Song_\(model.song.id)\(suffix)",
+            fileNamePrefix: prefix ?? "ReMaiData",
+            renderProgress: prefix == nil && model.renderedCard != nil ? "切换难度…" : nil,
             notice: model.notice
         ) {
             VStack(spacing: AppTheme.Space.m) {
@@ -1058,54 +1047,15 @@ private struct SongCardPreviewView: View {
             }
         } bottomAccessory: {
             if chartsDesc.count > 1 {
-                HStack(spacing: AppTheme.Space.xs) {
-                    ForEach(chartsDesc, id: \.index) { chart in
-                        let isSelected = chart.index == model.selectedChartIndex
-                        let style = DifficultyBadgeAppearance(
-                            difficulty: chart.difficulty,
-                            isDark: true,
-                            isSelected: isSelected,
-                            isSwitcher: true
-                        )
-                        let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.chip, style: .continuous)
-                        let label = model.song.isUtage
-                            ? (chart.kanji ?? chart.difficulty.shortName)
-                            : chart.difficulty.shortName
-                        Button {
-                            guard !model.isRendering, model.selectedChartIndex != chart.index else { return }
-                            model.selectedChartIndex = chart.index
-                        } label: {
-                            VStack(spacing: 2) {
-                                Text(label)
-                                    .font(AppTheme.Typography.caption2Bold)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                                Text(chart.level)
-                                    .font(AppTheme.Typography.caption2)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .padding(.horizontal, 4)
-                            .background(style.fill, in: shape)
-                            .foregroundStyle(style.foreground)
-                            .overlay {
-                                if let border = style.border {
-                                    shape.strokeBorder(border, lineWidth: 1)
-                                }
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(model.isRendering)
-                    }
+                PreviewDifficultyPicker(
+                    charts: chartsDesc,
+                    selectedIndex: model.selectedChartIndex,
+                    isEnabled: prefix != nil
+                ) { index in
+                    model.selectedChartIndex = index
                 }
-                .padding(AppTheme.Space.s)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: AppTheme.Radius.card, style: .continuous))
-                .environment(\.colorScheme, .dark)
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.bottom, AppTheme.Space.s)
-                .sensoryFeedback(.selection, trigger: model.selectedChartIndex)
             }
         }
         .task(id: model.selectedChartIndex) {

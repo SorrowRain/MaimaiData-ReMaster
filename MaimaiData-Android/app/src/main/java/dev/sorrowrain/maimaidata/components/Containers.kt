@@ -4,6 +4,7 @@ import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,12 +12,14 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -24,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -35,6 +39,11 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
@@ -52,6 +61,36 @@ import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
+
+// Measuring placeholders with the restored state permanently clamps the saved offset.
+// A loaded empty collection is real content and must still be measured.
+internal inline fun <S : ScrollableState, T : Any> S.withLoadedContent(
+    data: T?,
+    loading: () -> Unit,
+    content: (S, T) -> Unit
+) {
+    if (data == null) loading() else content(this, data)
+}
+
+/** Keep the navigation bar mounted, but attach restored scroll state only to the finished content. */
+@Composable
+internal fun <S : ScrollableState, T : Any> AppDeferredScrollScaffold(
+    title: String,
+    onBack: () -> Unit,
+    scrollState: S,
+    data: T?,
+    loadingMessage: String,
+    content: @Composable (PaddingValues, S, T) -> Unit
+) {
+    Scaffold(
+        topBar = { AppTopBar(title = title, onBack = onBack) },
+        containerColor = Color.Transparent
+    ) { innerPadding ->
+        scrollState.withLoadedContent(data, loading = {
+            AppLoadingState(message = loadingMessage, modifier = Modifier.padding(innerPadding))
+        }) { state, loaded -> content(innerPadding, state, loaded) }
+    }
+}
 
 /**
  * Clean Material 3 minimal surface card with 1dp hairline border.
@@ -112,6 +151,99 @@ fun AppCard(
     }
 }
 
+/** One header plus one lazy item per visible grid row. Also used by B35/B15 jump targets. */
+internal fun lazySectionItemCount(itemCount: Int, columns: Int): Int {
+    require(columns > 0)
+    return if (itemCount == 0) 0 else 2 + (itemCount - 1) / columns
+}
+
+/**
+ * Mirror AppSectionCard without composing an entire group in one LazyColumn item.
+ * The parent list has zero item spacing. The card owns the gaps between its slices.
+ */
+internal fun <T> LazyListScope.lazySectionCard(
+    sectionKey: String,
+    title: String,
+    items: List<T>,
+    columns: Int,
+    subtitle: String? = null,
+    padding: Dp = AppTheme.cardPadding,
+    rowSpacing: Dp = AppTheme.itemSpacing,
+    spaceAfter: Dp = 0.dp,
+    trailing: (@Composable () -> Unit)? = null,
+    row: @Composable (List<T>) -> Unit
+) {
+    if (items.isEmpty()) return
+    val rowCount = lazySectionItemCount(items.size, columns) - 1
+    item(key = "$sectionKey:header", contentType = "section-header") {
+        SectionCardSlice(isHeader = true, isLast = false, padding = padding, gap = 14.dp) {
+            AppSectionHeader(title = title, subtitle = subtitle, trailing = trailing)
+        }
+    }
+    items(
+        count = rowCount,
+        key = { "$sectionKey:row:$it" },
+        contentType = { "section-row:$columns" }
+    ) { index ->
+        val last = index == rowCount - 1
+        val first = index * columns
+        SectionCardSlice(
+            isHeader = false, isLast = last, padding = padding,
+            gap = if (last) spaceAfter else rowSpacing
+        ) {
+            row(items.subList(first, minOf(first + columns, items.size)))
+        }
+    }
+}
+
+@Composable
+private fun SectionCardSlice(
+    isHeader: Boolean,
+    isLast: Boolean,
+    padding: Dp,
+    gap: Dp,
+    content: @Composable () -> Unit
+) {
+    val radius = AppTheme.Radius.card
+    val shape = when {
+        isHeader -> RoundedCornerShape(topStart = radius, topEnd = radius)
+        isLast -> RoundedCornerShape(bottomStart = radius, bottomEnd = radius)
+        else -> RectangleShape
+    }
+    val dark = LocalIsDarkTheme.current
+    val border = AppTheme.cardBorderColor(dark)
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = if (isLast) gap else 0.dp)
+            .clip(shape)
+            .background(AppTheme.cardSurfaceColor(isDark = dark, surfaceLevel = LocalSurfaceLevel.current))
+            .drawBehind {
+                // Extend the unrounded ends beyond the clip, leaving only the two side strokes.
+                val stroke = 1.dp.toPx()
+                val half = stroke / 2f
+                val r = radius.toPx()
+                val top = if (isHeader) half else -r
+                val bottom = if (isLast) size.height - half else size.height + r
+                drawRoundRect(
+                    color = border,
+                    topLeft = Offset(half, top),
+                    size = Size((size.width - stroke).coerceAtLeast(0f), bottom - top),
+                    cornerRadius = CornerRadius(r - half),
+                    style = Stroke(width = stroke)
+                )
+            }
+            .padding(
+                start = padding, end = padding,
+                top = if (isHeader) padding else 0.dp,
+                bottom = if (isLast) padding else gap
+            )
+    ) { content() }
+}
+
+/** Keep section, course and plate headers on the same large-text breakpoint. */
+internal fun shouldStackHeader(fontScale: Float): Boolean = fontScale >= 1.2f
+
 /**
  * Section header with title, optional caption subtitle, and trailing slot, flush with card content.
  */
@@ -122,7 +254,7 @@ fun AppSectionHeader(
     modifier: Modifier = Modifier,
     trailing: (@Composable () -> Unit)? = null
 ) {
-    val stackTrailing = trailing != null && LocalDensity.current.fontScale >= 1.2f
+    val stackTrailing = trailing != null && shouldStackHeader(LocalDensity.current.fontScale)
 
     if (stackTrailing) {
         Column(

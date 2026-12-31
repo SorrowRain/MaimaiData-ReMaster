@@ -4,7 +4,7 @@ struct VersionCheckView: View {
     @Environment(DataStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var scopeCache: ScopeCache = .empty
+    @State private var scopeCache: ScopeCache?
     @State private var showDifficultyPopover = false
 
     private struct LevelGroup: Identifiable {
@@ -13,16 +13,16 @@ struct VersionCheckView: View {
         let songs: [SongData]
     }
 
+    private struct ScopeKey: Equatable {
+        let scope: PlateCheckScope
+        let region: MaimaiConstants.ServerRegion
+        let revision: Int
+    }
+
     private struct ScopeCache {
-        let cacheKey: String
+        let key: ScopeKey
         let songsByDifficulty: [DifficultyType: [SongData]]
         let groupedByDifficulty: [DifficultyType: [LevelGroup]]
-
-        static let empty = ScopeCache(
-            cacheKey: "",
-            songsByDifficulty: [:],
-            groupedByDifficulty: [:]
-        )
     }
 
     private var scopes: [PlateCheckScope] {
@@ -48,22 +48,17 @@ struct VersionCheckView: View {
         return [.basic, .advanced, .expert, .master]
     }
 
-    private func rebuildCache() {
-        let scope = activeScope
-        let key = "\(scope.id)|\(store.serverRegion.rawValue)|\(store.catalogRevision)|\(store.plateCatalog?.updatedAt ?? "")"
-        guard scopeCache.cacheKey != key else { return }
-
-        let diffs = availableDifficulties(for: scope)
-        if !diffs.contains(store.versionCheckDifficulty) {
-            store.versionCheckDifficulty = .master
-        }
-
+    private nonisolated static func buildCache(
+        key: ScopeKey, songs: [SongData], diffs: [DifficultyType]
+    ) async -> ScopeCache? {
+        let scope = key.scope
         var songsByDiff: [DifficultyType: [SongData]] = [:]
         var groupedByDiff: [DifficultyType: [LevelGroup]] = [:]
 
         for diff in diffs {
+            guard !Task.isCancelled else { return nil }
             let diffIdx = diff.rawValue
-            let filtered = store.songs.filter { scope.contains($0, difficulty: diff) }
+            let filtered = songs.filter { scope.contains($0, difficulty: diff) }
             let sorted = filtered.sorted { ($0.ds[safe: diffIdx] ?? 0) > ($1.ds[safe: diffIdx] ?? 0) }
             songsByDiff[diff] = sorted
 
@@ -73,8 +68,8 @@ struct VersionCheckView: View {
                 .map { LevelGroup(id: "\(scope.id)_\(diffIdx)_\($0)", level: $0, songs: dict[$0] ?? []) }
         }
 
-        scopeCache = ScopeCache(
-            cacheKey: key,
+        return ScopeCache(
+            key: key,
             songsByDifficulty: songsByDiff,
             groupedByDifficulty: groupedByDiff
         )
@@ -83,6 +78,8 @@ struct VersionCheckView: View {
     var body: some View {
         @Bindable var storeBindable = store
         let scope = activeScope
+        let key = ScopeKey(scope: scope, region: store.serverRegion, revision: store.catalogRevision)
+        let cache = scopeCache?.key == key ? scopeCache : nil
         let diffs = availableDifficulties(for: scope)
         let effectiveDifficulty: DifficultyType = diffs.contains(store.versionCheckDifficulty)
             ? store.versionCheckDifficulty
@@ -95,13 +92,10 @@ struct VersionCheckView: View {
 
         let scopeSelection = Binding<String>(
             get: { scope.id },
-            set: { newId in
-                store.activeVersionCheckScopeId = newId
-                rebuildCache()
-            }
+            set: { store.activeVersionCheckScopeId = $0 }
         )
 
-        let activeSongs = scopeCache.songsByDifficulty[effectiveDifficulty] ?? []
+        let activeSongs = cache?.songsByDifficulty[effectiveDifficulty] ?? []
         let activeMatchedRecords = activeSongs.compactMap {
             store.record(forSongId: $0.numericId, difficultyIndex: diffIdx)
         }
@@ -110,7 +104,7 @@ struct VersionCheckView: View {
             totalCount: activeSongs.count
         )
 
-        let activeGroups = scopeCache.groupedByDifficulty[effectiveDifficulty] ?? []
+        let activeGroups = cache?.groupedByDifficulty[effectiveDifficulty] ?? []
         let visibleGroups: [LevelGroup] = store.checklistOnlyUnfinished
             ? activeGroups.compactMap { group in
                 let remaining = group.songs.filter { song in
@@ -120,7 +114,7 @@ struct VersionCheckView: View {
             }
             : activeGroups
 
-        let countSummary = "共 \(activeSongs.count) 首"
+        let countSummary = cache == nil ? "正在整理谱面…" : "共 \(activeSongs.count) 首"
 
         let footnoteText: String? = (!scope.hasJiangBadge && scope.goal == .standard)
             ? "真代无「将」牌，SSS 仅作统计"
@@ -276,6 +270,8 @@ struct VersionCheckView: View {
                         description: Text("请前往「设置与数据 → 数据与缓存」点击检查更新")
                     )
                     .padding(.top, AppTheme.Space.xl)
+                } else if cache == nil {
+                    AppLoadingState(message: "正在整理谱面…")
                 } else if visibleGroups.isEmpty {
                     let hasCharts = !activeGroups.isEmpty
                     AppEmptyState(
@@ -319,12 +315,12 @@ struct VersionCheckView: View {
         .sensoryFeedback(.selection, trigger: effectiveDifficulty)
         .navigationTitle("牌子进度表")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            rebuildCache()
+        .task(id: key) {
+            if !diffs.contains(store.versionCheckDifficulty) { store.versionCheckDifficulty = .master }
+            guard scopeCache?.key != key,
+                  let result = await Self.buildCache(key: key, songs: store.songs, diffs: diffs),
+                  !Task.isCancelled else { return }
+            scopeCache = result
         }
-        .onChange(of: store.activeVersionCheckScopeId) { _, _ in rebuildCache() }
-        .onChange(of: store.plateCatalog) { _, _ in rebuildCache() }
-        .onChange(of: store.serverRegion) { _, _ in rebuildCache() }
-        .onChange(of: store.catalogRevision) { _, _ in rebuildCache() }
     }
 }

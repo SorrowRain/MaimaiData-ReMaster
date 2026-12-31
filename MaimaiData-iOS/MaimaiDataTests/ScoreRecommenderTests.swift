@@ -169,6 +169,39 @@ final class ScoreRecommenderTests: XCTestCase {
 
     // MARK: - Default target
 
+    func testIndexedPlanningMatchesSnapshotsAcrossBucketsAndFilters() {
+        let songs = [makeSong(id: 123), makeSong(id: 456, isNew: true)]
+        let records = songs.map { makeRecord(songId: $0.numericId, levelIndex: 3, ds: 12, achievements: 98) }
+        let catalog = Dictionary(uniqueKeysWithValues: songs.map { ($0.numericId, $0) })
+        let index = Dictionary(uniqueKeysWithValues: records.map { ("\($0.songId)_3", $0) })
+        let best = Best50Summary(b35: [records[0]], b15: [records[1]])
+        let keys = Set(index.keys)
+        for bucket in RecommendBucket.allCases {
+            for filter in RecommendPlayFilter.allCases {
+                let expected = recommend(songs: songs, records: records, best50: best, bucket: bucket,
+                                         playFilter: filter, excludedKeys: ["123_2"])
+                XCTAssertEqual(ScoreRecommender.recommend(
+                    songs: songs, recordsByKey: index, best50: best, chartStats: [:], region: .cn,
+                    bucket: bucket, targetAchievement: .sss, playFilter: filter, excludedKeys: ["123_2"],
+                    catalogIndex: catalog
+                ), expected)
+            }
+            XCTAssertEqual(ScoreRecommender.resolvePinnedEntries(
+                pinnedKeys: keys, songsById: catalog, recordsByKey: index, best50: best,
+                region: .cn, bucket: bucket, targetAchievement: .sss
+            ), ScoreRecommender.resolvePinnedEntries(
+                pinnedKeys: keys, songs: songs, records: records, best50: best,
+                region: .cn, bucket: bucket, targetAchievement: .sss
+            ))
+        }
+        for song in songs {
+            let expected = ScoreRecommender.pushPotential(for: song, records: records, best50: best)
+            XCTAssertNotNil(expected)
+            XCTAssertEqual(ScoreRecommender.pushPotential(for: song, recordsByKey: index, best50: best), expected)
+            XCTAssertEqual(ScoreRecommender.pushPotential(for: song, recordsByKey: [:], best50: best), expected)
+        }
+    }
+
     func testDefaultTargetFollowsB50AverageAchievement() {
         func summary(achievements: [Double]) -> Best50Summary {
             Best50Summary(
@@ -669,6 +702,22 @@ final class ScoreRecommenderTests: XCTestCase {
     }
 
     // MARK: - Plan status keys
+
+    func testDiscoveryExclusionIsIdempotentWhileRowIsStillVisible() {
+        for initial in [RecommendPlanStatus.none, .pinned, .excluded] {
+            var status = initial
+            var updates = 0
+            for _ in 0..<2 {
+                if let change = status.exclusionChange {
+                    status = change
+                    updates += 1
+                }
+            }
+            XCTAssertEqual(status, .excluded)
+            XCTAssertNil(status.exclusionChange)
+            XCTAssertEqual(updates, initial == .excluded ? 0 : 1)
+        }
+    }
 
     func testChartPlanKeyAndPlanStatusRawValues() {
         XCTAssertEqual(ScoreRecommender.chartPlanKey(songId: 123, difficultyIndex: 3), "123_3")

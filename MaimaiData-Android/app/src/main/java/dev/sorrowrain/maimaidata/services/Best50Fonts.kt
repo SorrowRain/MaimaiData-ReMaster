@@ -2,6 +2,7 @@ package dev.sorrowrain.maimaidata.services
 
 import android.content.Context
 import android.graphics.Typeface
+import java.util.Locale
 
 /**
  * Fonts used only by the CiRCLE Best50 renderer (never for the app UI).
@@ -33,6 +34,8 @@ object Best50Fonts {
         cachedTorusTypeface = loaded
         return loaded
     }
+
+    val hanLocale: Locale = Locale.SIMPLIFIED_CHINESE
 
     /// Chinese/rounded text: Android bold sans-serif （粗体无衬线）.
     fun hanTypeface(): Typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)

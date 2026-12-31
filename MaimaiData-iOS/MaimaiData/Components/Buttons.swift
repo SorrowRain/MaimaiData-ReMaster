@@ -1,6 +1,49 @@
 import SwiftUI
 
+/// A compact, dark-only rail shared by full-screen chart previews.
+struct PreviewDifficultyPicker: View {
+    let charts: [ResolvedChart]
+    let selectedIndex: Int
+    let isEnabled: Bool
+    let onSelect: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(charts) { chart in
+                let selected = chart.index == selectedIndex
+                let label = chart.recordLevelIndex >= 10
+                    ? "\(chart.kanji ?? "宴") \(chart.index + 1)P"
+                    : chart.difficulty.shortName
+                Button {
+                    if !selected { onSelect(chart.index) }
+                } label: {
+                    Text(label)
+                        .font(AppTheme.Typography.captionBold)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .foregroundStyle(selected ? AppTheme.Palette.pageDark : Color.white.opacity(0.78))
+                        .padding(.horizontal, AppTheme.Space.xs)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                        .background(selected ? chart.difficulty.boardMainColor : Color.clear, in: Capsule())
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label)，等级 \(chart.level)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, AppTheme.Space.xs)
+        .background(AppTheme.Palette.raisedDark.opacity(0.8), in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.12), lineWidth: 1))
+        .appDenseDynamicType()
+        .disabled(!isEnabled)
+        .sensoryFeedback(.selection, trigger: selectedIndex)
+    }
+}
+
 struct AppSegmentedTrack<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
     let segmentCount: Int
     let selectedIndex: Int
     var selectionPosition: CGFloat? = nil
@@ -26,8 +69,8 @@ struct AppSegmentedTrack<Content: View>: View {
         .background {
             GeometryReader { geometry in
                 let segmentWidth = geometry.size.width / CGFloat(segmentCount)
-                Color.clear
-                    .appGlass(in: Capsule(), interactive: false)
+                Capsule()
+                    .fill(colorScheme == .dark ? AppTheme.Palette.raisedDark : AppTheme.Palette.surfaceLight)
                     .frame(width: segmentWidth)
                     .offset(x: segmentWidth * position)
                     .animation(selectionPosition == nil ? .snappy(duration: 0.2) : nil, value: selectedIndex)
@@ -373,6 +416,7 @@ struct ScalePressButtonStyle: ButtonStyle {
 struct AppSecondaryButton: View {
     @Environment(\.colorScheme) private var colorScheme
     let title: String
+    var icon: String? = nil
     var tint: Color = AppTheme.accent
     var isDisabled: Bool = false
     let action: () -> Void
@@ -383,7 +427,11 @@ struct AppSecondaryButton: View {
             ? tint.brightened(toAtLeast: 0.90, maxSaturation: 0.65)
             : tint
         Button(action: action) {
-            Text(title)
+            HStack(spacing: AppTheme.Space.s) {
+                if let icon { Image(systemName: icon).accessibilityHidden(true) }
+                Text(title)
+                    .minimumScaleFactor(0.75)
+            }
                 .font(AppTheme.Typography.songTitle)
                 .foregroundStyle(fgColor)
                 .lineLimit(1)
@@ -462,7 +510,156 @@ private struct TintedActionCapsuleChrome: ViewModifier {
     }
 }
 
-/// Circular glass icon button. An accessibility label is required.
+/// Intrinsic size always follows the longer action label, including at larger text sizes.
+struct ProfileSelectionPill: View {
+    let isCurrent: Bool
+    var isDisabled = false
+    var onSelect: (() -> Void)? = nil
+
+    var body: some View {
+        if !isCurrent, let onSelect {
+            Button(action: onSelect) {
+                label.frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isDisabled)
+            .opacity(isDisabled ? 0.45 : 1)
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
+        Text("设为当前")
+            .hidden()
+            .overlay {
+                Text(isCurrent ? "当前" : "设为当前")
+                    .foregroundStyle(isCurrent ? Color.white : AppTheme.accentText)
+            }
+            .font(AppTheme.Typography.inlineAction)
+            .fixedSize()
+            .padding(.horizontal, AppTheme.Space.m)
+            .padding(.vertical, AppTheme.Space.s)
+            .frame(minHeight: 32)
+            .background(isCurrent ? AppTheme.accent : Color.clear, in: Capsule())
+            .overlay(Capsule().strokeBorder(AppTheme.accentText.opacity(isCurrent ? 0 : 0.55), lineWidth: 1))
+            .accessibilityLabel(isCurrent ? "当前" : "设为当前")
+    }
+}
+
+/// The song row and both navigation bars use the same monochrome heart.
+struct AppFavoriteIcon: View {
+    let isFavorite: Bool
+    var inline = false
+
+    var body: some View {
+        let side: CGFloat = inline ? 13 : 20
+        Image(systemName: isFavorite ? "heart.fill" : "heart")
+            .resizable()
+            .symbolRenderingMode(.monochrome)
+            .scaledToFit()
+            .frame(width: side, height: side)
+            .foregroundStyle(isFavorite ? AppTheme.favoritePink : .primary)
+    }
+}
+
+/// One toolbar item owns both independent circles on iOS 26. This keeps the
+/// navigation bar from interpolating two shared backgrounds during push/pop.
+struct AppFavoriteToolbarContent: ToolbarContent {
+    enum Action {
+        case filter(isActive: Bool)
+        case share
+    }
+
+    let isFavorite: Bool
+    let action: Action
+    let onFavorite: () -> Void
+    let onAction: () -> Void
+
+    var body: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .topBarTrailing) {
+                AppIsolatedGlassContainer {
+                    HStack(spacing: AppTheme.Space.s) {
+                        favoriteButton
+                        actionButton
+                    }
+                    .buttonStyle(GlassCircleStyle())
+                    .fixedSize()
+                    .accessibilityElement(children: .contain)
+                }
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) { favoriteButton }
+            ToolbarItem(placement: .topBarTrailing) { actionButton }
+        }
+    }
+
+    private struct GlassCircleStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .font(AppTheme.Typography.rowTitle)
+                .imageScale(.large)
+                .symbolRenderingMode(.monochrome)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+                .appGlass(in: Circle())
+        }
+    }
+
+    private var favoriteButton: some View {
+        Button(action: onFavorite) {
+            Image(systemName: isFavorite ? "heart.fill" : "heart")
+                .foregroundStyle(isFavorite ? AppTheme.favoritePink : .primary)
+                .symbolEffect(.bounce, value: isFavorite)
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: isFavorite)
+        .accessibilityLabel(favoriteLabel)
+        .accessibilityValue(favoriteValue)
+    }
+
+    private var actionButton: some View {
+        Button(action: onAction) { actionIcon }
+            .accessibilityLabel(actionLabel)
+    }
+
+    private var actionLabel: String {
+        switch action {
+        case .filter: return "筛选"
+        case .share: return "分享曲目卡片"
+        }
+    }
+
+    private var favoriteLabel: String {
+        switch action {
+        case .filter: return isFavorite ? "取消收藏筛选" : "仅显示收藏歌曲"
+        case .share: return isFavorite ? "取消收藏" : "收藏歌曲"
+        }
+    }
+
+    private var favoriteValue: String {
+        if case .filter = action { return isFavorite ? "已开启" : "未开启" }
+        return ""
+    }
+
+    @ViewBuilder private var actionIcon: some View {
+        switch action {
+        case .filter(let isActive):
+            Image(
+                systemName: isActive
+                    ? "line.3.horizontal.decrease.circle.fill"
+                    : "line.3.horizontal.decrease.circle"
+            )
+            .foregroundStyle(isActive ? AppTheme.accentText : .primary)
+        case .share:
+            Image(systemName: "square.and.arrow.up")
+                .foregroundStyle(.primary)
+        }
+    }
+}
+
+/// Circular tonal icon button. An accessibility label is required.
 struct AppCircleIconButton: View {
     let systemImage: String
     let accessibilityLabel: String
@@ -474,7 +671,7 @@ struct AppCircleIconButton: View {
             Image(systemName: systemImage)
                 .font(AppTheme.Typography.subheadlineBold)
                 .frame(width: 34, height: 34)
-                .appGlass(in: Circle())
+                .background(Color(.secondarySystemFill), in: Circle())
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }

@@ -20,10 +20,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.ProfileSelectionPill
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppConfirmDialog
 import dev.sorrowrain.maimaidata.components.AppInlineButton
@@ -32,7 +31,6 @@ import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppTopBar
-import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.services.LocalDataStore
@@ -120,7 +118,6 @@ fun AccountManagementScreen(
                                         AppInsetDivider()
                                     }
                                     val isCurrent = isMultiProfile && (identity.id == store.activeIdentityId)
-                                    val showSwitchButton = isMultiProfile && (identity.id != store.activeIdentityId)
 
                                     AppInsetRow(
                                         title = identity.primaryDisplayName,
@@ -131,31 +128,18 @@ fun AccountManagementScreen(
                                             }
                                         },
                                         onClick = { onOpenIdentityDetail(identity.id) },
-                                        trailing = when {
-                                            isCurrent -> {
-                                                {
-                                                    AppCapsuleLabel(text = "当前", style = CapsuleStyle.Compact)
+                                        trailing = if (isMultiProfile) {
+                                            {
+                                                ProfileSelectionPill(
+                                                    isCurrent = isCurrent,
+                                                    name = identity.primaryDisplayName,
+                                                    enabled = !store.isSyncingRecords
+                                                ) {
+                                                    store.switchIdentity(identity.id)
+                                                    toastState.show("已切换至 ${identity.primaryDisplayName}")
                                                 }
                                             }
-
-                                            showSwitchButton -> {
-                                                {
-                                                    AppInlineButton(
-                                                        title = "设为当前",
-                                                        enabled = !store.isSyncingRecords,
-                                                        modifier = Modifier.semantics {
-                                                            contentDescription = "将 ${identity.primaryDisplayName} 设为当前档案"
-                                                        },
-                                                        onClick = {
-                                                            store.switchIdentity(identity.id)
-                                                            toastState.show("已切换至 ${identity.primaryDisplayName}")
-                                                        }
-                                                    )
-                                                }
-                                            }
-
-                                            else -> null
-                                        }
+                                        } else null
                                     )
                                 }
                             }

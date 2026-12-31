@@ -90,7 +90,7 @@ struct SettingsView: View {
                 VStack(spacing: 0) {
                     NavigationLink(value: SettingsRoute.catalogData) {
                         iconRow(assetIcon: "settings_icon_catalog", title: "曲库与数据") {
-                            SettingsRowValue(value: store.serverRegion.shortName)
+                            EmptyView()
                         }
                     }
                     .buttonStyle(.plain)

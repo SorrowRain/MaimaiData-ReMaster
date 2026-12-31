@@ -686,23 +686,28 @@ struct PhotoPreviewScaffold<Placeholder: View, BottomAccessory: View>: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                if let image {
-                    ZoomableImageScrollView(image: image)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(imagePadding)
-                        .accessibilityLabel(accessibilityLabel ?? title)
-                } else {
-                    placeholder()
+            // Only the backdrop extends under system bars. Give UIKit a bounded viewport
+            // between the navigation bar and the accessory, even for a 2800×3200 export.
+            VStack(spacing: 0) {
+                ZStack {
+                    if let image {
+                        ZoomableImageScrollView(image: image)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .accessibilityLabel(accessibilityLabel ?? title)
+                    } else {
+                        placeholder()
+                    }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.top, max(imagePadding, AppTheme.Space.l))
+                .padding([.horizontal, .bottom], imagePadding)
+                bottomAccessory()
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if BottomAccessory.self != EmptyView.self {
-                    bottomAccessory()
-                }
-            }
+            .background(Color.black.ignoresSafeArea())
+            .toolbarBackground(.black, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             .overlay(alignment: .center) {
                 if let renderProgress {
                     ProgressView(renderProgress)

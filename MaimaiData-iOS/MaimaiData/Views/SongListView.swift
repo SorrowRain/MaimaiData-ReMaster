@@ -12,29 +12,17 @@ struct SongListView: View {
     @Environment(DataStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
     @State private var criteria = SongFilterCriteria()
-    @State private var displayedSongs: [SongData] = []
+    @State private var displayed: SongFilter.Snapshot?
     @State private var showFilterSheet = false
     @State private var showSearchHistory = false
     @State private var searchBarHeight: CGFloat = 54
     @FocusState private var isSearchFocused: Bool
 
-    private struct FilterRefreshKey: Equatable {
-        let catalogRevision: Int
-        let favorites: Set<String>
-    }
-
-    private var filterRefreshKey: FilterRefreshKey {
-        FilterRefreshKey(
-            catalogRevision: store.catalogRevision,
-            favorites: criteria.onlyFavorites ? store.favoriteIds : []
-        )
-    }
-
-    private func refreshDisplayedSongs() {
-        displayedSongs = store.filteredSongs(criteria: criteria)
-    }
-
     var body: some View {
+        let query = store.songFilterQuery(criteria)
+        let songs = store.songs
+        let displayedSongs = displayed?.songs ?? []
+        let currentCount = displayed?.currentCount(for: query)
         let shouldShowSearchHistory = showSearchHistory
             && criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !store.searchHistory.isEmpty
@@ -54,7 +42,7 @@ struct SongListView: View {
                             SyncStatusBanner(store: store)
 
                             if criteria.isActive || !criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                activeFilterSummaryCard
+                                activeFilterSummaryCard(count: currentCount)
                             }
 
                             if store.isLoadingLocalData && store.songs.isEmpty {
@@ -66,6 +54,8 @@ struct SongListView: View {
                                         Task { await store.refreshCatalog(force: true) }
                                     }
                                 }
+                            } else if currentCount == nil && displayedSongs.isEmpty {
+                                AppLoadingState(message: "正在筛选曲目…")
                             } else if displayedSongs.isEmpty {
                                 let emptyFavorites = criteria.onlyFavorites && store.favoriteIds.isEmpty
                                 AppEmptyState(
@@ -84,6 +74,8 @@ struct SongListView: View {
                                         SongRowView(song: song, isFavorite: store.isFavorite(song))
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(currentCount == nil)
+                                    .allowsHitTesting(currentCount != nil)
                                 }
                             }
                         }
@@ -121,7 +113,6 @@ struct SongListView: View {
                 }
                 .animation(.easeOut(duration: 0.18), value: shouldShowSearchHistory)
                 .onChange(of: criteria) { _, _ in
-                    refreshDisplayedSongs()
                     proxy.scrollTo("song_list_top", anchor: .top)
                 }
                 .onChange(of: store.serverRegion) { _, newRegion in
@@ -129,7 +120,6 @@ struct SongListView: View {
                     if pruned != criteria {
                         criteria = pruned
                     } else {
-                        refreshDisplayedSongs()
                         proxy.scrollTo("song_list_top", anchor: .top)
                     }
                 }
@@ -175,34 +165,20 @@ struct SongListView: View {
                     .accessibilityLabel("游戏区服，当前为\(store.serverRegion.shortName)，点按切换")
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
+                AppFavoriteToolbarContent(
+                    isFavorite: criteria.onlyFavorites,
+                    action: .filter(isActive: criteria.isActive),
+                    onFavorite: {
                         isSearchFocused = false
                         withAnimation(.snappy(duration: 0.22)) {
                             criteria.onlyFavorites.toggle()
                         }
-                    } label: {
-                        Image(systemName: criteria.onlyFavorites ? "heart.fill" : "heart")
-                            .foregroundStyle(criteria.onlyFavorites ? AppTheme.favoritePink : .primary)
-                            .symbolEffect(.bounce, value: criteria.onlyFavorites)
-                    }
-                    .sensoryFeedback(.impact(weight: .light), trigger: criteria.onlyFavorites)
-                    .accessibilityLabel(criteria.onlyFavorites ? "取消收藏筛选" : "仅显示收藏歌曲")
-                    .accessibilityValue(criteria.onlyFavorites ? "已开启" : "未开启")
-
-                    Button {
+                    },
+                    onAction: {
                         isSearchFocused = false
                         showFilterSheet = true
-                    } label: {
-                        Image(
-                            systemName: criteria.isActive
-                                ? "line.3.horizontal.decrease.circle.fill"
-                                : "line.3.horizontal.decrease.circle"
-                        )
-                        .foregroundStyle(criteria.isActive ? AppTheme.accentText : .primary)
                     }
-                    .accessibilityLabel("筛选")
-                }
+                )
             }
             .sheet(isPresented: $showFilterSheet) {
                 SearchFilterSheet(criteria: $criteria)
@@ -210,10 +186,11 @@ struct SongListView: View {
             .navigationDestination(for: SongData.self) { song in
                 SongDetailView(song: song)
             }
-            .onAppear {
-                if displayedSongs.isEmpty && !store.songs.isEmpty {
-                    refreshDisplayedSongs()
-                }
+            .task(id: query) {
+                guard let query, query != displayed?.query else { return }
+                let matches = await query.results(in: songs)
+                guard !Task.isCancelled, query == store.songFilterQuery(criteria) else { return }
+                displayed = SongFilter.Snapshot(query: query, songs: matches)
             }
             .onDisappear {
                 if !criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -232,7 +209,6 @@ struct SongListView: View {
             .onChange(of: isSearchFocused) { _, focused in
                 showSearchHistory = focused
             }
-            .onChange(of: filterRefreshKey) { _, _ in refreshDisplayedSongs() }
         }
     }
 
@@ -308,11 +284,11 @@ struct SongListView: View {
         }
     }
 
-    private var activeFilterSummaryCard: some View {
+    private func activeFilterSummaryCard(count: Int?) -> some View {
         AppCard(padding: AppTheme.compactCardPadding) {
             VStack(alignment: .leading, spacing: AppTheme.Space.s) {
                 HStack {
-                    Text("共 \(displayedSongs.count) 首曲目")
+                    Text(count.map { "共 \($0) 首曲目" } ?? "筛选中…")
                         .font(AppTheme.Typography.inlineAction)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -406,10 +382,9 @@ private struct SongRowView: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         if isFavorite {
-                            Image(systemName: "heart.fill")
-                                .font(AppTheme.Typography.caption2)
-                                .foregroundStyle(AppTheme.favoritePink)
+                            AppFavoriteIcon(isFavorite: true, inline: true)
                                 .padding(.top, 3)
+                                .accessibilityLabel("已收藏")
                         }
 
                         Spacer(minLength: 4)

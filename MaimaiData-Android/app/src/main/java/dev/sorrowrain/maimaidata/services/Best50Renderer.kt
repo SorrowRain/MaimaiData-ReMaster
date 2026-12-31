@@ -237,6 +237,7 @@ object Best50Renderer {
         fun hanPaint(size: Float, color: Int): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
             typeface = hanTypeface
+            textLocale = Best50Fonts.hanLocale
             textSize = size
             textAlign = Paint.Align.LEFT
         }
@@ -762,9 +763,9 @@ object Best50Renderer {
         return prefix.toString() + ellipsis
     }
 
-    /// Song title truncated by actual 14px Han width (upstream-style `...`), kept grapheme-safe.
+    /// Song title truncated by actual 14px Han width, kept grapheme-safe.
     fun truncatedTitle(title: String, paint: Paint, maxWidth: Float): String =
-        truncatedText(title, paint, maxWidth, ellipsis = "...")
+        truncatedText(title, paint, maxWidth)
 
     private fun graphemeClusters(text: String): List<String> {
         if (text.isEmpty()) return emptyList()

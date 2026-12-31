@@ -194,6 +194,7 @@ final class CNDirectSyncEngine: Sendable {
     struct ParsedQR: Equatable {
         let normalizedSGWC: String
         let qrHash: String
+        let createdAt: Date?
     }
 
     private static func shanghaiTimestampFormatter() -> DateFormatter {
@@ -207,7 +208,34 @@ final class CNDirectSyncEngine: Sendable {
         return date
     }
 
-    static func parseQRCode(_ raw: String, now: Date = Date(), clockSkew: Int = 60) throws -> ParsedQR {
+    /// Before submission the signed clock policy may be unknown. Prefer an unconditionally
+    /// valid code, keeping a future timestamp only as a fallback for the submission check.
+    static func normalizedScannedQRCode(_ candidates: [String], now: Date = Date(), clockSkew: Int? = nil) throws -> String {
+        var failure: MaimaiAPIError?
+        var pendingClockCheck: ParsedQR?
+        for candidate in candidates {
+            do {
+                let parsed = try parseQRCode(candidate, now: now, clockSkew: clockSkew)
+                if clockSkew == nil, let created = parsed.createdAt, created > now {
+                    // The nearest future timestamp requires the smallest signed allowance.
+                    if created < (pendingClockCheck?.createdAt ?? .distantFuture) { pendingClockCheck = parsed }
+                    continue
+                }
+                return parsed.normalizedSGWC
+            } catch let error as MaimaiAPIError {
+                if case .backendError(_, "QR_EXPIRED", _, _) = error {
+                    failure = error
+                } else if failure == nil {
+                    failure = error
+                }
+            }
+        }
+        if let pendingClockCheck { return pendingClockCheck.normalizedSGWC }
+        throw failure ?? MaimaiAPIError.backendError(statusCode: 400, code: "QR_NOT_FOUND",
+                                                     message: "图片中未识别到二维码，请选择清晰的玩家二维码图片", retryAfterSec: nil)
+    }
+
+    static func parseQRCode(_ raw: String, now: Date = Date(), clockSkew: Int?) throws -> ParsedQR {
         let invalid = MaimaiAPIError.backendError(statusCode: 400, code: "INVALID_QR", message: "二维码格式无效", retryAfterSec: nil)
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.utf8.count <= 512 else { throw invalid }
@@ -219,7 +247,7 @@ final class CNDirectSyncEngine: Sendable {
         }
         candidate = candidate.uppercased()
         if candidate.range(of: "\\A[0-9A-F]{64}\\z", options: .regularExpression) != nil {
-            return ParsedQR(normalizedSGWC: candidate, qrHash: candidate)
+            return ParsedQR(normalizedSGWC: candidate, qrHash: candidate, createdAt: nil)
         }
         guard candidate.range(of: "\\A(?:SGWC)?MAID[0-9]{12}[0-9A-F]{64}\\z", options: .regularExpression) != nil else { throw invalid }
         let body = candidate.hasPrefix("SGWC") ? candidate.dropFirst(4) : candidate[...]
@@ -227,11 +255,11 @@ final class CNDirectSyncEngine: Sendable {
         let formatter = shanghaiTimestampFormatter()
         guard let created = formatter.date(from: timestamp), formatter.string(from: created) == timestamp else { throw invalid }
         let age = now.timeIntervalSince(created)
-        guard age <= 600, age >= -TimeInterval(clockSkew) else {
+        guard age <= 600, clockSkew.map({ age >= -TimeInterval($0) }) ?? true else {
             throw MaimaiAPIError.backendError(statusCode: 400, code: "QR_EXPIRED",
                                               message: "二维码已过期，请在微信公众号重新生成", retryAfterSec: nil)
         }
-        return ParsedQR(normalizedSGWC: "SGWC" + body, qrHash: String(body.suffix(64)))
+        return ParsedQR(normalizedSGWC: "SGWC" + body, qrHash: String(body.suffix(64)), createdAt: created)
     }
 
     private struct Lookup: Decodable {

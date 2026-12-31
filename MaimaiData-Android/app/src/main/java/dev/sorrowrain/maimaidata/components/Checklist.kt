@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -16,6 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,7 +51,6 @@ import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
-import dev.sorrowrain.maimaidata.models.brightened
 import dev.sorrowrain.maimaidata.services.CoverImageView
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppTheme
@@ -124,7 +128,7 @@ fun ChecklistStatsHeader(
                     segmentCount = CheckDisplayMode.standardModes.size,
                     selectedIndex = CheckDisplayMode.standardModes.indexOf(displayMode),
                     onSelect = { onDisplayModeChange(CheckDisplayMode.standardModes[it]) }
-                ) { index, _ ->
+                ) { index ->
                     val mode = CheckDisplayMode.standardModes[index]
                     val (count, tint) = statAppearance(mode, stats)
                     StatModeSegment(
@@ -211,11 +215,7 @@ private fun StatModeSegment(
             AppAutoShrinkText(
                 text = mode.title,
                 style = AppTheme.AppTypography.caption2Bold,
-                color = if (isDark) {
-                    tint.brightened(minimumBrightness = 0.95f, maxSaturation = 0.60f)
-                } else {
-                    tint
-                },
+                color = AppTheme.textOnTint(tint, isDark),
                 minScale = 0.75f
             )
             AppAutoShrinkText(
@@ -266,46 +266,51 @@ fun resolveChecklistGridLayout(
     return ChecklistGridLayout(columns = columns, tileSize = tileSize)
 }
 
-/**
- * Responsive 72dp tile grid for checklist groups (1:1 counterpart of iOS `ChecklistSongGrid`),
- * avoiding nested scrollable grids inside `LazyColumn`.
- */
+/** Measure the available width once for both checklist pages, including split-screen resizes. */
 @Composable
-fun <T> ChecklistSongGrid(
+fun ChecklistList(
+    modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
+    content: LazyListScope.(ChecklistGridLayout) -> Unit
+) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val width = maxWidth - AppTheme.pagePadding * 2 - AppTheme.cardPadding * 2
+        val layout = resolveChecklistGridLayout(availableWidth = width)
+        LazyColumn(
+            state = state,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m)
+        ) { content(layout) }
+    }
+}
+
+/** The equivalent of iOS ChecklistSongGrid, lazily emitting only the requested tile rows. */
+fun <T> LazyListScope.checklistSongGrid(
+    sectionKey: String,
+    title: String,
+    layout: ChecklistGridLayout,
     items: List<T>,
     itemKey: (T) -> Any,
-    modifier: Modifier = Modifier,
+    spaceAfter: Dp,
+    trailing: @Composable () -> Unit,
     tileContent: @Composable (T, Dp) -> Unit
 ) {
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val spacing = AppTheme.Space.s
-        val layout = resolveChecklistGridLayout(availableWidth = maxWidth, spacing = spacing)
-        val columns = layout.columns
-        val rows = items.chunked(columns)
-
-        Column(
+    lazySectionCard(
+        sectionKey = sectionKey,
+        title = title,
+        items = items,
+        columns = layout.columns,
+        spaceAfter = spaceAfter,
+        trailing = trailing
+    ) { row ->
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(spacing)
+            horizontalArrangement = if (layout.columns > 1) Arrangement.SpaceBetween else Arrangement.Start
         ) {
-            rows.forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (columns > 1) {
-                        Arrangement.SpaceBetween
-                    } else {
-                        Arrangement.Start
-                    }
-                ) {
-                    rowItems.forEach { item ->
-                        key(itemKey(item)) {
-                            tileContent(item, layout.tileSize)
-                        }
-                    }
-                    repeat(columns - rowItems.size) {
-                        Spacer(modifier = Modifier.size(layout.tileSize))
-                    }
-                }
+            row.forEach { item ->
+                key(itemKey(item)) { tileContent(item, layout.tileSize) }
             }
+            repeat(layout.columns - row.size) { Spacer(modifier = Modifier.size(layout.tileSize)) }
         }
     }
 }

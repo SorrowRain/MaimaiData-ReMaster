@@ -52,10 +52,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -102,6 +100,7 @@ import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
 import dev.sorrowrain.maimaidata.components.GenreCapsuleTag
+import dev.sorrowrain.maimaidata.components.PreviewDifficultyPicker
 import dev.sorrowrain.maimaidata.components.RatingTierTable
 import dev.sorrowrain.maimaidata.components.RecordStatusBadges
 import dev.sorrowrain.maimaidata.components.SongCoverBadgeView
@@ -441,7 +440,7 @@ private fun SongHeroHeaderCard(
         )
         Box(
             Modifier.matchParentSize().background(
-                Brush.horizontalGradient(listOf(surface.copy(alpha = 0f), surface.copy(alpha = 0.7f)))
+                Brush.horizontalGradient(listOf(surface.copy(alpha = 0.22f), surface.copy(alpha = 0.7f)))
             )
         )
         Column(
@@ -661,111 +660,55 @@ private fun SongCardPreviewDialog(
     }
 
     var selectedChartIndex by rememberSaveable(song.id, initialChartIndex) { mutableIntStateOf(initialChartIndex) }
-    var cardBitmap by remember(song.id) { mutableStateOf<Bitmap?>(null) }
-    var cachedCover by remember(song.id) { mutableStateOf<Bitmap?>(null) }
+    val region = store.serverRegion
+    var renderedCard by remember(song, region, fitDiffs) { mutableStateOf<SongCardRenderer.RenderResult?>(null) }
     var notice by remember(song.id) { mutableStateOf<String?>(null) }
-    var isRendering by remember(song.id) { mutableStateOf(true) }
 
-    LaunchedEffect(song.id, selectedChartIndex, store.serverRegion) {
-        isRendering = true
+    val requestedIndex = selectedChartIndex
+    LaunchedEffect(song, requestedIndex, region, fitDiffs) {
+        val previous = renderedCard
+        if (previous?.renderedChartIndex == requestedIndex) return@LaunchedEffect
         try {
             val result = SongCardRenderer.render(
                 context = context,
                 song = song,
-                selectedChartIndex = selectedChartIndex,
-                region = store.serverRegion,
+                selectedChartIndex = requestedIndex,
+                region = region,
                 fitDiffsByIndex = fitDiffs,
-                preloadedCover = cachedCover
+                preloadedCover = previous?.coverImage
             )
-            if (result.coverImage != null) {
-                cachedCover = result.coverImage
-            }
-            val old = cardBitmap
-            cardBitmap = result.image
-            if (old != null && old !== result.image && !old.isRecycled) {
-                old.recycle()
-            }
+            if (requestedIndex != selectedChartIndex) return@LaunchedEffect
+            // Published bitmaps can still be in use by Compose or an in-flight share/save.
+            // Drop the reference and let the last consumer release the pixels.
+            renderedCard = result
             if (result.usedFallbackCover && notice == null) {
                 notice = "封面加载超时，已使用占位图"
             }
         } catch (err: Throwable) {
             if (err is kotlinx.coroutines.CancellationException) throw err
+            if (requestedIndex != selectedChartIndex) return@LaunchedEffect
+            if (previous == null) onDismiss() else selectedChartIndex = previous.renderedChartIndex
             onError(err.message ?: "生成曲目卡片失败")
-        } finally {
-            isRendering = false
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            cardBitmap?.let { if (!it.isRecycled) it.recycle() }
-        }
-    }
-
-    val activeChart = SongCardRenderer.resolvedSelectedChart(song, selectedChartIndex)
-    val suffix = activeChart?.let { "_${it.difficulty.shortName}" }.orEmpty()
+    val prefix = SongCardRenderer.exportFilePrefix(song, selectedChartIndex, renderedCard?.renderedChartIndex)
 
     PhotoPreviewDialog(
         title = "分享曲目卡片",
-        bitmap = cardBitmap,
-        fileNamePrefix = "MaimaiData_Song_${song.id}$suffix",
+        bitmap = renderedCard?.image,
+        fileNamePrefix = prefix,
         onDismiss = onDismiss,
+        renderProgress = if (prefix == null && renderedCard != null) "切换难度…" else null,
         notice = notice,
         bottomAccessory = if (chartsDesc.size > 1) {
             {
-                Surface(
-                    shape = RoundedCornerShape(AppTheme.Radius.card),
-                    color = Color.White.copy(alpha = 0.14f)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(AppTheme.Space.s),
-                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                    ) {
-                        val chipShape = RoundedCornerShape(AppTheme.Radius.chip)
-                        chartsDesc.forEach { chart ->
-                            val isSelected = chart.index == selectedChartIndex
-                            val style = difficultyBadgeAppearance(
-                                difficulty = chart.difficulty,
-                                isSelected = isSelected,
-                                isSwitcher = true
-                            )
-                            val label = if (song.isUtage) {
-                                chart.kanji ?: chart.difficulty.shortName
-                            } else {
-                                chart.difficulty.shortName
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(chipShape)
-                                    .background(style.fill, chipShape)
-                                    .then(if (style.border != null) Modifier.border(1.dp, style.border, chipShape) else Modifier)
-                                    .clickable(enabled = !isRendering) {
-                                        if (selectedChartIndex != chart.index) {
-                                            selectedChartIndex = chart.index
-                                        }
-                                    }
-                                    .padding(vertical = 7.dp, horizontal = 4.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                AppAutoShrinkText(
-                                    text = label,
-                                    style = AppTheme.AppTypography.caption2Bold,
-                                    color = style.foreground,
-                                    minScale = 0.72f
-                                )
-                                AppAutoShrinkText(
-                                    text = chart.level,
-                                    style = AppTheme.AppTypography.caption2,
-                                    color = style.foreground,
-                                    minScale = 0.72f
-                                )
-                            }
-                        }
-                    }
+                PreviewDifficultyPicker(
+                    charts = chartsDesc,
+                    selectedIndex = selectedChartIndex,
+                    enabled = prefix != null
+                ) { index ->
+                    selectedChartIndex = index
                 }
             }
         } else {
@@ -1204,9 +1147,9 @@ private fun PushPlannerCard(
     toastState: ToastState
 ) {
     val store = LocalDataStore.current
-    val potential = remember(song, store.isLoggedIn, store.records, store.best50Summary) {
+    val potential = remember(song, store.isLoggedIn, store.recordsByKey, store.best50Summary) {
         if (store.isLoggedIn) {
-            ScoreRecommender.pushPotential(song, store.records, store.best50Summary)
+            ScoreRecommender.pushPotential(song, store.recordsByKey, store.best50Summary)
         } else {
             null
         }

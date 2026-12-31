@@ -281,6 +281,15 @@ class CircleB50SyncCacheTests {
     // MARK: - CoverImageManager decoration keys/URLs
 
     @Test
+    fun testCoverThumbnailsKeepExportCacheKeysSeparate() {
+        val key = "jacket_remote_sample"
+        assertEquals(key, CoverImageManager.coverMemoryKey(key, 0))
+        assertFalse(CoverImageManager.coverMemoryKey(key, null) == key)
+        assertFalse(CoverImageManager.coverMemoryKey(key, 200) == key)
+        assertFalse(CoverImageManager.coverMemoryKey(key, 200) == CoverImageManager.coverMemoryKey(key, 336))
+    }
+
+    @Test
     fun testCoverImageManagerPlateAndFrameKeysAndURLs() {
         assertEquals("player_plate_550101", CoverImageManager.playerPlateCacheKey(550101))
         assertEquals("player_frame_123", CoverImageManager.playerFrameCacheKey(123))

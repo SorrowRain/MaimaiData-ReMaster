@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import MaimaiData
 
@@ -233,6 +234,21 @@ final class CircleB50SyncCacheTests: XCTestCase {
     }
 
     // MARK: - CoverImageCache decoration keys/URLs
+
+    func testCoverThumbnailsKeepExportResolutionAndCacheKeysSeparate() throws {
+        let key = "jacket_remote_sample"
+        XCTAssertEqual(CoverImageCache.memoryKey(key, maxPixelSize: nil), key)
+        XCTAssertNotEqual(CoverImageCache.memoryKey(key, maxPixelSize: 200), key)
+        XCTAssertNotEqual(CoverImageCache.memoryKey(key, maxPixelSize: 200),
+                          CoverImageCache.memoryKey(key, maxPixelSize: 336))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let data = UIGraphicsImageRenderer(size: CGSize(width: 800, height: 400), format: format).pngData { _ in }
+        let thumb = try XCTUnwrap(CoverImageCache.decodeImage(data, maxPixelSize: 200))
+        XCTAssertEqual(thumb.size, CGSize(width: 200, height: 100))
+        let full = try XCTUnwrap(CoverImageCache.decodeImage(data, maxPixelSize: nil))
+        XCTAssertEqual(full.size, CGSize(width: 800, height: 400))
+    }
 
     func testCoverImageCachePlateAndFrameKeysAndURLs() {
         XCTAssertEqual(CoverImageCache.playerPlateCacheKey(for: 550101), "player_plate_550101")

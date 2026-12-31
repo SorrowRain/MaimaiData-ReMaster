@@ -134,56 +134,46 @@ struct AppSecureField: View {
     }
 }
 
-/// Single-line URL or token input field with an inline paste-from-clipboard icon button.
-struct AppPasteField: View {
-    var title: String? = nil
-    let placeholder: String
+/// The text field keeps the system edit menu, including long-press paste.
+struct AppQRInputField: View {
     @Binding var text: String
-    var keyboardType: UIKeyboardType = .URL
-    var onSubmit: (() -> Void)? = nil
-    var onScan: (() -> Void)? = nil
-
+    let isReading: Bool
+    let errorMessage: String?
+    let onSubmit: () -> Void
+    let onScan: () -> Void
+    let onChoosePhoto: () -> Void
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        AppInputFieldBox(title: title, isFocused: isFocused, onTap: { isFocused = true }) {
-            HStack(spacing: AppTheme.Space.s) {
-                TextField(placeholder, text: $text)
+        VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+            AppInputFieldBox(title: nil, isFocused: isFocused, onTap: { isFocused = true }) {
+                TextField("粘贴链接或 SGWCMAID 开头的文本", text: $text)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .keyboardType(keyboardType)
+                    .keyboardType(.URL)
                     .submitLabel(.done)
                     .font(AppTheme.Typography.input)
                     .focused($isFocused)
-                    .onSubmit {
-                        onSubmit?()
-                    }
-
-                if let onScan {
-                    Button(action: onScan) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(AppTheme.Typography.body)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("扫描二维码")
+                    .onSubmit(onSubmit)
+            }
+            HStack(spacing: AppTheme.Space.s) {
+                AppSecondaryButton(title: "扫码", icon: "qrcode.viewfinder") {
+                    isFocused = false
+                    onScan()
                 }
-
-                Button {
-                    if let pasted = UIPasteboard.general.string {
-                        text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
-                } label: {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(AppTheme.Typography.body)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, height: 32)
+                AppSecondaryButton(title: isReading ? "识别中…" : "相册识码", icon: "photo.on.rectangle") {
+                    isFocused = false
+                    onChoosePhoto()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("粘贴剪贴板内容")
+            }
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(AppTheme.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .disabled(isReading)
     }
 }
 

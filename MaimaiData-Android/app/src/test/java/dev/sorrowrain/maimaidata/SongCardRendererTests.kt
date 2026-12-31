@@ -1,10 +1,14 @@
 package dev.sorrowrain.maimaidata
 
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.IntSize
+import dev.sorrowrain.maimaidata.bridges.clampPanOffset
 import dev.sorrowrain.maimaidata.models.DifficultyType
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.services.SongCardRenderer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,6 +53,19 @@ class SongCardRendererTests {
     }
 
     @Test
+    fun exportOnlyNamesTheLastSuccessfullyRenderedDifficulty() {
+        val song = makeFiveChartSong()
+        fun prefix(selected: Int, rendered: Int?) = SongCardRenderer.exportFilePrefix(song, selected, rendered)
+        assertNull(prefix(3, null))
+        val original = prefix(3, 3)
+        assertTrue(original?.endsWith("_" + DifficultyType.MASTER.shortName) == true)
+        assertNull(prefix(4, 3))
+        assertNull(prefix(3, 4)) // A late result must not overwrite a rollback.
+        assertTrue(prefix(4, 4)?.endsWith("_" + DifficultyType.REMASTER.shortName) == true)
+        assertEquals(prefix(4, 4), prefix(99, 99)) // Same fallback as the actual drawing.
+    }
+
+    @Test
     fun ratingTierGridComputesSixTiersDescending() {
         val grid = SongCardRenderer.ratingTierGrid(15.0)
         assertEquals(listOf("SSS+", "SSS", "SS+", "SS", "S+", "S"), grid.map { it.label })
@@ -61,6 +78,21 @@ class SongCardRendererTests {
     fun displayAliasesTrimsDeduplicatesAndRemovesExactTitle() {
         val song = makeFiveChartSong()
         assertEquals(listOf("别称A", "别称B"), SongCardRenderer.displayAliases(song))
+    }
+
+    @Test
+    fun previewResetsAtFitAndClampsZoomAgainstTheMeasuredViewport() {
+        val viewport = IntSize(360, 640)
+        assertEquals(Offset.Zero, clampPanOffset(60f, -20f, 1f, viewport))
+        assertEquals(Offset.Zero, clampPanOffset(60f, -20f, 3f, IntSize.Zero))
+        assertEquals(Offset(180f, -320f), clampPanOffset(900f, -900f, 2f, viewport))
+        assertEquals(Offset(-45f, 56f), clampPanOffset(-45f, 56f, 4.5f, viewport))
+    }
+
+    @Test
+    fun canvasKeepsClearanceAboveHeroAndBelowFooter() {
+        assertEquals(96, (SongCardRenderer.TOP_INSET * SongCardRenderer.OUTPUT_SCALE).toInt())
+        assertEquals(72, (SongCardRenderer.FOOTER_INSET * SongCardRenderer.OUTPUT_SCALE).toInt())
     }
 
     @Test

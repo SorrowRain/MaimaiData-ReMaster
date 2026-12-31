@@ -58,7 +58,7 @@ struct AccountManagementView: View {
                 HStack(alignment: .center, spacing: AppTheme.Space.s) {
                     Text("安全存储读取受限")
                         .font(AppTheme.Typography.songTitle)
-                        .foregroundStyle(AppTheme.warning)
+                        .foregroundStyle(AppTheme.warningText)
                     Spacer(minLength: AppTheme.Space.xs)
                     AppInlineButton(
                         title: "重置档案",
@@ -109,9 +109,9 @@ struct AccountManagementView: View {
                 showsChevron: true
             ) {
                 if isCurrent {
-                    AppCapsuleLabel(text: "当前", style: .compact)
+                    ProfileSelectionPill(isCurrent: true)
                 } else if showSwitchButton {
-                    AppInlineButton(title: "设为当前") {}
+                    ProfileSelectionPill(isCurrent: false)
                         .hidden()
                         .accessibilityHidden(true)
                 }
@@ -121,10 +121,7 @@ struct AccountManagementView: View {
         .overlay(alignment: .trailing) {
             if showSwitchButton {
                 HStack(spacing: AppTheme.Space.m) {
-                    AppInlineButton(
-                        title: "设为当前",
-                        isDisabled: store.isSyncingRecords
-                    ) {
+                    ProfileSelectionPill(isCurrent: false, isDisabled: store.isSyncingRecords) {
                         store.switchIdentity(to: identity.id)
                         toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
                     }

@@ -160,7 +160,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         return VStack(spacing: 2) {
             Text(mode.title)
                 .font(AppTheme.Typography.caption2Bold)
-                .foregroundStyle(isDark ? tint.brightened(toAtLeast: 0.95, maxSaturation: 0.6) : tint)
+                .foregroundStyle(AppTheme.textOnTint(tint, isDark: isDark))
             Text("\(count)/\(stats.totalCount)")
                 .font(AppTheme.Typography.captionMetaBold)
                 .foregroundStyle(selected ? .primary : .secondary)
@@ -232,7 +232,8 @@ struct ChecklistSongTile: View {
                 .overlay(alignment: .bottomTrailing) {
                     if isCompleted {
                         Image(systemName: "checkmark")
-                            .font(.system(size: 9, weight: .bold))
+                            .font(AppTheme.Typography.caption2Bold)
+                            .imageScale(.small)
                             .foregroundStyle(.white)
                             .frame(width: 16, height: 16)
                             .background(AppTheme.Palette.statFC, in: Circle())

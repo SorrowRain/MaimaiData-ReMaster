@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -61,8 +62,15 @@ final class CoverImageCache: @unchecked Sendable {
         return "jacket_\(song.id)"
     }
 
-    func cachedMemoryImage(for song: SongData) -> UIImage? {
-        memory.object(forKey: cacheKey(for: song) as NSString)
+    /// Keep the original on disk. A decoded list thumbnail must never supply a zoom or export.
+    static func memoryKey(_ diskKey: String, maxPixelSize: Int?) -> String {
+        guard let maxPixelSize else { return diskKey }
+        return "thumb:\(maxPixelSize):\(diskKey)"
+    }
+
+    func cachedMemoryImage(for song: SongData, maxPixelSize: Int? = nil) -> UIImage? {
+        let key = Self.memoryKey(cacheKey(for: song), maxPixelSize: maxPixelSize)
+        return memory.object(forKey: key as NSString)
     }
 
     /// A memory-only miniature of the displayed jacket, keyed by song and source identity.
@@ -85,8 +93,9 @@ final class CoverImageCache: @unchecked Sendable {
         return image
     }
 
-    func loadCover(song: SongData, coalescing: Bool = true) async -> UIImage? {
-        await loadCachedImage(keyString: cacheKey(for: song), urls: song.coverCandidateURLs, coalescing: coalescing)
+    func loadCover(song: SongData, coalescing: Bool = true, maxPixelSize: Int? = nil) async -> UIImage? {
+        await loadCachedImage(keyString: cacheKey(for: song), urls: song.coverCandidateURLs,
+                              coalescing: coalescing, maxPixelSize: maxPixelSize)
     }
 
     // MARK: - Player Decoration Images (share the memory + disk cache with song covers)
@@ -147,9 +156,12 @@ final class CoverImageCache: @unchecked Sendable {
                                   urls: Self.playerFrameURLs(for: frameId))
     }
 
-    private func loadCachedImage(keyString: String, urls: [URL], coalescing: Bool = true) async -> UIImage? {
+    private func loadCachedImage(
+        keyString: String, urls: [URL], coalescing: Bool = true, maxPixelSize: Int? = nil
+    ) async -> UIImage? {
         guard !urls.isEmpty else { return nil }
-        let key = keyString as NSString
+        let memoryKey = Self.memoryKey(keyString, maxPixelSize: maxPixelSize)
+        let key = memoryKey as NSString
         if let cached = memory.object(forKey: key) {
             return cached
         }
@@ -160,11 +172,12 @@ final class CoverImageCache: @unchecked Sendable {
                 diskDir: diskDir,
                 urls: urls,
                 session: session,
-                diskMaintenance: diskMaintenance
+                diskMaintenance: diskMaintenance,
+                maxPixelSize: maxPixelSize
             )
         }
         let loaded = if coalescing {
-            await coordinator.coalesce(key: keyString, operation: operation)
+            await coordinator.coalesce(key: memoryKey, operation: operation)
         } else {
             await operation()
         }
@@ -180,25 +193,41 @@ final class CoverImageCache: @unchecked Sendable {
         return max(1, pixelsW * pixelsH * 4)
     }
 
+    static func decodeImage(_ data: Data, maxPixelSize: Int?) -> UIImage? {
+        guard let maxPixelSize else { return UIImage(data: data) }
+        guard maxPixelSize > 0,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+
     private static func fetchFromDiskOrNetwork(
         diskFile: URL,
         diskDir: URL,
         urls: [URL],
         session: URLSession,
-        diskMaintenance: DiskCacheMaintenance
+        diskMaintenance: DiskCacheMaintenance,
+        maxPixelSize: Int?
     ) async -> UIImage? {
         if let diskImage = await Task.detached(priority: .utility, operation: { () -> UIImage? in
             guard let data = try? Data(contentsOf: diskFile) else { return nil }
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: diskFile.path)
-            return UIImage(data: data)
+            return decodeImage(data, maxPixelSize: maxPixelSize)
         }).value {
+            if maxPixelSize != nil { return diskImage }
             return await diskImage.byPreparingForDisplay() ?? diskImage
         }
 
         for url in urls {
             guard !Task.isCancelled else { return nil }
             if let data = await downloadImageData(url: url, session: session),
-               let rawImg = UIImage(data: data) {
+               let rawImg = decodeImage(data, maxPixelSize: maxPixelSize) {
                 try? data.write(to: diskFile, options: .atomic)
                 Task.detached(priority: .background) {
                     await diskMaintenance.recordWriteAndTrimIfNeeded(
@@ -206,6 +235,7 @@ final class CoverImageCache: @unchecked Sendable {
                         maxBytes: CoverImageCache.maxDiskCacheBytes
                     )
                 }
+                if maxPixelSize != nil { return rawImg }
                 return await rawImg.byPreparingForDisplay() ?? rawImg
             }
         }
@@ -282,14 +312,19 @@ private actor DiskCacheMaintenance {
 }
 
 struct CoverImageView: View {
+    @Environment(\.displayScale) private var displayScale
     let song: SongData?
+    var displaySize: CGFloat = 72
     var onAmbientCover: ((UIImage) -> Void)? = nil
 
     @State private var loaded: (key: String, image: UIImage)?
 
+    // Share one thumbnail tier between 48–72pt tiles. Heroes have their own resolution.
+    private var maxPixelSize: Int { Int(ceil(max(72, displaySize) * displayScale)) }
+
     private var taskKey: String {
         guard let song else { return "" }
-        return "\(song.id)|\(song.remoteCoverName ?? "")|\(song.preferRemoteCover ?? false)"
+        return "\(song.id)|\(song.remoteCoverName ?? "")|\(song.preferRemoteCover ?? false)|\(maxPixelSize)"
     }
 
     var body: some View {
@@ -297,7 +332,7 @@ struct CoverImageView: View {
         let displayed = if let loaded, loaded.key == key {
             loaded.image
         } else {
-            song.flatMap { CoverImageCache.shared.cachedMemoryImage(for: $0) }
+            song.flatMap { CoverImageCache.shared.cachedMemoryImage(for: $0, maxPixelSize: maxPixelSize) }
         }
         Group {
             if let displayed {
@@ -317,10 +352,10 @@ struct CoverImageView: View {
             }
             let cache = CoverImageCache.shared
             let original: UIImage?
-            if let cached = cache.cachedMemoryImage(for: song) {
+            if let cached = cache.cachedMemoryImage(for: song, maxPixelSize: maxPixelSize) {
                 original = cached
             } else {
-                original = await cache.loadCover(song: song)
+                original = await cache.loadCover(song: song, maxPixelSize: maxPixelSize)
             }
             guard !Task.isCancelled, let original else { return }
             withAnimation(.easeOut(duration: 0.18)) {

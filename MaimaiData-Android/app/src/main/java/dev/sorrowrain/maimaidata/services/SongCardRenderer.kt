@@ -45,9 +45,12 @@ import kotlin.math.roundToInt
 object SongCardRenderer {
     const val LOGICAL_WIDTH: Float = 390f
     const val OUTPUT_SCALE: Float = 3f
+    const val TOP_INSET: Float = 32f
+    const val FOOTER_INSET: Float = 24f
 
     data class RenderResult(
         val image: Bitmap,
+        val renderedChartIndex: Int,
         val coverImage: Bitmap?,
         val usedFallbackCover: Boolean
     )
@@ -61,6 +64,13 @@ object SongCardRenderer {
     /** Resolves the active chart to feature on the card (defaults to highest difficulty if index not found). */
     fun resolvedSelectedChart(song: SongData, preferredIndex: Int): ResolvedChart? =
         song.resolvedCharts.firstOrNull { it.index == preferredIndex } ?: song.resolvedCharts.lastOrNull()
+
+    /** A pending selection must never name the pixels from the preceding render. */
+    fun exportFilePrefix(song: SongData, selectedChartIndex: Int, renderedChartIndex: Int?): String? {
+        if (renderedChartIndex == null || renderedChartIndex != selectedChartIndex) return null
+        val chart = resolvedSelectedChart(song, renderedChartIndex)
+        return "MaimaiData_Song_${song.id}" + chart?.let { "_${it.difficulty.shortName}" }.orEmpty()
+    }
 
     /** Six core Rating tiers (`SSS+` down to `S`) shown in the 3×2 grid. */
     fun ratingTierGrid(ds: Double): List<TierCell> {
@@ -156,6 +166,7 @@ object SongCardRenderer {
             }
             return RenderResult(
                 image = checkNotNull(output),
+                renderedChartIndex = selectedChartIndex,
                 coverImage = cover,
                 usedFallbackCover = usedFallback
             )
@@ -182,8 +193,8 @@ object SongCardRenderer {
         val cardPad = 16f
 
         val heroTitlePaint = makePaint(20f, bold = true, color = 0xFF121826.toInt())
-        val heroArtistPaint = makePaint(13.5f, bold = false, color = 0xFF5F6368.toInt())
-        val metaTitlePaint = makePaint(11f, bold = true, color = 0xFF5F6368.toInt())
+        val heroArtistPaint = makePaint(13.5f, bold = false, color = 0xFF414753.toInt())
+        val metaTitlePaint = makePaint(11f, bold = true, color = 0xFF414753.toInt())
         val metaNumPaint = makePaint(15f, bold = true, color = 0xFF121826.toInt(), tabular = true)
         val metaTextPaint = makePaint(14.5f, bold = true, color = 0xFF121826.toInt())
         val chipTitlePaint = makePaint(11.5f, bold = true, color = 0xFF121826.toInt())
@@ -283,14 +294,14 @@ object SongCardRenderer {
 
         val footerH = 20f
 
-        var totalH = pad + heroCardH
+        var totalH = TOP_INSET + heroCardH
         if (diffRowH > 0f) totalH += cardGap + diffRowH
         if (chartInfoCardH > 0f) totalH += cardGap + chartInfoCardH
         if (notesCardH > 0f) totalH += cardGap + notesCardH
         if (toleranceCardH > 0f) totalH += cardGap + toleranceCardH
         if (ratingCardH > 0f) totalH += cardGap + ratingCardH
         if (aliasCardH > 0f) totalH += cardGap + aliasCardH
-        totalH += cardGap + footerH + pad
+        totalH += cardGap + footerH + FOOTER_INSET
 
         val outW = (LOGICAL_WIDTH * OUTPUT_SCALE).toInt()
         val outH = (ceil(totalH) * OUTPUT_SCALE).toInt()
@@ -312,7 +323,7 @@ object SongCardRenderer {
             fillPaint.color = 0xFFEEF0F5.toInt()
             canvas.drawRect(0f, 0f, LOGICAL_WIDTH, ceil(totalH), fillPaint)
 
-            var cursorY = pad
+            var cursorY = TOP_INSET
 
             // 2. Hero Card (1:1 mirror of SongHeroHeaderCard)
             val heroRect = RectF(pad, cursorY, pad + contentW, cursorY + heroCardH)
@@ -344,7 +355,7 @@ object SongCardRenderer {
             val whiteWash = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = LinearGradient(
                     heroRect.left, heroRect.centerY(), heroRect.right, heroRect.centerY(),
-                    withAlpha(Color.WHITE, 0f),
+                    withAlpha(Color.WHITE, 0.22f),
                     withAlpha(Color.WHITE, 0.70f),
                     Shader.TileMode.CLAMP
                 )
@@ -430,7 +441,7 @@ object SongCardRenderer {
             )
             heroCols.forEachIndexed { idx, (title, value, paint) ->
                 val colRect = RectF(metaRect.left + idx * metaColW, metaRect.top, metaRect.left + (idx + 1) * metaColW, metaRect.bottom)
-                drawCenteredText(canvas, title, RectF(colRect.left + 4f, colRect.top + 7f, colRect.right - 4f, colRect.top + 21f), metaTitlePaint, 0xFF5F6368.toInt())
+                drawCenteredText(canvas, title, RectF(colRect.left + 4f, colRect.top + 7f, colRect.right - 4f, colRect.top + 21f), metaTitlePaint, 0xFF414753.toInt())
                 val trunc = Best50Renderer.truncatedText(value, paint, colRect.width() - 10f)
                 drawCenteredText(canvas, trunc, RectF(colRect.left + 4f, colRect.top + 24f, colRect.right - 4f, colRect.top + 45f), paint, 0xFF121826.toInt())
             }

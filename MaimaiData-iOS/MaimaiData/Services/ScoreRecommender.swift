@@ -89,6 +89,9 @@ enum RecommendPlanStatus: String, Equatable, Hashable, Sendable {
     case none
     case pinned    // 规划清单
     case excluded  // 排除列表：不再推荐
+
+    /// Discovery only adds exclusions. A repeated tap has no write or toast.
+    var exclusionChange: Self? { self == .excluded ? nil : .excluded }
 }
 
 /// Tier band of a recommendation score, from easiest to push to most
@@ -254,7 +257,7 @@ enum ScoreRecommender {
 
     static func recommend(
         songs: [SongData],
-        recordsByKey: [String: ProberRecord],
+        records: [ProberRecord],
         best50: Best50Summary,
         chartStats: [Int: [ChartStatEntry]],
         diffStats: [String: ChartDiffStat] = [:],
@@ -269,7 +272,7 @@ enum ScoreRecommender {
     ) -> [ScoreRecommendation] {
         recommend(
             songs: songs,
-            records: Array(recordsByKey.values),
+            recordsByKey: indexRecordsByKey(records),
             best50: best50,
             chartStats: chartStats,
             diffStats: diffStats,
@@ -286,7 +289,7 @@ enum ScoreRecommender {
 
     static func recommend(
         songs: [SongData],
-        records: [ProberRecord],
+        recordsByKey: [String: ProberRecord],
         best50: Best50Summary,
         chartStats: [Int: [ChartStatEntry]],
         diffStats: [String: ChartDiffStat] = [:],
@@ -297,12 +300,12 @@ enum ScoreRecommender {
         maxDeltaRa: Int = 5,
         playFilter: RecommendPlayFilter = .all,
         excludedKeys: Set<String> = [],
-        limit: Int = 30
+        limit: Int = 30,
+        catalogIndex: [Int: SongData]? = nil
     ) -> [ScoreRecommendation] {
         guard limit > 0 else { return [] }
 
-        let songsById = indexSongsById(songs)
-        let recordsByKey = indexRecordsByKey(records)
+        let songsById = catalogIndex ?? indexSongsById(songs)
         let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
         let bucketRecords = bucketCtx.records
         let isBucketFull = bucketCtx.isFull
@@ -326,7 +329,7 @@ enum ScoreRecommender {
             medianDsList = (best50.b35 + best50.b15).compactMap(resolvedDs)
         }
         if medianDsList.isEmpty {
-            medianDsList = records.compactMap(resolvedDs)
+            medianDsList = recordsByKey.values.compactMap(resolvedDs)
         }
         let medianDs = medianOf(medianDsList) ?? 10.5
 
@@ -519,8 +522,21 @@ enum ScoreRecommender {
         bucket: RecommendBucket,
         targetAchievement: RecommendTarget
     ) -> [PinnedChartEntry] {
-        let songsById = indexSongsById(songs)
-        let recordsByKey = indexRecordsByKey(records)
+        resolvePinnedEntries(
+            pinnedKeys: pinnedKeys, songsById: indexSongsById(songs), recordsByKey: indexRecordsByKey(records),
+            best50: best50, region: region, bucket: bucket, targetAchievement: targetAchievement
+        )
+    }
+
+    static func resolvePinnedEntries(
+        pinnedKeys: Set<String>,
+        songsById: [Int: SongData],
+        recordsByKey: [String: ProberRecord],
+        best50: Best50Summary,
+        region: MaimaiConstants.ServerRegion,
+        bucket: RecommendBucket,
+        targetAchievement: RecommendTarget
+    ) -> [PinnedChartEntry] {
         let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
 
         var entries: [PinnedChartEntry] = []
@@ -635,17 +651,25 @@ enum ScoreRecommender {
         records: [ProberRecord],
         best50: Best50Summary
     ) -> PushPotential? {
+        pushPotential(for: song, recordsByKey: indexRecordsByKey(records), best50: best50)
+    }
+
+    static func pushPotential(
+        for song: SongData,
+        recordsByKey: [String: ProberRecord],
+        best50: Best50Summary
+    ) -> PushPotential? {
         let candidates = planEligibleCharts(for: song)
         guard !candidates.isEmpty else { return nil }
 
         let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
         let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
-        let songRecords = (records + bucketCtx.records).filter {
-            $0.songId == song.numericId && !$0.isUtage
-        }
 
         let charts = candidates.map { chart -> ChartRatingGain in
-            let record = songRecords.first { $0.levelIndex == chart.index }
+            let key = chartPlanKey(songId: song.numericId, difficultyIndex: chart.index)
+            let record = recordsByKey[key].flatMap { $0.isUtage ? nil : $0 } ?? bucketCtx.records.first {
+                $0.songId == song.numericId && $0.levelIndex == chart.index && !$0.isUtage
+            }
             let baseline = bucketBaselineRating(for: song, difficultyIndex: chart.index, best50: best50)
             let currentAchi = record.map { Int(($0.achievements * 10_000).rounded()) }
             let levelTenths = Int((chart.ds * 10).rounded())

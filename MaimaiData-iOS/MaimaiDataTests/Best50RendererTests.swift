@@ -355,13 +355,13 @@ final class Best50RendererTests: XCTestCase {
     func testTruncatedTextLongChineseEnglishAndEmojiStayWithinWidthAndGraphemes() {
         let han14 = Best50Fonts.roundedFont(size: 14)
         let samples: [(label: String, text: String, ellipsis: String)] = [
-            ("chinese", String(repeating: "舞萌DX谱面测试中文长标题", count: 4), "..."),
-            ("english", String(repeating: "A very long English song title ", count: 4), "..."),
-            ("japanese", String(repeating: "魔法仕掛けのファンタジア", count: 4), "..."),
+            ("chinese", String(repeating: "舞萌DX谱面测试中文长标题", count: 4), "…"),
+            ("english", String(repeating: "A very long English song title ", count: 4), "…"),
+            ("japanese", String(repeating: "魔法仕掛けのファンタジア", count: 4), "…"),
             // Family ZWJ sequence, flag (regional-indicator pair), skin-tone
             // modifier and a combining accent — none may be split apart.
-            ("emoji", String(repeating: "👨‍👩‍👧‍👦🇯🇵👍🏽e\u{0301}xyz ", count: 6), "..."),
-            ("mixed", "前缀中文 English 🎧🎵 テストsuffix｜｜｜｜｜｜｜｜长标题长标题长标题", "..."),
+            ("emoji", String(repeating: "👨‍👩‍👧‍👦🇯🇵👍🏽e\u{0301}xyz ", count: 6), "…"),
+            ("mixed", "前缀中文 English 🎧🎵 テストsuffix｜｜｜｜｜｜｜｜长标题长标题长标题", "…"),
         ]
         let maxWidth: CGFloat = 163 // card title width used by the renderer
         for sample in samples {
@@ -402,10 +402,10 @@ final class Best50RendererTests: XCTestCase {
         XCTAssertEqual(Best50Renderer.truncatedTitle("Anything", font: han14, maxWidth: 2), "")
 
         // The one-argument title helper uses the card width (264-93-8=163)
-        // and "..." ellipsis without the caller repeating either constant.
+        // and "…" ellipsis without the caller repeating either constant.
         let longTitle = String(repeating: "中文标题Chinese Title ", count: 5)
         let viaHelper = Best50Renderer.truncatedTitle(longTitle)
-        XCTAssertTrue(viaHelper.hasSuffix("..."))
+        XCTAssertTrue(viaHelper.hasSuffix("…"))
         XCTAssertLessThanOrEqual(measuredWidth(viaHelper, font: han14), 163 + 0.001)
         XCTAssertEqual(
             viaHelper,

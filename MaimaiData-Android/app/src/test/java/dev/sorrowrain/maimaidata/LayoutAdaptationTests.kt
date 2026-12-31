@@ -1,7 +1,15 @@
 package dev.sorrowrain.maimaidata
 
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.SaverScope
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.maimaidata.components.lazySectionItemCount
 import dev.sorrowrain.maimaidata.components.resolveChecklistGridLayout
+import dev.sorrowrain.maimaidata.components.segmentHighlightIndex
+import dev.sorrowrain.maimaidata.components.shouldStackHeader
+import dev.sorrowrain.maimaidata.components.withLoadedContent
 import dev.sorrowrain.maimaidata.theme.MIN_ADAPTIVE_DENSITY_SCALE
 import dev.sorrowrain.maimaidata.theme.MIN_LOGICAL_SHORTEST_WIDTH_DP
 import dev.sorrowrain.maimaidata.theme.resolveAdaptiveDensityScale
@@ -10,6 +18,43 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LayoutAdaptationTests {
+    private fun <T : Any, Saved : Any> restored(value: T, saver: Saver<T, Saved>): T {
+        val saved = with(saver) { SaverScope { true }.save(value) }
+        return checkNotNull(saver.restore(checkNotNull(saved)))
+    }
+
+    @Test
+    fun testSegmentLabelHighlightTracksTheNearestPageInBothDirections() {
+        val drag = listOf(-0.1f, 0f, 0.49f, 0.5f, 0.51f, 1.49f, 1.5f, 2.1f, 1.5f, 1.49f, 0.49f)
+        assertEquals(listOf(0, 0, 0, 1, 1, 1, 2, 2, 2, 1, 0), drag.map { segmentHighlightIndex(it, 3) })
+        assertEquals(0, segmentHighlightIndex(0.7f, 1))
+    }
+
+    @Test
+    fun testVersionListWaitsForGroupsBeforeMeasuringRestoredIndex() {
+        val state = restored(LazyListState(83, 29), LazyListState.Saver)
+        val frames = mutableListOf<String>()
+        for (groups in listOf(null, List(120) { it })) {
+            state.withLoadedContent(groups, loading = { frames += "loading" }) { restored, rows ->
+                frames += "row ${rows[restored.firstVisibleItemIndex]} at ${restored.firstVisibleItemScrollOffset}"
+            }
+        }
+        assertEquals(listOf("loading", "row 83 at 29"), frames)
+    }
+
+    @Test
+    fun testDiscoveryKeepsScrollOffsetUntilBothBucketsAreReadyIncludingEmptyResults() {
+        val state = restored(ScrollState(1840), ScrollState.Saver)
+        val frames = mutableListOf<Int>()
+        val buckets = mapOf("B35" to listOf(1, 2), "B15" to emptyList())
+        for (groups in listOf(null, buckets)) {
+            state.withLoadedContent(groups, loading = { frames += -1 }) { restored, ready ->
+                assertTrue(ready.getValue("B15").isEmpty())
+                frames += restored.value
+            }
+        }
+        assertEquals(listOf(-1, 1840), frames)
+    }
 
     // MARK: - resolveAdaptiveDensityScale
 
@@ -40,6 +85,25 @@ class LayoutAdaptationTests {
         // Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED == 0
         assertEquals(1f, resolveAdaptiveDensityScale(0), 0f)
         assertEquals(1f, resolveAdaptiveDensityScale(-1), 0f)
+    }
+
+    @Test
+    fun testCourseAndPlateHeadersStackAtLargeFontSizes() {
+        assertTrue(!shouldStackHeader(1.19f))
+        assertTrue(shouldStackHeader(1.2f))
+        assertTrue(shouldStackHeader(1.3f))
+    }
+
+    @Test
+    fun testLazySectionCountsIncludeOneHeaderAndPartialFinalRow() {
+        assertEquals(0, lazySectionItemCount(0, 2))
+        assertEquals(2, lazySectionItemCount(1, 4))
+        assertEquals(2, lazySectionItemCount(4, 4))
+        assertEquals(3, lazySectionItemCount(5, 4))
+        assertEquals(101, lazySectionItemCount(400, 4))
+        // Profile and tools stay at indices 0 and 1 with or without an announcement.
+        assertEquals(21, 2 + lazySectionItemCount(35, 2))
+        assertEquals(9, lazySectionItemCount(15, 2))
     }
 
     // MARK: - resolveChecklistGridLayout

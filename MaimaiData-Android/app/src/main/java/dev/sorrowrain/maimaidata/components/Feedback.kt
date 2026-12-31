@@ -760,9 +760,9 @@ fun SyncHealthLine(
             SyncHealthStatus(text, AppTheme.destructive, onRetry ?: onOpenIdentity)
         }
         identity == null -> SyncHealthStatus("尚未同步", secondary)
-        !identity.hasAnyChannel -> SyncHealthStatus("未绑定数据源", AppTheme.warning, onOpenIdentity)
+        !identity.hasAnyChannel -> SyncHealthStatus("未绑定数据源", AppTheme.warningText, onOpenIdentity)
         identity.needsLXNSReauthForWrite -> SyncHealthStatus(
-            "${identity.lastSyncText() ?: "尚未同步"} · 上传需重新登录", AppTheme.warning, onOpenIdentity
+            "${identity.lastSyncText() ?: "尚未同步"} · 上传需重新登录", AppTheme.warningText, onOpenIdentity
         )
         else -> SyncHealthStatus(identity.lastSyncText() ?: "尚未同步", secondary)
     }

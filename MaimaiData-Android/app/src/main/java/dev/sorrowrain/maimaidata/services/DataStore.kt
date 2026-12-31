@@ -6,6 +6,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import dev.sorrowrain.maimaidata.BuildConfig
@@ -170,7 +171,9 @@ class DataStore(context: Context) {
         private set
 
     private var _records: List<ProberRecord> by mutableStateOf(emptyList())
-    private var recordsByKey: Map<String, ProberRecord> = emptyMap()
+    // A new immutable snapshot is published on every record update, even when the B50 is unchanged.
+    var recordsByKey: Map<String, ProberRecord> by mutableStateOf(emptyMap(), referentialEqualityPolicy())
+        private set
     private var recordsOwnerIdentityId: String? = null
     val records: List<ProberRecord>
         get() = _records
@@ -265,6 +268,8 @@ class DataStore(context: Context) {
 
     var catalogRevision: Int by mutableIntStateOf(0)
         private set
+    // The selected region can change before its asynchronous catalog projection finishes.
+    private var catalogRegion: MaimaiConstants.ServerRegion? by mutableStateOf(null)
 
     // Monotonic concurrency race guards
     private var regionEpoch: Int = 0
@@ -1021,6 +1026,7 @@ class DataStore(context: Context) {
         songs = snapshot.songs
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
+        catalogRegion = serverRegion
         catalogRevision += 1
         rebuildPlateScopeCache()
     }
@@ -1114,6 +1120,7 @@ class DataStore(context: Context) {
                     songs = emptyList()
                     songsById = emptyMap()
                     levelCheckBuckets = emptyMap()
+                    catalogRegion = newRegion
                     catalogRevision += 1
                     rebuildPlateScopeCache()
                 }
@@ -3729,16 +3736,12 @@ class DataStore(context: Context) {
         searchHistory = emptyList()
     }
 
-    fun filteredSongs(criteria: SongFilterCriteria): List<SongData> =
-        SongFilter.apply(
-            songs = songs,
-            criteria = criteria,
-            region = serverRegion,
-            favoriteIds = favoriteIds
-        )
-
-    fun songMatchCount(criteria: SongFilterCriteria): Int =
-        SongFilter.matchCount(songs, criteria, serverRegion, favoriteIds)
+    fun songFilterQuery(criteria: SongFilterCriteria) = SongFilter.Query(
+        revision = catalogRevision,
+        criteria = criteria,
+        region = serverRegion,
+        favoriteIds = if (criteria.onlyFavorites) favoriteIds else emptySet()
+    ).matchingCatalog(catalogRegion ?: serverRegion)
 
     // Rating, Records & Counterpart Queries
 

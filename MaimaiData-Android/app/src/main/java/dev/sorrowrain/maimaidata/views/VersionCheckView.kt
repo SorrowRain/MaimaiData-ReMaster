@@ -4,16 +4,13 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -22,7 +19,6 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,23 +28,22 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.AppDeferredScrollScaffold
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
-import dev.sorrowrain.maimaidata.components.AppSectionCard
-import dev.sorrowrain.maimaidata.components.AppTopBar
+import dev.sorrowrain.maimaidata.components.shouldStackHeader
 import dev.sorrowrain.maimaidata.components.CheckDisplayMode
-import dev.sorrowrain.maimaidata.components.ChecklistSongGrid
+import dev.sorrowrain.maimaidata.components.ChecklistList
+import dev.sorrowrain.maimaidata.components.checklistSongGrid
 import dev.sorrowrain.maimaidata.components.ChecklistSongTile
 import dev.sorrowrain.maimaidata.components.ChecklistStatsHeader
 import dev.sorrowrain.maimaidata.models.ChecklistStats
@@ -59,6 +54,9 @@ import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.services.LocalDataStore
 import dev.sorrowrain.maimaidata.theme.AppPageBackground
 import dev.sorrowrain.maimaidata.theme.AppTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 private data class PlateLevelGroup(
     val level: String,
@@ -79,9 +77,7 @@ fun VersionCheckScreen(
     var showPlateMenu by remember { mutableStateOf(false) }
     var showDifficultyMenu by remember { mutableStateOf(false) }
 
-    val scopes = remember(store.serverRegion, store.catalogRevision, store.plateCatalog, store.songs) {
-        store.activePlateScopes
-    }
+    val scopes = store.activePlateScopes
 
     val savedScopeId = store.activeVersionCheckScopeId
     val activeScope = remember(scopes, savedScopeId) {
@@ -131,92 +127,92 @@ fun VersionCheckScreen(
         store.checklistDisplayMode
     }
 
-    val scopeCache = remember(store.songs, store.catalogRevision, activeScope, availableDifficulties) {
-        val songsByDiff = HashMap<DifficultyType, List<SongData>>(availableDifficulties.size)
-        val groupedByDiff = HashMap<DifficultyType, List<PlateLevelGroup>>(availableDifficulties.size)
+    val songs = store.songs
+    val listState = rememberLazyListState()
+    val revision = store.catalogRevision
+    val region = store.serverRegion
+    var scopeCache by remember(revision, region, activeScope) { mutableStateOf<PlateScopeCache?>(null) }
+    LaunchedEffect(revision, region, activeScope) {
+        scopeCache = withContext(Dispatchers.Default) {
+            val songsByDiff = HashMap<DifficultyType, List<SongData>>(availableDifficulties.size)
+            val groupedByDiff = HashMap<DifficultyType, List<PlateLevelGroup>>(availableDifficulties.size)
 
-        for (diff in availableDifficulties) {
-            val idx = diff.rawValue
-            val filtered = store.songs.filter { activeScope.contains(it, diff) }
-            val sorted = filtered.sortedByDescending { it.ds.getOrElse(idx) { 0.0 } }
-            songsByDiff[diff] = sorted
+            for (diff in availableDifficulties) {
+                ensureActive()
+                val idx = diff.rawValue
+                val filtered = songs.filter { activeScope.contains(it, diff) }
+                val sorted = filtered.sortedByDescending { it.ds.getOrElse(idx) { 0.0 } }
+                songsByDiff[diff] = sorted
 
-            val byLevel = sorted.groupBy { it.level.getOrElse(idx) { "?" } }
-            groupedByDiff[diff] = byLevel.keys
-                .sortedByDescending(MaimaiConstants::levelSortOrder)
-                .map { level ->
-                    PlateLevelGroup(
-                        level = level,
-                        songs = byLevel[level].orEmpty()
-                    )
-                }
+                val byLevel = sorted.groupBy { it.level.getOrElse(idx) { "?" } }
+                groupedByDiff[diff] = byLevel.keys
+                    .sortedByDescending(MaimaiConstants::levelSortOrder)
+                    .map { level ->
+                        PlateLevelGroup(
+                            level = level,
+                            songs = byLevel[level].orEmpty()
+                        )
+                    }
+            }
+
+            PlateScopeCache(
+                songsByDifficulty = songsByDiff,
+                groupedByDifficulty = groupedByDiff
+            )
         }
-
-        PlateScopeCache(
-            songsByDifficulty = songsByDiff,
-            groupedByDifficulty = groupedByDiff
-        )
     }
 
     val diffIdx = effectiveDifficulty.rawValue
     val diffTint = effectiveDifficulty.color
-    val activeSongs = scopeCache.songsByDifficulty[effectiveDifficulty].orEmpty()
-    val activeGroups = scopeCache.groupedByDifficulty[effectiveDifficulty].orEmpty()
-
-    val activeStats = remember(activeSongs, store.records, diffIdx) {
-        val matched = activeSongs.mapNotNull { store.record(it.numericId, diffIdx) }
-        ChecklistStats(
-            records = matched,
-            totalCount = activeSongs.size
-        )
-    }
-
-    val visibleGroups = remember(activeGroups, store.checklistOnlyUnfinished, effectiveMode, store.records, diffIdx) {
-        if (!store.checklistOnlyUnfinished) {
-            activeGroups
-        } else {
-            activeGroups.mapNotNull { group ->
-                val remaining = group.songs.filter { song ->
-                    !effectiveMode.isCompleted(store.record(song.numericId, diffIdx))
-                }
-                if (remaining.isEmpty()) null else PlateLevelGroup(group.level, remaining)
-            }
-        }
-    }
-
-    val countSummary = "共 ${activeSongs.size} 首"
-    val footnoteText = if (!activeScope.hasJiangBadge && activeScope.goal == PlateCheckScope.Goal.STANDARD) {
-        "真代无「将」牌，SSS 仅作统计"
-    } else {
-        null
-    }
+    val syncingEmptyCatalog = songs.isEmpty() && store.isSyncingSongs
 
     AppPageBackground {
-        Scaffold(
-            topBar = {
-                AppTopBar(
-                    title = "牌子进度表",
-                    onBack = onBack
+        AppDeferredScrollScaffold(
+            title = "牌子进度表",
+            onBack = onBack,
+            scrollState = listState,
+            data = scopeCache.takeUnless { store.isLoadingLocalData || syncingEmptyCatalog },
+            loadingMessage = if (syncingEmptyCatalog) "正在同步${region.shortName}曲库…" else "正在整理谱面…"
+        ) { innerPadding, state, cache ->
+            val activeSongs = cache.songsByDifficulty.getValue(effectiveDifficulty)
+            val activeGroups = cache.groupedByDifficulty.getValue(effectiveDifficulty)
+
+            val activeStats = remember(activeSongs, store.records, diffIdx) {
+                val matched = activeSongs.mapNotNull { store.record(it.numericId, diffIdx) }
+                ChecklistStats(
+                    records = matched,
+                    totalCount = activeSongs.size
                 )
-            },
-            containerColor = Color.Transparent
-        ) { innerPadding ->
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                contentPadding = PaddingValues(
-                    horizontal = AppTheme.pagePadding,
-                    vertical = AppTheme.Space.m
-                ),
-                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-            ) {
+            }
+
+            val visibleGroups = remember(activeGroups, store.checklistOnlyUnfinished, effectiveMode, store.records, diffIdx) {
+                if (!store.checklistOnlyUnfinished) {
+                    activeGroups
+                } else {
+                    activeGroups.mapNotNull { group ->
+                        val remaining = group.songs.filter { song ->
+                            !effectiveMode.isCompleted(store.record(song.numericId, diffIdx))
+                        }
+                        if (remaining.isEmpty()) null else PlateLevelGroup(group.level, remaining)
+                    }
+                }
+            }
+
+            val countSummary = "共 ${activeSongs.size} 首"
+            val footnoteText = if (!activeScope.hasJiangBadge && activeScope.goal == PlateCheckScope.Goal.STANDARD) {
+                "真代无「将」牌，SSS 仅作统计"
+            } else {
+                null
+            }
+
+            ChecklistList(modifier = Modifier.padding(innerPadding), state = state) { gridLayout ->
                 // 1. Plate Scope Card (single-row balanced layout, stacks at large font scale)
                 item(key = "plate_scope_header") {
-                    val isLargeFont = LocalDensity.current.fontScale >= 1.2f
+                    val isLargeFont = shouldStackHeader(LocalDensity.current.fontScale)
                     val versionResId = MaimaiConstants.drawableResId(activeScope.versionAsset)
 
                     AppCard(
+                        modifier = Modifier.padding(bottom = AppTheme.cardSpacing),
                         padding = AppTheme.cardPadding
                     ) {
                         val plateMenuButton: @Composable () -> Unit = {
@@ -362,6 +358,7 @@ fun VersionCheckScreen(
                 // 2. Completion Stats + Difficulty Switcher
                 item(key = "plate_stats_header") {
                     ChecklistStatsHeader(
+                        modifier = Modifier.padding(bottom = AppTheme.cardSpacing),
                         stats = activeStats,
                         displayMode = effectiveMode,
                         onDisplayModeChange = { next ->
@@ -424,15 +421,9 @@ fun VersionCheckScreen(
                     )
                 }
 
-                // 3. Syncing / Empty / Level-Grouped Song Grids
+                // 3. Empty / Level-Grouped Song Grids
                 when {
-                    store.isSyncingSongs && store.songs.isEmpty() -> {
-                        item(key = "plate_syncing_state") {
-                            AppLoadingState(message = "正在同步${store.serverRegion.shortName}曲库…")
-                        }
-                    }
-
-                    store.songs.isEmpty() -> {
+                    songs.isEmpty() -> {
                         item(key = "plate_empty_catalog") {
                             AppEmptyState(
                                 icon = Icons.Rounded.Sync,
@@ -456,36 +447,27 @@ fun VersionCheckScreen(
                         }
                     }
 
-                    else -> {
-                        items(
-                            items = visibleGroups,
-                            key = { group -> "${activeScope.id}_${effectiveDifficulty.rawValue}_${group.level}" }
-                        ) { group ->
-                            AppSectionCard(
-                                title = "Level ${group.level}",
-                                trailing = {
-                                    AppCapsuleLabel(
-                                        text = "${group.songs.size} 首",
-                                        tint = diffTint,
-                                        isNeutral = false
-                                    )
-                                }
-                            ) {
-                                ChecklistSongGrid(
-                                    items = group.songs,
-                                    itemKey = { it.id }
-                                ) { song, tileSize ->
-                                    ChecklistSongTile(
-                                        song = song,
-                                        record = store.record(song.numericId, diffIdx),
-                                        difficulty = effectiveDifficulty,
-                                        displayMode = effectiveMode,
-                                        region = store.serverRegion,
-                                        tileSize = tileSize,
-                                        onClick = { onOpenSong(song.id, diffIdx) }
-                                    )
-                                }
+                    else -> visibleGroups.forEachIndexed { index, group ->
+                        checklistSongGrid(
+                            sectionKey = "plate:${activeScope.id}:$diffIdx:${group.level}",
+                            title = "Level ${group.level}",
+                            layout = gridLayout,
+                            items = group.songs,
+                            itemKey = { it.id },
+                            spaceAfter = if (index == visibleGroups.lastIndex) 0.dp else AppTheme.cardSpacing,
+                            trailing = {
+                                AppCapsuleLabel(text = "${group.songs.size} 首", tint = diffTint, isNeutral = false)
                             }
+                        ) { song, tileSize ->
+                            ChecklistSongTile(
+                                song = song,
+                                record = store.record(song.numericId, diffIdx),
+                                difficulty = effectiveDifficulty,
+                                displayMode = effectiveMode,
+                                region = store.serverRegion,
+                                tileSize = tileSize,
+                                onClick = { onOpenSong(song.id, diffIdx) }
+                            )
                         }
                     }
                 }

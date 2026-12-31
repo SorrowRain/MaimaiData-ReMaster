@@ -1,4 +1,6 @@
+import CoreImage
 import Darwin
+import UIKit
 import XCTest
 @testable import MaimaiData
 
@@ -188,6 +190,93 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         try JSONDecoder().decode(InfraSecurityVectors.self, from: loadVectorData("infra_security_vectors.json"))
     }
 
+    func testAlbumQRReaderFindsCodeAcrossLongScreenshotTiles() throws {
+        let payload = String(repeating: "0123456789abcdef", count: 4)
+        let generator = try XCTUnwrap(CIFilter(name: "CIQRCodeGenerator"))
+        generator.setValue(Data(payload.utf8), forKey: "inputMessage")
+        let qr = try XCTUnwrap(generator.outputImage).transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let code = try XCTUnwrap(CIContext().createCGImage(qr, from: qr.extent))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 3200), format: format)
+        let screenshot = renderer.pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 600, height: 3200))
+            UIImage(cgImage: code).draw(at: CGPoint(x: 100, y: 1050))
+        }
+        let values = try AlbumQRReader.detect(in: screenshot)
+        XCTAssertEqual(try CNDirectSyncEngine.normalizedScannedQRCode(values), payload.uppercased())
+        XCTAssertThrowsError(try AlbumQRReader.detect(in: Data("corrupt".utf8)))
+    }
+
+    func testAlbumReaderReturnsSyncCodeAlongsideUnrelatedCode() throws {
+        let payload = String(repeating: "0123456789abcdef", count: 4)
+        let generator = try XCTUnwrap(CIFilter(name: "CIQRCodeGenerator"))
+        let context = CIContext()
+        let codes = try ["unrelated", payload].map { text -> UIImage in
+            generator.setValue(Data(text.utf8), forKey: "inputMessage")
+            let output = try XCTUnwrap(generator.outputImage).transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+            return UIImage(cgImage: try XCTUnwrap(context.createCGImage(output, from: output.extent)))
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 720, height: 360), format: format)
+        let screenshot = renderer.pngData { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 720, height: 360))
+            for (index, code) in codes.enumerated() {
+                let origin = CGPoint(x: CGFloat(index * 360 + 180) - code.size.width / 2, y: 180 - code.size.height / 2)
+                code.draw(at: origin)
+            }
+        }
+        let values = try AlbumQRReader.detect(in: screenshot)
+        XCTAssertEqual(try CNDirectSyncEngine.normalizedScannedQRCode(values), payload.uppercased())
+    }
+
+    func testNewScanReplacesPreviousPlayerEvenOnFailure() {
+        let player = String(repeating: "A", count: 64)
+        let expired = "MAID000101080000" + player
+        let failures: [[String]?] = [nil, [], ["unrelated"], [expired, "unrelated"]]
+        for codes in failures {
+            var input = PlayerQRInput.scanned([player])
+            XCTAssertEqual(input.submittableText, player)
+            input = .scanned(codes)
+            XCTAssertEqual(input.text, "")
+            XCTAssertNil(input.submittableText)
+            XCTAssertFalse(input.errorMessage?.isEmpty ?? true)
+        }
+        XCTAssertNil(PlayerQRInput(text: player, isReading: true).submittableText)
+        XCTAssertTrue(PlayerQRInput.scanned([expired, "invalid"]).errorMessage?.contains("过期") == true)
+        XCTAssertEqual(PlayerQRInput(text: "  " + player + " ").submittableText, player)
+    }
+
+    func testScanDefersOnlyFutureClockPolicyUntilSubmission() throws {
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-04T02:35:00Z"))
+        let hash = String(repeating: "A", count: 64)
+        let future = "SGWCMAID261204103630" + hash
+        let engine = CNDirectSyncEngine.self
+        let scanned = try engine.normalizedScannedQRCode([future], now: now)
+        XCTAssertEqual(scanned, future)
+        XCTAssertEqual(try engine.normalizedScannedQRCode(["MAID261204112000" + hash, future], now: now), future)
+        XCTAssertEqual(try engine.normalizedScannedQRCode([future, hash], now: now), hash)
+        XCTAssertEqual(try engine.parseQRCode(scanned, now: now, clockSkew: 90).normalizedSGWC, future)
+        XCTAssertEqual(try engine.normalizedScannedQRCode([future], now: now, clockSkew: 90), future)
+        XCTAssertThrowsError(try engine.parseQRCode(scanned, now: now, clockSkew: 89))
+        XCTAssertThrowsError(try engine.normalizedScannedQRCode([future], now: now, clockSkew: 89))
+        XCTAssertThrowsError(try engine.normalizedScannedQRCode(["MAID261204102459" + hash], now: now))
+    }
+
+    func testScannedQRCodeDistinguishesEmptyAndInvalidContent() {
+        for (inputs, expected) in [([String](), "QR_NOT_FOUND"), (["unrelated link"], "INVALID_QR")] {
+            XCTAssertThrowsError(try CNDirectSyncEngine.normalizedScannedQRCode(inputs)) { error in
+                guard case MaimaiAPIError.backendError(400, let code, _, _) = error else { return XCTFail() }
+                XCTAssertEqual(code, expected)
+            }
+        }
+    }
+
     func testCNDirectCryptoQRAndConfigVectors() throws {
         struct Vectors: Decodable {
             struct QR: Decodable { let input: String; let normalized, hash, error: String? }
@@ -214,14 +303,23 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(native, bytes(v.nativeCiphertext))
         XCTAssertEqual(try engine.decrypt(native, v.aesKey, v.aesIv), plain)
         let now = try XCTUnwrap(ISO8601DateFormatter().date(from: v.now))
+        let envelope = try XCTUnwrap(SignedEnvelopeVerifier.verify(JSONEncoder().encode(v.configEnvelope),
+            publicKeysById: ["k1": v.configPublicKey], expectedAudience: "config"))
+        let config = try JSONDecoder().decode(Document.self, from: envelope.rawSignedData).payload
+        let skew = config.qrClockSkewSec
         for qr in v.qr {
             if let code = qr.error {
-                XCTAssertThrowsError(try engine.parseQRCode(qr.input, now: now)) { error in
+                XCTAssertThrowsError(try engine.normalizedScannedQRCode([qr.input, "unrelated"], now: now, clockSkew: skew)) { error in
+                    guard case MaimaiAPIError.backendError(400, let actual, _, _) = error else { return XCTFail() }
+                    XCTAssertEqual(actual, code)
+                }
+                XCTAssertThrowsError(try engine.parseQRCode(qr.input, now: now, clockSkew: skew)) { error in
                     guard case MaimaiAPIError.backendError(400, let actual, _, _) = error else { return XCTFail("Unexpected QR error") }
                     XCTAssertEqual(actual, code)
                 }
             } else {
-                let parsed = try engine.parseQRCode(qr.input, now: now)
+                XCTAssertEqual(try engine.normalizedScannedQRCode(["unrelated", qr.input], now: now, clockSkew: skew), qr.normalized)
+                let parsed = try engine.parseQRCode(qr.input, now: now, clockSkew: skew)
                 XCTAssertEqual(parsed.normalizedSGWC, qr.normalized)
                 XCTAssertEqual(parsed.qrHash, qr.hash)
             }
@@ -230,9 +328,6 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(v.combo.indices.map(engine.mapComboStatus), v.combo)
         XCTAssertEqual(v.sync.indices.map(engine.mapSyncStatus), v.sync)
         for row in v.achievements { XCTAssertEqual(engine.scaleAchievement(Int(row[0])), row[1]) }
-        let envelope = try XCTUnwrap(SignedEnvelopeVerifier.verify(JSONEncoder().encode(v.configEnvelope),
-            publicKeysById: ["k1": v.configPublicKey], expectedAudience: "config"))
-        let config = try JSONDecoder().decode(Document.self, from: envelope.rawSignedData).payload
         XCTAssertEqual(envelope.header.configVersion, 7)
         XCTAssertEqual(config.titleApiEndpoint, "https://example.invalid/title/")
         XCTAssertEqual(config.requestTimeoutSec, 25)

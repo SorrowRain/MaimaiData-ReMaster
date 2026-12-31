@@ -61,7 +61,8 @@ import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppNoticeBanner
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.lazySectionCard
+import dev.sorrowrain.maimaidata.components.lazySectionItemCount
 import dev.sorrowrain.maimaidata.components.AppTabRootBackground
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.DifficultyLevelBadge
@@ -114,7 +115,9 @@ fun RatingToolsScreen(
     val hasRecords = summary.b35.isNotEmpty() || summary.b15.isNotEmpty()
     val listState = rememberLazyListState()
     val announcement = store.syncAnnouncement
-    val b35Index = if (announcement == null) 2 else 3
+    // The announcement lives in the stable profile slot. The next item contains tools.
+    val b35Index = 2
+    val b15Index = b35Index + lazySectionItemCount(summary.b35.size, columns = 2)
 
     suspend fun syncRecords(isAutomatic: Boolean = false) {
         val identityId = store.activeIdentityId
@@ -220,39 +223,44 @@ fun RatingToolsScreen(
                         contentPadding = PaddingValues(
                             horizontal = AppTheme.pagePadding,
                             vertical = AppTheme.Space.m
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                        )
                     ) {
-                        announcement?.let {
-                            item(key = "announcement") {
-                                AppNoticeBanner(announcement) { store.dismissAnnouncement(announcement) }
-                            }
-                        }
                         item(key = "profile") {
-                            val identity = store.activeIdentity
-                            if (identity != null) {
-                                RatingSummaryCard(
-                                    identity = identity,
-                                    summary = summary,
-                                    onOpenProfile = { onNavigateIdentityDetail(identity.id) },
-                                    onManageProfiles = onNavigateAccountManagement,
-                                    onSync = { scope.launch { syncRecords() } },
-                                    onB35 = if (summary.b35.isEmpty()) null else ({ scope.launch { listState.animateScrollToItem(b35Index) } }),
-                                    onB15 = if (summary.b15.isEmpty()) null else ({
-                                        scope.launch { listState.animateScrollToItem(b35Index + if (summary.b35.isNotEmpty()) 1 else 0) }
-                                    })
-                                )
-                            } else if (store.credentialStoreLoadFailed) {
-                                AppCard {
-                                    SyncHealthLine(null, credentialLoadFailed = true, isSyncing = store.isSyncingRecords,
-                                        hasSyncFailure = false, onOpenAccounts = onNavigateAccountManagement, showsProgress = false)
+                            Column(
+                                modifier = Modifier.padding(bottom = AppTheme.cardSpacing),
+                                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                            ) {
+                                announcement?.let {
+                                    AppNoticeBanner(it) { store.dismissAnnouncement(it) }
                                 }
-                            } else if (!store.isLoadingLocalData) {
-                                AddProfileCard(onAdd = { showAddSheet = true })
+                                val identity = store.activeIdentity
+                                if (identity != null) {
+                                    RatingSummaryCard(
+                                        identity = identity,
+                                        summary = summary,
+                                        onOpenProfile = { onNavigateIdentityDetail(identity.id) },
+                                        onManageProfiles = onNavigateAccountManagement,
+                                        onSync = { scope.launch { syncRecords() } },
+                                        onB35 = if (summary.b35.isEmpty()) null else ({ scope.launch { listState.animateScrollToItem(b35Index) } }),
+                                        onB15 = if (summary.b15.isEmpty()) null else ({
+                                            scope.launch { listState.animateScrollToItem(b15Index) }
+                                        })
+                                    )
+                                } else if (store.credentialStoreLoadFailed) {
+                                    AppCard {
+                                        SyncHealthLine(null, credentialLoadFailed = true, isSyncing = store.isSyncingRecords,
+                                            hasSyncFailure = false, onOpenAccounts = onNavigateAccountManagement, showsProgress = false)
+                                    }
+                                } else if (!store.isLoadingLocalData) {
+                                    AddProfileCard(onAdd = { showAddSheet = true })
+                                }
                             }
                         }
                         item(key = "tools") {
-                            AppCard(padding = AppTheme.Space.l) {
+                            AppCard(
+                                modifier = Modifier.padding(bottom = AppTheme.cardSpacing),
+                                padding = AppTheme.Space.l
+                            ) {
                                 Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
                                         RatingToolTile(
@@ -324,7 +332,8 @@ fun RatingToolsScreen(
                                     )
                                 }
                             } else {
-                                bestSection("旧版本 B35", summary.b35, store.songsById, onOpenSong)
+                                bestSection("旧版本 B35", summary.b35, store.songsById, onOpenSong,
+                                    hasNextSection = summary.b15.isNotEmpty())
                                 bestSection("现行版本 B15", summary.b15, store.songsById, onOpenSong)
                             }
                         }
@@ -576,37 +585,37 @@ private fun LazyListScope.bestSection(
     title: String,
     records: List<ProberRecord>,
     songsById: Map<Int, SongData>,
-    onOpenSong: (String, Int?) -> Unit
+    onOpenSong: (String, Int?) -> Unit,
+    hasNextSection: Boolean = false
 ) {
     val statistics = bestRatingStatistics(records) ?: return
-    item(key = title) {
-        AppSectionCard(
-            title = title,
-            subtitle = String.format(Locale.US, "最低 %d · 平均 %.1f", statistics.first, statistics.second),
-            padding = AppTheme.compactCardPadding
-        ) {
-            AppDenseFontScale {
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xl)) {
-                    records.chunked(2).forEach { row ->
-                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
-                            row.forEach { record ->
-                                val song = songsById[record.songId]
-                                BestRecordCell(
-                                    record = record,
-                                    song = song,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = if (song != null) {
-                                        { onOpenSong(song.id, record.levelIndex) }
-                                    } else {
-                                        null
-                                    }
-                                )
-                            }
-                            if (row.size == 1) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
+    lazySectionCard(
+        sectionKey = title,
+        title = title,
+        items = records,
+        columns = 2,
+        subtitle = String.format(Locale.US, "最低 %d · 平均 %.1f", statistics.first, statistics.second),
+        padding = AppTheme.compactCardPadding,
+        rowSpacing = AppTheme.Space.xl,
+        spaceAfter = if (hasNextSection) AppTheme.cardSpacing else 0.dp
+    ) { row ->
+        AppDenseFontScale {
+            Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.l)) {
+                row.forEach { record ->
+                    val song = songsById[record.songId]
+                    BestRecordCell(
+                        record = record,
+                        song = song,
+                        modifier = Modifier.weight(1f),
+                        onClick = if (song != null) {
+                            { onOpenSong(song.id, record.levelIndex) }
+                        } else {
+                            null
                         }
-                    }
+                    )
+                }
+                if (row.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
                 }
             }
         }

@@ -32,7 +32,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import dev.sorrowrain.maimaidata.components.AppCapsuleLabel
+import dev.sorrowrain.maimaidata.components.ProfileSelectionPill
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppConfirmDialog
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
@@ -45,7 +45,6 @@ import dev.sorrowrain.maimaidata.components.AppSecondaryButton
 import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.components.AppTopBar
-import dev.sorrowrain.maimaidata.components.CapsuleStyle
 import dev.sorrowrain.maimaidata.components.StatusToastHost
 import dev.sorrowrain.maimaidata.components.rememberToastState
 import dev.sorrowrain.maimaidata.models.ChannelBindingStatus
@@ -163,20 +162,13 @@ fun IdentityDetailScreen(
                                 }
 
                                 if (isMultiProfile) {
-                                    if (isCurrent) {
-                                        AppCapsuleLabel(text = "当前", style = CapsuleStyle.Compact)
-                                    } else {
-                                        AppInlineButton(
-                                            title = "设为当前",
-                                            enabled = !store.isSyncingRecords,
-                                            modifier = Modifier.semantics {
-                                                contentDescription = "将 ${identity.primaryDisplayName} 设为当前档案"
-                                            },
-                                            onClick = {
-                                                store.switchIdentity(identity.id)
-                                                toastState.show("已切换至 ${identity.primaryDisplayName}")
-                                            }
-                                        )
+                                    ProfileSelectionPill(
+                                        isCurrent = isCurrent,
+                                        name = identity.primaryDisplayName,
+                                        enabled = !store.isSyncingRecords
+                                    ) {
+                                        store.switchIdentity(identity.id)
+                                        toastState.show("已切换至 ${identity.primaryDisplayName}")
                                     }
                                 }
                             }
@@ -529,7 +521,7 @@ private fun ChannelBindingRow(
                     ) {
                         AppInlineButton(
                             title = "重新授权",
-                            tint = AppTheme.warning,
+                            tint = AppTheme.warningText,
                             enabled = !controlsDisabled,
                             modifier = Modifier.semantics {
                                 contentDescription = "重新授权 ${channel.displayName}"

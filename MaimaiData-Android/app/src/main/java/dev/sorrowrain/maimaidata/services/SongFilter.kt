@@ -4,6 +4,8 @@ import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.SongFilterCriteria
 import dev.sorrowrain.maimaidata.models.SongSortOption
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -21,6 +23,31 @@ data class KeywordMatchRank(
  * Pure stateless filtering and sorting logic for the song catalog (1:1 parity with iOS `SongFilter.swift`).
  */
 object SongFilter {
+    // Keep previous rows mounted during filtering, but do not expose a count or
+    // allow navigation until the entire query matches. Zero is a valid count.
+    class Snapshot(val query: Query, val songs: List<SongData>) {
+        fun currentCount(current: Query?): Int? = if (query == current) songs.size else null
+    }
+
+    // Compare the revision instead of traversing the catalog on every keystroke.
+    data class Query(
+        val revision: Int,
+        val criteria: SongFilterCriteria,
+        val region: MaimaiConstants.ServerRegion,
+        val favoriteIds: Set<String>
+    ) {
+        fun matchingCatalog(catalogRegion: MaimaiConstants.ServerRegion): Query? =
+            takeIf { region == catalogRegion }
+
+        suspend fun results(songs: List<SongData>): List<SongData> = withContext(Dispatchers.Default) {
+            apply(songs, criteria, region, favoriteIds)
+        }
+
+        suspend fun count(songs: List<SongData>): Int = withContext(Dispatchers.Default) {
+            matchCount(songs, criteria, region, favoriteIds)
+        }
+    }
+
     fun prunedCriteria(
         criteria: SongFilterCriteria,
         region: MaimaiConstants.ServerRegion

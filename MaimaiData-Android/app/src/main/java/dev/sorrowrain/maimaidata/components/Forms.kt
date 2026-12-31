@@ -1,7 +1,5 @@
 package dev.sorrowrain.maimaidata.components
 
-import android.content.ClipboardManager
-import android.content.Context
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -22,7 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -51,8 +49,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -81,7 +81,8 @@ fun AppTextField(
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     singleLine: Boolean = true,
-    monospaced: Boolean = false
+    monospaced: Boolean = false,
+    enabled: Boolean = true
 ) {
     val textStyle = if (monospaced) {
         AppTheme.AppTypography.input.copy(fontFamily = FontFamily.Monospace)
@@ -94,6 +95,7 @@ fun AppTextField(
     val fieldContent: @Composable (Modifier) -> Unit = { fieldModifier ->
         OutlinedTextField(
             value = value,
+            enabled = enabled,
             onValueChange = onValueChange,
             modifier = fieldModifier
                 .fillMaxWidth()
@@ -251,102 +253,57 @@ fun AppSecureField(
     }
 }
 
-/**
- * Single-line URL / token input field with an inline paste-from-clipboard icon button.
- */
+/** The text field keeps the system edit menu, including long-press paste. */
 @Composable
-fun AppPasteField(
+fun AppQRInputField(
     value: String,
     onValueChange: (String) -> Unit,
-    placeholder: String,
-    modifier: Modifier = Modifier,
-    label: String? = null,
-    keyboardOptions: KeyboardOptions = KeyboardOptions(
-        keyboardType = KeyboardType.Uri,
-        imeAction = ImeAction.Done
-    ),
-    keyboardActions: KeyboardActions = KeyboardActions.Default,
-    onScan: (() -> Unit)? = null
+    enabled: Boolean,
+    isReading: Boolean,
+    errorMessage: String?,
+    onDone: () -> Unit,
+    onScan: () -> Unit,
+    onChoosePhoto: () -> Unit
 ) {
-    val context = LocalContext.current
-    val shape = RoundedCornerShape(AppTheme.Radius.input)
-    val colors = appTextFieldColors()
-
-    val fieldContent: @Composable (Modifier) -> Unit = { fieldModifier ->
-        OutlinedTextField(
+    val focusManager = LocalFocusManager.current
+    val interactive = enabled && !isReading
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+        AppTextField(
             value = value,
             onValueChange = onValueChange,
-            modifier = fieldModifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = AppTheme.rowMinHeight),
-            textStyle = AppTheme.AppTypography.input,
-            placeholder = {
-                Text(
-                    text = placeholder,
-                    style = AppTheme.AppTypography.body,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
-            trailingIcon = {
-                Row {
-                    if (onScan != null) {
-                        IconButton(onClick = onScan) {
-                            Icon(
-                                imageVector = Icons.Rounded.QrCodeScanner,
-                                contentDescription = "扫描二维码",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val clip = clipboard?.primaryClip
-                            val pasted = if (clip != null && clip.itemCount > 0) {
-                                clip.getItemAt(0).coerceToText(context)?.toString()?.trim()
-                            } else {
-                                null
-                            }
-                            if (!pasted.isNullOrEmpty()) {
-                                onValueChange(pasted)
-                            }
-                        }
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentPaste,
-                            contentDescription = "粘贴剪贴板内容",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            },
-            singleLine = true,
-            keyboardOptions = keyboardOptions,
-            keyboardActions = keyboardActions,
-            shape = shape,
-            colors = colors
+            enabled = interactive,
+            placeholder = "粘贴链接或 SGWCMAID 开头的文本",
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { if (interactive) onDone() })
         )
-    }
-
-    if (!label.isNullOrEmpty()) {
-        Column(
-            modifier = modifier,
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Text(
-                text = label,
-                style = AppTheme.AppTypography.tag,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            fieldContent(Modifier)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+            AppSecondaryButton(
+                title = "扫码",
+                icon = Icons.Rounded.QrCodeScanner,
+                enabled = interactive,
+                modifier = Modifier.weight(1f)
+            ) {
+                focusManager.clearFocus()
+                onScan()
+            }
+            AppSecondaryButton(
+                title = if (isReading) "识别中…" else "相册识码",
+                icon = Icons.Rounded.PhotoLibrary,
+                enabled = interactive,
+                modifier = Modifier.weight(1f)
+            ) {
+                focusManager.clearFocus()
+                onChoosePhoto()
+            }
         }
-    } else {
-        fieldContent(modifier)
+        if (errorMessage != null) {
+            Text(
+                text = errorMessage,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                style = AppTheme.AppTypography.caption,
+                color = AppTheme.warningText
+            )
+        }
     }
 }
 
@@ -434,7 +391,7 @@ fun AppSlider(
             onValueChangeFinished?.invoke()
         },
         valueRange = minInt.toFloat()..safeEndFloat,
-        steps = 0,
+        steps = (maxInt - minInt - 1).coerceAtLeast(0),
         enabled = enabled && hasRange,
         modifier = modifier.height(32.dp),
         thumb = {

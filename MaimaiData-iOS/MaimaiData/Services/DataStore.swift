@@ -11,6 +11,8 @@ final class DataStore {
     }
     private(set) var levelCheckBuckets: [String: [LevelCheckDSBucket]] = [:]
     private(set) var catalogRevision = 0
+    // The selected region can change before its asynchronous catalog projection finishes.
+    private var catalogRegion: MaimaiConstants.ServerRegion?
     private var cnSongs: [SongData] = []
     private var cnSongsById: [Int: SongData] = [:]
     private(set) var plateCatalog: CNPlateCatalog?
@@ -116,7 +118,9 @@ final class DataStore {
     /// B35 / B15 split of `records`. Rebuilt only when the records, the catalog or the region
     /// change, so views can read it on every render.
     private(set) var best50Summary = Best50Summary(b35: [], b15: [])
-    private var recordsByKey: [String: ProberRecord] = [:]
+    private(set) var recordsByKey: [String: ProberRecord] = [:]
+    /// Includes non-B50 records and chart stats. Bookmarks and toast changes never advance it.
+    private(set) var recommendationRevision = 0
     private var recordsOwnerIdentityId: String?
     /// Monotonic token distinguishing network-fetched records from a slower cache backfill.
     private var recordsEpoch = 0
@@ -755,6 +759,7 @@ final class DataStore {
         songs = snapshot.songs
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
+        catalogRegion = serverRegion
         catalogRevision &+= 1
         rebuildPlateScopeCache()
     }
@@ -858,6 +863,7 @@ final class DataStore {
         }
         self.chartStats = map
         self.chartDiffStats = response.diffData ?? [:]
+        recommendationRevision &+= 1
     }
 
     // MARK: - Server Region Switching & Remote Catalog Sync
@@ -881,6 +887,7 @@ final class DataStore {
                 songs = []
                 songsById = [:]
                 levelCheckBuckets = [:]
+                catalogRegion = newRegion
                 catalogRevision &+= 1
                 rebuildPlateScopeCache()
                 await loadOrFetchZetaraku(for: newRegion, epoch: epoch)
@@ -3122,7 +3129,7 @@ final class DataStore {
         guard !b50Songs.isEmpty else { return }
         Task(priority: .utility) {
             for song in b50Songs {
-                _ = await CoverImageCache.shared.loadCover(song: song)
+                _ = await CoverImageCache.shared.loadCover(song: song, maxPixelSize: 200)
             }
         }
     }
@@ -3181,14 +3188,14 @@ final class DataStore {
         let key = ScoreRecommender.chartPlanKey(songId: songId, difficultyIndex: difficultyIndex)
         switch status {
         case .pinned:
-            recommendExcludedKeys.remove(key)
+            if recommendExcludedKeys.contains(key) { recommendExcludedKeys.remove(key) }
             recommendPinnedKeys.insert(key)
         case .excluded:
-            recommendPinnedKeys.remove(key)
+            if recommendPinnedKeys.contains(key) { recommendPinnedKeys.remove(key) }
             recommendExcludedKeys.insert(key)
         case .none:
-            recommendPinnedKeys.remove(key)
-            recommendExcludedKeys.remove(key)
+            if recommendPinnedKeys.contains(key) { recommendPinnedKeys.remove(key) }
+            if recommendExcludedKeys.contains(key) { recommendExcludedKeys.remove(key) }
         }
     }
 
@@ -3219,17 +3226,13 @@ final class DataStore {
         searchHistory = []
     }
 
-    func filteredSongs(criteria: SongFilterCriteria) -> [SongData] {
-        SongFilter.apply(
-            criteria,
-            to: songs,
-            favoriteIds: favoriteIds,
-            region: serverRegion
-        )
-    }
-
-    func songMatchCount(criteria: SongFilterCriteria) -> Int {
-        SongFilter.matchCount(criteria, in: songs, favoriteIds: favoriteIds, region: serverRegion)
+    func songFilterQuery(_ criteria: SongFilterCriteria) -> SongFilter.Query? {
+        SongFilter.Query(
+            revision: catalogRevision,
+            criteria: criteria,
+            region: serverRegion,
+            favoriteIds: criteria.onlyFavorites ? favoriteIds : []
+        ).matchingCatalog(catalogRegion ?? serverRegion)
     }
 
     // MARK: - Records & Best50 Helpers
@@ -3290,6 +3293,7 @@ final class DataStore {
     }
 
     private func rebuildBest50Summary() {
+        recommendationRevision &+= 1
         let region = serverRegion
         var oldList: [ProberRecord] = []
         var newList: [ProberRecord] = []

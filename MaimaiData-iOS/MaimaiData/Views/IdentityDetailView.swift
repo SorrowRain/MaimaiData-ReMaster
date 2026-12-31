@@ -148,18 +148,11 @@ struct IdentityDetailView: View {
                 Spacer(minLength: 0)
 
                 if isMultiProfile {
-                    if isCurrent {
-                        AppCapsuleLabel(text: "当前", style: .compact)
-                    } else {
-                        AppInlineButton(
-                            title: "设为当前",
-                            isDisabled: store.isSyncingRecords
-                        ) {
-                            store.switchIdentity(to: identity.id)
-                            toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
-                        }
-                        .accessibilityLabel("将 \(identity.primaryDisplayName) 设为当前档案")
+                    ProfileSelectionPill(isCurrent: isCurrent, isDisabled: store.isSyncingRecords) {
+                        store.switchIdentity(to: identity.id)
+                        toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
                     }
+                    .accessibilityLabel(isCurrent ? "当前" : "将 \(identity.primaryDisplayName) 设为当前档案")
                 }
             }
         }
@@ -348,7 +341,7 @@ struct IdentityDetailView: View {
                 HStack(spacing: AppTheme.Space.s) {
                     AppInlineButton(
                         title: "重新授权",
-                        tint: AppTheme.warning,
+                        tint: AppTheme.warningText,
                         isDisabled: disabled
                     ) {
                         rebindChannel = channel
