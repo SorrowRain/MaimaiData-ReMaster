@@ -33,9 +33,9 @@ import dev.sorrowrain.maimaidata.theme.AppTheme
 @Composable
 fun RatingTierTable(
     rows: List<RatingCalculator.TierRow>,
+    modifier: Modifier = Modifier,
     showB50Column: Boolean = false,
-    region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
-    modifier: Modifier = Modifier
+    region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN
 ) {
     AppInsetGroup(modifier = modifier, style = AppInsetStyle.Filled) {
         Row(

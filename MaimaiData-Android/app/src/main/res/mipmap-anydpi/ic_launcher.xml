@@ -3,7 +3,8 @@
     <background android:drawable="@android:color/white" />
     <foreground>
         <inset
-            android:drawable="@drawable/ic_launcher_foreground_art"
+            android:drawable="@drawable/app_logo"
             android:inset="16.67%" />
     </foreground>
+    <monochrome android:drawable="@drawable/ic_launcher_monochrome" />
 </adaptive-icon>

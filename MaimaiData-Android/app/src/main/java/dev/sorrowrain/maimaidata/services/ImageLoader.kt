@@ -5,7 +5,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
-import android.os.Build
 import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.Composable
@@ -200,6 +199,16 @@ object CoverImageManager {
         }
     }
 
+    // Offscreen renderers draw into a software Canvas, including on cache hits.
+    private fun CoilImage.toSoftwareBitmap(): Bitmap? {
+        val bitmap = toBitmap()
+        return if (bitmap.config == Bitmap.Config.HARDWARE) {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            bitmap
+        }
+    }
+
     private suspend fun loadDecorationBitmap(
         context: Context,
         cacheKey: String,
@@ -220,15 +229,7 @@ object CoverImageManager {
                         .build()
                     val result = loader.execute(request)
                     if (result is SuccessResult) {
-                        val bmp = result.image.toBitmap()
-                        val softwareBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            bmp.config == Bitmap.Config.HARDWARE
-                        ) {
-                            bmp.copy(Bitmap.Config.ARGB_8888, false)
-                        } else {
-                            bmp
-                        }
-                        if (softwareBmp != null) return@withContext softwareBmp
+                        result.image.toSoftwareBitmap()?.let { return@withContext it }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -275,17 +276,7 @@ object CoverImageManager {
                 }
                 val result = loader.execute(requestBuilder.build())
                 if (result is SuccessResult) {
-                    val bmp = result.image.toBitmap()
-                    val softwareBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                        bmp.config == Bitmap.Config.HARDWARE
-                    ) {
-                        bmp.copy(Bitmap.Config.ARGB_8888, false)
-                    } else {
-                        bmp
-                    }
-                    if (softwareBmp != null) {
-                        return@withContext softwareBmp
-                    }
+                    result.image.toSoftwareBitmap()?.let { return@withContext it }
                 }
             } catch (ce: CancellationException) {
                 throw ce

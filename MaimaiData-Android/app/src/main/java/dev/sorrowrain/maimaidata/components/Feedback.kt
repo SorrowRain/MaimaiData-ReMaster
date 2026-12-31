@@ -58,9 +58,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -198,8 +198,8 @@ fun StatusToastHost(
 @Composable
 fun SyncStatusBanner(
     message: String,
-    isLoading: Boolean = false,
     modifier: Modifier = Modifier,
+    isLoading: Boolean = false,
     onDismiss: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null
 ) {
@@ -496,12 +496,9 @@ fun AppDropdownMenu(
     if (!expanded && reveal.value == 0f) return
 
     val density = LocalDensity.current
-    val configuration = LocalConfiguration.current
     val marginPx = with(density) { AppTheme.Space.l.roundToPx() }
     val verticalGapPx = with(density) { AppTheme.Space.xs.roundToPx() }
-    val windowWidthPx = with(density) {
-        (configuration.screenWidthDp.dp.roundToPx())
-    }
+    val windowWidthPx = LocalWindowInfo.current.containerSize.width
     val positionProvider = remember(marginPx, verticalGapPx, windowWidthPx) {
         object : PopupPositionProvider {
             override fun calculatePosition(
@@ -571,8 +568,8 @@ fun AppDropdownMenu(
 @Composable
 fun AppTopBar(
     title: String,
-    onBack: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
     titleMenu: (@Composable (() -> Unit) -> Unit)? = null,
     showsTabRootBackground: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {}
@@ -649,9 +646,9 @@ fun AppTopBar(
 fun AppSheetHeader(
     title: String,
     onClose: () -> Unit,
+    modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier
+    enabled: Boolean = true
 ) {
     Layout(
         modifier = modifier.fillMaxWidth(),

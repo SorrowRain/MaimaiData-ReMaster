@@ -837,7 +837,7 @@ object SongCardRenderer {
             cursorY += cardGap
             val brandStr = "Re:MaiData"
             val brandW = footerPaint.measureText(brandStr)
-            val logo = loadResBitmap(R.drawable.ic_launcher_foreground_art)
+            val logo = loadResBitmap(R.drawable.app_logo)
             val logoDim = 16f
             val logoGap = 6f
             val groupW = (if (logo != null) logoDim + logoGap else 0f) + brandW

@@ -298,8 +298,8 @@ enum class AppSectionHeaderStyle {
 @Composable
 fun AppSectionHeader(
     title: String,
-    subtitle: String? = null,
     modifier: Modifier = Modifier,
+    subtitle: String? = null,
     style: AppSectionHeaderStyle = AppSectionHeaderStyle.Standard,
     trailing: (@Composable () -> Unit)? = null
 ) {
@@ -708,13 +708,13 @@ private fun AppIconTileContainer(
 @Composable
 fun AppInsetRow(
     title: String,
+    modifier: Modifier = Modifier,
     subtitle: String? = null,
     icon: ImageVector? = null,
     @DrawableRes drawableRes: Int? = null,
     iconRole: AppIconTileRole = AppIconTileRole.Brand,
     monospacedSubtitle: Boolean = false,
     showsChevron: Boolean = false,
-    modifier: Modifier = Modifier,
     onClick: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
@@ -753,8 +753,8 @@ fun AppInsetRow(
 /** Standard inset-row layout for rows with custom leading or main content. */
 @Composable
 fun AppInsetRowLayout(
-    showsChevron: Boolean = false,
     modifier: Modifier = Modifier,
+    showsChevron: Boolean = false,
     onClick: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,

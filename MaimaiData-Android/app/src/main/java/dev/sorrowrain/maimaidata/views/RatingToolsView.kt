@@ -34,6 +34,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -106,7 +107,7 @@ fun RatingToolsScreen(
     var syncErrorMessage by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
     var b50Preview by remember { mutableStateOf<Best50Renderer.RenderResult?>(null) }
-    var b50PresentationEpoch by remember { mutableStateOf(0) }
+    var b50PresentationEpoch by remember { mutableIntStateOf(0) }
     val (completed, total) = store.b50RenderProgress
     val b50ProgressText = "$completed/$total"
     var isPullRefreshing by remember { mutableStateOf(false) }

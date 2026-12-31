@@ -449,10 +449,10 @@ fun AppLabeledSliderRow(
     value: Int,
     onValueChange: (Int) -> Unit,
     valueRange: IntRange,
+    modifier: Modifier = Modifier,
     isActive: Boolean = true,
     enabled: Boolean = true,
-    accessibilityLabel: String = label,
-    modifier: Modifier = Modifier
+    accessibilityLabel: String = label
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),

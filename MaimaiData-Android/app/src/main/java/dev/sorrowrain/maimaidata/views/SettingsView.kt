@@ -474,7 +474,7 @@ fun AboutScreen(
                             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                         ) {
                             Image(
-                                painter = painterResource(R.drawable.ic_launcher_foreground_art),
+                                painter = painterResource(R.drawable.app_logo),
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier

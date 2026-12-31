@@ -3615,7 +3615,7 @@ class DataStore(context: Context) {
 
     companion object {
         private val SYNC_TIME_FORMATTER: DateTimeFormatter =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.getDefault())
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.ROOT)
 
         private val knownTransitionalCNPlates: Map<String, Pair<String, List<String>>> = mapOf(
             "舞萌DX 2026" to ("彩 · 舞萌DX 2026" to listOf("彩極", "彩将", "彩神", "彩舞舞")),

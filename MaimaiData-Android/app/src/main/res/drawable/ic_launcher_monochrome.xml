@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- The launcher tints the alpha mask. Keep the central star transparent. -->
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,38.4 L67.5,46.2 67.5,61.8 54,69.6 40.5,61.8 40.5,46.2 Z
+            M46,46 C49,48.2 52.4,50.7 54,50.7 C55.6,50.7 59,48.2 62,46
+            C59.8,49 57.3,52.4 57.3,54 C57.3,55.6 59.8,59 62,62
+            C59,59.8 55.6,57.3 54,57.3 C52.4,57.3 49,59.8 46,62
+            C48.2,59 50.7,55.6 50.7,54 C50.7,52.4 48.2,49 46,46 Z" />
+    <path
+        android:strokeColor="#FF000000"
+        android:strokeWidth="2.6"
+        android:pathData="M54,34 L71.32,44 71.32,64 54,74 36.68,64 36.68,44 Z
+            M47,29.48 A25.5,25.5 0,0 1,61,29.48 M72.34,36.29 A25.5,25.5 0,0 1,78.51,47
+            M78.51,61 A25.5,25.5 0,0 1,72.34,71.71 M61,78.52 A25.5,25.5 0,0 1,47,78.52
+            M35.66,71.71 A25.5,25.5 0,0 1,29.49,61 M29.49,47 A25.5,25.5 0,0 1,35.66,36.29" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M23.3,54 L28.5,48.8 33.7,54 28.5,59.2 Z M74.3,54 L79.5,48.8 84.7,54 79.5,59.2 Z
+            M36.75,34.52 L38.65,27.42 45.75,29.32 43.85,36.42 Z
+            M62.25,29.32 L69.35,27.42 71.25,34.52 64.15,36.42 Z
+            M36.75,73.48 L43.85,71.58 45.75,78.68 38.65,80.58 Z
+            M62.25,78.68 L64.15,71.58 71.25,73.48 69.35,80.58 Z" />
+</vector>

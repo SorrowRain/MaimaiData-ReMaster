@@ -221,8 +221,8 @@ fun AppCapsuleLabel(
 @Composable
 fun AppValueBadge(
     text: String,
-    isActive: Boolean = true,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isActive: Boolean = true
 ) {
     val isDark = LocalIsDarkTheme.current
     val shape = RoundedCornerShape(AppTheme.Radius.badge)
@@ -362,9 +362,9 @@ fun DifficultyLevelBadge(
 @Composable
 fun GenreCapsuleTag(
     genre: String,
+    modifier: Modifier = Modifier,
     regularSize: Boolean = false,
-    text: String? = null,
-    modifier: Modifier = Modifier
+    text: String? = null
 ) {
     val isDark = LocalIsDarkTheme.current
     val bg = MaimaiConstants.genreColors(genre).bg
@@ -412,8 +412,8 @@ private fun painterAspectRatio(painter: Painter, fallback: Float): Float {
 @Composable
 fun ChartTypeBadge(
     isDX: Boolean,
-    compact: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val height = if (compact) 13.dp else 15.dp
     val painter = painterResource(MaimaiConstants.chartTypeAsset(isDX, LocalCatalogRegion.current))
@@ -432,9 +432,9 @@ fun ChartTypeBadge(
 @Composable
 fun RecordStatusBadges(
     record: ProberRecord,
+    modifier: Modifier = Modifier,
     regularSize: Boolean = false,
-    region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
-    modifier: Modifier = Modifier
+    region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN
 ) {
     val rankHeight = if (regularSize) 20.dp else 16.dp
     val markHeight = if (regularSize) 22.dp else 18.dp
