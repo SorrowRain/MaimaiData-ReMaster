@@ -87,7 +87,7 @@ def _signature(message: bytes) -> str:
 
 
 def _private_message(kind: str, record: dict) -> bytes:
-    if kind not in {"journal", "freshness", "objects"}:
+    if kind not in {"journal", "freshness", "objects", "observation"}:
         raise ValueError("Unknown catalog record type")
     return b"starfold-private-v1/" + kind.encode() + b"\n" + as_json(record)
 

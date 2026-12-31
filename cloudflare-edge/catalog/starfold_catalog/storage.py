@@ -214,9 +214,11 @@ class Storage:
                     changes[name] = entry
                 if pos % 250 == 0:
                     log.info("Verified %d/%d objects", pos, len(pending))
-        if changes:
-            # Preserve past releases for rollback. A competing writer must
-            # abort this run rather than lose either publisher's checks.
-            self.put(PRIVATE, VALIDATION, _pack_validation(verified | changes, public), "application/gzip",
+        # Keep all existing rollback objects, but do not let proofs for deleted
+        # files accumulate indefinitely. A missing object just re-uploaded may
+        # have the exact same fingerprint and therefore not appear in changes.
+        retained = {name: proof for name, proof in verified.items() if OBJECTS + name in inventory or name in pending}
+        if changes or len(retained) != len(verified):
+            self.put(PRIVATE, VALIDATION, _pack_validation(retained | changes, public), "application/gzip",
                      expected=saved[1] if saved else None)
         return uploaded

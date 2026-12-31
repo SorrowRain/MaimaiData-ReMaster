@@ -26,13 +26,16 @@ LIMIT = 1500
 def prune(r2: Storage, public, *, apply: bool = False) -> dict:
     now = int(time.time())
     head = publish.current(r2, public)
-    if not head.version or not 0 <= now - head.version < publish.MAX_AGE:
-        raise ValueError("Require a verified recent live release before cleanup")
+    if not head.version or head.version > now:
+        raise ValueError("Require a verified live release before cleanup")
+    # Budget failures can outlast a renewal interval. Never advance the garbage
+    # collection watermark beyond the last *committed* version during an outage.
+    cutoff = head.version - GRACE
     # The signed ancestry is the source of truth. Walk a little past the
     # rollback set. The first older version could have stayed live for months.
     journal = {head.version: head}
     child = head
-    while child.version >= now - GRACE and child.record["previous"]:
+    while child.version >= cutoff and child.record["previous"]:
         version = child.record["previous"]
         if type(version) is not int or version >= child.version:
             raise ValueError("Invalid release ancestry")
@@ -50,12 +53,12 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
             keep.add(name)
             indexes[name] = kind, ref
 
-    candidates = []
+    candidates = {}
     for obj in r2.inventory(PUBLIC, OBJECTS):
         name = obj["Key"]
         if (name not in keep and DERIVED.fullmatch(name)
-                and obj["LastModified"].timestamp() < now - GRACE):
-            candidates.append(name)
+                and obj["LastModified"].timestamp() < cutoff):
+            candidates[name] = obj["Size"]
     if any(name.endswith(".zip") for name in candidates):
         def pack(row):
             kind, ref = row
@@ -63,23 +66,33 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
             return OBJECTS + object_name(index["pack"])
         with ThreadPoolExecutor(4) as pool:
             keep.update(pool.map(pack, indexes.values()))
-    garbage = [(PUBLIC, name) for name in candidates if name not in keep]
+    garbage = {(PUBLIC, name): size for name, size in candidates.items() if name not in keep}
     # Uncommitted candidates can exist after a lost CAS. Only remove entries
     # inside the chain we actually walked and past a full day's grace.
     oldest = min(journal)
+    protected = {head.version, head.record["previous"], head.record.get("previousCheckpoint")}
+    stale = now - head.version >= publish.MAX_AGE
     for pattern, prefix in ((RECORD, "releases/"), (CHECKPOINT, "history/v1/")):
-        for key in r2.list_sizes(PRIVATE, prefix):
+        for key, size in r2.list_sizes(PRIVATE, prefix).items():
             match = pattern.fullmatch(key)
             if not match:
                 continue
             version = int(match[1])
+            if stale and pattern is RECORD and version > head.version:
+                raise ValueError("A newer journal exists beyond the stale live release")
+            # A publisher may have lost its connection after switching the
+            # manifest and before deleting an obsolete, ordinary checkpoint.
+            # An archive boundary is permanent, including across shard rotations.
+            if (pattern is CHECKPOINT and version in journal and version not in protected
+                    and version < now - 86400 and journal[version].record["database"]["stats"]["archiveSoon"] == 0):
+                garbage[PRIVATE, key] = size
             # A crash can occur before the journal PUT. All committed
             # checkpoints (including permanently sealed shards) are in
             # the same signed ancestry, irrespective of journal orphans.
             if oldest < version < min(now - 86400, head.version) and version not in journal:
                 if pattern is RECORD:
                     publish.archived(r2, version, public)
-                garbage.append((PRIVATE, key))
+                garbage[PRIVATE, key] = size
     if len(garbage) > LIMIT:
         raise ValueError("Unusually large cleanup plan, review before proceeding")
     if garbage and apply:
@@ -89,5 +102,5 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
             if key == MANIFEST:
                 raise ValueError("Unexpected mutable key")
             r2.client.delete_object(Bucket=bucket, Key=key)
-    return {"version": head.version, "retained": len(journal),
+    return {"version": head.version, "retained": len(journal), "eligibleBytes": sum(garbage.values()),
             "eligible": len(garbage), "deleted": len(garbage) if apply else 0}

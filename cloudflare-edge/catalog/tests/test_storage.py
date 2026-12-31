@@ -73,6 +73,23 @@ class Inventory:
             yield {"Contents": rows[start:start + 1000]}
 
 
+def test_validation_index_drops_collected_objects_but_preserves_restored_bytes(tmp_path, public):
+    client = Inventory()
+    store = ObjectStore(tmp_path)
+    refs = [store.put(str(i).encode(), "json") for i in range(3)]
+    r2 = Storage(client)
+    assert r2.upload(store, refs, public) == 3
+    for ref in refs[:2]:
+        del client.files[PUBLIC, OBJECTS + object_name(ref)]
+    # One missing item is still referenced and must be uploaded and kept.
+    assert r2.upload(store, [refs[0]], public) == 1
+    entries = storage._unpack_validation(client.files[PRIVATE, VALIDATION][0], public)
+    assert entries.keys() == {object_name(refs[0]), object_name(refs[2])}
+    del client.files[PUBLIC, OBJECTS + object_name(refs[2])]
+    assert r2.upload(store, [refs[0]], public) == 0
+    assert storage._unpack_validation(client.files[PRIVATE, VALIDATION][0], public).keys() == {object_name(refs[0])}
+
+
 def test_paged_inventory_reuses_validations_across_releases_and_rollback(tmp_path, public):
     client = Inventory()
     store = ObjectStore(tmp_path)

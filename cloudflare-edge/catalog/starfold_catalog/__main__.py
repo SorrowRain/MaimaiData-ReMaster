@@ -75,6 +75,8 @@ def main():
             print(f"### Catalog {result['version']} ({result['action']})\n", file=summary)
             print(f"Checked {result['objects']} objects, uploaded {result.get('uploaded', 0)}.", file=summary)
             print("Changed feeds — " + (", ".join(result["changedFeeds"]) or "none"), file=summary)
+            if result["clockOnly"]:
+                print("Only a source timestamp changed — " + ", ".join(result["clockOnly"]), file=summary)
             if result["unavailable"]:
                 print("Reused earlier feeds — " + ", ".join(result["unavailable"]), file=summary)
             print("\n| Group | Entries | Thumbnail pack (MiB) |\n|---|---:|---:|", file=summary)

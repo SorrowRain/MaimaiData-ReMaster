@@ -144,15 +144,24 @@ def validate(key: str, data, old=None) -> int:
     def identities(source):
         rows = source[feed.rows] if feed.rows else source
         if key == "stats":
-            if not isinstance(rows, dict) or len(source["diff_data"]) < 20:
+            if (not isinstance(rows, dict) or not isinstance(source.get("diff_data"), dict)
+                    or len(source["diff_data"]) < 20):
                 raise ValueError("Incomplete chart statistics")
-            def measured(entry):
-                fit = entry.get("fit_diff")
-                return type(fit) in (int, float) and math.isfinite(fit) and fit > 0
-
-            if sum(measured(chart) for charts in rows.values() for chart in charts) < 4600:
+            measured = 0
+            usable = set()
+            for song_id, charts in rows.items():
+                for chart in projections.rows(charts, "stats.charts"):
+                    projections.validate_stat(chart)
+                    fit = chart.get("fit_diff")
+                    if fit is not None and fit > 0:
+                        measured += 1
+                        if int(song_id) > 0:
+                            usable.add(song_id)
+            if measured < 4600:
                 raise ValueError("Too few measured charts")
-            return {k for k, charts in rows.items() if int(k) > 0 and any(map(measured, charts))}
+            for level in source["diff_data"].values():
+                projections.validate_stat(level)
+            return usable
         if not isinstance(rows, list):
             raise ValueError(f"{key}: not an array")
         ids = {row[feed.identity] for row in rows}

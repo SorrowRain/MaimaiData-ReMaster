@@ -104,15 +104,20 @@ class World:
 
 
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+def signed_world(tmp_path, monkeypatch):
     w = World(tmp_path)
     monkeypatch.setenv("CATALOG_SIGNING_KEY", w.key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode())
     monkeypatch.setattr(publish.time, "time", lambda: w.now)
-    # The production gates require thousands of records. Only lower that check here.
-    monkeypatch.setattr(feeds, "validate", lambda key, value, old=None: feeds.count(key, value))
     monkeypatch.setattr(resources, "MINIMUMS", dict.fromkeys(resources.KINDS_WITH_FEED, 1))
     return w
+
+
+@pytest.fixture
+def world(signed_world, monkeypatch):
+    # Protocol-only fixtures have tiny feeds. Validation tests use signed_world directly.
+    monkeypatch.setattr(feeds, "validate", lambda key, value, old=None: feeds.count(key, value))
+    return signed_world
 
 
 def test_staging_publication_idempotence_and_signed_rollback(world):
@@ -241,6 +246,13 @@ def test_only_committed_releases_can_be_restored(world, monkeypatch):
     assert world.head().version > orphan
     with pytest.raises(ValueError, match="committed history"):
         world.run(rollback=orphan)
+
+
+@pytest.mark.parametrize("target", [False, True, 0, -42, 1.5])
+def test_invalid_rollback_is_never_a_normal_publish(world, target):
+    with pytest.raises(ValueError, match="rollback version"):
+        world.run(rollback=target)
+    assert not world.r2.client.writes
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
@@ -372,3 +384,27 @@ def test_collector_reaps_uncommitted_checkpoint_only_within_known_history(world,
     monkeypatch.setattr(client, "paginate", list_page)
     assert retention.prune(world.r2, world.key.public_key(), apply=True)["deleted"] == 1
     assert set(client.files) == before - {orphan}
+
+
+def test_only_a_clock_change_reuses_public_data_but_archives_the_exact_response(world):
+    from starfold_catalog import snapshot
+    source = world.input / "dxrating.json"
+    data = world.feeds["dxrating"]
+    source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T16:00:00.000Z"}))
+    world.run(bootstrap=True)
+    initial = world.head()
+    updated = {**data, "updatedAt": "2026-12-31T19:02:44.652817770+00:00"}
+    source.write_bytes(as_json(updated))
+    result = world.run()
+    assert result["action"] == "unchanged" and result["uploaded"] == 0
+    assert result["clockOnly"] == ["dxrating"] and not result["changedFeeds"]
+    assert world.head().version == initial.version
+    path = f"observations/dxrating/{world.now}.json"
+    record = release.open_record("observation", world.r2.require(PRIVATE, path), world.key.public_key())
+    assert snapshot.restore_observation(world.r2, record) == source.read_bytes()
+    # Even unprojected changes must preserve the entire new source snapshot.
+    source.write_bytes(as_json({**updated, "futureField": 99}))
+    result = world.run()
+    assert result["action"] == "published" and result["changedFeeds"] == ["dxrating"]
+    assert not result["clockOnly"]
+    assert snapshot.read_raw(world.r2, "dxrating", world.head().record["sources"]["dxrating"]) == source.read_bytes()

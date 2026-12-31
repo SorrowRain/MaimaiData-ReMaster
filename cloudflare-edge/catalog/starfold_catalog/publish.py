@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import canonical, feeds, history, media, release, resources, snapshot
+from . import canonical, feeds, history, media, projections, release, resources, snapshot
 from .objects import MANIFEST, OBJECTS, ObjectStore, as_json, check, object_name
 from .storage import PRIVATE, PUBLIC, Storage
 
@@ -144,6 +144,22 @@ def _replay(r2: Storage, target: Head) -> tuple[snapshot.Snapshot, dict]:
     return snap, normalized
 
 
+def _live_projection(r2: Storage, head: Head, key: str) -> dict:
+    """A broken live object must not prevent recovery to an intact release."""
+    ref = head.payload["datasets"][key]
+    try:
+        raw = r2.read_object(ref)
+    except ValueError:
+        # Require both the journal's raw digest and the public manifest's
+        # projection digest. A schema change cannot silently alter the baseline.
+        source = snapshot.read_raw(r2, key, head.record["sources"][key])
+        value = feeds.parse(key, source)
+        check(as_json(value), ref)
+        log.warning("Reconstructed live %s projection from verified private source", key)
+        return value
+    return json.loads(raw)
+
+
 def _history(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict, version: int, public,
              rollback: bool) -> dict:
     previous = head.record.get("database")
@@ -183,7 +199,6 @@ def _all_refs(body: dict, indexes: dict) -> dict:
 
 def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict,
               raw: bytes, version: int, public, rollback: int | None, verified_at: dict):
-    snap.backup(r2)
     db = _history(r2, head, snap, normalized, version, public, rollback is not None)
     # Only the preconditioned pointer can authorize a history entry. Merely
     # finding a correctly signed candidate in private storage isn't enough.
@@ -203,11 +218,13 @@ def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict
     _cleanup_history(r2, head)
 
 
-def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool) -> None:
+def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool, checkpoint: bool = True) -> None:
     inventory = r2.list_sizes(PUBLIC, "")
     used = sum(inventory.values()) + sum(r2.list_sizes(PRIVATE, "").values())
     growth = sum(ref["bytes"] for name, ref in refs.items() if OBJECTS + name not in inventory)
-    estimate = used + growth + sum(map(len, snap.changes.values())) + history.MAX_BYTES
+    estimate = used + growth + sum(map(len, snap.changes.values())) + sum(map(len, snap.repairs.values()))
+    if checkpoint:
+        estimate += history.MAX_BYTES
     log.info("Storage in dedicated buckets: %d bytes; upper bound after release: %d", used, estimate)
     if estimate > (RECOVERY_BUDGET if recovery else BUDGET):
         raise ValueError("Storage budget exceeded. Inspect retention before publishing.")
@@ -216,6 +233,8 @@ def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool)
 def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local: Path | None = None,
         supplements: Path | None = None, refresh: tuple[str, str] | None = None,
         rollback: int | None = None, dry_run: bool = False, bootstrap: bool = False, prepared: bool = False) -> dict:
+    if rollback is not None and (type(rollback) is not int or rollback <= 0):
+        raise ValueError("Invalid rollback version")
     head = current(r2, public)
     version = int(time.time())
     if head.version >= version:
@@ -237,14 +256,26 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
         datasets, groups = target.payload["datasets"], target.payload["resources"]
         indexes = resources.load_indexes(r2, groups)
         resources.check_coverage(groups)
-        live_songs = json.loads(r2.read_object(previous["datasets"]["songs"]))
-        feeds.validate("songs", snap.datasets["songs"], live_songs)
+        # Reject a rollback that installed clients would refuse. The historical
+        # all-songs set is allowed to lose newly introduced IDs on rollback only.
+        baseline = {}
+        for key in ("songs", "plate", "zetaraku", "dxrating", "stats", "aliases"):
+            live = _live_projection(r2, head, key)
+            feeds.validate(key, snap.datasets[key], live)
+            if key in ("songs", "aliases"):
+                baseline[key] = live
+        projections.validate_aliases(snap.datasets, baseline)
         verified_at = target.record["verifiedAt"]
     else:
         snap = snapshot.assemble(incoming, head.record.get("sources", {}), r2, version)
         if snap.failures:
             log.warning("Kept the previous verified snapshot for unavailable feeds: %s", ", ".join(snap.failures))
         verified_at, receipt_etag = _checks(r2, head, snap, version, public)
+        baseline = None
+        if head.version and ("songs" in snap.changes or "aliases" in snap.changes):
+            baseline = {key: _live_projection(r2, head, key) if key in snap.changes else snap.datasets[key]
+                        for key in ("songs", "aliases")}
+        projections.validate_aliases(snap.datasets, baseline)
         datasets, normalized = project(store, snap.datasets)
         additions = media.import_local(local, store) if local else {}
         if supplements:
@@ -265,7 +296,9 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
     report = {"previous": head.version, "version": head.version if unchanged else version,
               "datasets": {k: d["count"] for k, d in datasets.items()},
               "images": {k: d["count"] for k, d in groups.items()},
-              "changedFeeds": sorted(snap.changes), "unavailable": snap.failures, "objects": len(refs),
+              "changedFeeds": sorted(snap.changes), "clockOnly": sorted(snap.observations),
+              "archiveRepairs": sorted(snap.repairs),
+              "unavailable": snap.failures, "objects": len(refs),
               "packBytes": {k: idx["pack"]["bytes"] for k, idx in indexes.items()}}
     if dry_run:
         return {**report, "action": "preview"}
@@ -273,8 +306,12 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
         raw = release.sign(body, public)
         renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
         _budget(r2, refs, snap, recovery=bool(rollback) or renewal)
+    elif snap.repairs:
+        _budget(r2, refs, snap, recovery=True, checkpoint=False)
     # A missing object is an error even when the feeds have not changed.
     report["uploaded"] = r2.upload(store, refs.values(), public)
+    snap.backup(r2)
+    snap.save_observations(r2, public, version)
     if unchanged:
         if snap.verified and version - head.version >= 3600:
             proof = release.seal("freshness", {"version": head.version, "verifiedAt": verified_at})

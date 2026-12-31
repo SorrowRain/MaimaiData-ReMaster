@@ -7,14 +7,15 @@ import hashlib
 import json
 import logging
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
 import requests
 
-from . import feeds
+from . import feeds, release
 from .objects import atomic_write, as_json, check
 from .storage import PRIVATE, Storage
 
@@ -72,9 +73,54 @@ def raw_path(key: str, ref: dict) -> str:
     return "raw/" + key + "/" + ref["sha256"] + ".json.gz"
 
 
+def _available_raw(r2: Storage, key: str, ref: dict) -> bytes | None:
+    entry = r2.get(PRIVATE, raw_path(key, ref), feeds.FEED_LIMIT)
+    if entry is None:
+        return None
+    try:
+        return check(unpack(entry[0], feeds.FEED_LIMIT), ref)
+    except (ValueError, gzip.BadGzipFile, EOFError, zlib.error) as exc:
+        raise ValueError(f"Corrupt source archive: {key}") from exc
+
+
 def read_raw(r2: Storage, key: str, ref: dict) -> bytes:
-    data = r2.require(PRIVATE, raw_path(key, ref), feeds.FEED_LIMIT)
-    return check(unpack(data, feeds.FEED_LIMIT), ref)
+    data = _available_raw(r2, key, ref)
+    if data is None:
+        raise ValueError(f"Missing source archive: {key}")
+    return data
+
+
+def _timestamp_patch(key: str, old: dict, new: dict, before: bytes, after: bytes) -> dict | None:
+    """Only collapse a response if replacing its single timestamp reproduces every byte.
+
+    DXRating updates its clock even when no chart or alias changed. Reusing a
+    projection must never discard an unmapped field or change in formatting.
+    """
+    if key != "dxrating":
+        return None
+    start, end = old.get("updatedAt"), new.get("updatedAt")
+    if not all(isinstance(v, str) and 0 < len(v) <= 64 for v in (start, end)):
+        return None
+    token, value = as_json(start), as_json(end)
+    if start == end or before.count(token) != 1 or before.replace(token, value, 1) != after:
+        return None
+    return {"offset": before.index(token), "length": len(token), "updatedAt": end}
+
+
+def restore_observation(r2: Storage, record: dict) -> bytes:
+    base = read_raw(r2, "dxrating", record["base"])
+    offset, length = record["offset"], record["length"]
+    body = base[:offset] + as_json(record["updatedAt"]) + base[offset + length:]
+    return check(body, record["response"])
+
+
+@dataclass
+class _Source:
+    data: dict | list
+    ref: dict
+    change: bytes | None = None
+    repair: bytes | None = None
+    observation: dict | None = None
 
 
 @dataclass
@@ -84,9 +130,19 @@ class Snapshot:
     changes: dict[str, bytes]
     failures: list[str]
     verified: dict[str, int]
+    observations: dict = field(default_factory=dict)
+    repairs: dict[str, bytes] = field(default_factory=dict)
+
+    def save_observations(self, r2: Storage, public, version: int):
+        for name, event in self.observations.items():
+            path = f"observations/{name}/{version}.json"
+            proof = release.seal("observation", event)
+            r2.put(PRIVATE, path, proof, "application/json", immutable=True)
+            if release.open_record("observation", r2.require(PRIVATE, path, 4096), public) != event:
+                raise ValueError("Unverified source observation")
 
     def backup(self, r2: Storage):
-        for key, raw in self.changes.items():
+        for key, raw in (self.changes | self.repairs).items():
             ref = self.sources[key]
             r2.put(PRIVATE, raw_path(key, ref), gzip.compress(raw, compresslevel=6, mtime=0),
                    "application/gzip", immutable=True)
@@ -117,31 +173,47 @@ def assemble(incoming: Path | None, previous: dict, r2: Storage, version: int) -
         if set(failed).intersection(group):
             status.update(dict.fromkeys(group, False))
 
-    def one(key):
+    def one(key: str) -> _Source:
         old_ref = previous.get(key)
-        if status.get(key):
-            path = incoming / f"{key}.json"
-            if not path.is_file() or path.is_symlink() or path.stat().st_size > feeds.FEED_LIMIT:
-                raise ValueError(f"Invalid input: {key}")
-            raw = path.read_bytes()
-        elif old_ref:
-            raw = read_raw(r2, key, old_ref)
-        else:
-            raise ValueError(f"Cannot bootstrap without a valid {key} feed")
+        if not status.get(key):
+            if not old_ref:
+                raise ValueError(f"Cannot bootstrap without a valid {key} feed")
+            data = feeds.parse(key, read_raw(r2, key, old_ref))
+            feeds.validate(key, data)
+            return _Source(data, old_ref)
+
+        path = incoming / f"{key}.json"
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > feeds.FEED_LIMIT:
+            raise ValueError(f"Invalid input: {key}")
+        raw = path.read_bytes()
         data = feeds.parse(key, raw)
         digest = hashlib.sha256(raw).hexdigest()
+        before = _available_raw(r2, key, old_ref) if old_ref else None
         if old_ref and digest == old_ref["sha256"]:
             feeds.validate(key, data)
-            return key, data, old_ref, None
-        old = feeds.parse(key, read_raw(r2, key, old_ref)) if old_ref else None
+            # Only identical fresh bytes can fill an absent signed archive.
+            # Defer the immutable PUT until all checks and dry-run handling finish.
+            repair = check(raw, old_ref) if before is None else None
+            return _Source(data, old_ref, repair=repair)
+        if old_ref and before is None:
+            raise ValueError(f"Missing source archive: {key}")
+        old = feeds.parse(key, before) if old_ref else None
         count = feeds.validate(key, data, old)
-        return key, data, {"sha256": digest, "bytes": len(raw), "count": count, "changedAt": version}, raw
+        ref = {"sha256": digest, "bytes": len(raw), "count": count, "changedAt": version}
+        if old_ref and (patch := _timestamp_patch(key, old, data, before, raw)):
+            event = {**patch, "verifiedAt": started[key], "base": old_ref, "response": ref}
+            return _Source(old, old_ref, observation=event)
+        return _Source(data, ref, change=raw)
 
     snap = Snapshot({}, {}, {}, failed, {k: started[k] for k, ok in status.items() if ok})
     with ThreadPoolExecutor(4) as pool:
-        for key, data, ref, change in pool.map(one, feeds.FEEDS):
-            snap.datasets[key] = data
-            snap.sources[key] = ref
-            if change is not None:
-                snap.changes[key] = change
+        for key, source in zip(feeds.FEEDS, pool.map(one, feeds.FEEDS), strict=True):
+            snap.datasets[key] = source.data
+            snap.sources[key] = source.ref
+            if source.observation is not None:
+                snap.observations[key] = source.observation
+            if source.repair is not None:
+                snap.repairs[key] = source.repair
+            if source.change is not None:
+                snap.changes[key] = source.change
     return snap

@@ -67,14 +67,30 @@ def optional(row: Row, fields: str, expected: type = str) -> None:
             check(type(row[field]) is expected, field)
 
 
+def validate_stat(row: Row) -> None:
+    """Apply the same field checks during collection and normalization."""
+    check(isinstance(row, dict), "stats entry")
+    for field in ("cnt", "fit_diff", "avg", "avg_dx", "std_dev", "achievements"):
+        if row.get(field) is not None:
+            number(row[field], field)
+    if "diff" in row:
+        text(row["diff"], "diff")
+    for field in ("dist", "fc_dist"):
+        if row.get(field) is not None:
+            check(isinstance(row[field], list), field)
+            for value in row[field]:
+                number(value, field)
+
+
 def _positions(indices: list[int], field: str) -> None:
     # Both clients sort, then look up the array by record difficulty. A gap
     # silently moves every following constant and note array to another slot.
     check(len(indices) <= len(DIFFICULTY) and sorted(indices) == list(range(len(indices))), field)
 
 
-def _cn_projection(data: Row) -> tuple[int, int]:
-    count = newest = 0
+def _cn_projection(data: Row) -> tuple[list[int], int]:
+    ids = []
+    newest = 0
     for song in rows(data.get("songs"), "songs"):
         sid = integer(song.get("id"), "songs.id")
         version = integer(song.get("version"), "songs.version")
@@ -86,18 +102,32 @@ def _cn_projection(data: Row) -> tuple[int, int]:
             if charts:
                 indices = [integer(c.get("difficulty"), "difficulty", 0) for c in charts]
                 _positions(indices, f"songs.{sid}.{kind}.difficulty")
-                first.append(charts[indices.index(0)])
+                first.append((record_id(sid, kind), charts[indices.index(0)]))
         utage = rows(diffs.get("utage", []), "difficulties.utage")
         if sid >= 100_000 or utage:
             # LXNSCatalogConverter emits one song for the first Utage entry,
             # including both sides of a buddy. Regular groups would be lost.
             check(bool(utage) and not first, f"songs.{sid}.utage")
-            first = utage[:1]
-        for chart in first:
+            first = [(sid, utage[0])]
+        for numeric_id, chart in first:
             value = chart.get("version")
             newest = max(newest, version if value is None else integer(value, "version"))
-            count += 1
-    return count, newest
+            ids.append(numeric_id)
+    return ids, newest
+
+
+def _alias_matches(data: Row) -> int:
+    # CatalogPolicy.applying counts converted rows, including separate SD/DX
+    # entries. Jacket fallback is for display only, never a canonical identity.
+    by_id = {integer(row.get("song_id"), "aliases.song_id")
+             for row in rows(data["aliases"]["aliases"], "aliases") if row.get("aliases")}
+    ids, _ = _cn_projection(data["songs"])
+    return sum(n in by_id or (n % 10_000 or n) in by_id for n in ids)
+
+
+def validate_aliases(data: Row, old: Row | None = None) -> None:
+    prior = _alias_matches(old) if old is not None else 0
+    _accepts(_alias_matches(data), prior, "aliases.matches")
 
 
 def _regional_count(data: Row, region: str) -> int:
@@ -147,8 +177,10 @@ def _plate_group_count(data: Row) -> int:
             elif 4 in diffs:
                 regular.update(ids)
                 remaster.update(ids)
+            elif regular:
+                remaster.update(ids)
             else:
-                (remaster if regular else regular).update(ids)
+                regular.update(ids)
         if len(regular) > 1:
             groups.add((frozenset(regular), frozenset(remaster)))
     return len(groups)
@@ -204,15 +236,16 @@ def _dx_coverage(data: Row) -> tuple[int, int]:
     return len(mapped), len(historical)
 
 
+def _accepts(count: int, previous: int, field: str) -> None:
+    check(count > 0 and (previous < 100 or count * 2 >= previous), field)
+
+
 def validate_compatibility(key: str, data: Row, old: Row | None = None) -> None:
     """Check the projections consumed by CatalogSync, optionally against the last release."""
-    def accepts(count: int, previous: int, field: str) -> None:
-        check(count > 0 and (previous < 100 or count * 2 >= previous), field)
-
     if key == "songs":
-        count, newest = _cn_projection(data)
-        prior, previous = _cn_projection(old) if old is not None else (0, 0)
-        accepts(count, prior, "songs.converted")
+        ids, newest = _cn_projection(data)
+        prior, previous = _cn_projection(old) if old is not None else ([], 0)
+        _accepts(len(ids), len(prior), "songs.converted")
         versions = rows(data.get("versions"), "songs.versions")
         latest = 0
         for row in versions:
@@ -221,18 +254,21 @@ def validate_compatibility(key: str, data: Row, old: Row | None = None) -> None:
             latest = max(latest, integer(row.get("version"), "songs.versions.version"))
         check(latest > 0 and latest // 500 == newest // 500 >= previous // 500, "songs.converted.version")
     elif key == "zetaraku":
+        optional(data, "updateTime")
         for region in ("jp", "intl"):
             previous = _regional_count(old, region) if old is not None else 0
-            accepts(_regional_count(data, region), previous, f"zetaraku.{region}.converted")
+            _accepts(_regional_count(data, region), previous, f"zetaraku.{region}.converted")
     elif key == "plate":
         previous = _plate_group_count(old) if old is not None else 0
-        accepts(_plate_group_count(data), previous, "plate.groups")
+        _accepts(_plate_group_count(data), previous, "plate.groups")
     elif key == "dxrating":
+        optional(data, "updatedAt")
         mapped, historical = _dx_coverage(data)
         previous, prior_history = _dx_coverage(old) if old is not None else (0, 0)
-        accepts(mapped, previous, "dxrating.idsByKey")
+        _accepts(mapped, previous, "dxrating.idsByKey")
+        # CatalogSync accepts an IDs-only first sync but protects any existing history.
         if prior_history:
-            accepts(historical, prior_history, "dxrating.versionConstantsByKey")
+            _accepts(historical, prior_history, "dxrating.versionConstantsByKey")
 
 
 def record_id(n: int, kind: str) -> int:

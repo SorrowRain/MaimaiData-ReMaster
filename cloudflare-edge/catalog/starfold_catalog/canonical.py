@@ -16,7 +16,7 @@ from typing import Any
 
 from .projections import (
     COLLECTIONS, KINDS, REQUIRED, Entry, Row, Slot, check, decimal_id, entries,
-    integer, note_counts, number, optional, record_id, rows, text, validate_compatibility,
+    integer, note_counts, number, optional, record_id, rows, text, validate_compatibility, validate_stat,
 )
 
 
@@ -255,21 +255,8 @@ def _fitting(data: Row, links: Row) -> Row:
     check(isinstance(stats.get("charts"), dict) and isinstance(levels, dict), "stats")
     result = {"schemaVersion": 1, "charts": {}, "levels": levels, "slots": {}, "unmatched": {}}
 
-    def validate(row: Row) -> None:
-        check(isinstance(row, dict), "stats entry")
-        for field in ("cnt", "fit_diff", "avg", "avg_dx", "std_dev", "achievements"):
-            if row.get(field) is not None:
-                number(row[field], field)
-        if "diff" in row:
-            text(row["diff"], "diff")
-        for field in ("dist", "fc_dist"):
-            if row.get(field) is not None:
-                check(isinstance(row[field], list), field)
-                for v in row[field]:
-                    number(v, field)
-
     for row in levels.values():
-        validate(row)
+        validate_stat(row)
     # Both Diving Fish feeds use the same raw positions, including the two
     # sides of a buddy. Use chart IDs directly so no other source can claim
     # a stat based on a reused game number or a missing slot.
@@ -282,7 +269,7 @@ def _fitting(data: Row, links: Row) -> Row:
         for i, row in enumerate(values):
             if not row:  # trailing {} is an absent slot, never a zero-valued stat
                 continue
-            validate(row)
+            validate_stat(row)
             if i < len(cids):
                 key = links["sheets"][f"music:{cids[i]}"]
                 result["charts"][key] = row
