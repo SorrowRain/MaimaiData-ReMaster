@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from PIL import Image
 
-from starfold_catalog import feeds, media, release, resources, stage
+from starfold_catalog import feeds, media, release, resources, snapshot, stage
 from starfold_catalog.objects import ObjectStore, as_json
 
 
@@ -26,13 +26,14 @@ def edge(tmp_path, monkeypatch):
     monkeypatch.setattr(release, "_signature", lambda data: base64.b64encode(
         key.sign(data, ec.ECDSA(hashes.SHA256()))).decode())
     monkeypatch.setattr(resources, "MINIMUMS", dict.fromkeys(resources.KINDS_WITH_FEED, 1))
-    monkeypatch.setattr(feeds, "validate", lambda key, data: feeds.count(key, data))
+    monkeypatch.setattr(feeds, "validate", lambda key, data, old=None: feeds.count(key, data))
     monkeypatch.setattr(stage.time, "time", lambda: 1800000000)
     monkeypatch.setattr(resources.time, "sleep", lambda _: None)
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     data = {
         "songs": {"songs": [{"id": 10008}]}, "songs-all": {"songs": [{"id": 8}]},
         "music": [{"id": "8"}], "zetaraku": {"songs": [{"imageName": "a" * 64 + ".png"}]},
+        "dxrating": {"songs": [{"id": "8"}], "versions": []},
         **{kind: {kind + "s": [{"id": 1}]} for kind in ("icon", "frame", "plate")},
     }
     objects = ObjectStore(tmp_path / "edge")
@@ -56,7 +57,7 @@ def edge(tmp_path, monkeypatch):
             return e.raw, None
         if url.startswith(release.ROOT + "objects/"):
             return (objects.directory / url.split("/")[-1]).read_bytes(), None
-        assert url.startswith("https://assets2.lxns.net/maimai/")
+        assert url.startswith(("https://assets2.lxns.net/maimai/", feeds.ZETA + "img/cover/"))
         return image("blue", "JPEG"), None
 
     monkeypatch.setattr(feeds, "download", download)
@@ -106,6 +107,75 @@ def test_failed_pair_freezes_both_and_no_unchanged_download(edge, monkeypatch):
     assert stage.load(e.store, e.data, e.previous, None) == {}
 
 
+@pytest.mark.parametrize("failed", ["dxrating", "music", "songs", "songs-all", "icon"])
+def test_publisher_freezes_only_failed_sources_after_successful_artwork(edge, monkeypatch, failed):
+    e = edge
+    cover = "b" * 64 + ".png"
+    e.data["zetaraku"]["songs"].append({"imageName": cover})
+    e.data["songs"]["songs"].append({"id": 9})
+    e.data["music"].append({"id": "9"})
+    e.data["songs-all"]["songs"].append({"id": 10})
+    e.data["icon"]["icons"].append({"id": 2})
+    # The artwork job does not fetch DXRating. It cannot predict a later failure.
+    collect(e, {k: True for k in e.data if k != "dxrating"})
+    offline(monkeypatch)
+
+    # Use the original synthetic public bytes as the publisher's raw backups.
+    monkeypatch.setattr(feeds, "FEEDS", {k: feeds.FEEDS[k] for k in e.data})
+    monkeypatch.setattr(snapshot, "_available_raw", lambda r2, key, ref: r2.read_object(ref))
+    status = {k: k != failed for k in e.data}
+    (e.incoming / "fetch-status.json").write_bytes(as_json(status))
+    (e.incoming / "fetch-started.json").write_bytes(as_json({k: 1800000000 for k in e.data if status[k]}))
+    (e.incoming / "dxrating.json").write_bytes(as_json(e.data["dxrating"]))
+    snap = snapshot.assemble(e.incoming, e.body["payload"]["datasets"], e.r2, 1800000001)
+    assert snap.failures == [failed]
+    with pytest.raises(ValueError, match="targets"):
+        stage.load(e.store, snap.datasets, e.previous, None)
+    updates = stage.load(e.store, snap.datasets, e.previous, None, failures=snap.failures)
+    expected = {"jacket": {"9", "10"}, "icon": {"2"}, "overseas": {cover}}
+    if failed in ("music", "songs"):
+        expected["jacket"].remove("9")
+    elif failed == "songs-all":
+        expected["jacket"].remove("10")
+    else:
+        del expected["overseas" if failed == "dxrating" else "icon"]
+    assert {kind: set(items) for kind, items in updates.items()} == expected
+    refs, indexes = resources.build(e.store, e.r2, snap.datasets, e.previous, updates, offline=True)
+    assert {kind for kind in refs if refs[kind] != e.previous[kind]} == expected.keys()
+    assert {kind: set(index["items"]) for kind, index in indexes.items()} == resources.identities(snap.datasets)
+
+
+def test_frozen_feed_does_not_authorize_other_targets_or_bypass_index_checks(edge, monkeypatch):
+    e = edge
+    e.data["icon"]["icons"].append({"id": 2})
+    collect(e, {"icon": True})
+    e.data["icon"]["icons"].pop()
+    offline(monkeypatch)
+    with pytest.raises(ValueError, match="targets"):
+        stage.load(e.store, e.data, e.previous, None, failures=["dxrating"])
+    with monkeypatch.context() as patch:
+        patch.setattr(resources, "IMAGE_BUDGET", 0)
+        with pytest.raises(ValueError, match="targets"):
+            stage.load(e.store, e.data, e.previous, None, failures=["icon"])
+    doc = json.loads(e.marker.read_bytes())
+    e.marker.write_bytes(as_json(doc | {"failures": ["icon"]}))
+    with pytest.raises(ValueError, match="stale"):
+        stage.load(e.store, e.data, e.previous, None)
+    extra = doc["additions"]["icon"]["2"]
+    e.marker.write_bytes(as_json(doc | {"additions": {"icon": {"02": extra}}}))
+    with pytest.raises(ValueError, match="targets"):
+        stage.load(e.store, e.data, e.previous, None, failures=["icon"])
+    doc["refresh"] = ["icon", "2"]
+    e.marker.write_bytes(as_json(doc))
+    with pytest.raises(ValueError, match="targets"):
+        stage.load(e.store, e.data, e.previous, ("icon", "2"), failures=["icon"])
+    doc["refresh"] = None
+    e.marker.write_bytes(as_json(doc))
+    e.store.path(e.previous["icon"]).write_bytes(b"{}")
+    with pytest.raises(ValueError, match="integrity"):
+        stage.load(e.store, e.data, e.previous, None, failures=["icon"])
+
+
 def test_refresh_must_be_requested_and_must_be_consumed(edge, monkeypatch):
     e = edge
     target = ("jacket", "8")
@@ -123,6 +193,11 @@ def test_refresh_must_be_requested_and_must_be_consumed(edge, monkeypatch):
     e.marker.write_bytes(as_json(doc))
     with pytest.raises(ValueError, match="replace"):
         stage.load(e.store, e.data, e.previous, None)
+    # A previously indexed supplemental ID can be absent from current datasets.
+    e.data["songs"]["songs"] = e.data["songs-all"]["songs"] = [{"id": 9}]
+    e.data["music"] = [{"id": "9"}]
+    with pytest.raises(ValueError, match="replace"):
+        stage.load(e.store, e.data, e.previous, None, failures=["music"])
 
 
 def test_expiry_and_recovery_still_require_the_current_resource_graph(edge, monkeypatch):

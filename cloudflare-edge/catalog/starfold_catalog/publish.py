@@ -23,6 +23,10 @@ RECOVERY_BUDGET = 8_500_000_000
 ROLLBACK_AGE = 45 * 86400
 FRESHNESS_PATH = "validation/v1/sources.json"
 MAX_RECEIPT_BYTES = 64 * 1024
+MAX_JOURNAL_BYTES = 2 * 1024**2
+# A release can repair a lost replay baseline and write a new checkpoint.
+# Neither overwrites nor later garbage collection are counted as free space.
+MAX_RELEASE_GROWTH = 2 * history.MAX_BYTES + MAX_JOURNAL_BYTES + release.MAX_MANIFEST
 MAX_AGE = 7 * 86400
 NORMALIZED = {"catalog": "songs", "fitting": "charts", "collections": "items", "links": "sources", "game": "metadata"}
 
@@ -49,7 +53,7 @@ def record_path(version: int) -> str:
 
 
 def archived(r2: Storage, version: int, public) -> Head:
-    record = release.open_record("journal", r2.require(PRIVATE, record_path(version), 2 * 1024**2), public)
+    record = release.open_record("journal", r2.require(PRIVATE, record_path(version), MAX_JOURNAL_BYTES), public)
     body = release.verify(as_json(record["envelope"]), public)
     if body["configVersion"] != version:
         raise ValueError("Archive reference mismatch")
@@ -108,6 +112,13 @@ def _history_key(version: int) -> str:
     return f"history/v1/{version}.sqlite.gz"
 
 
+def _pack_checkpoint(data: bytes) -> bytes:
+    packed = gzip.compress(data, compresslevel=3, mtime=0)
+    if len(packed) > history.MAX_BYTES:
+        raise ValueError("Oversized checkpoint")
+    return packed
+
+
 def _restore(r2: Storage, head: Head, db: Path, public):
     previous = head.record["database"]
     backup = r2.get(PRIVATE, _history_key(head.version), history.MAX_BYTES)
@@ -131,7 +142,7 @@ def _restore(r2: Storage, head: Head, db: Path, public):
         raise ValueError("Failed to reconstruct the last committed history")
     recovered = db.read_bytes()
     if hashlib.sha256(recovered).hexdigest() == previous["sha256"]:
-        r2.put(PRIVATE, _history_key(head.version), gzip.compress(recovered, compresslevel=3, mtime=0),
+        r2.put(PRIVATE, _history_key(head.version), _pack_checkpoint(recovered),
                "application/gzip", expected=backup[1] if backup else None)
     log.warning("Recovered database at version %s from signed records", head.version)
 
@@ -172,7 +183,7 @@ def _history(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict,
         log.info("History: %s", summary)
         raw = db.read_bytes()
     key = _history_key(version)
-    packed = gzip.compress(raw, compresslevel=3, mtime=0)
+    packed = _pack_checkpoint(raw)
     r2.put(PRIVATE, key, packed, "application/gzip", immutable=True)
     ref = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "stats": summary}
     check(snapshot.unpack(r2.require(PRIVATE, key, len(packed)), history.MAX_BYTES), ref)
@@ -210,7 +221,10 @@ def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict
               "verifiedAt": verified_at}
     if head.version and not head.record["database"]["stats"]["archiveSoon"]:
         record["previousCheckpoint"] = head.version
-    r2.put(PRIVATE, record_path(version), release.seal("journal", record), "application/json", immutable=True)
+    journal = release.seal("journal", record)
+    if len(journal) > MAX_JOURNAL_BYTES:
+        raise ValueError("Oversized release journal")
+    r2.put(PRIVATE, record_path(version), journal, "application/json", immutable=True)
     if archived(r2, version, public).record != record:
         raise ValueError("Unverified backup")
     r2.put(PUBLIC, MANIFEST, raw, "application/json", expected=head.etag)
@@ -220,19 +234,22 @@ def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict
 
 
 def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool, checkpoint: bool,
-            receipt: bool) -> None:
+            receipt: bool) -> int:
+    """Return net space available to replace the private validation index."""
     inventory = r2.list_sizes(PUBLIC, "")
     used = sum(inventory.values()) + sum(r2.list_sizes(PRIVATE, "").values())
     growth = sum(ref["bytes"] for name, ref in refs.items() if OBJECTS + name not in inventory)
-    estimate = used + growth + sum(map(len, snap.changes.values())) + sum(map(len, snap.repairs.values()))
+    estimate = used + growth + sum(map(len, snap.archives.values()))
     estimate += snapshot.MAX_OBSERVATION_BYTES * len(snap.observations)
     if receipt:
         estimate += MAX_RECEIPT_BYTES
     if checkpoint:
-        estimate += history.MAX_BYTES
-    log.info("Storage in dedicated buckets: %d bytes; upper bound after release: %d", used, estimate)
-    if estimate > (RECOVERY_BUDGET if recovery else BUDGET):
+        estimate += MAX_RELEASE_GROWTH
+    headroom = (RECOVERY_BUDGET if recovery else BUDGET) - estimate
+    log.info("Storage in dedicated buckets: %d bytes; headroom for validation index: %d", used, headroom)
+    if headroom < 0:
         raise ValueError("Storage budget exceeded. Inspect retention before publishing.")
+    return headroom
 
 
 def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local: Path | None = None,
@@ -290,7 +307,7 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
         prior = previous.get("resources", {})
         if prepared:
             from . import stage
-            additions = stage.load(store, snap.datasets, prior, refresh)
+            additions = stage.load(store, snap.datasets, prior, refresh, failures=snap.failures)
         groups, indexes = resources.build(store, r2, snap.datasets, prior, additions, refresh=refresh,
                                            offline=prepared)
 
@@ -311,9 +328,10 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
     if not unchanged:
         raw = release.sign(body, public)
     renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
-    _budget(r2, refs, snap, recovery=bool(rollback) or renewal, checkpoint=not unchanged, receipt=write_receipt)
+    headroom = _budget(r2, refs, snap, recovery=bool(rollback) or renewal, checkpoint=not unchanged,
+                       receipt=write_receipt)
     # A missing object is an error even when the feeds have not changed.
-    report["uploaded"] = r2.upload(store, refs.values(), public)
+    report["uploaded"] = r2.upload(store, refs.values(), public, validation_headroom=headroom)
     snap.backup(r2)
     snap.save_observations(r2, public, version)
     if unchanged:

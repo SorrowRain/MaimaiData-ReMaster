@@ -90,6 +90,27 @@ def test_validation_index_drops_collected_objects_but_preserves_restored_bytes(t
     assert storage._unpack_validation(client.files[PRIVATE, VALIDATION][0], public).keys() == {object_name(refs[0])}
 
 
+def test_preflight_charges_only_net_validation_growth_before_any_put(tmp_path, public):
+    client = Inventory()
+    store = ObjectStore(tmp_path)
+    refs = [store.put(str(i).encode(), "json") for i in range(82)]
+    r2 = Storage(client)
+    for ref in refs[:40]:
+        seed(client, ref, store.read(ref))
+    with pytest.raises(ValueError, match="Storage budget"):
+        r2.upload(store, refs[:41], public, validation_headroom=1)
+    assert not client.writes
+    assert r2.upload(store, refs[:41], public) == 1
+    assert len(client.files[PRIVATE, VALIDATION][0]) > 512
+    # A full second copy cannot fit, but replacing the old index can.
+    assert r2.upload(store, refs[:42], public, validation_headroom=512) == 1
+    client.writes.clear()
+    assert r2.upload(store, refs[:42], public, validation_headroom=0) == 0
+    with pytest.raises(ValueError, match="Storage budget"):
+        r2.upload(store, refs, public, validation_headroom=0)
+    assert not client.writes
+
+
 def test_paged_inventory_reuses_validations_across_releases_and_rollback(tmp_path, public):
     client = Inventory()
     store = ObjectStore(tmp_path)

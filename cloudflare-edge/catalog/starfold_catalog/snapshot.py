@@ -8,8 +8,10 @@ import json
 import logging
 import time
 import zlib
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 from io import BytesIO
 from pathlib import Path
 
@@ -21,6 +23,15 @@ from .storage import PRIVATE, Storage
 
 log = logging.getLogger(__name__)
 MAX_OBSERVATION_BYTES = 4096
+
+
+def frozen_sources(failures: Iterable[str]) -> set[str]:
+    """Coupled providers must advance together. The songs-all archive is independent."""
+    frozen = set(failures)
+    for pair in (("zetaraku", "dxrating"), ("songs", "music")):
+        if not frozen.isdisjoint(pair):
+            frozen.update(pair)
+    return frozen
 
 
 def _download_one(key: str, directory: Path) -> bool:
@@ -144,11 +155,16 @@ class Snapshot:
             if release.open_record("observation", r2.require(PRIVATE, path, MAX_OBSERVATION_BYTES), public) != event:
                 raise ValueError("Unverified source observation")
 
+    @cached_property
+    def archives(self) -> dict[str, bytes]:
+        """Budget and upload the same gzip bytes, even for tiny or incompressible inputs."""
+        return {key: gzip.compress(raw, compresslevel=6, mtime=0)
+                for key, raw in (self.changes | self.repairs).items()}
+
     def backup(self, r2: Storage):
-        for key, raw in (self.changes | self.repairs).items():
+        for key, packed in self.archives.items():
             ref = self.sources[key]
-            r2.put(PRIVATE, raw_path(key, ref), gzip.compress(raw, compresslevel=6, mtime=0),
-                   "application/gzip", immutable=True)
+            r2.put(PRIVATE, raw_path(key, ref), packed, "application/gzip", immutable=True)
             read_raw(r2, key, ref)
 
 
@@ -171,10 +187,7 @@ def assemble(incoming: Path | None, previous: dict, r2: Storage, version: int) -
             status = dict.fromkeys(feeds.FEEDS, True)
             started = {k: min(version, int((incoming / f"{k}.json").stat().st_mtime)) for k in status}
     failed = [k for k, ok in status.items() if not ok]
-    # Coupled providers must advance together. Other groups may safely advance independently.
-    for group in (("zetaraku", "dxrating"), ("songs", "music")):
-        if set(failed).intersection(group):
-            status.update(dict.fromkeys(group, False))
+    status.update(dict.fromkeys(frozen_sources(failed), False))
 
     def one(key: str) -> _Source:
         old_ref = previous.get(key)

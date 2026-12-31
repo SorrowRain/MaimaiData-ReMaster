@@ -35,7 +35,7 @@ def test_budget_failure_does_not_lock_out_collection_after_a_week(world, monkeyp
     client.files[unused] = b"x" * 256_000, "unused"
     _timestamps(world, monkeypatch, head.version - retention.GRACE - 1)
     monkeypatch.setattr(client, "delete_object", lambda Bucket, Key: client.files.pop((Bucket, Key)))
-    limit = sum(len(v[0]) for v in client.files.values()) + history.MAX_BYTES - 1
+    limit = sum(len(v[0]) for v in client.files.values()) + publish.MAX_RELEASE_GROWTH - 1
     monkeypatch.setattr(publish, "BUDGET", limit)
     _change(world, "new")
     with pytest.raises(ValueError, match="Storage budget"):
