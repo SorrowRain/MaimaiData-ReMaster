@@ -1,0 +1,284 @@
+"""Stage validated data, persist history, then switch a single signed pointer."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import logging
+import time
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import canonical, feeds, history, media, release, resources, snapshot
+from .objects import MANIFEST, OBJECTS, ObjectStore, as_json, check, object_name
+from .storage import PRIVATE, PUBLIC, Storage
+
+log = logging.getLogger(__name__)
+# Leave margin below the account-wide free allowance, including the unrelated application bucket.
+BUDGET = 7_500_000_000
+RECOVERY_BUDGET = 8_500_000_000
+ROLLBACK_AGE = 45 * 86400
+FRESHNESS_PATH = "validation/v1/sources.json"
+MAX_AGE = 7 * 86400
+NORMALIZED = {"catalog": "songs", "fitting": "charts", "collections": "items", "links": "sources", "game": "metadata"}
+
+
+@dataclass
+class Head:
+    body: dict
+    record: dict
+    etag: str | None = None
+
+    @property
+    def version(self) -> int:
+        return self.body.get("configVersion", 0)
+
+    @property
+    def payload(self) -> dict:
+        return self.body.get("payload", {})
+
+
+def record_path(version: int) -> str:
+    if type(version) is not int or version <= 0:
+        raise ValueError("Invalid release number")
+    return f"releases/{version}.json"
+
+
+def archived(r2: Storage, version: int, public) -> Head:
+    record = release.open_record("journal", r2.require(PRIVATE, record_path(version), 2 * 1024**2), public)
+    body = release.verify(as_json(record["envelope"]), public)
+    if body["configVersion"] != version:
+        raise ValueError("Archive reference mismatch")
+    return Head(body, record)
+
+
+def current(r2: Storage, public) -> Head:
+    live = r2.get(PUBLIC, MANIFEST, release.MAX_MANIFEST)
+    if not live:
+        return Head({}, {})
+    raw, etag = live
+    body = release.verify(raw, public)
+    head = archived(r2, body["configVersion"], public)
+    if head.body != body:
+        raise ValueError("Published pointer disagrees with the private release record")
+    head.etag = etag
+    return head
+
+
+def _checks(r2: Storage, head: Head, snap: snapshot.Snapshot, version: int, public) -> tuple[dict, str | None]:
+    """Record actual successes even on runs which do not change public bytes.
+
+    A new package, re-sign or a still working unrelated source must never advance
+    the clock of a failing source. Only the live head may use this receipt.
+    """
+    checked = dict(head.record.get("verifiedAt", {}))
+    receipt = r2.get(PRIVATE, FRESHNESS_PATH, 64 * 1024)
+    if receipt:
+        recent = release.open_record("freshness", receipt[0], public)
+        if recent["version"] == head.version:
+            for key, when in recent["verifiedAt"].items():
+                checked[key] = max(checked.get(key, 0), when)
+    for key, observed in snap.verified.items():
+        if observed < checked.get(key, 0):
+            raise ValueError(f"Refusing stale collection for {key}")
+        checked[key] = observed
+    stale = [key for key in feeds.FEEDS if not 0 <= version - checked.get(key, 0) < MAX_AGE]
+    if stale:
+        raise ValueError("Stale sources require a successful full refresh: " + ", ".join(stale))
+    return checked, receipt[1] if receipt else None
+
+
+def project(store: ObjectStore, datasets: dict) -> tuple[dict, dict]:
+    normalized = canonical.build(datasets)
+    refs = {}
+    for key, value in (datasets | normalized).items():
+        count = feeds.count(key, value) if key in feeds.FEEDS else len(value[NORMALIZED[key]])
+        refs[key] = {**store.put(as_json(value), "json"), "count": count}
+        log.info("Projection %s: %d rows, %d bytes", key, count, refs[key]["bytes"])
+    return refs, normalized
+
+
+def _history_key(version: int) -> str:
+    if type(version) is not int or version < 1:
+        raise ValueError("Invalid history revision")
+    return f"history/v1/{version}.sqlite.gz"
+
+
+def _restore(r2: Storage, head: Head, db: Path, public):
+    previous = head.record["database"]
+    backup = r2.get(PRIVATE, _history_key(head.version), history.MAX_BYTES)
+    if backup:
+        try:
+            db.write_bytes(check(snapshot.unpack(backup[0], history.MAX_BYTES), previous))
+            return
+        except (ValueError, gzip.BadGzipFile, EOFError, zlib.error):
+            log.warning("Checkpoint failed integrity check, replaying verified inputs")
+    # Checkpoints are expendable. Replay the last committed snapshot on the
+    # retained previous database, or on an empty database at a shard boundary.
+    base = head.record.get("previousCheckpoint")
+    if base:
+        prior = archived(r2, base, public)
+        raw = r2.require(PRIVATE, _history_key(base), history.MAX_BYTES)
+        db.write_bytes(check(snapshot.unpack(raw, history.MAX_BYTES), prior.record["database"]))
+    data, normalized = _replay(r2, head)
+    summary = history.update(db, data.datasets, normalized, head.version,
+                             rollback=head.record["rollbackOf"] is not None)
+    if any(summary[k] != previous["stats"][k] for k in ("current", "version", "added", "changed", "removed")):
+        raise ValueError("Failed to reconstruct the last committed history")
+    recovered = db.read_bytes()
+    if hashlib.sha256(recovered).hexdigest() == previous["sha256"]:
+        r2.put(PRIVATE, _history_key(head.version), gzip.compress(recovered, compresslevel=3, mtime=0),
+               "application/gzip", expected=backup[1] if backup else None)
+    log.warning("Recovered database at version %s from signed records", head.version)
+
+
+def _replay(r2: Storage, target: Head) -> tuple[snapshot.Snapshot, dict]:
+    snap = snapshot.assemble(None, target.record["sources"], r2, target.version)
+    datasets = target.payload["datasets"]
+    for name, value in snap.datasets.items():
+        check(as_json(value), datasets[name])
+    normalized = {key: json.loads(r2.read_object(datasets[key])) for key in NORMALIZED}
+    return snap, normalized
+
+
+def _history(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict, version: int, public,
+             rollback: bool) -> dict:
+    previous = head.record.get("database")
+    with TemporaryDirectory() as folder:
+        db = Path(folder) / "catalog.sqlite"
+        if previous and not previous["stats"]["archiveSoon"]:
+            _restore(r2, head, db, public)
+        summary = history.update(db, snap.datasets, normalized, version, rollback=rollback)
+        log.info("History: %s", summary)
+        raw = db.read_bytes()
+    key = _history_key(version)
+    packed = gzip.compress(raw, compresslevel=3, mtime=0)
+    r2.put(PRIVATE, key, packed, "application/gzip", immutable=True)
+    ref = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "stats": summary}
+    check(snapshot.unpack(r2.require(PRIVATE, key, len(packed)), history.MAX_BYTES), ref)
+    return ref
+
+
+def _cleanup_history(r2: Storage, head: Head) -> None:
+    # Keep the last two full checkpoints and every sealed shard. The release
+    # graph and the individual raw snapshots are retained for reconstruction.
+    obsolete = head.record.get("previousCheckpoint")
+    if obsolete and obsolete < head.version:
+        r2.client.delete_object(Bucket=PRIVATE, Key=_history_key(obsolete))
+
+
+def _all_refs(body: dict, indexes: dict) -> dict:
+    refs = {}
+    payload = body["payload"]
+    for ref in (*payload["datasets"].values(), *payload["resources"].values(), *resources.references(indexes)):
+        name = object_name(ref)
+        if name in refs and refs[name]["bytes"] != ref["bytes"]:
+            raise ValueError("Conflicting references")
+        refs[name] = ref
+    return refs
+
+
+def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict,
+              raw: bytes, version: int, public, rollback: int | None, verified_at: dict):
+    snap.backup(r2)
+    db = _history(r2, head, snap, normalized, version, public, rollback is not None)
+    # Only the preconditioned pointer can authorize a history entry. Merely
+    # finding a correctly signed candidate in private storage isn't enough.
+    committed = [v for v in [head.version, *head.record.get("committed", [])]
+                 if v > 0 and version - v <= ROLLBACK_AGE]
+    record = {"envelope": json.loads(raw), "sources": snap.sources, "database": db,
+              "previous": head.version, "rollbackOf": rollback, "committed": committed,
+              "verifiedAt": verified_at}
+    if head.version and not head.record["database"]["stats"]["archiveSoon"]:
+        record["previousCheckpoint"] = head.version
+    r2.put(PRIVATE, record_path(version), release.seal("journal", record), "application/json", immutable=True)
+    if archived(r2, version, public).record != record:
+        raise ValueError("Unverified backup")
+    r2.put(PUBLIC, MANIFEST, raw, "application/json", expected=head.etag)
+    if r2.require(PUBLIC, MANIFEST, release.MAX_MANIFEST) != raw:
+        raise ValueError("Could not confirm active release")
+    _cleanup_history(r2, head)
+
+
+def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool) -> None:
+    inventory = r2.list_sizes(PUBLIC, "")
+    used = sum(inventory.values()) + sum(r2.list_sizes(PRIVATE, "").values())
+    growth = sum(ref["bytes"] for name, ref in refs.items() if OBJECTS + name not in inventory)
+    estimate = used + growth + sum(map(len, snap.changes.values())) + history.MAX_BYTES
+    log.info("Storage in dedicated buckets: %d bytes; upper bound after release: %d", used, estimate)
+    if estimate > (RECOVERY_BUDGET if recovery else BUDGET):
+        raise ValueError("Storage budget exceeded. Inspect retention before publishing.")
+
+
+def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local: Path | None = None,
+        supplements: Path | None = None, refresh: tuple[str, str] | None = None,
+        rollback: int | None = None, dry_run: bool = False, bootstrap: bool = False, prepared: bool = False) -> dict:
+    head = current(r2, public)
+    version = int(time.time())
+    if head.version >= version:
+        raise ValueError("Refusing to reuse or regress the active timestamp")
+    if not head.version and not (bootstrap and local and incoming):
+        raise ValueError("No signed head: a first release needs an explicit local bootstrap")
+    if head.version and bootstrap:
+        raise ValueError("Bootstrap is only allowed for an empty catalog")
+    if prepared and (local or supplements or bootstrap or rollback):
+        raise ValueError("Unexpected inputs for staged media")
+    previous = head.payload
+    if rollback:
+        if rollback >= head.version or any((incoming, local, supplements, refresh)):
+            raise ValueError("Rollback must point to a previous release without new inputs")
+        if rollback not in head.record["committed"] or version - rollback > ROLLBACK_AGE:
+            raise ValueError("Rollback target outside committed history")
+        target = archived(r2, rollback, public)
+        snap, normalized = _replay(r2, target)
+        datasets, groups = target.payload["datasets"], target.payload["resources"]
+        indexes = resources.load_indexes(r2, groups)
+        resources.check_coverage(groups)
+        live_songs = json.loads(r2.read_object(previous["datasets"]["songs"]))
+        feeds.validate("songs", snap.datasets["songs"], live_songs)
+        verified_at = target.record["verifiedAt"]
+    else:
+        snap = snapshot.assemble(incoming, head.record.get("sources", {}), r2, version)
+        if snap.failures:
+            log.warning("Kept the previous verified snapshot for unavailable feeds: %s", ", ".join(snap.failures))
+        verified_at, receipt_etag = _checks(r2, head, snap, version, public)
+        datasets, normalized = project(store, snap.datasets)
+        additions = media.import_local(local, store) if local else {}
+        if supplements:
+            updates = resources.import_supplements(supplements, resources.identities(snap.datasets), store)
+            for kind, items in updates.items():
+                additions.setdefault(kind, {}).update(items)
+        prior = previous.get("resources", {})
+        if prepared:
+            from . import stage
+            additions = stage.load(store, snap.datasets, prior, refresh)
+        groups, indexes = resources.build(store, r2, snap.datasets, prior, additions, refresh=refresh,
+                                           offline=prepared)
+
+    body = release.unsigned(version, datasets, groups, verified_at=verified_at)
+    refs = _all_refs(body, indexes)
+    unchanged = ("verifiedAt" in previous and datasets == previous.get("datasets") and groups == previous.get("resources")
+                 and not snap.changes and not rollback and version < head.version + 7 * 86400)
+    report = {"previous": head.version, "version": head.version if unchanged else version,
+              "datasets": {k: d["count"] for k, d in datasets.items()},
+              "images": {k: d["count"] for k, d in groups.items()},
+              "changedFeeds": sorted(snap.changes), "unavailable": snap.failures, "objects": len(refs),
+              "packBytes": {k: idx["pack"]["bytes"] for k, idx in indexes.items()}}
+    if dry_run:
+        return {**report, "action": "preview"}
+    if not unchanged:
+        raw = release.sign(body, public)
+        renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
+        _budget(r2, refs, snap, recovery=bool(rollback) or renewal)
+    # A missing object is an error even when the feeds have not changed.
+    report["uploaded"] = r2.upload(store, refs.values(), public)
+    if unchanged:
+        if snap.verified and version - head.version >= 3600:
+            proof = release.seal("freshness", {"version": head.version, "verifiedAt": verified_at})
+            r2.put(PRIVATE, FRESHNESS_PATH, proof, "application/json", expected=receipt_etag)
+        return {**report, "action": "unchanged"}
+    _activate(r2, head, snap, normalized, raw, version, public, rollback, verified_at)
+    return {**report, "action": "rollback" if rollback else "published"}

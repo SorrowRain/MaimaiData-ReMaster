@@ -2,6 +2,8 @@
 
 可选服务，提供签名更新、公告、国服直连配置、匿名活跃统计和问题反馈。自行构建的客户端需配置服务地址和验签公钥，才能在正式版使用国服直连和应用内反馈。私钥、生产配置及反馈内容不得入库。
 
+公开曲库、收藏品和图片由[独立目录](catalog/README.md)分发。其签名、存储和发布工作流与应用更新、玩家授权和反馈分开。
+
 ## 本地检查
 
 使用 Node.js 24，在本目录执行 `npm install`、`npm run typecheck` 和 `npm test`。部署时复制 [配置模板](wrangler.toml.example) 为 `wrangler.toml`，替换为自己的域名、R2 存储桶和 Analytics Engine 数据集。

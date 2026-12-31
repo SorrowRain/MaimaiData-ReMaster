@@ -1,0 +1,4 @@
+boto3>=1.40,<2
+cryptography>=46,<52
+pillow>=12.2,<14
+requests>=2.33,<3

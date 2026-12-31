@@ -1,0 +1,86 @@
+"""CLI shared by the local seeder and GitHub Actions."""
+
+import argparse
+import json
+import logging
+import os
+from datetime import UTC, datetime
+from pathlib import Path
+
+from . import checks, publish, release, snapshot
+from .objects import ObjectStore
+from .storage import Storage
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    collect = commands.add_parser("collect")
+    collect.add_argument("--incoming", type=Path, required=True)
+    collect.add_argument("--scheduled", action="store_true")
+    collect.add_argument("--artwork-only", action="store_true")
+    stage = commands.add_parser("stage")
+    stage.add_argument("--work", type=Path, required=True)
+    stage.add_argument("--incoming", type=Path)
+    stage.add_argument("--refresh", nargs=2, metavar=("KIND", "ID"))
+    update = commands.add_parser("publish")
+    update.add_argument("--work", type=Path, required=True)
+    update.add_argument("--incoming", type=Path)
+    update.add_argument("--images", type=Path)
+    update.add_argument("--supplements", type=Path)
+    update.add_argument("--bootstrap", action="store_true")
+    update.add_argument("--dry-run", action="store_true")
+    update.add_argument("--prepared", action="store_true")
+    update.add_argument("--refresh", nargs=2, metavar=("KIND", "ID"))
+    update.add_argument("--rollback", type=int)
+    check = commands.add_parser("verify")
+    check.add_argument("--minimum", type=int, default=0)
+    check.add_argument("--full", action="store_true")
+    prune = commands.add_parser("prune")
+    prune.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    if args.command == "collect":
+        from .resources import SOURCES
+        only = {s for group in SOURCES.values() for s in group} if args.artwork_only else None
+        snapshot.collect(args.incoming, datetime.now(UTC).hour if args.scheduled else None, only=only)
+        return
+    key = release.public_key((Path(__file__).resolve().parents[1] / "catalog-key.pub").read_bytes())
+    if args.command == "verify":
+        print(json.dumps(checks.verify_edge(key, args.minimum, full=args.full), sort_keys=True))
+        return
+    if args.command == "stage":
+        from .stage import prepare
+        prepare(key, args.work, args.incoming, tuple(args.refresh) if args.refresh else None)
+        return
+    if args.command == "prune":
+        from .retention import prune
+        print(json.dumps(prune(Storage(), key, apply=args.apply), sort_keys=True))
+        return
+    if args.rollback is not None and args.rollback <= 0:
+        parser.error("Invalid rollback version")
+    if not (args.incoming or args.rollback or args.images or args.refresh or args.supplements):
+        parser.error("Specify an input, refresh or rollback")
+    result = publish.run(Storage(), key, ObjectStore(args.work / "public"), args.incoming,
+                         local=args.images, supplements=args.supplements, bootstrap=args.bootstrap,
+                         dry_run=args.dry_run, rollback=args.rollback,
+                         refresh=tuple(args.refresh) if args.refresh else None, prepared=args.prepared)
+    print(json.dumps(result, sort_keys=True))
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as file:
+            print(f"version={result['version']}", file=file)
+            print(f"degraded={str(bool(result['unavailable'])).lower()}", file=file)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as summary:
+            print(f"### Catalog {result['version']} ({result['action']})\n", file=summary)
+            print(f"Checked {result['objects']} objects, uploaded {result.get('uploaded', 0)}.", file=summary)
+            print("Changed feeds — " + (", ".join(result["changedFeeds"]) or "none"), file=summary)
+            if result["unavailable"]:
+                print("Reused earlier feeds — " + ", ".join(result["unavailable"]), file=summary)
+            print("\n| Group | Entries | Thumbnail pack (MiB) |\n|---|---:|---:|", file=summary)
+            for kind, size in sorted(result["packBytes"].items()):
+                print(f"| {kind} | {result['images'][kind]} | {size / 1048576:.2f} |", file=summary)
+
+
+if __name__ == "__main__":
+    main()

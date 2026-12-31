@@ -1,0 +1,93 @@
+"""Prune reproducible public files after the signed rollback and offline windows.
+
+Never collect artwork, raw feeds, committed journals or sealed databases. This
+runs in the same serialized Actions group as the publisher, without a signer.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from . import publish, resources
+from .objects import MANIFEST, OBJECTS, object_name
+from .storage import PRIVATE, PUBLIC, Storage
+
+# The client accepts a manifest for 14 days. Operators can recover any release
+# for 45 days. Even a long-lived dataset may become active again near the end.
+GRACE = 60 * 86400
+DERIVED = re.compile(re.escape(OBJECTS) + r"[a-f0-9]{64}\.(?:json|zip)")
+RECORD = re.compile(r"releases/([0-9]{10})\.json")
+CHECKPOINT = re.compile(r"history/v1/([0-9]{10})\.sqlite\.gz")
+LIMIT = 1500
+
+
+def prune(r2: Storage, public, *, apply: bool = False) -> dict:
+    now = int(time.time())
+    head = publish.current(r2, public)
+    if not head.version or not 0 <= now - head.version < publish.MAX_AGE:
+        raise ValueError("Require a verified recent live release before cleanup")
+    # The signed ancestry is the source of truth. Walk a little past the
+    # rollback set. The first older version could have stayed live for months.
+    journal = {head.version: head}
+    child = head
+    while child.version >= now - GRACE and child.record["previous"]:
+        version = child.record["previous"]
+        if type(version) is not int or version >= child.version:
+            raise ValueError("Invalid release ancestry")
+        child = publish.archived(r2, version, public)
+        journal[version] = child
+
+    keep = set()
+    indexes = {}
+    for item in journal.values():
+        for ref in item.payload["datasets"].values():
+            keep.add(OBJECTS + object_name(ref))
+        resources.check_coverage(item.payload["resources"])
+        for kind, ref in item.payload["resources"].items():
+            name = OBJECTS + object_name(ref)
+            keep.add(name)
+            indexes[name] = kind, ref
+
+    candidates = []
+    for obj in r2.inventory(PUBLIC, OBJECTS):
+        name = obj["Key"]
+        if (name not in keep and DERIVED.fullmatch(name)
+                and obj["LastModified"].timestamp() < now - GRACE):
+            candidates.append(name)
+    if any(name.endswith(".zip") for name in candidates):
+        def pack(row):
+            kind, ref = row
+            index = resources._checked_index(kind, ref, r2.read_object(ref))
+            return OBJECTS + object_name(index["pack"])
+        with ThreadPoolExecutor(4) as pool:
+            keep.update(pool.map(pack, indexes.values()))
+    garbage = [(PUBLIC, name) for name in candidates if name not in keep]
+    # Uncommitted candidates can exist after a lost CAS. Only remove entries
+    # inside the chain we actually walked and past a full day's grace.
+    oldest = min(journal)
+    for pattern, prefix in ((RECORD, "releases/"), (CHECKPOINT, "history/v1/")):
+        for key in r2.list_sizes(PRIVATE, prefix):
+            match = pattern.fullmatch(key)
+            if not match:
+                continue
+            version = int(match[1])
+            # A crash can occur before the journal PUT. All committed
+            # checkpoints (including permanently sealed shards) are in
+            # the same signed ancestry, irrespective of journal orphans.
+            if oldest < version < min(now - 86400, head.version) and version not in journal:
+                if pattern is RECORD:
+                    publish.archived(r2, version, public)
+                garbage.append((PRIVATE, key))
+    if len(garbage) > LIMIT:
+        raise ValueError("Unusually large cleanup plan, review before proceeding")
+    if garbage and apply:
+        if publish.current(r2, public).etag != head.etag:
+            raise ValueError("Head changed during cleanup")
+        for bucket, key in garbage:
+            if key == MANIFEST:
+                raise ValueError("Unexpected mutable key")
+            r2.client.delete_object(Bucket=bucket, Key=key)
+    return {"version": head.version, "retained": len(journal),
+            "eligible": len(garbage), "deleted": len(garbage) if apply else 0}
