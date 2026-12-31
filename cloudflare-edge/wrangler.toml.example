@@ -7,6 +7,11 @@ compatibility_date = "2025-01-01"
 binding = "EDGE_BUCKET"
 bucket_name = "example-app-edge"
 
+# Optional. Use a dedicated bucket containing only public catalog data.
+# [[r2_buckets]]
+# binding = "PUBLIC_CATALOG"
+# bucket_name = "example-app-public-catalog"
+
 [[analytics_engine_datasets]]
 binding = "METRICS"
 dataset = "example_app_metrics"

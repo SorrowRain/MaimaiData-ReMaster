@@ -1,5 +1,6 @@
 interface Env {
   EDGE_BUCKET: R2Bucket;
+  PUBLIC_CATALOG?: R2Bucket;
   METRICS?: AnalyticsEngineDataset;
   FEEDBACK_DAILY_LIMIT: string;
   FEEDBACK_IP_LIMIT_PER_HOUR: string;
@@ -15,6 +16,85 @@ function etagMatches(request: Request, etag: string | null): boolean {
     const trimmed = tag.trim();
     return trimmed === '*' || trimmed.replace(/^W\//, '') === normalized;
   }) ?? false;
+}
+
+const catalogTypes: Record<string, string> = {
+  json: 'application/json; charset=utf-8',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  webp: 'image/webp',
+  zip: 'application/zip'
+};
+
+function catalogError(status: number): Response {
+  const headers = new Headers({ 'Cache-Control': 'no-store' });
+  if (status === 405) headers.set('Allow', 'GET, HEAD');
+  return new Response(null, { status, headers });
+}
+
+async function cacheCatalog(key: Request, response: Response): Promise<void> {
+  try {
+    await caches.default.put(key, response);
+  } catch {
+    // Cancelling a tee can wait for the client branch, so don't await it here.
+    if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
+  }
+}
+
+function applyCatalogConditions(request: Request, response: Response, ctx: ExecutionContext): Response {
+  const unchanged = etagMatches(request, response.headers.get('ETag'));
+  if (request.method === 'GET' && !unchanged) return response;
+  if (response.body) ctx.waitUntil(response.body.cancel().catch(() => {}));
+  return new Response(null, { status: unchanged ? 304 : 200, headers: response.headers });
+}
+
+async function serveCatalog(request: Request, bucket: R2Bucket | undefined, ctx: ExecutionContext, path: string): Promise<Response> {
+  const manifest = path === '/v1/catalog' || path === '/v1/catalog/manifest.json';
+  const object = path.match(/^\/v1\/catalog\/objects\/[a-f0-9]{64}\.(json|png|jpg|webp|zip)$/);
+  if (!bucket || (!manifest && !object)) return catalogError(404);
+  const head = request.method === 'HEAD';
+  if (!head && request.method !== 'GET') return catalogError(405);
+
+  const key = manifest ? 'v1/catalog/manifest.json' : path.slice(1);
+  // Both manifest URLs and HEAD reuse a clean GET, isolated from updates and feedback.
+  const cacheKey = new Request(new URL(`/__catalog/${key}`, request.url).toString());
+  let cached: Response | undefined;
+  try {
+    cached = await caches.default.match(cacheKey);
+  } catch { /* Cache availability must not block R2 reads. */ }
+  if (cached?.status === 200 && cached.body && cached.headers.has('ETag')) {
+    return applyCatalogConditions(request, cached, ctx);
+  }
+  if (cached?.body) ctx.waitUntil(cached.body.cancel().catch(() => {}));
+
+  try {
+    const data = head ? null : await bucket.get(key);
+    const metadata = head ? await bucket.head(key) : data;
+    if (!metadata) return catalogError(404);
+    if (!metadata.httpEtag || !(metadata.size > 0) || (manifest && metadata.size > 256 * 1024) || (!head && !data?.body)) {
+      if (data?.body) ctx.waitUntil(data.body.cancel().catch(() => {}));
+      return catalogError(502);
+    }
+    const headers = new Headers({
+      ETag: metadata.httpEtag,
+      'Content-Type': catalogTypes[object?.[1] ?? 'json'],
+      'Content-Length': String(metadata.size),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': manifest ? 'public, max-age=60' : 'public, max-age=31536000, immutable'
+    });
+    const response = new Response(data?.body ?? null, { headers });
+    // A clone can buffer the entire slower branch. Stream large packs straight from R2.
+    if (response.body && metadata.size <= 4 * 1024 * 1024) {
+      // A cold conditional GET can warm this PoP with the complete 200 even
+      // when the requesting device already has a valid local copy.
+      const unchanged = etagMatches(request, metadata.httpEtag);
+      ctx.waitUntil(cacheCatalog(cacheKey, unchanged ? response : response.clone()));
+      return unchanged ? new Response(null, { status: 304, headers }) : response;
+    }
+    return applyCatalogConditions(request, response, ctx);
+  } catch {
+    return catalogError(503);
+  }
 }
 
 async function serveObject(request: Request, env: Env, ctx: ExecutionContext, key: string, apk = false): Promise<Response> {
@@ -178,6 +258,9 @@ async function feedback(request: Request, env: Env, ctx: ExecutionContext): Prom
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
+    if (path === '/v1/catalog' || path.startsWith('/v1/catalog/')) {
+      return serveCatalog(request, env.PUBLIC_CATALOG, ctx, path);
+    }
     if (path === '/v1/bootstrap') {
       if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET' } });
       const response = await serveObject(request, env, ctx, 'bootstrap/s1.json');
