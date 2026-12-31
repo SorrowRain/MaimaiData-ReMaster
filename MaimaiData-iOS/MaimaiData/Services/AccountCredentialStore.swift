@@ -16,15 +16,37 @@ enum AccountCredentialStore {
         let loadFailed: Bool
     }
 
-    private static func load(_ key: String) -> String {
-        guard let data = loadData(key),
-              let value = String(data: data, encoding: .utf8) else { return "" }
-        return value
+    enum Read<Value> {
+        case found(Value)
+        case notFound
+        case failed
+
+        func value() throws -> Value? {
+            switch self {
+            case .found(let value): return value
+            case .notFound: return nil
+            case .failed: throw StorageError.read
+            }
+        }
     }
 
-    private static func delete(_ key: String) {
-        let query = baseQuery(key)
-        SecItemDelete(query as CFDictionary)
+    enum StorageError: LocalizedError {
+        case read, write, rollback, accountMismatch
+
+        var errorDescription: String? {
+            switch self {
+            case .read: return "无法读取本地凭据，已暂停写入，请解锁设备后重试"
+            case .write: return "无法保存本地凭据，请检查可用空间后重试"
+            case .rollback: return "还原原有凭据失败，已暂停写入，请核对档案"
+            case .accountMismatch: return "凭据与当前绑定的账号不匹配，请重新绑定"
+            }
+        }
+    }
+
+    @discardableResult
+    private static func delete(_ key: String) -> Bool {
+        let status = SecItemDelete(baseQuery(key) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 
     // MARK: - Self-Hosted Endpoint Configuration
@@ -35,64 +57,87 @@ enum AccountCredentialStore {
 
     // MARK: - Split Per-Channel Secrets
 
-    static func loadSelfHostedSecret(for identityId: String) -> SelfHostedSecret {
-        guard let data = loadData(selfHostedSecretKey(for: identityId)),
-              let decoded = try? JSONDecoder().decode(SelfHostedSecret.self, from: data) else {
-            return SelfHostedSecret()
+    private static func slot(_ channel: SyncChannelKind, _ id: String) -> String {
+        switch channel {
+        case .selfHosted: return selfHostedSecretKey(for: id)
+        case .lxns: return lxnsSecretKey(for: id)
+        case .divingFish: return divingFishSecretKey(for: id)
         }
-        return decoded
+    }
+
+    static func decodeSecret<T: ChannelSecret>(_ type: T.Type, from raw: Read<Data>) -> Read<T> {
+        switch raw {
+        case .found(let data):
+            guard let value = try? JSONDecoder().decode(T.self, from: data) else { return .failed }
+            return .found(value)
+        case .notFound: return .notFound
+        case .failed: return .failed
+        }
+    }
+
+    static func loadSecret<T: ChannelSecret>(_ type: T.Type, for id: String) -> Read<T> {
+        decodeSecret(type, from: loadDataResult(slot(T.channel, id)))
+    }
+
+    /// On foreground recovery, do not release a read-failure latch just because
+    /// metadata is available again. A missing slot may still be rebound normally.
+    static func boundSecretsReadable(_ identities: [PlayerIdentity]) -> Bool {
+        for identity in identities {
+            if identity.selfHosted != nil, case .failed = loadSecret(SelfHostedSecret.self, for: identity.id) { return false }
+            if identity.lxns != nil, case .failed = loadSecret(LXNSSecret.self, for: identity.id) { return false }
+            if identity.divingFish != nil, case .failed = loadSecret(DivingFishSecret.self, for: identity.id) { return false }
+        }
+        return true
+    }
+
+    static func checkedSecret<T: ChannelSecret>(_ read: Read<T>, accountKey: String) throws -> T? {
+        guard var secret = try read.value() else { return nil }
+        // A nil key is an old installation. Bind the key in memory and upgrade on the next save.
+        guard secret.accountKey == nil || secret.accountKey == accountKey else { throw StorageError.accountMismatch }
+        secret.accountKey = accountKey
+        return secret
     }
 
     @discardableResult
-    static func saveSelfHostedSecret(_ secret: SelfHostedSecret, for identityId: String) -> Bool {
+    static func saveSecret<T: ChannelSecret>(_ secret: T, for id: String) -> Bool {
         guard let data = try? JSONEncoder().encode(secret) else { return false }
-        return saveData(data, key: selfHostedSecretKey(for: identityId))
-    }
-
-    static func deleteSelfHostedSecret(for identityId: String) {
-        delete(selfHostedSecretKey(for: identityId))
-    }
-
-    static func loadLXNSSecret(for identityId: String) -> LXNSSecret {
-        guard let data = loadData(lxnsSecretKey(for: identityId)),
-              let decoded = try? JSONDecoder().decode(LXNSSecret.self, from: data) else {
-            return LXNSSecret()
-        }
-        return decoded
+        return saveData(data, key: slot(T.channel, id))
     }
 
     @discardableResult
-    static func saveLXNSSecret(_ secret: LXNSSecret, for identityId: String) -> Bool {
-        guard let data = try? JSONEncoder().encode(secret) else { return false }
-        return saveData(data, key: lxnsSecretKey(for: identityId))
-    }
-
-    static func deleteLXNSSecret(for identityId: String) {
-        delete(lxnsSecretKey(for: identityId))
-    }
-
-    static func loadDivingFishSecret(for identityId: String) -> DivingFishSecret {
-        guard let data = loadData(divingFishSecretKey(for: identityId)),
-              let decoded = try? JSONDecoder().decode(DivingFishSecret.self, from: data) else {
-            return DivingFishSecret()
-        }
-        return decoded
+    static func deleteSecret(_ channel: SyncChannelKind, for id: String) -> Bool {
+        delete(slot(channel, id))
     }
 
     @discardableResult
-    static func saveDivingFishSecret(_ secret: DivingFishSecret, for identityId: String) -> Bool {
-        guard let data = try? JSONEncoder().encode(secret) else { return false }
-        return saveData(data, key: divingFishSecretKey(for: identityId))
+    static func deleteAllChannelSecrets(for identityId: String) -> Bool {
+        SyncChannelKind.allCases.map { deleteSecret($0, for: identityId) }.allSatisfy { $0 }
     }
 
-    static func deleteDivingFishSecret(for identityId: String) {
-        delete(divingFishSecretKey(for: identityId))
+    // Retain the exact prior payload (including fields unknown to this build) for rollback.
+    static func replaceSlot(previous: Read<Data>, replacement: Data, write: (Data?) -> Bool,
+                            saveMetadata: () -> Bool) throws {
+        let old = try previous.value()
+        guard write(replacement) else { throw StorageError.write }
+        guard saveMetadata() else {
+            guard write(old) else { throw StorageError.rollback }
+            throw StorageError.write
+        }
     }
 
-    static func deleteAllChannelSecrets(for identityId: String) {
-        deleteSelfHostedSecret(for: identityId)
-        deleteLXNSSecret(for: identityId)
-        deleteDivingFishSecret(for: identityId)
+    static func commitBinding<T: ChannelSecret>(_ secret: T, for id: String, identities: [PlayerIdentity]) throws {
+        guard let key = identities.first(where: { $0.id == id })?.bindingKey(for: T.channel) else {
+            throw StorageError.accountMismatch
+        }
+        var tagged = secret
+        tagged.accountKey = key
+        let name = slot(T.channel, id)
+        let previous = loadDataResult(name)
+        _ = try decodeSecret(T.self, from: previous).value()
+        try replaceSlot(previous: previous, replacement: JSONEncoder().encode(tagged), write: { data in
+            if let data { return saveData(data, key: name) }
+            return delete(name)
+        }, saveMetadata: { saveIdentities(identities) })
     }
 
     // MARK: - Player Identities v3 (+ Mechanical v2 / Legacy Upgrade)
@@ -103,32 +148,44 @@ enum AccountCredentialStore {
         return saveData(data, key: identitiesV3Key)
     }
 
-    static func resetIdentitiesAfterLoadFailure(defaults: UserDefaults = .standard) {
-        delete(identitiesV3Key)
-        defaults.removeObject(forKey: PreferenceKeys.activeIdentityId)
+    static func resetIdentitiesAfterLoadFailure(defaults: UserDefaults = .standard) -> Bool {
+        // This service is private to the account store. Enumerating decoded identities would miss orphan slots.
+        let query = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as [String: Any]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return false }
+        [PreferenceKeys.activeIdentityId, PreferenceKeys.activeProfileId, PreferenceKeys.savedAccounts,
+         PreferenceKeys.username, PreferenceKeys.password, PreferenceKeys.cookie, PreferenceKeys.dfNickname]
+            .forEach { defaults.removeObject(forKey: $0) }
+        return true
+    }
+
+    private struct IdentityRow: Decodable {
+        let value: PlayerIdentity?
+        init(from decoder: Decoder) { value = try? PlayerIdentity(from: decoder) }
+    }
+
+    static func identitySnapshot(from data: Data, activeID: String?) -> LoadedIdentities {
+        guard let rows = try? JSONDecoder().decode([IdentityRow].self, from: data) else {
+            return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
+        }
+        var seen = Set<String>()
+        let valid = rows.compactMap(\.value).filter {
+            UUID(uuidString: $0.id) != nil && seen.insert($0.id).inserted
+        }
+        let active = valid.contains { $0.id == activeID } ? activeID : valid.first?.id
+        return LoadedIdentities(identities: valid, activeIdentityId: active, loadFailed: valid.count != rows.count)
     }
 
     static func decodeIdentitiesLossy(from data: Data) -> [PlayerIdentity]? {
-        if let decoded = try? JSONDecoder().decode([PlayerIdentity].self, from: data) {
-            return decoded
-        }
-        guard let rawArray = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else {
-            return nil
-        }
-        if rawArray.isEmpty {
-            return []
-        }
-        var recovered: [PlayerIdentity] = []
-        let decoder = JSONDecoder()
-        for item in rawArray {
-            guard JSONSerialization.isValidJSONObject(item),
-                  let elemData = try? JSONSerialization.data(withJSONObject: item),
-                  let identity = try? decoder.decode(PlayerIdentity.self, from: elemData) else {
-                continue
-            }
-            recovered.append(identity)
-        }
-        return recovered.isEmpty ? nil : recovered
+        let snapshot = identitySnapshot(from: data, activeID: nil)
+        return snapshot.loadFailed && snapshot.identities.isEmpty ? nil : snapshot.identities
+    }
+
+    static func decodeLegacyProfiles(_ data: Data) -> [ScoreProfile]? {
+        guard String(data: data, encoding: .utf8) != nil,
+              let profiles = try? JSONDecoder().decode([ScoreProfile].self, from: data),
+              Set(profiles.map(\.id)).count == profiles.count else { return nil }
+        return profiles
     }
 
     static func loadOrMigrateIdentities(
@@ -139,21 +196,11 @@ enum AccountCredentialStore {
 
         switch loadDataResult(identitiesV3Key) {
         case .found(let existingData):
-            if let existingIdentities = decodeIdentitiesLossy(from: existingData) {
-                let validActiveId = existingIdentities.contains(where: { $0.id == storedActiveId })
-                    ? storedActiveId
-                    : existingIdentities.first?.id
-                if validActiveId != storedActiveId {
-                    defaults.set(validActiveId, forKey: PreferenceKeys.activeIdentityId)
-                }
-                return LoadedIdentities(
-                    identities: existingIdentities,
-                    activeIdentityId: validActiveId,
-                    loadFailed: false
-                )
+            let snapshot = identitySnapshot(from: existingData, activeID: storedActiveId)
+            if !snapshot.loadFailed, snapshot.activeIdentityId != storedActiveId {
+                defaults.set(snapshot.activeIdentityId, forKey: PreferenceKeys.activeIdentityId)
             }
-            // Existing v3 payload failed to decode — engage write-guard latch so we never wipe saved data.
-            return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
+            return snapshot
         case .failed:
             // Keychain unavailable (e.g. device locked) — engage write-guard latch.
             return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
@@ -164,7 +211,7 @@ enum AccountCredentialStore {
         // Check mechanical 1:1 upgrade from v2 `score_profiles_v2`
         switch loadDataResult(profilesV2Key) {
         case .found(let v2Data):
-            guard let v2Profiles = try? JSONDecoder().decode([ScoreProfile].self, from: v2Data) else {
+            guard let v2Profiles = decodeLegacyProfiles(v2Data) else {
                 return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
             }
             let v2ActiveId = defaults.string(forKey: PreferenceKeys.activeProfileId)?.lowercased()
@@ -189,22 +236,16 @@ enum AccountCredentialStore {
 
             for entry in upgraded {
                 let id = entry.identity.id
-                if let lxns = entry.lxns {
-                    guard saveLXNSSecret(lxns, for: id) else {
+                if var lxns = entry.lxns {
+                    lxns.accountKey = entry.identity.lxns?.accountKey
+                    guard saveSecret(lxns, for: id) else {
                         return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
                     }
                 }
-                if let df = entry.df {
-                    guard saveDivingFishSecret(df, for: id) else {
+                if var df = entry.df {
+                    df.accountKey = entry.identity.divingFish?.accountKey
+                    guard saveSecret(df, for: id) else {
                         return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
-                    }
-                }
-                if let parsedUUID = UUID(uuidString: id) {
-                    let oldRecordsURL = legacyProfileRecordsFileURL(for: parsedUUID, in: appSupportDir)
-                    let newRecordsURL = recordsFileURL(for: id, in: appSupportDir)
-                    if FileManager.default.fileExists(atPath: oldRecordsURL.path),
-                       !FileManager.default.fileExists(atPath: newRecordsURL.path) {
-                        try? FileManager.default.copyItem(at: oldRecordsURL, to: newRecordsURL)
                     }
                 }
             }
@@ -218,13 +259,11 @@ enum AccountCredentialStore {
                 : identities.first?.id
             defaults.set(validActiveId, forKey: PreferenceKeys.activeIdentityId)
 
-            // Clean up migrated v2 slots and records files once v3 persistence succeeded.
+            // Scores remain untouched until the per-identity SQLite cutover succeeds.
             delete(profilesV2Key)
             defaults.removeObject(forKey: PreferenceKeys.activeProfileId)
             for p in v2Profiles {
                 delete(legacyProfileSecretKey(for: p.id))
-                let oldRecordsURL = legacyProfileRecordsFileURL(for: p.id, in: appSupportDir)
-                try? FileManager.default.removeItem(at: oldRecordsURL)
             }
 
             return LoadedIdentities(
@@ -239,12 +278,23 @@ enum AccountCredentialStore {
         }
 
         // One-time migration from v1 single-provider Diving-Fish UserDefaults/Keychain
-        let legacyAccountsData = loadData(legacyAccountsKey) ?? defaults.data(forKey: PreferenceKeys.savedAccounts)
-        let legacyAccounts = legacyAccountsData
-            .flatMap { try? JSONDecoder().decode([SavedAccount].self, from: $0) } ?? []
+        let legacyAccounts: [SavedAccount]
+        let legacyPassword: String
+        let legacyCookie: String
+        do {
+            let data = try loadDataResult(legacyAccountsKey).value() ?? defaults.data(forKey: PreferenceKeys.savedAccounts)
+            legacyAccounts = try data.map { try JSONDecoder().decode([SavedAccount].self, from: $0) } ?? []
+            func legacyString(_ key: String) throws -> String {
+                guard let bytes = try loadDataResult(key).value() else { return defaults.string(forKey: key) ?? "" }
+                guard let string = String(data: bytes, encoding: .utf8) else { throw StorageError.read }
+                return string
+            }
+            legacyPassword = try legacyString(PreferenceKeys.password)
+            legacyCookie = try legacyString(PreferenceKeys.cookie)
+        } catch {
+            return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
+        }
         let legacyUsername = defaults.string(forKey: PreferenceKeys.username) ?? ""
-        let legacyPassword = load(PreferenceKeys.password)
-        let legacyCookie = load(PreferenceKeys.cookie)
         let legacyNickname = defaults.string(forKey: PreferenceKeys.dfNickname) ?? ""
 
         let migrated = buildMigratedProfiles(
@@ -267,18 +317,15 @@ enum AccountCredentialStore {
 
         for entry in upgraded {
             let id = entry.identity.id
-            if let df = entry.df {
-                guard saveDivingFishSecret(df, for: id) else {
+            if var df = entry.df {
+                df.accountKey = entry.identity.divingFish?.accountKey
+                guard saveSecret(df, for: id) else {
                     return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
                 }
             }
             if let uname = entry.identity.divingFish?.username, !uname.isEmpty {
-                let oldRecordsURL = appSupportDir.appendingPathComponent("records_\(uname.sha256Hex).json")
-                let newRecordsURL = recordsFileURL(for: id, in: appSupportDir)
-                if FileManager.default.fileExists(atPath: oldRecordsURL.path),
-                   !FileManager.default.fileExists(atPath: newRecordsURL.path) {
-                    try? FileManager.default.copyItem(at: oldRecordsURL, to: newRecordsURL)
-                }
+                do { try ArchiveMigration(directory: appSupportDir).linkLegacyAccount(uname, to: id) }
+                catch { return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true) }
             }
         }
 
@@ -301,20 +348,9 @@ enum AccountCredentialStore {
         return LoadedIdentities(identities: identities, activeIdentityId: activeId, loadFailed: false)
     }
 
-    static func recordsFileURL(for identityId: String, in appSupportDir: URL) -> URL {
-        appSupportDir.appendingPathComponent("records_identity_\(identityId.lowercased()).json")
-    }
-
-    static func legacyProfileRecordsFileURL(for identityId: String, in appSupportDir: URL) -> URL {
-        appSupportDir.appendingPathComponent("records_profile_\(identityId.lowercased()).json")
-    }
-
-    static func deleteLegacyProfileSecret(for identityId: String) {
+    @discardableResult
+    static func deleteLegacyProfileSecret(for identityId: String) -> Bool {
         delete("profile_secret_\(identityId.lowercased())")
-    }
-
-    private static func legacyProfileRecordsFileURL(for profileId: UUID, in appSupportDir: URL) -> URL {
-        legacyProfileRecordsFileURL(for: profileId.uuidString, in: appSupportDir)
     }
 
     private static func legacyProfileSecretKey(for profileId: UUID) -> String {
@@ -397,12 +433,6 @@ enum AccountCredentialStore {
 
     // MARK: - Keychain Helpers
 
-    private enum KeychainReadResult {
-        case found(Data)
-        case notFound
-        case failed(OSStatus)
-    }
-
     private static func selfHostedSecretKey(for identityId: String) -> String {
         "identity_sh_\(identityId.lowercased())"
     }
@@ -415,14 +445,7 @@ enum AccountCredentialStore {
         "identity_df_\(identityId.lowercased())"
     }
 
-    private static func loadData(_ key: String) -> Data? {
-        if case .found(let data) = loadDataResult(key) {
-            return data
-        }
-        return nil
-    }
-
-    private static func loadDataResult(_ key: String) -> KeychainReadResult {
+    private static func loadDataResult(_ key: String) -> Read<Data> {
         var query = baseQuery(key)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -434,7 +457,7 @@ enum AccountCredentialStore {
         if status == errSecItemNotFound {
             return .notFound
         }
-        return .failed(status)
+        return .failed
     }
 
     @discardableResult

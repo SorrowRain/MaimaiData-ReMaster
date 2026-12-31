@@ -449,13 +449,12 @@ fun IdentityDetailScreen(
     if (showDeleteConfirm && identity != null) {
         AppConfirmDialog(
             title = "移除此档案",
-            message = "确定要移除玩家档案「${identity.primaryDisplayName}」、已绑定凭据及本地缓存成绩吗？",
+            message = "确定要移除玩家档案「${identity.primaryDisplayName}」、游戏资料、成绩、同步历史和绑定凭据吗？",
             confirmText = "移除",
             isDestructive = true,
             onConfirm = {
                 showDeleteConfirm = false
-                store.removeIdentity(identity.id)
-                onBack()
+                runAction("移除档案失败") { store.removeIdentity(identity.id) }
             },
             onDismiss = { showDeleteConfirm = false }
         )

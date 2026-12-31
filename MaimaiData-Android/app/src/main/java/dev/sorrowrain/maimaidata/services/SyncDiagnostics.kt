@@ -93,6 +93,8 @@ object SyncDiagnostics {
             is MaimaiAPIException.HttpError -> http(error.code) to "http"
             is MaimaiAPIException.BackendError -> http(error.statusCode) to
                 (error.errorCode.takeIf { it in backendCodes } ?: "backend")
+            is MaimaiAPIException.NoPlayerData -> 404 to "no_player_data"
+            is MaimaiAPIException.InvalidPayload -> null to "bad_payload"
             is MaimaiAPIException.InvalidUrl -> null to "invalid_url"
             is MaimaiAPIException.MissingCookie -> null to "missing_cookie"
             is MaimaiAPIException.Unauthorized -> null to "unauthorized"
@@ -114,7 +116,7 @@ object SyncDiagnostics {
     )
 
     // Includes every record queued before export, including in unit tests.
-    fun exportText(): String = diskQueue.submit<String> { entries.joinToString("\n") }.get()
+    fun exportText(): String = diskQueue.submit<String> { redactSensitiveTokens(entries.joinToString("\n")) }.get()
 
     private fun appendLineToFile(line: String) {
         val file = logFile ?: return
@@ -139,20 +141,26 @@ object SyncDiagnostics {
     }
 
     internal fun sanitize(raw: String, limit: Int = 280): String {
-        val singleLine = redactionRegexes.fold(raw) { text, (regex, replacement) ->
-            regex.replace(text, replacement)
-        }.replace('\r', ' ').replace('\n', ' ').replace('"', '\'').trim()
+        val singleLine = redactSensitiveTokens(raw).replace('\r', ' ').replace('\n', ' ').replace('"', '\'').trim()
         return if (singleLine.length <= limit) singleLine else singleLine.take(limit) + "…"
     }
 
+    internal fun redactSensitiveTokens(raw: String): String =
+        redactionRegexes.fold(raw) { text, (regex, replacement) -> regex.replace(text, replacement) }
+
+    // Cookies and passwords can contain punctuation and spaces. Treat
+    // the rest of that line as private, including every cookie pair.
     private val redactionRegexes = listOf(
-        Regex("""(?i)Bearer\s+\S+""") to "Bearer [REDACTED]",
-        Regex("""SGWCMAID[A-Za-z0-9+/=_-]*""") to "[REDACTED]",
-        Regex("""(?i)jwt_token=[^;\s]+""") to "jwt_token=[REDACTED]",
+        Regex("""(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:password|passwd|pwd|cookie))['"]?[ \t]*[:=][^\r\n]*""") to "$1=[REDACTED]",
+        Regex("""(?i)(authorization['"]?[ \t]*[:=][ \t]*['"]?basic[ \t]+)[^\s'"]+""") to "$1[REDACTED]",
+        Regex("""(?i)(\bbasic[ \t]+)[A-Za-z0-9+/_=-]{8,}""") to "$1[REDACTED]",
+        Regex("""(?i)Bearer[ \t]+\S+""") to "Bearer [REDACTED]",
+        Regex("""(?i)(?<![A-Za-z0-9])(?:SGWC)?MAID[A-Za-z0-9+/=_-]+""") to "[REDACTED]",
         Regex("""\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b""") to "[REDACTED]",
-        Regex("""https?://[^\s'"<>]+""") to "[URL_REDACTED]",
-        Regex("""(?i)(host\s+['"]?)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(['"]?)""") to "$1[HOST_REDACTED]$2",
-        Regex("""(?i)([A-Za-z0-9_-]*(?:token|secret|password|cookie|key)|(?<![A-Za-z0-9_-])code)['"]?\s*[:=]\s*['"]?[^\s,;'"&}]+['"]?""") to "$1=[REDACTED]",
+        Regex("""(?i)https?://[^\s'"<>]+""") to "[URL_REDACTED]",
+        Regex("""(?i)((?:(?:failed to connect to|could(?:n't| not) connect to|connect(?:ion)? failed(?: to)?|unknownhostexception:|\bhost)[ \t]+|\bhost[ \t]*[:=][ \t]*)['"]?)(?!\[HOST_REDACTED\])[^\s'"<>,;]+""") to "$1[HOST_REDACTED]",
+        Regex("""(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:token|secret|key)|code(?:_verifier)?|user_?id|friend_?code)['"]?[ \t]*[:=][ \t]*['"]?[^\s,;'"&}]+['"]?""") to "$1=[REDACTED]",
+        Regex("""(?i)[a-z0-9._%+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}""") to "[REDACTED]",
         Regex("""\b[A-Fa-f0-9]{32,}\b""") to "[REDACTED]"
     )
 }

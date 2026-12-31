@@ -46,7 +46,9 @@ import dev.sorrowrain.maimaidata.services.ScoreSyncEngine
 import dev.sorrowrain.maimaidata.services.SignedEnvelopeVerifier
 import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.services.SyncDiagnostics
-import dev.sorrowrain.maimaidata.services.SyncHistoryStore
+import dev.sorrowrain.maimaidata.services.ArchiveObservation
+import dev.sorrowrain.maimaidata.services.RecordRepository
+import dev.sorrowrain.maimaidata.services.SyncGenerations
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import dev.sorrowrain.maimaidata.services.recordSyncFailureMessage
 import kotlinx.coroutines.CancellationException
@@ -94,11 +96,11 @@ class SyncEngineAndIdentityTests {
         assertEquals(11, BootstrapService.decodePayload(newPayload).latestRelease?.build)
         val edge = EdgeReleaseInfo("1.2.4", "edge", androidDownloadUrl = "https://example.com/app.apk", build = 11)
         val github = AppReleaseInfo("1.2.4", "github", "https://example.com/release", build = 12)
-        assertEquals(github, BootstrapService.mergeLatestRelease(edge, github, "android", "sideload"))
+        assertEquals("edge", BootstrapService.mergeLatestRelease(edge, github, "android", "sideload")?.notes)
         assertEquals("edge", BootstrapService.mergeLatestRelease(edge, github.copy(build = 11), "android", "sideload")?.notes)
         assertEquals(11, BootstrapService.mergeLatestRelease(edge, github.copy(build = null), "android", "sideload")?.build)
         val higherVersion = github.copy(version = "1.2.5", build = null)
-        assertEquals(higherVersion, BootstrapService.mergeLatestRelease(edge, higherVersion, "android", "sideload"))
+        assertEquals("edge", BootstrapService.mergeLatestRelease(edge, higherVersion, "android", "sideload")?.notes)
     }
 
     @Test
@@ -136,7 +138,7 @@ class SyncEngineAndIdentityTests {
         assertEquals(edge.iosTestFlightUrl, BootstrapService.mergeLatestRelease(edge, github, "ios", "testFlight")?.htmlUrl)
         assertEquals(edge.githubReleaseUrl, BootstrapService.mergeLatestRelease(
             edge.copy(androidDownloadUrl = "http://edge.example/app.apk"), null, "android", "sideload")?.htmlUrl)
-        assertEquals(github, BootstrapService.mergeLatestRelease(edge.copy(version = "1.0.0"), github, "android", "sideload"))
+        assertEquals("edge", BootstrapService.mergeLatestRelease(edge.copy(version = "1.0.0"), github, "android", "sideload")?.notes)
         assertEquals("edge", BootstrapService.mergeLatestRelease(edge.copy(version = "3.0.0"), github, "android", "sideload")?.notes)
         assertNull(BootstrapService.mergeLatestRelease(edge, github, "ios", "appStore"))
         val flags = BootstrapService.computeActiveFlags(null, null, null, now)
@@ -490,7 +492,7 @@ class SyncEngineAndIdentityTests {
 
         val tlsError = CNDirectSyncError(CNDirectSyncError.Category.TLS)
         assertTrue(tlsError.isConfigRefreshable)
-        assertFalse(tlsError.isAmbiguousLogin)
+        assertTrue(tlsError.isAmbiguousLogin)
     }
 
     @Test
@@ -747,17 +749,14 @@ class SyncEngineAndIdentityTests {
         try {
             val bundle = loadVectors()
             val songsById = bundle.songs.associateBy { it.numericId }
-            val store = SyncHistoryStore(tempDir)
+            val store = RecordRepository(tempDir, ::TestArchiveDatabase)
             val id = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
-
-            store.appendSnapshot(id, SyncMode.QUICK, bundle.cnRatingSnapshot.records, songsById, timestampEpochMs = 100L)
-            store.appendSnapshot(id, SyncMode.FULL, bundle.cnRatingSnapshot.records, songsById, timestampEpochMs = 200L)
-            store.appendSnapshot(id, SyncMode.FULL, bundle.cnRatingSnapshot.records, songsById, timestampEpochMs = 300L)
-
-            // Inject a corrupt JSONL line to confirm loadHistory skips malformed entries safely.
-            store.historyFile(id).appendText("not-valid-json\n", Charsets.UTF_8)
-
-            val entries = store.loadHistory(id)
+            val observation = ArchiveObservation("cn.full", id, 0, "complete")
+            for ((time, mode) in listOf(100L to SyncMode.QUICK, 200L to SyncMode.FULL, 300L to SyncMode.FULL)) {
+                store.save(bundle.cnRatingSnapshot.records, PlayerIdentity(id = id), SyncGenerations().capture(id), mode,
+                    time, listOf(observation), songsById)
+            }
+            val entries = store.loadHistory(PlayerIdentity(id = id))
             assertEquals(3, entries.size)
             assertFalse(entries[0].isBadgeBaseline)
             assertTrue(entries[1].isBadgeBaseline)
@@ -765,8 +764,8 @@ class SyncEngineAndIdentityTests {
             assertEquals(914, entries[1].cnRating) // 911 vector total + 3 CN AP+1 bonuses (2027)
             assertEquals(4, entries[1].playedSongsCount)
 
-            store.deleteHistory(id)
-            assertTrue(store.loadHistory(id).isEmpty())
+            store.delete(id)
+            assertTrue(store.loadHistory(PlayerIdentity(id = id)).isEmpty())
         } finally {
             tempDir.deleteRecursively()
         }
@@ -774,7 +773,7 @@ class SyncEngineAndIdentityTests {
 
     @Test
     fun testUploadRetryPolicyAndBuddyProjection() {
-        assertTrue(MaimaiAPI.shouldRetryUploadLogin(MaimaiAPIException.Unauthorized("expired")))
+        assertFalse(MaimaiAPI.shouldRetryUploadLogin(MaimaiAPIException.Unauthorized("expired")))
         assertTrue(MaimaiAPI.shouldRetryUploadLogin(MaimaiAPIException.HttpError(401, null)))
         assertTrue(MaimaiAPI.shouldRetryUploadLogin(MaimaiAPIException.HttpError(403, null)))
         assertFalse(MaimaiAPI.shouldRetryUploadLogin(MaimaiAPIException.HttpError(400, "invalid payload")))
@@ -1280,21 +1279,26 @@ class SyncEngineAndIdentityTests {
     }
 
     @Test
-    fun testSyncHistoryStoreRepairsTornLineBeforeAppending() {
+    fun testPendingHistoryUsesScoresFromItsOwnBatch() {
         val tempDir = Files.createTempDirectory("maimai_hist_torn").toFile()
         try {
             val bundle = loadVectors()
             val songsById = bundle.songs.associateBy { it.numericId }
-            val store = SyncHistoryStore(tempDir)
+            val store = RecordRepository(tempDir, ::TestArchiveDatabase)
             val id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-
-            store.historyFile(id).writeText("{\"broken\":1", Charsets.UTF_8)
-            store.appendSnapshot(id, SyncMode.QUICK, bundle.cnRatingSnapshot.records, songsById, timestampEpochMs = 500L)
-
-            val entries = store.loadHistory(id)
-            assertEquals(1, entries.size)
-            assertEquals(500L, entries[0].timestampEpochMs)
-            assertEquals(914, entries[0].cnRating) // 911 vector total + 3 CN AP+1 bonuses (2027)
+            val sample = ArchiveObservation("cn.full", id, 0, "complete")
+            val records = bundle.cnRatingSnapshot.records
+            val reduced = records.take(1)
+            store.save(records, PlayerIdentity(id = id), SyncGenerations().capture(id), SyncMode.FULL, 500, listOf(sample), emptyMap())
+            store.save(reduced, PlayerIdentity(id = id), SyncGenerations().capture(id), SyncMode.FULL, 600, listOf(sample), emptyMap())
+            assertTrue(store.loadHistory(PlayerIdentity(id = id)).isEmpty())
+            store.prepare(PlayerIdentity(id = id), songsById)
+            store.prepare(PlayerIdentity(id = id), songsById)
+            val entries = store.loadHistory(PlayerIdentity(id = id))
+            assertEquals(listOf(500L, 600L), entries.map { it.timestampEpochMs })
+            assertEquals(listOf(true, false), entries.map { it.isBadgeBaseline })
+            assertEquals(listOf(914, 280), entries.map { it.cnRating })
+            assertEquals(reduced, store.load(PlayerIdentity(id = id)))
         } finally {
             tempDir.deleteRecursively()
         }

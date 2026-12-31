@@ -2,6 +2,8 @@ import Foundation
 
 enum MaimaiAPIError: LocalizedError {
     case invalidURL
+    case noPlayerData
+    case invalidPayload(String)
     case httpError(Int, String?)
     case missingCookie
     case unauthorized(String)
@@ -13,6 +15,10 @@ enum MaimaiAPIError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case .noPlayerData:
+            return "落雪暂无玩家数据，请先绑定或上传成绩"
+        case .invalidPayload(let detail):
+            return detail
         case .invalidURL:
             return "无效的请求地址"
         case .httpError(let code, let message):
@@ -73,6 +79,15 @@ enum MaimaiAPIError: LocalizedError {
     }
 }
 
+/// Explicit auth headers (including custom tokens) must never be replayed on redirects.
+final class RejectRedirectsDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 enum MaimaiAPI {
     private static let zetarakuDataURL = URL(string: "https://dp4p6x0xfi5o9.cloudfront.net/maimai/data.json")!
     private static let dxDataURL = URL(string: "https://miruku.dxrating.net/api/v1/dxdata")!
@@ -80,13 +95,34 @@ enum MaimaiAPI {
     private static let divingFishUA = "okhttp/4.9.3"
     private static let appUserAgent = "MaimaiData-iOS/1.0"
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
+    static func privateSessionConfiguration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
+        config.httpCookieStorage = nil
+        config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
-        return URLSession(configuration: config)
-    }()
+        config.urlCache = nil
+        return config
+    }
+
+    private static let session = URLSession(configuration: privateSessionConfiguration(),
+                                            delegate: RejectRedirectsDelegate(), delegateQueue: nil)
+
+    static func clearLegacyProberCache(defaults: UserDefaults = .standard,
+                                       cookies: HTTPCookieStorage = .shared, cache: URLCache = .shared) {
+        let key = "prober_network_storage_cleared_v1"
+        guard !defaults.bool(forKey: key) else { return }
+        for cookie in cookies.cookies ?? [] {
+            let host = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if ["diving-fish.com", "lxns.net"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+                cookies.deleteCookie(cookie)
+            }
+        }
+        // URLCache cannot enumerate responses by host. Our jacket cache is independent.
+        cache.removeAllCachedResponses()
+        defaults.set(true, forKey: key)
+    }
 
     // MARK: - 1. CN Public Catalog, Aliases & Plates (LXNS Official Public API)
 
@@ -157,25 +193,23 @@ enum MaimaiAPI {
     // MARK: - 3. Diving-Fish Authentication & Full Records
 
     static func shouldRetryLogin(after error: Error) -> Bool {
-        switch error {
-        case MaimaiAPIError.unauthorized:
-            return true
-        case let MaimaiAPIError.httpError(code, _):
-            return code == 400 || code == 401 || code == 403
-        default:
-            return false
-        }
+        guard case let MaimaiAPIError.httpError(code, _) = error else { return false }
+        return code == 401 || code == 403
     }
 
     static func shouldRetryUploadLogin(after error: Error) -> Bool {
-        switch error {
-        case MaimaiAPIError.unauthorized:
-            return true
-        case let MaimaiAPIError.httpError(code, _):
-            return code == 401 || code == 403
-        default:
-            return false
+        shouldRetryLogin(after: error)
+    }
+
+    static func decodeDivingFishRecords(status: Int, data: Data) throws -> ProberRecordsResponse {
+        guard (200...299).contains(status) else {
+            throw MaimaiAPIError.httpError(status, extractErrorMessage(from: data))
         }
+        guard let response = try? JSONDecoder().decode(ProberRecordsResponse.self, from: data),
+              response.status?.lowercased() != "error", response.success != false else {
+            throw MaimaiAPIError.invalidPayload("水鱼成绩响应异常，请稍后重试")
+        }
+        return response
     }
 
     static func login(username: String, password: String) async throws -> String {
@@ -224,16 +258,7 @@ enum MaimaiAPI {
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
         req.setValue(divingFishUA, forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await session.data(for: req)
-        if let httpResp = resp as? HTTPURLResponse,
-           httpResp.statusCode == 400 || httpResp.statusCode == 401 || httpResp.statusCode == 403 {
-            throw MaimaiAPIError.unauthorized(extractErrorMessage(from: data) ?? "水鱼登录已过期，请解绑后重新绑定")
-        }
-        try validateHTTP(resp, data: data)
-        let decoded = try JSONDecoder().decode(ProberRecordsResponse.self, from: data)
-        if decoded.status == "error" {
-            throw MaimaiAPIError.unauthorized(decoded.message ?? "水鱼登录已过期，请解绑后重新绑定")
-        }
-        return decoded
+        return try decodeDivingFishRecords(status: (resp as? HTTPURLResponse)?.statusCode ?? -1, data: data)
     }
 
     static func fetchPlayerRecords(importToken: String) async throws -> ProberRecordsResponse {
@@ -242,19 +267,7 @@ enum MaimaiAPI {
         req.setValue(importToken.trimmingCharacters(in: .whitespacesAndNewlines), forHTTPHeaderField: "Import-Token")
         req.setValue(divingFishUA, forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await session.data(for: req)
-        guard let httpResp = resp as? HTTPURLResponse else {
-            throw MaimaiAPIError.httpError(-1, "无效响应")
-        }
-        if httpResp.statusCode == 400 || httpResp.statusCode == 401 || httpResp.statusCode == 403 {
-            let msg = extractErrorMessage(from: data) ?? "成绩导入 Token 无效，请前往水鱼个人资料页核对"
-            throw MaimaiAPIError.unauthorized(msg)
-        }
-        try validateHTTP(resp, data: data)
-        let decoded = try JSONDecoder().decode(ProberRecordsResponse.self, from: data)
-        if decoded.status == "error" {
-            throw MaimaiAPIError.unauthorized(decoded.message ?? "成绩导入 Token 无效")
-        }
-        return decoded
+        return try decodeDivingFishRecords(status: (resp as? HTTPURLResponse)?.statusCode ?? -1, data: data)
     }
 
     // MARK: - 4. LXNS OAuth 2.0 + PKCE & Personal API Key (`X-User-Token`)
@@ -281,12 +294,18 @@ enum MaimaiAPI {
     }
 
     static func parseOAuthCallback(url: URL, expectedState: String) throws -> String {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let expected = URLComponents(string: LXNSConfiguration.redirectURI),
+              components.scheme?.lowercased() == expected.scheme, components.percentEncodedHost?.lowercased() == expected.host,
+              components.percentEncodedPath == expected.percentEncodedPath, components.user == nil, components.password == nil,
+              components.port == nil, components.fragment == nil else {
             throw MaimaiAPIError.invalidURL
         }
         let items = components.queryItems ?? []
         let state = items.first(where: { $0.name == "state" })?.value
-        guard state == expectedState else {
+        guard !expectedState.isEmpty, state == expectedState,
+              items.filter({ $0.name == "state" }).count == 1,
+              items.filter({ $0.name == "code" }).count <= 1 else {
             throw MaimaiAPIError.oauthStateMismatch
         }
         if let err = items.first(where: { $0.name == "error" })?.value {
@@ -367,46 +386,34 @@ enum MaimaiAPI {
         playerReq.setValue(headerValue, forHTTPHeaderField: headerField)
         playerReq.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
         let (playerData, playerResp) = try await session.data(for: playerReq)
-        guard let playerHTTP = playerResp as? HTTPURLResponse else {
-            throw MaimaiAPIError.httpError(-1, "无效响应")
-        }
-        if playerHTTP.statusCode == 401 || playerHTTP.statusCode == 403 {
-            let msg = extractErrorMessage(from: playerData) ?? "落雪凭据无效或已过期，请重新授权或检查个人密钥"
-            throw MaimaiAPIError.unauthorized(msg)
-        }
-        if playerHTTP.statusCode == 404 {
-            // Valid LXNS account that has not bound / uploaded maimai DX player data yet.
-            return (nil, [])
-        }
-        try validateHTTP(playerResp, data: playerData)
-        let playerEnv = try JSONDecoder().decode(LXNSAPIEnvelope<LXNSPlayer>.self, from: playerData)
-        if !playerEnv.success {
-            if playerEnv.code == 404 {
-                return (nil, [])
-            }
-            throw MaimaiAPIError.httpError(playerEnv.code, playerEnv.message)
-        }
+        let player = try decodeLXNSData(LXNSPlayer.self, status: (playerResp as? HTTPURLResponse)?.statusCode ?? -1,
+                                        data: playerData)
 
         // 2. Fetch full score array
         var scoresReq = URLRequest(url: scoresURL)
         scoresReq.setValue(headerValue, forHTTPHeaderField: headerField)
         scoresReq.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
         let (scoresData, scoresResp) = try await session.data(for: scoresReq)
-        guard let scoresHTTP = scoresResp as? HTTPURLResponse else {
-            throw MaimaiAPIError.httpError(-1, "无效响应")
-        }
-        if scoresHTTP.statusCode == 401 || scoresHTTP.statusCode == 403 {
-            let msg = extractErrorMessage(from: scoresData) ?? "落雪凭据缺少成绩读取权限或已过期"
-            throw MaimaiAPIError.unauthorized(msg)
-        }
-        try validateHTTP(scoresResp, data: scoresData)
-        let scoresEnv = try await Task.detached(priority: .utility) {
-            try JSONDecoder().decode(LXNSAPIEnvelope<[LXNSScore]>.self, from: scoresData)
+        let status = (scoresResp as? HTTPURLResponse)?.statusCode ?? -1
+        let scores = try await Task.detached(priority: .utility) {
+            try decodeLXNSData([LXNSScore].self, status: status, data: scoresData)
         }.value
-        if !scoresEnv.success {
-            throw MaimaiAPIError.httpError(scoresEnv.code, scoresEnv.message)
+        return (player, scores)
+    }
+
+    static func decodeLXNSData<T: Decodable>(_ type: T.Type, status: Int, data: Data) throws -> T {
+        if status == 404 { throw MaimaiAPIError.noPlayerData }
+        if status == 401 || status == 403 {
+            throw MaimaiAPIError.unauthorized(extractErrorMessage(from: data) ?? "落雪凭据无效或已过期，请重新授权或检查个人密钥")
         }
-        return (playerEnv.data, scoresEnv.data ?? [])
+        guard (200...299).contains(status) else {
+            throw MaimaiAPIError.httpError(status, extractErrorMessage(from: data))
+        }
+        let invalid = MaimaiAPIError.invalidPayload("落雪玩家或成绩响应异常，请稍后重试")
+        guard let envelope = try? JSONDecoder().decode(LXNSAPIEnvelope<T>.self, from: data) else { throw invalid }
+        if envelope.code == 404 { throw MaimaiAPIError.noPlayerData }
+        guard envelope.success, let value = envelope.data else { throw invalid }
+        return value
     }
 
     private static func postLXNSOAuthToken(payload: [String: String]) async throws -> LXNSOAuthTokenResponse {
@@ -575,11 +582,17 @@ enum MaimaiAPI {
         guard let httpResp = resp as? HTTPURLResponse else {
             throw MaimaiAPIError.httpError(-1, "无效响应")
         }
-        if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
-            let msg = extractErrorMessage(from: data) ?? "水鱼登录或导入 Token 已失效"
-            throw MaimaiAPIError.unauthorized(msg)
+        try validateHTTP(httpResp, data: data)
+        try validateUploadBody(data)
+    }
+
+    static func validateUploadBody(_ data: Data) throws {
+        // Some endpoints return 204 or plain text. An explicit business failure overrides HTTP 2xx.
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        let payloads = [object, object["data"] as? [String: Any]].compactMap { $0 }
+        if payloads.contains(where: { ($0["status"] as? String)?.lowercased() == "error" || $0["success"] as? Bool == false }) {
+            throw MaimaiAPIError.invalidPayload("查分器拒绝了上传，请检查账号权限和成绩数据")
         }
-        try validateHTTP(resp, data: data)
     }
 
     static func uploadLXNSScores(_ scores: [LXNSUploadScoreDTO], bearerToken: String) async throws {
@@ -623,10 +636,7 @@ enum MaimaiAPI {
             throw MaimaiAPIError.httpError(403, msg)
         }
         try validateHTTP(resp, data: data)
-        if let env = try? JSONDecoder().decode(LXNSAPIEnvelope<String>.self, from: data),
-           !env.success, env.code != 0 {
-            throw MaimaiAPIError.httpError(env.code, env.message)
-        }
+        try validateUploadBody(data)
     }
 
     // MARK: - 6b. LXNS Player Profile Upload (best-effort)
@@ -704,10 +714,7 @@ enum MaimaiAPI {
             throw MaimaiAPIError.httpError(403, msg)
         }
         try validateHTTP(resp, data: data)
-        if let env = try? JSONDecoder().decode(LXNSAPIEnvelope<String>.self, from: data),
-           !env.success, env.code != 0 {
-            throw MaimaiAPIError.httpError(env.code, env.message)
-        }
+        try validateUploadBody(data)
     }
 
     // MARK: - 7. Self-Hosted Sync Backend Client

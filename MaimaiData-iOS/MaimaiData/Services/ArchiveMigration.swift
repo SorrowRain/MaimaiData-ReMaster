@@ -1,0 +1,238 @@
+import Foundation
+
+/// The only legacy reader. The source files stay byte-for-byte untouched until a checked
+/// transaction, atomic rename and independent cutover marker are durable, in that order.
+final class ArchiveMigration {
+    typealias Failure = RecordRepository.Failure
+    let directory: URL
+    private let files = FileManager.default
+    private var checkedGenerations = Set<String>()
+    private var root: URL { directory.appendingPathComponent("ScoreArchives", isDirectory: true) }
+    private func path(_ name: String) -> URL { root.appendingPathComponent(name) }
+
+    init(directory: URL) { self.directory = directory }
+
+    private func ensureDirectory() throws {
+        var url = root
+        try files.createDirectory(at: url, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+
+    private func checked(_ id: String) throws -> String {
+        guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id.lowercased() else {
+            throw Failure.unreadable
+        }
+        return id.lowercased()
+    }
+
+    private func contents(_ url: URL) throws -> [URL] {
+        try files.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+    }
+
+    private func marker(_ name: String, _ text: String) throws {
+        let url = path(name)
+        try Data(text.utf8).write(to: url, options: .atomic)
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.synchronize()
+    }
+
+    private func remove(_ url: URL) throws {
+        do { try files.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { return }
+    }
+
+    /// V1 did not have a UUID. Save only the exact filename association before publishing
+    /// credentials, so a later rebind cannot adopt another account's old scores.
+    func linkLegacyAccount(_ username: String, to identityId: String, requireCopy: Bool = false) throws {
+        let owner = try checked(identityId)
+        let name = "records_\(username.sha256Hex).json"
+        if requireCopy {
+            let source = directory.appendingPathComponent(name)
+            let copy = directory.appendingPathComponent("records_identity_\(owner).json")
+            guard files.fileExists(atPath: source.path), files.fileExists(atPath: copy.path),
+                  files.contentsEqual(atPath: source.path, andPath: copy.path) else { return }
+        }
+        guard try contents(directory).contains(where: {
+            $0.lastPathComponent == name || $0.lastPathComponent.hasPrefix(name + ".")
+        }) else { return }
+        try ensureDirectory()
+        try marker(owner + ".v1", name)
+    }
+
+    private func legacy(_ owner: String) throws -> (scores: [URL], history: [URL]) {
+        var bases = ["records_identity_\(owner).json", "records_profile_\(owner).json"]
+        let link = path(owner + ".v1")
+        if files.fileExists(atPath: link.path) {
+            let name = try String(contentsOf: link, encoding: .utf8)
+            guard name.range(of: #"^records_[a-f0-9]{64}\.json$"#, options: .regularExpression) != nil else {
+                throw Failure.unreadable
+            }
+            bases.append(name)
+        }
+        let candidates = try contents(directory)
+        func matching(_ base: String) -> [URL] {
+            candidates.filter {
+                $0.lastPathComponent == base || $0.lastPathComponent.hasPrefix(base + ".")
+            }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        return (bases.flatMap(matching), Array(matching("history_identity_\(owner).jsonl").reversed()))
+    }
+
+    func open(_ identityId: String, create: Bool = false, recover: Bool = false) throws -> ArchiveDatabase? {
+        let owner = try checked(identityId)
+        try ensureDirectory()
+        let names = Set(try contents(root).map(\.lastPathComponent))
+        guard !names.contains("reset"), !names.contains(owner + ".delete") else { throw Failure.unreadable }
+        let ready = owner + ".ready"
+        let target = path(owner + ".sqlite")
+        if !names.contains(target.lastPathComponent) {
+            guard !names.contains(ready) else { throw Failure.unreadable }
+            let source = try legacy(owner)
+            guard create || !source.scores.isEmpty || !source.history.isEmpty else { return nil }
+            let staging = path(owner + ".import")
+            for suffix in ["", "-journal", "-wal", "-shm"] { try remove(path(staging.lastPathComponent + suffix)) }
+            try migrate(owner: owner, db: ArchiveDatabase(staging, create: true),
+                        scores: source.scores, history: source.history, recover: recover)
+            try files.moveItem(at: staging, to: target)
+        }
+
+        let db = try ArchiveDatabase(target, create: false)
+        guard try db.scalar("PRAGMA user_version") == "1" else { throw Failure.unreadable }
+        let rows = try db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive")
+        guard rows.count == 1, rows[0][0] == owner, let generation = rows[0][1],
+              UUID(uuidString: generation) != nil, let count = Int(rows[0][2] ?? "") else { throw Failure.unreadable }
+        let token = owner + ":" + generation
+        if names.contains(ready), try String(contentsOf: path(ready), encoding: .utf8) != token {
+            throw Failure.unreadable
+        }
+        if !checkedGenerations.contains(token) || !names.contains(ready) {
+            guard try db.scalar("PRAGMA quick_check(1)") == "ok" else { throw Failure.unreadable }
+            checkedGenerations.insert(token)
+        }
+        if !names.contains(ready) {
+            if count >= 0 { _ = try RecordRepository.readScores(db) }
+            try marker(ready, token)
+        }
+        if count < 0 {
+            guard recover && count == -1 else { throw Failure.corrupt }
+        } else if rows[0][3] == "1" {
+            cleanup(db, owner: owner)
+        }
+        return db
+    }
+
+    private func migrate(owner: String, db: ArchiveDatabase, scores: [URL], history: [URL], recover: Bool) throws {
+        try db.transaction(owner: owner) { db in
+            for sql in ArchiveSQL.schema { try db.run(sql) }
+            for file in history where file.pathExtension != "tmp" {
+                try SyncHistoryStore.importLegacy(file, db: db, owner: owner)
+            }
+            let totals = try db.rows("SELECT COUNT(*),COALESCE(SUM(baseline),0) FROM batches")
+            guard try db.rows("SELECT COALESCE(SUM(valid),0),COALESCE(SUM(baselines),0) FROM legacy_files") == totals else {
+                throw Failure.unreadable
+            }
+            let records = try importScores(scores, db: db, owner: owner)
+            if records == nil && !recover { throw Failure.corrupt }
+            try db.run("INSERT INTO archive VALUES(?,?,?,?)", [owner, UUID().uuidString.lowercased(),
+                       records?.count ?? -1, scores.isEmpty && history.isEmpty ? 0 : 1])
+            for record in records ?? [] {
+                try RecordRepository.insertScore(record, seq: 0, db: db)
+            }
+            if let records {
+                guard try RecordRepository.readScores(db) == records else { throw Failure.unreadable }
+            }
+            guard try db.scalar("PRAGMA quick_check") == "ok" else { throw Failure.unreadable }
+        }
+    }
+
+    private struct LegacyRow: Decodable {
+        let value: ProberRecord?
+        init(from decoder: Decoder) { value = try? ProberRecord(from: decoder) }
+    }
+
+    /// A complete primary is authoritative. Partial files can fill only missing keys.
+    /// Keep alternate valid rows inside the archive, with no invented counts or source.
+    private func importScores(_ scores: [URL], db: ArchiveDatabase, owner: String) throws -> [ProberRecord]? {
+        var selected: [String: ProberRecord] = [:]
+        var complete = false, damaged = false
+        for file in scores where file.pathExtension != "tmp" {
+            let raw = try Data(contentsOf: file)
+            let rows = try? JSONDecoder().decode([LegacyRow].self, from: raw)
+            let valid = rows?.compactMap(\.value) ?? []
+            let bad = rows.map { $0.count - valid.count } ?? 1
+            damaged = damaged || bad > 0
+            let name = file.lastPathComponent.contains(owner) ? file.lastPathComponent :
+                "v1" + file.lastPathComponent.drop(while: { $0 != "." })
+            try db.run("INSERT INTO legacy_files VALUES(?,?,?,0)", [name, valid.count, bad])
+            for record in ScoreSyncEngine.normalizeCachedRecords(valid) where !complete {
+                if selected[record.id] == nil { selected[record.id] = record }
+            }
+            for (position, record) in valid.enumerated() where selected[record.id] != record {
+                try db.run("INSERT INTO legacy_variants VALUES(?,?,?)", [name, position, try RecordRepository.encoded(record)])
+            }
+            if !valid.isEmpty && bad == 0 { complete = true }
+        }
+        if selected.isEmpty && damaged { return nil }
+        return ScoreSyncEngine.normalizeCachedRecords(Array(selected.values))
+    }
+
+    /// Cleanup is restartable. A storage error after cutover never enables the legacy reader.
+    func cleanup(_ db: ArchiveDatabase, owner: String) {
+        do {
+            let old = try legacy(owner)
+            for url in old.scores + old.history { try remove(url) }
+            try remove(path(owner + ".v1"))
+            try db.run("UPDATE archive SET cleanup_pending=0")
+        } catch {
+            SyncDiagnostics.shared.record(operation: "archive", message: "旧成绩文件清理未完成，下次打开档案时重试")
+        }
+    }
+
+    func planDeletion(_ identityId: String) throws {
+        let owner = try checked(identityId)
+        try ensureDirectory()
+        try marker(owner + ".delete", owner)
+    }
+
+    func delete(_ identityId: String) throws {
+        let owner = try checked(identityId)
+        try ensureDirectory()
+        let old = try legacy(owner)
+        for url in old.scores + old.history { try remove(url) }
+        for file in try contents(root) where file.lastPathComponent.hasPrefix(owner + ".")
+            && file.lastPathComponent != owner + ".delete" { try remove(file) }
+        try remove(path(owner + ".delete"))
+    }
+
+    func recoverDeletions(activeIds: Set<String>, deleteSecrets: (String) -> Bool) throws {
+        try ensureDirectory()
+        if files.fileExists(atPath: path("reset").path) {
+            if activeIds.isEmpty { try clearFiles() }
+            else { try remove(path("reset")) }
+        }
+        for url in try contents(root) where url.pathExtension == "delete" {
+            let owner = try checked(url.deletingPathExtension().lastPathComponent)
+            // A crash before credential metadata was committed leaves the old account intact.
+            if activeIds.contains(owner) { try remove(url) }
+            else if deleteSecrets(owner) { try delete(owner) }
+            else { throw Failure.unreadable }
+        }
+    }
+
+    func reset(clearCredentials: () -> Bool) throws {
+        try ensureDirectory()
+        try marker("reset", "1")
+        guard clearCredentials() else { throw Failure.unreadable }
+        try clearFiles()
+    }
+
+    private func clearFiles() throws {
+        for file in try contents(directory) where file.lastPathComponent.hasPrefix("records_")
+            || file.lastPathComponent.hasPrefix("history_identity_") { try remove(file) }
+        for file in try contents(root) where file.lastPathComponent != "reset" { try remove(file) }
+        try remove(path("reset"))
+    }
+}

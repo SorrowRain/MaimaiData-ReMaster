@@ -51,7 +51,7 @@ final class FeedbackService {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 12
         configuration.timeoutIntervalForResource = 12
-        session = URLSession(configuration: configuration)
+        session = URLSession(configuration: configuration, delegate: RejectRedirectsDelegate(), delegateQueue: nil)
     }
 
     nonisolated static func sanitizeDiagnosticsForUpload(_ raw: String) -> String {
@@ -102,10 +102,14 @@ final class FeedbackService {
         guard (trimmedContact?.utf16.count ?? 0) <= 200 else {
             throw FeedbackServiceError.invalid("联系方式不能超过 200 字")
         }
+        // Re-scrub legacy logs, crash details and errors pasted into the
+        // message at the send boundary. The explicit contact field is opt-in.
+        let safeMessage = SyncDiagnostics.redactSensitiveTokens(in: trimmedMessage)
+        guard safeMessage.utf16.count <= 4000 else { throw FeedbackServiceError.http(413) }
         let cleanedDiagnostics = diagnostics.map(sanitizeDiagnosticsForUpload)
         let cleanedCrash = crashSummary.map(sanitizeDiagnosticsForUpload)
         guard (cleanedCrash?.utf16.count ?? 0) <= 32768 else { throw FeedbackServiceError.http(413) }
-        let request = FeedbackRequest(category: category, message: trimmedMessage,
+        let request = FeedbackRequest(category: category, message: safeMessage,
             contact: trimmedContact.flatMap { $0.isEmpty ? nil : $0 }, platform: "ios",
             appVersion: appVersion, osMajor: osMajor,
             diagnosticsText: cleanedDiagnostics.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
@@ -163,12 +167,13 @@ final class FeedbackService {
             guard let http = response as? HTTPURLResponse else { throw FeedbackServiceError.network }
             onStatus(http.statusCode)
             guard http.statusCode == 201 else { throw FeedbackServiceError.http(http.statusCode) }
-            if let crashSummary, !Self.sanitizeDiagnosticsForUpload(crashSummary).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let receiptId = try JSONDecoder().decode(Receipt.self, from: data).receiptId
+            guard !receiptId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw FeedbackServiceError.network }
+            if let crashSummary, !crashSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               Self.sanitizeDiagnosticsForUpload(CrashReportStore.shared.loadSummary()) == crashSummary {
                 CrashReportStore.shared.clear()
             }
             defaults.set(Date().timeIntervalSince1970, forKey: PreferenceKeys.feedbackLastSubmittedAt)
-            let receiptId = try JSONDecoder().decode(Receipt.self, from: data).receiptId
-            guard !receiptId.isEmpty else { throw FeedbackServiceError.network }
             return receiptId
         } catch let error as FeedbackServiceError {
             throw error

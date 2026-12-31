@@ -177,7 +177,6 @@ object AppTheme {
         val genreMaimaiText = Color(0xFF9A1B1B)
         val genreUtageText = Color(0xFF8F1863)
         val genreOtherText = Color(0xFF125BB8)
-        val genreGameCardFill = Color(0xFF398428)
 
         // Checklist stat segment title tints
         val statSSS = Color(0xFFB46900)

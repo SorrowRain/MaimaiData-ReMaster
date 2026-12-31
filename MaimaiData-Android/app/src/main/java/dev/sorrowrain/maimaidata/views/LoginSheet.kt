@@ -69,6 +69,8 @@ import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
+private const val PLAYER_QR_CODE_GUIDE = "从微信公众号获取玩家码，有效期 10 分钟。可扫码、从相册识码或长按输入框粘贴二维码文本。请勿在游玩时同步。"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddIdentitySheet(
@@ -133,7 +135,7 @@ fun AddIdentitySheet(
 
                         AppSectionCard(
                             title = "选择成绩来源",
-                            subtitle = "添加后还可以在档案详情里继续绑定其他账号"
+                            subtitle = "已有查分器成绩？选择对应平台，之后可在档案详情中绑定其他账号。"
                         ) {
                             AppInsetGroup {
                                 availableChannels.forEachIndexed { idx, channel ->
@@ -251,7 +253,8 @@ private fun ChannelBindFormContent(
     var dfImportToken by remember { mutableStateOf("") }
     var lxnsPersonalToken by remember { mutableStateOf("") }
 
-    var isSubmitting by remember { mutableStateOf(false) }
+    var formSubmitting by remember { mutableStateOf(false) }
+    val isSubmitting = formSubmitting || (channel == SyncChannelKind.LXNS && store.completingOAuth)
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var shouldDismissAfterAlert by remember { mutableStateOf(false) }
 
@@ -264,24 +267,16 @@ private fun ChannelBindFormContent(
         errorMessage = err.recoveryMessage
     }
 
-    LaunchedEffect(store, channel) {
+    LaunchedEffect(store, channel, targetIdentityId) {
         if (channel != SyncChannelKind.LXNS) return@LaunchedEffect
-        store.pendingOAuthCallbacks.collect { callbackUri ->
-            isSubmitting = true
-            try {
-                store.completeLXNSOAuth(callbackUri)
+        store.oauthCompletions.collect { result ->
+            if (result.target != targetIdentityId?.lowercase()) return@collect
+            if (result.message == null) {
                 onCompleted("已绑定 ${SyncChannelKind.LXNS.displayName}")
                 onDismiss()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
-                handleRecordSyncFailureAfterLogin(err)
-            } catch (err: MaimaiAPIException) {
-                errorMessage = err.recoveryMessage
-            } catch (err: Throwable) {
-                errorMessage = "落雪授权失败：${err.message ?: "请检查网络连接后重试"}"
-            } finally {
-                isSubmitting = false
+            } else {
+                shouldDismissAfterAlert = result.bound
+                errorMessage = result.message
             }
         }
     }
@@ -291,7 +286,7 @@ private fun ChannelBindFormContent(
         val trimmedQR = qrInput.submittableText ?: return
         focusManager.clearFocus()
         scope.launch {
-            isSubmitting = true
+            formSubmitting = true
             try {
                 store.bindSelfHosted(
                     qrContent = trimmedQR,
@@ -309,7 +304,7 @@ private fun ChannelBindFormContent(
             } catch (err: Throwable) {
                 errorMessage = err.message ?: "国服直连绑定失败"
             } finally {
-                isSubmitting = false
+                formSubmitting = false
             }
         }
     }
@@ -318,7 +313,7 @@ private fun ChannelBindFormContent(
         if (isSubmitting || lxnsPersonalToken.isBlank()) return
         focusManager.clearFocus()
         scope.launch {
-            isSubmitting = true
+            formSubmitting = true
             try {
                 store.bindLXNSPersonalToken(
                     rawToken = lxnsPersonalToken,
@@ -336,7 +331,7 @@ private fun ChannelBindFormContent(
             } catch (err: Throwable) {
                 errorMessage = "验证失败：${err.message ?: "网络异常"}\n请检查网络连接或个人密钥是否正确。"
             } finally {
-                isSubmitting = false
+                formSubmitting = false
             }
         }
     }
@@ -345,7 +340,7 @@ private fun ChannelBindFormContent(
         if (isSubmitting || dfUsername.isBlank() || dfPassword.isEmpty()) return
         focusManager.clearFocus()
         scope.launch {
-            isSubmitting = true
+            formSubmitting = true
             try {
                 store.bindDivingFishPassword(
                     username = dfUsername,
@@ -363,7 +358,7 @@ private fun ChannelBindFormContent(
             } catch (err: Throwable) {
                 errorMessage = "登录失败：${err.message ?: "网络异常"}\n请检查网络连接后重试。"
             } finally {
-                isSubmitting = false
+                formSubmitting = false
             }
         }
     }
@@ -372,7 +367,7 @@ private fun ChannelBindFormContent(
         if (isSubmitting || dfImportToken.isBlank()) return
         focusManager.clearFocus()
         scope.launch {
-            isSubmitting = true
+            formSubmitting = true
             try {
                 store.bindDivingFishImportToken(
                     rawToken = dfImportToken,
@@ -389,7 +384,7 @@ private fun ChannelBindFormContent(
             } catch (err: Throwable) {
                 errorMessage = "验证失败：${err.message ?: "网络异常"}\n请检查成绩导入密钥是否正确。"
             } finally {
-                isSubmitting = false
+                formSubmitting = false
             }
         }
     }
@@ -410,7 +405,7 @@ private fun ChannelBindFormContent(
             SyncChannelKind.SELF_HOSTED -> {
                 AppSectionCard(
                     title = "玩家二维码",
-                    subtitle = "扫码、从相册识码，或长按输入框粘贴二维码文本"
+                    subtitle = PLAYER_QR_CODE_GUIDE
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -429,6 +424,13 @@ private fun ChannelBindFormContent(
                             isLoading = isSubmitting,
                             enabled = !isSubmitting && !store.isLoadingLocalData && qrInput.submittableText != null,
                             onClick = { submitCNDirectBind() }
+                        )
+
+                        Text(
+                            text = "首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。要更新 FC 和 FS 标记，请用新玩家码完整同步。",
+                            style = AppTheme.AppTypography.caption,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 }
@@ -458,13 +460,21 @@ private fun ChannelBindFormContent(
                                 enabled = !isSubmitting && !store.isLoadingLocalData,
                                 onClick = {
                                     focusManager.clearFocus()
-                                    try {
-                                        val authorizeUrl = store.beginLXNSOAuth(targetIdentityId)
-                                        CustomTabOAuthLauncher.launch(context, authorizeUrl)
-                                    } catch (err: MaimaiAPIException) {
-                                        errorMessage = err.recoveryMessage
-                                    } catch (err: Throwable) {
-                                        errorMessage = "无法打开授权页面：${err.message ?: "请检查系统浏览器设置"}"
+                                    scope.launch {
+                                        formSubmitting = true
+                                        try {
+                                            val authorizeUrl = store.beginLXNSOAuth(targetIdentityId)
+                                            CustomTabOAuthLauncher.launch(context, authorizeUrl)
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (err: MaimaiAPIException) {
+                                            errorMessage = err.recoveryMessage
+                                        } catch (_: Exception) {
+                                            store.cancelPendingLXNSOAuth()
+                                            errorMessage = "无法打开授权页面，请检查系统浏览器设置"
+                                        } finally {
+                                            formSubmitting = false
+                                        }
                                     }
                                 }
                             )
@@ -676,9 +686,9 @@ fun FullSyncSheet(
     )
 
     val subtitle = if (store.identities.size > 1) {
-        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记；扫码、从相册识码，或长按输入框粘贴二维码文本"
+        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记。$PLAYER_QR_CODE_GUIDE"
     } else {
-        "扫码、从相册识码，或长按输入框粘贴二维码文本"
+        PLAYER_QR_CODE_GUIDE
     }
 
     fun runFullSync() {
@@ -834,7 +844,7 @@ private fun SyncChannelKind.sourceIcon(): ImageVector =
 
 private fun SyncChannelKind.sourceSubtitle(): String =
     when (this) {
-        SyncChannelKind.SELF_HOSTED -> "用微信玩家二维码同步"
-        SyncChannelKind.LXNS -> "用落雪账号授权"
-        SyncChannelKind.DIVING_FISH -> "用水鱼账号登录"
+        SyncChannelKind.SELF_HOSTED -> "用微信玩家码同步国服成绩"
+        SyncChannelKind.LXNS -> "网页授权或使用个人 API 密钥"
+        SyncChannelKind.DIVING_FISH -> "账号密码或成绩导入密钥"
     }

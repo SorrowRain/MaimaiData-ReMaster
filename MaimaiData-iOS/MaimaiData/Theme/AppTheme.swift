@@ -144,7 +144,6 @@ enum AppTheme {
         static let cardBorderDark = Color.white.opacity(0.05)
 
         static let hairline = Color.black
-        static let genreGameCardFill = Color(hex: 0x398428)
     }
 
     // MARK: - Spacing & Sizing

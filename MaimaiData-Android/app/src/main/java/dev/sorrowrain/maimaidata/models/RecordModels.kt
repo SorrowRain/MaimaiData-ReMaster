@@ -66,15 +66,42 @@ data class ChartStatEntry(
 data class ProberRecordsResponse(
     val username: String? = null,
     val nickname: String? = null,
-    val records: List<ProberRecord>? = null,
+    @SerialName("records") val scores: List<DivingFishScore>,
+    val success: Boolean? = null,
     val status: String? = null,
     val message: String? = null
-)
+) {
+    val records: List<ProberRecord> get() = scores.map { it.record }
+}
+
+/** Missing source fields remain unknown until projection into the shared score model. */
+@Serializable
+data class DivingFishScore(
+    val achievements: Double,
+    val ds: Double? = null,
+    val fc: String? = null,
+    val fs: String? = null,
+    val level: String? = null,
+    @SerialName("level_index") val levelIndex: Int,
+    val ra: Int? = null,
+    val rate: String? = null,
+    @SerialName("song_id") val songId: Int,
+    val title: String,
+    val type: String,
+    val dxScore: Int? = null,
+    @SerialName("dx_score") val dxScoreSnake: Int? = null
+) {
+    val reportedDX: Int? get() = dxScore ?: dxScoreSnake
+    val record: ProberRecord get() = ProberRecord(
+        achievements, ds ?: 0.0, fc.orEmpty(), fs.orEmpty(), level ?: "-", levelIndex,
+        ra ?: 0, rate ?: "d", songId, title, type, reportedDX ?: 0
+    )
+}
 
 @Serializable
 data class ProberRecord(
     val achievements: Double,
-    val ds: Double,
+    val ds: Double = 0.0,
     val fc: String = "",
     val fs: String = "",
     val level: String = "-",
@@ -84,6 +111,8 @@ data class ProberRecord(
     @SerialName("song_id") val songId: Int,
     val title: String,
     val type: String,
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @kotlinx.serialization.json.JsonNames("dx_score")
     val dxScore: Int = 0,
     @Transient val apBonusEnabled: Boolean = false
 ) {
@@ -339,7 +368,8 @@ data class AppReleaseInfo(
     val version: String,
     val notes: String,
     val htmlUrl: String,
-    val build: Int? = null
+    val build: Int? = null,
+    val androidSha256: String? = null
 ) {
     val id: String get() = build?.let { "$version#$it" } ?: version
     val displayVersion: String get() = "v$version" + (build?.let { " ($it)" } ?: "")

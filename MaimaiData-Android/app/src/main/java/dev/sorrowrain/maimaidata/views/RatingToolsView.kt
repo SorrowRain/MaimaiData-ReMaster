@@ -1,6 +1,5 @@
 package dev.sorrowrain.maimaidata.views
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +75,7 @@ import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.models.bestRatingStatistics
+import dev.sorrowrain.maimaidata.services.Best50Renderer
 import dev.sorrowrain.maimaidata.services.Best50Summary
 import dev.sorrowrain.maimaidata.services.DataStore
 import dev.sorrowrain.maimaidata.services.LocalDataStore
@@ -105,8 +105,7 @@ fun RatingToolsScreen(
     var syncAlertTitle by remember { mutableStateOf("同步失败") }
     var syncErrorMessage by remember { mutableStateOf<String?>(null) }
     var showAddSheet by remember { mutableStateOf(false) }
-    var b50PreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var b50PreviewNotice by remember { mutableStateOf<String?>(null) }
+    var b50Preview by remember { mutableStateOf<Best50Renderer.RenderResult?>(null) }
     var b50PresentationEpoch by remember { mutableStateOf(0) }
     val (completed, total) = store.b50RenderProgress
     val b50ProgressText = "$completed/$total"
@@ -147,14 +146,10 @@ fun RatingToolsScreen(
             try {
                 val outcome = store.renderBest50(forceRefresh) ?: return@launch
                 if (epoch != b50PresentationEpoch || !isCurrentDestination() || showAddSheet ||
-                    store.availableAppUpdate != null || (forceRefresh && b50PreviewBitmap == null)
+                    store.availableAppUpdate != null || (forceRefresh && b50Preview == null)
                 ) return@launch
                 when (outcome) {
-                    is DataStore.B50RenderOutcome.Ready -> {
-                        val missing = outcome.result.missingCoverCount
-                        b50PreviewNotice = if (outcome.isFresh && missing > 0) "已生成，缺 $missing 张曲绘" else null
-                        b50PreviewBitmap = outcome.result.image
-                    }
+                    is DataStore.B50RenderOutcome.Ready -> b50Preview = outcome.result
                     DataStore.B50RenderOutcome.Stale -> {
                         syncAlertTitle = "提示"
                         syncErrorMessage = "生成期间成绩已变更，请重新生成"
@@ -349,19 +344,41 @@ fun RatingToolsScreen(
             onCompleted = { toastState.show(it, durationMs = 2000L) }
         )
     }
-    b50PreviewBitmap?.let { bitmap ->
+    b50Preview?.let { result ->
+        val missing = result.missingCoverCount
+        val rendering = store.isRenderingB50
+        val regenerate = { generateBest50Image(forceRefresh = true) }
         PhotoPreviewDialog(
             title = "Best 50 预览",
-            bitmap = bitmap,
+            bitmap = result.image,
             onDismiss = {
                 ++b50PresentationEpoch
-                b50PreviewBitmap = null
-                b50PreviewNotice = null
+                b50Preview = null
             },
-            onRegenerate = { generateBest50Image(forceRefresh = true) },
-            renderProgress = b50ProgressText.takeIf { store.isRenderingB50 },
+            onRegenerate = if (missing > 0) null else regenerate,
+            renderProgress = b50ProgressText.takeIf { rendering },
             onCancelRender = ::cancelBest50Render,
-            notice = b50PreviewNotice,
+            bottomAccessory = if (missing > 0) {
+                {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "有 $missing 处曲绘未加载",
+                            style = AppTheme.AppTypography.caption,
+                            color = Color.White,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        AppInlineButton(
+                            title = if (rendering) "取消补图" else "重试补图",
+                            tint = Color.White,
+                            onClick = if (rendering) ::cancelBest50Render else regenerate
+                        )
+                    }
+                }
+            } else null,
             onSavedToast = { toastState.show(it) },
             onError = {
                 syncAlertTitle = "提示"

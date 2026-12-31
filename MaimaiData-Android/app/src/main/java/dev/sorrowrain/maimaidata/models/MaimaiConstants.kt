@@ -234,9 +234,6 @@ object MaimaiConstants {
         else -> GenreColorPair(AppTheme.Palette.genreOtherBg, AppTheme.Palette.genreOtherStroke)
     }
 
-    fun genreCardFill(genre: String): Color =
-        if (genre == "其他游戏") AppTheme.Palette.genreGameCardFill else genreColors(genre).bg
-
     fun genreTextColor(genre: String, isDark: Boolean): Color {
         if (isDark) {
             return genreColors(genre).bg.brightened(minimumBrightness = 1.0f, maxSaturation = 0.5f)

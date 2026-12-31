@@ -416,15 +416,12 @@ struct RatingToolsView: View {
         guard let outcome, b50PresentationRequest == request, selectedTab == 1, path.isEmpty, scenePhase != .background,
               !showAddSheet, store.availableAppUpdate == nil, !forceRefresh || b50Preview != nil else { return }
         switch outcome {
-        case let .ready(result, isFresh):
-            let missing = result.missingCoverCount
-            let notice: String? = isFresh && missing > 0 ? "已生成，缺 \(missing) 张曲绘" : nil
+        case let .ready(result):
             if let preview = b50Preview {
-                // Mutate in place: a new identity would re-present the cover. Notice first, the image change shows it.
-                preview.notice = notice
-                preview.image = result.image
+                // Keep the presented cover stable and update the image and its missing count together.
+                preview.result = result
             } else {
-                b50Preview = B50PreviewModel(image: result.image, notice: notice)
+                b50Preview = B50PreviewModel(result: result)
             }
         case .stale:
             let message = "生成期间成绩已变更，请重新生成"
@@ -447,13 +444,11 @@ struct RatingToolsView: View {
 @MainActor
 @Observable
 private final class B50PreviewModel: Identifiable {
-    var image: UIImage
-    var notice: String?
+    var result: Best50Renderer.RenderResult
     var errorMessage: String?
 
-    init(image: UIImage, notice: String?) {
-        self.image = image
-        self.notice = notice
+    init(result: Best50Renderer.RenderResult) {
+        self.result = result
     }
 }
 
@@ -465,17 +460,30 @@ private struct B50PreviewCover: View {
 
     var body: some View {
         let progress = store.b50RenderProgress
+        let missing = model.result.missingCoverCount
+        let rendering = store.isRenderingB50
         PhotoPreviewScaffold(
             title: "Best 50 预览",
-            image: model.image,
+            image: model.result.image,
             accessibilityLabel: "Best50 成绩图，可双击或双指缩放预览",
             shareAccessibilityLabel: "分享 Best50 图片",
-            onRegenerate: onRegenerate,
-            renderProgress: store.isRenderingB50 ? "\(progress.completed)/\(progress.total)" : nil,
-            onCancelRender: onCancelRender,
-            notice: model.notice
+            onRegenerate: missing > 0 ? nil : onRegenerate,
+            renderProgress: rendering ? "\(progress.completed)/\(progress.total)" : nil,
+            onCancelRender: onCancelRender
         ) {
             ProgressView().tint(.white)
+        } bottomAccessory: {
+            if missing > 0 {
+                HStack(spacing: AppTheme.Space.m) {
+                    Text("有 \(missing) 处曲绘未加载")
+                        .font(AppTheme.Typography.caption)
+                        .foregroundStyle(.white)
+                    AppInlineButton(title: rendering ? "取消补图" : "重试补图", tint: .white,
+                                    action: rendering ? onCancelRender : onRegenerate)
+                }
+                .padding(.horizontal, AppTheme.pagePadding)
+                .padding(.bottom, AppTheme.Space.m)
+            }
         }
         .errorAlert("提示", message: $model.errorMessage)
     }

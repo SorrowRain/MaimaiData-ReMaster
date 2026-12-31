@@ -77,6 +77,11 @@ class BootstrapService(
     private val config: EdgeServiceConfig = EdgeServiceConfig.builtIn()
 ) {
     private data class Cached(val envelope: VerifiedEnvelope, val payload: BootstrapPayload)
+    // Provenance is specific to this request. Disk fallback never proves currency.
+    private data class Refresh(val payload: BootstrapPayload?, val confirmedOnline: Boolean)
+    enum class ReleaseSource { EDGE, GITHUB, CACHE }
+    data class ReleaseCheck(val release: AppReleaseInfo, val source: ReleaseSource)
+
     private val cacheFile = AtomicFile(File(directory, "bootstrap_envelope_v1.json"))
     private val mutex = Mutex()
     private val client = OkHttpClient.Builder().callTimeout(8, TimeUnit.SECONDS).build()
@@ -99,27 +104,33 @@ class BootstrapService(
     }
 
     suspend fun refreshIfNeeded(force: Boolean = false, maxCacheAgeSec: Long = 21_600): BootstrapPayload? {
-        if (!config.isConfigured) return null
+        return refresh(force, maxCacheAgeSec).payload
+    }
+
+    private suspend fun refresh(force: Boolean, maxCacheAgeSec: Long = 21_600): Refresh {
+        if (!config.isConfigured) return Refresh(null, confirmedOnline = false)
         return mutex.withLock {
             val elapsed = System.currentTimeMillis() - prefs.getLong(PreferenceKeys.bootstrapLastCheck, 0L)
             val current = cached
-            if (!force && current != null && elapsed >= 0 && elapsed / 1000 < maxCacheAgeSec) current.payload
-            else withContext(Dispatchers.IO) { fetch() }
+            if (!force && current != null && elapsed >= 0 && elapsed / 1000 < maxCacheAgeSec) {
+                Refresh(current.payload, confirmedOnline = false)
+            } else withContext(Dispatchers.IO) { fetch() }
         }
     }
 
-    suspend fun latestRelease(manual: Boolean): Pair<AppReleaseInfo, String> = coroutineScope {
-        val bootstrap = async { refreshIfNeeded(force = manual) }
+    suspend fun latestRelease(
+        manual: Boolean, currentVersion: String, currentBuild: Int?, knownUpdate: AppReleaseInfo?
+    ): ReleaseCheck = coroutineScope {
+        val bootstrap = async { refresh(force = manual) }
         val github = async {
             try { MaimaiAPI.fetchLatestGitHubRelease(manual) }
             catch (error: kotlinx.coroutines.CancellationException) { throw error }
             catch (_: Exception) { null }
         }
-        val edge = bootstrap.await()?.latestRelease
-        val edgeRelease = mergeLatestRelease(edge, null, "android", "sideload")
-        val release = mergeLatestRelease(edge, github.await(), "android", "sideload")
+        val result = bootstrap.await()
+        resolveReleaseCheck(result.payload?.latestRelease, result.confirmedOnline, github.await(),
+            "android", "sideload", currentVersion, currentBuild, knownUpdate)
             ?: throw java.io.IOException("No release available")
-        release to if (release == edgeRelease) "edge" else "github"
     }
 
     private fun verified(data: ByteArray): Cached? {
@@ -138,7 +149,7 @@ class BootstrapService(
         return disk
     }
 
-    private fun fetch(): BootstrapPayload? {
+    private fun fetch(): Refresh {
         val start = System.nanoTime()
         var status: Int? = null
         fun log(message: String, code: String? = null) {
@@ -149,10 +160,10 @@ class BootstrapService(
         val disk = loadVerifiedDisk()
         val fallback = disk ?: cached
         cached = fallback
-        fun failure(reason: String): BootstrapPayload? {
+        fun failure(reason: String): Refresh {
             val detail = fallback?.let { "$reason，沿用版本 ${it.envelope.header.configVersion}" } ?: reason
             log("边缘引导配置拉取失败（$detail）", code = reason)
-            return fallback?.payload
+            return Refresh(fallback?.payload, confirmedOnline = false)
         }
         val telemetry = prefs.getBoolean(PreferenceKeys.enableAnonymousTelemetry, true)
         val flags = computeActiveFlags(prefs.getString(PreferenceKeys.activeMetricUtcDay, null),
@@ -201,7 +212,7 @@ class BootstrapService(
                     cached?.payload?.announcements.orEmpty())).apply()
             }
         } catch (error: Exception) { return failure(SyncDiagnostics.failureFields(error).second) }
-        return cached?.payload
+        return Refresh(cached?.payload, confirmedOnline = true)
     }
 
     data class ActiveFlags(val headerValue: String, val day: String, val week: String, val month: String)
@@ -257,14 +268,45 @@ class BootstrapService(
         fun pruneDismissedKeys(dismissed: Set<String>, against: List<AppAnnouncement>): Set<String> =
             dismissed.intersect(against.map { it.dismissalKey }.toSet())
 
+        internal fun resolveReleaseCheck(
+            edge: EdgeReleaseInfo?, edgeConfirmed: Boolean, github: AppReleaseInfo?, platform: String, iosChannel: String,
+            currentVersion: String, currentBuild: Int?, knownUpdate: AppReleaseInfo?
+        ): ReleaseCheck? {
+            if (platform == "ios" && iosChannel == "appStore") return null
+            val selected = mergeLatestRelease(edge, github, platform, iosChannel)
+            if (edgeConfirmed || github != null) {
+                if (selected == null) return null
+                val signed = mergeLatestRelease(edge, null, platform, iosChannel)
+                return ReleaseCheck(selected, if (selected == signed) ReleaseSource.EDGE else ReleaseSource.GITHUB)
+            }
+            // Offline, an applicable signed release still takes precedence on Android.
+            val candidates = if (platform == "android") listOfNotNull(selected, knownUpdate)
+                else listOfNotNull(knownUpdate, selected)
+            val update = candidates.firstOrNull {
+                it.isNewerThan(currentVersion, currentBuild)
+            } ?: return null
+            return ReleaseCheck(update, ReleaseSource.CACHE)
+        }
+
         fun mergeLatestRelease(edge: EdgeReleaseInfo?, github: AppReleaseInfo?, platform: String,
             iosChannel: String): AppReleaseInfo? {
             if (platform == "ios" && iosChannel == "appStore") return null
-            val preferred = if (platform == "android") edge?.androidDownloadUrl
-                else if (iosChannel == "testFlight") edge?.iosTestFlightUrl else edge?.githubReleaseUrl
-            val url = httpsURL(preferred) ?: httpsURL(edge?.githubReleaseUrl)
-            val edgeRelease = if (edge != null && url != null) AppReleaseInfo(edge.version, edge.notes, url, edge.build) else null
-            if (edgeRelease == null) return github
+            if (edge == null) return github
+            if (platform == "android") {
+                // Only the signed release can supply the APK and its optional digest.
+                // An invalid advertised digest disables that link, even if Atom is newer.
+                val hash = edge.androidSha256
+                val valid = hash == null || Regex("[0-9a-fA-F]{64}").matches(hash)
+                val apk = httpsURL(edge.androidDownloadUrl)
+                if (valid && apk != null) {
+                    return AppReleaseInfo(edge.version, edge.notes, apk, edge.build, hash?.lowercase(Locale.ROOT))
+                }
+                httpsURL(edge.githubReleaseUrl)?.let { return AppReleaseInfo(edge.version, edge.notes, it, edge.build) }
+                return github.takeIf { valid }
+            }
+            val preferred = if (iosChannel == "testFlight") edge.iosTestFlightUrl else edge.githubReleaseUrl
+            val url = httpsURL(preferred) ?: httpsURL(edge.githubReleaseUrl) ?: return github
+            val edgeRelease = AppReleaseInfo(edge.version, edge.notes, url, edge.build)
             if (github == null) return edgeRelease
             return if (github.isNewerThan(edgeRelease.version, edgeRelease.build)) github else edgeRelease
         }

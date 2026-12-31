@@ -21,12 +21,13 @@ struct CoverZoomView: View {
         ) {
             coverPlaceholder
         }
-        .task {
-            if let cached = CoverImageCache.shared.cachedMemoryImage(for: song) {
-                loadedImage = cached
-            } else if let fetched = await CoverImageCache.shared.loadCover(song: song) {
-                loadedImage = fetched
-            }
+        .task(id: song.coverCandidateURLs) {
+            guard !Task.isCancelled else { return }
+            isLoading = true
+            loadedImage = nil
+            let fetched = await CoverImageCache.shared.loadCover(song: song)
+            guard !Task.isCancelled else { return }
+            loadedImage = fetched
             isLoading = false
         }
     }

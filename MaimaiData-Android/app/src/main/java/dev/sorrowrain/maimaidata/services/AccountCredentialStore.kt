@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import dev.sorrowrain.maimaidata.models.ChannelSecret
+import dev.sorrowrain.maimaidata.models.SyncChannelKind
+import dev.sorrowrain.maimaidata.models.bindingKey
 import dev.sorrowrain.maimaidata.models.DivingFishSecret
 import dev.sorrowrain.maimaidata.models.LXNSSecret
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
@@ -21,6 +25,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
+import java.nio.file.Files
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.util.Locale
@@ -50,8 +56,25 @@ object AccountCredentialStore {
         val codeVerifier: String,
         val state: String,
         val targetIdentityId: String? = null,
-        val createdAtEpochMs: Long
-    )
+        val createdAtEpochMs: Long,
+        val bindingRevision: String? = null
+    ) {
+        fun matches(identities: List<PlayerIdentity>, now: Long): Boolean =
+            createdAtEpochMs in (now - 15L * 60_000)..now && bindingRevision != null &&
+                bindingRevision == oauthRevision(identities, targetIdentityId)
+    }
+
+    // A restored callback must refer to the original binding, even across process death.
+    // A login without a target can resolve to any existing profile.
+    internal fun oauthRevision(identities: List<PlayerIdentity>, target: String?): String? {
+        val relevant = if (target == null) identities.sortedBy { it.id }
+            else listOf(identities.singleOrNull { it.id == target } ?: return null)
+        return relevant.joinToString("|") { player ->
+            player.id + player.archiveLinks.toSortedMap().entries.joinToString { (channel, link) ->
+                "$channel:${link.id}:${link.version}"
+            }
+        }.sha256Hex()
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -84,68 +107,112 @@ object AccountCredentialStore {
 
     // Split Per-Channel Secrets
 
-    @Synchronized
-    fun loadSelfHostedSecret(context: Context, identityId: String): SelfHostedSecret {
-        val raw = readEncryptedBytes(context, selfHostedSecretSlot(identityId)) ?: return SelfHostedSecret()
-        return runCatching {
-            json.decodeFromString<SelfHostedSecret>(raw.toString(Charsets.UTF_8))
-        }.getOrDefault(SelfHostedSecret())
+    sealed interface Read<out T> {
+        data class Found<T>(val value: T) : Read<T>
+        data object NotFound : Read<Nothing>
+        data object Failed : Read<Nothing>
+
+        fun valueOrNull(): T? = when (this) {
+            is Found -> value
+            NotFound -> null
+            Failed -> throw StorageError.ReadFailed()
+        }
+    }
+
+    sealed class StorageError(message: String) : Exception(message) {
+        class ReadFailed : StorageError("无法读取本地凭据，已暂停写入，请解锁设备后重试")
+        class WriteFailed : StorageError("无法保存本地凭据，请检查可用空间后重试")
+        class RollbackFailed : StorageError("还原原有凭据失败，已暂停写入，请核对档案")
+        class AccountMismatch : StorageError("凭据与当前绑定的账号不匹配，请重新绑定")
+    }
+
+    private fun slot(channel: SyncChannelKind, id: String): String = when (channel) {
+        SyncChannelKind.SELF_HOSTED -> selfHostedSecretSlot(id)
+        SyncChannelKind.LXNS -> lxnsSecretSlot(id)
+        SyncChannelKind.DIVING_FISH -> divingFishSecretSlot(id)
+    }
+
+    internal fun channel(secret: ChannelSecret): SyncChannelKind = when (secret) {
+        is SelfHostedSecret -> SyncChannelKind.SELF_HOSTED
+        is LXNSSecret -> SyncChannelKind.LXNS
+        is DivingFishSecret -> SyncChannelKind.DIVING_FISH
+    }
+
+    private fun encodeSecret(secret: ChannelSecret, accountKey: String? = secret.accountKey): ByteArray = when (secret) {
+        is SelfHostedSecret -> json.encodeToString(secret.copy(accountKey = accountKey))
+        is LXNSSecret -> json.encodeToString(secret.copy(accountKey = accountKey))
+        is DivingFishSecret -> json.encodeToString(secret.copy(accountKey = accountKey))
+    }.encodeToByteArray()
+
+    internal fun decodeSecret(channel: SyncChannelKind, raw: Read<ByteArray>): Read<ChannelSecret> = when (raw) {
+        Read.NotFound -> Read.NotFound
+        Read.Failed -> Read.Failed
+        is Read.Found -> runCatching {
+            val text = raw.value.decodeToString(throwOnInvalidSequence = true)
+            val secret = when (channel) {
+                SyncChannelKind.SELF_HOSTED -> json.decodeFromString<SelfHostedSecret>(text)
+                SyncChannelKind.LXNS -> json.decodeFromString<LXNSSecret>(text)
+                SyncChannelKind.DIVING_FISH -> json.decodeFromString<DivingFishSecret>(text)
+            }
+            Read.Found(secret)
+        }.getOrElse { Read.Failed }
     }
 
     @Synchronized
-    fun saveSelfHostedSecret(context: Context, identityId: String, secret: SelfHostedSecret): Boolean {
-        val bytes = json.encodeToString(secret).toByteArray(Charsets.UTF_8)
-        return writeEncryptedBytes(context, selfHostedSecretSlot(identityId), bytes)
+    fun loadSecret(context: Context, id: String, channel: SyncChannelKind): Read<ChannelSecret> =
+        decodeSecret(channel, readEncryptedResult(context, slot(channel, id)))
+
+    // Check bound slots as well as metadata before releasing a read-failure latch.
+    fun boundSecretsReadable(context: Context, identities: List<PlayerIdentity>): Boolean =
+        identities.all { identity ->
+            SyncChannelKind.entries.all { channel ->
+                identity.bindingKey(channel) == null || loadSecret(context, identity.id, channel) != Read.Failed
+            }
+        }
+
+    internal fun checkedSecret(read: Read<ChannelSecret>, accountKey: String): ChannelSecret? {
+        val secret = read.valueOrNull() ?: return null
+        if (secret.accountKey != null && secret.accountKey != accountKey) throw StorageError.AccountMismatch()
+        return when (secret) {
+            is SelfHostedSecret -> secret.copy(accountKey = accountKey)
+            is LXNSSecret -> secret.copy(accountKey = accountKey)
+            is DivingFishSecret -> secret.copy(accountKey = accountKey)
+        }
     }
 
     @Synchronized
-    fun deleteSelfHostedSecret(context: Context, identityId: String) {
-        deleteSlot(context, selfHostedSecretSlot(identityId))
+    fun saveSecret(context: Context, id: String, secret: ChannelSecret): Boolean =
+        writeEncryptedBytes(context, slot(channel(secret), id), encodeSecret(secret))
+
+    @Synchronized
+    fun deleteSecret(context: Context, id: String, channel: SyncChannelKind): Boolean =
+        deleteSlot(context, slot(channel, id))
+
+    @Synchronized
+    fun deleteAllChannelSecrets(context: Context, identityId: String): Boolean =
+        SyncChannelKind.entries.map { deleteSecret(context, identityId, it) }.all { it }
+
+    internal fun replaceSlot(
+        previous: Read<ByteArray>, replacement: ByteArray, write: (ByteArray?) -> Boolean, saveMetadata: () -> Boolean
+    ) {
+        val old = previous.valueOrNull()
+        if (!write(replacement)) throw StorageError.WriteFailed()
+        if (!runCatching { saveMetadata() }.getOrDefault(false)) {
+            if (!write(old)) throw StorageError.RollbackFailed()
+            throw StorageError.WriteFailed()
+        }
     }
 
     @Synchronized
-    fun loadLXNSSecret(context: Context, identityId: String): LXNSSecret {
-        val raw = readEncryptedBytes(context, lxnsSecretSlot(identityId)) ?: return LXNSSecret()
-        return runCatching {
-            json.decodeFromString<LXNSSecret>(raw.toString(Charsets.UTF_8))
-        }.getOrDefault(LXNSSecret())
-    }
-
-    @Synchronized
-    fun saveLXNSSecret(context: Context, identityId: String, secret: LXNSSecret): Boolean {
-        val bytes = json.encodeToString(secret).toByteArray(Charsets.UTF_8)
-        return writeEncryptedBytes(context, lxnsSecretSlot(identityId), bytes)
-    }
-
-    @Synchronized
-    fun deleteLXNSSecret(context: Context, identityId: String) {
-        deleteSlot(context, lxnsSecretSlot(identityId))
-    }
-
-    @Synchronized
-    fun loadDivingFishSecret(context: Context, identityId: String): DivingFishSecret {
-        val raw = readEncryptedBytes(context, divingFishSecretSlot(identityId)) ?: return DivingFishSecret()
-        return runCatching {
-            json.decodeFromString<DivingFishSecret>(raw.toString(Charsets.UTF_8))
-        }.getOrDefault(DivingFishSecret())
-    }
-
-    @Synchronized
-    fun saveDivingFishSecret(context: Context, identityId: String, secret: DivingFishSecret): Boolean {
-        val bytes = json.encodeToString(secret).toByteArray(Charsets.UTF_8)
-        return writeEncryptedBytes(context, divingFishSecretSlot(identityId), bytes)
-    }
-
-    @Synchronized
-    fun deleteDivingFishSecret(context: Context, identityId: String) {
-        deleteSlot(context, divingFishSecretSlot(identityId))
-    }
-
-    @Synchronized
-    fun deleteAllChannelSecrets(context: Context, identityId: String) {
-        deleteSelfHostedSecret(context, identityId)
-        deleteLXNSSecret(context, identityId)
-        deleteDivingFishSecret(context, identityId)
+    fun commitBinding(context: Context, id: String, secret: ChannelSecret, identities: List<PlayerIdentity>) {
+        val channel = channel(secret)
+        val accountKey = identities.firstOrNull { it.id == id }?.bindingKey(channel) ?: throw StorageError.AccountMismatch()
+        val name = slot(channel, id)
+        val previous = readEncryptedResult(context, name)
+        decodeSecret(channel, previous).valueOrNull()
+        replaceSlot(previous, encodeSecret(secret, accountKey), write = { data ->
+            if (data != null) writeEncryptedBytes(context, name, data) else deleteSlot(context, name)
+        }, saveMetadata = { saveIdentities(context, identities) })
     }
 
     // Player Identities v3 (+ Mechanical v2 / Legacy Upgrade)
@@ -172,30 +239,41 @@ object AccountCredentialStore {
     }
 
     @Synchronized
-    fun resetIdentitiesAfterLoadFailure(context: Context, prefs: SharedPreferences) {
-        deleteSlot(context, IDENTITIES_V3_SLOT)
-        prefs.edit().remove(PreferenceKeys.activeIdentityId).apply()
+    fun resetIdentitiesAfterLoadFailure(context: Context, prefs: SharedPreferences): Boolean = runCatching {
+        // The directory is exclusive to this store, including legacy, pending and orphaned slots.
+        val dir = credentialsDir(context)
+        val files = dir.listFiles() ?: return false
+        if (!files.sortedBy { it.name.startsWith(IDENTITIES_V3_SLOT) }.all { it.delete() }) return false
+        val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        if (store.containsAlias(MASTER_KEY_ALIAS)) store.deleteEntry(MASTER_KEY_ALIAS)
+        prefs.edit().remove(PreferenceKeys.activeIdentityId).remove(PreferenceKeys.activeProfileId)
+            .remove(PreferenceKeys.savedAccounts).remove(PreferenceKeys.username).remove(PreferenceKeys.password)
+            .remove(PreferenceKeys.cookie).remove(PreferenceKeys.dfNickname).commit()
+    }.getOrDefault(false)
+
+    internal fun identitySnapshot(rawText: String, activeId: String?): LoadedIdentities {
+        val array = runCatching { json.parseToJsonElement(rawText) }.getOrNull() as? JsonArray
+            ?: return LoadedIdentities(emptyList(), null, true)
+        val recovered = ArrayList<PlayerIdentity>(array.size)
+        val seen = mutableSetOf<String>()
+        for (elem in array) {
+            val obj = elem as? JsonObject ?: continue
+            val id = obj["id"] as? JsonPrimitive ?: continue
+            if (!id.isString || runCatching { UUID.fromString(id.content).toString() }.getOrNull() != id.content.lowercase(Locale.ROOT)) continue
+            val direct = runCatching { json.decodeFromJsonElement<PlayerIdentity>(obj) }.getOrNull()
+            val decoded = direct ?: runCatching {
+                json.decodeFromJsonElement<PlayerIdentity>(JsonObject(obj.filterKeys { it != "lastSyncMode" }))
+            }.getOrNull() ?: continue
+            val lower = decoded.id.lowercase(Locale.ROOT)
+            if (seen.add(lower)) recovered += decoded.copy(id = lower)
+        }
+        val active = activeId?.takeIf { it in seen } ?: recovered.firstOrNull()?.id
+        return LoadedIdentities(recovered, active, recovered.size != array.size)
     }
 
     internal fun decodeIdentitiesLossy(rawText: String): List<PlayerIdentity>? {
-        val array = runCatching { json.parseToJsonElement(rawText) }.getOrNull() as? JsonArray
-            ?: return null
-        if (array.isEmpty()) return emptyList()
-        val recovered = ArrayList<PlayerIdentity>(array.size)
-        for (elem in array) {
-            val obj = elem as? JsonObject ?: continue
-            val idPrimitive = obj["id"] as? JsonPrimitive ?: continue
-            if (!idPrimitive.isString || idPrimitive.content.isBlank()) continue
-            val direct = runCatching { json.decodeFromJsonElement<PlayerIdentity>(obj) }.getOrNull()
-            val decoded = direct ?: runCatching {
-                val stripped = JsonObject(obj.filterKeys { it != "lastSyncMode" })
-                json.decodeFromJsonElement<PlayerIdentity>(stripped)
-            }.getOrNull()
-            if (decoded != null) {
-                recovered += decoded.copy(id = decoded.id.lowercase(Locale.ROOT))
-            }
-        }
-        return if (recovered.isEmpty()) null else recovered
+        val snapshot = identitySnapshot(rawText, null)
+        return snapshot.identities.takeUnless { snapshot.loadFailed && it.isEmpty() }
     }
 
     @Synchronized
@@ -203,6 +281,15 @@ object AccountCredentialStore {
         val bytes = json.encodeToString(identities).toByteArray(Charsets.UTF_8)
         return writeEncryptedBytes(context, IDENTITIES_V3_SLOT, bytes)
     }
+
+    internal fun decodeLegacyProfiles(data: ByteArray): List<ScoreProfile>? = runCatching {
+        val seen = hashSetOf<String>()
+        json.decodeFromString<List<ScoreProfile>>(data.decodeToString(throwOnInvalidSequence = true)).map { profile ->
+            val id = profile.id.lowercase(Locale.ROOT)
+            require(UUID.fromString(id).toString() == id && seen.add(id))
+            profile.copy(id = id)
+        }
+    }.getOrNull()
 
     @Synchronized
     fun loadOrMigrateIdentities(
@@ -215,35 +302,25 @@ object AccountCredentialStore {
 
         // Check v3 identities first
         when (val v3Read = readEncryptedResult(context, IDENTITIES_V3_SLOT)) {
-            is EncryptedReadResult.Found -> {
-                val existingIdentities = decodeIdentitiesLossy(v3Read.bytes.toString(Charsets.UTF_8))
-                    ?: return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
-                val validActiveId = if (existingIdentities.any { it.id == storedActiveId }) {
-                    storedActiveId
-                } else {
-                    existingIdentities.firstOrNull()?.id
+            is Read.Found -> {
+                val snapshot = runCatching {
+                    identitySnapshot(v3Read.value.decodeToString(throwOnInvalidSequence = true), storedActiveId)
+                }.getOrElse { LoadedIdentities(emptyList(), null, true) }
+                if (!snapshot.loadFailed && snapshot.activeIdentityId != storedActiveId) {
+                    prefs.edit().putString(PreferenceKeys.activeIdentityId, snapshot.activeIdentityId).apply()
                 }
-                if (validActiveId != storedActiveId) {
-                    prefs.edit().putString(PreferenceKeys.activeIdentityId, validActiveId).apply()
-                }
-                return LoadedIdentities(
-                    identities = existingIdentities,
-                    activeIdentityId = validActiveId,
-                    loadFailed = false
-                )
+                return snapshot
             }
-            is EncryptedReadResult.Failed -> {
+            is Read.Failed -> {
                 return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
             }
-            is EncryptedReadResult.NotFound -> Unit
+            is Read.NotFound -> Unit
         }
 
         // Mechanical 1:1 upgrade from v2 `score_profiles_v2`
         when (val v2Read = readEncryptedResult(context, PROFILES_V2_SLOT)) {
-            is EncryptedReadResult.Found -> {
-                val v2Profiles = runCatching {
-                    json.decodeFromString<List<ScoreProfile>>(v2Read.bytes.toString(Charsets.UTF_8))
-                }.getOrNull()
+            is Read.Found -> {
+                val v2Profiles = decodeLegacyProfiles(v2Read.value)
                     ?: return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
 
                 val v2ActiveId = prefs.getString(PreferenceKeys.activeProfileId, null)
@@ -265,23 +342,18 @@ object AccountCredentialStore {
                     nowEpochMs = System.currentTimeMillis()
                 )
 
-                val appFilesDir = context.filesDir
+                // Scores stay untouched until the per-identity SQLite cutover succeeds.
                 for (entry in upgraded) {
                     val id = entry.identity.id
                     entry.lxns?.let { lxns ->
-                        if (!saveLXNSSecret(context, id, lxns)) {
+                        if (!saveSecret(context, id, lxns.copy(accountKey = entry.identity.lxns?.accountKey))) {
                             return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
                         }
                     }
                     entry.divingFish?.let { df ->
-                        if (!saveDivingFishSecret(context, id, df)) {
+                        if (!saveSecret(context, id, df.copy(accountKey = entry.identity.divingFish?.accountKey))) {
                             return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
                         }
-                    }
-                    val oldRecords = legacyProfileRecordsFile(appFilesDir, id)
-                    val newRecords = recordsFile(appFilesDir, id)
-                    if (oldRecords.exists() && !newRecords.exists()) {
-                        runCatching { oldRecords.copyTo(newRecords, overwrite = false) }
                     }
                 }
 
@@ -302,7 +374,6 @@ object AccountCredentialStore {
                 deleteSlot(context, PROFILES_V2_SLOT)
                 for (profile in v2Profiles) {
                     deleteLegacyProfileSecret(context, profile.id)
-                    runCatching { legacyProfileRecordsFile(appFilesDir, profile.id).delete() }
                 }
 
                 return LoadedIdentities(
@@ -311,16 +382,17 @@ object AccountCredentialStore {
                     loadFailed = false
                 )
             }
-            is EncryptedReadResult.Failed -> {
+            is Read.Failed -> {
                 return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
             }
-            is EncryptedReadResult.NotFound -> Unit
+            is Read.NotFound -> Unit
         }
 
         // One-time migration from legacy v1 preferences
         val legacyAccountsJson = prefs.getString(PreferenceKeys.savedAccounts, null)
         val legacyAccounts = if (!legacyAccountsJson.isNullOrEmpty()) {
-            runCatching { json.decodeFromString<List<SavedAccount>>(legacyAccountsJson) }.getOrDefault(emptyList())
+            runCatching { json.decodeFromString<List<SavedAccount>>(legacyAccountsJson) }
+                .getOrElse { return LoadedIdentities(emptyList(), null, true) }
         } else {
             emptyList()
         }
@@ -346,21 +418,17 @@ object AccountCredentialStore {
             nowEpochMs = System.currentTimeMillis()
         )
 
-        val appFilesDir = context.filesDir
         for (entry in upgraded) {
             val id = entry.identity.id
             entry.divingFish?.let { df ->
-                if (!saveDivingFishSecret(context, id, df)) {
+                if (!saveSecret(context, id, df.copy(accountKey = entry.identity.divingFish?.accountKey))) {
                     return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
                 }
             }
             val uname = entry.identity.divingFish?.username.orEmpty()
             if (uname.isNotEmpty()) {
-                val oldRecords = File(appFilesDir, "records_${uname.sha256Hex()}.json")
-                val newRecords = recordsFile(appFilesDir, id)
-                if (oldRecords.exists() && !newRecords.exists()) {
-                    runCatching { oldRecords.copyTo(newRecords, overwrite = false) }
-                }
+                runCatching { ArchiveMigration(context).linkLegacyAccount(uname, id) }
+                    .onFailure { return LoadedIdentities(emptyList(), null, true) }
             }
         }
 
@@ -385,15 +453,8 @@ object AccountCredentialStore {
         )
     }
 
-    fun recordsFile(appFilesDir: File, identityId: String): File =
-        File(appFilesDir, "records_identity_${identityId.lowercase(Locale.ROOT)}.json")
-
-    fun legacyProfileRecordsFile(appFilesDir: File, profileId: String): File =
-        File(appFilesDir, "records_profile_${profileId.lowercase(Locale.ROOT)}.json")
-
-    fun deleteLegacyProfileSecret(context: Context, profileId: String) {
+    fun deleteLegacyProfileSecret(context: Context, profileId: String): Boolean =
         deleteSlot(context, "profile_secret_${profileId.lowercase(Locale.ROOT)}")
-    }
 
     private sealed class SecretLoadResult {
         data class Found(val secret: ScoreProfileSecret) : SecretLoadResult()
@@ -404,11 +465,11 @@ object AccountCredentialStore {
     private fun loadLegacyV2SecretResult(context: Context, profileId: String): SecretLoadResult {
         val slot = "profile_secret_${profileId.lowercase(Locale.ROOT)}"
         return when (val read = readEncryptedResult(context, slot)) {
-            is EncryptedReadResult.NotFound -> SecretLoadResult.NotFound
-            is EncryptedReadResult.Failed -> SecretLoadResult.Failed
-            is EncryptedReadResult.Found -> {
+            is Read.NotFound -> SecretLoadResult.NotFound
+            is Read.Failed -> SecretLoadResult.Failed
+            is Read.Found -> {
                 val decoded = runCatching {
-                    json.decodeFromString<ScoreProfileSecret>(read.bytes.toString(Charsets.UTF_8))
+                    json.decodeFromString<ScoreProfileSecret>(read.value.toString(Charsets.UTF_8))
                 }.getOrNull() ?: return SecretLoadResult.Failed
                 SecretLoadResult.Found(decoded)
             }
@@ -491,72 +552,84 @@ object AccountCredentialStore {
     private fun slotFile(context: Context, slot: String): File =
         File(credentialsDir(context), "$slot.enc")
 
-    private fun deleteSlot(context: Context, slot: String) {
+    private fun deleteSlot(context: Context, slot: String): Boolean = runCatching {
+        val dest = slotFile(context, slot)
+        AtomicFile(dest).delete()
+        listOf("", ".new", ".bak", ".tmp").map { suffix ->
+            val file = File(dest.path + suffix)
+            Files.notExists(file.toPath()) || file.delete()
+        }.all { it }
+    }.getOrDefault(false)
+
+    private fun writeEncryptedBytes(context: Context, slot: String, plaintext: ByteArray): Boolean = runCatching {
+        val encoded = encryptPayload(plaintext, slot, getOrCreateSecretKey())
+        val file = AtomicFile(slotFile(context, slot))
+        val out = file.startWrite()
+        try {
+            out.write(encoded)
+            out.fd.sync()
+            file.finishWrite(out)
+        } catch (error: Throwable) {
+            file.failWrite(out)
+            throw error
+        }
+        // AtomicFile can log a failed rename without throwing.
+        file.readFully().contentEquals(encoded)
+    }.getOrDefault(false)
+
+    private fun readEncryptedBytes(context: Context, slot: String): ByteArray? =
+        (readEncryptedResult(context, slot) as? Read.Found)?.value
+
+    private fun readEncryptedResult(context: Context, slot: String): Read<ByteArray> = runCatching {
         val file = slotFile(context, slot)
-        if (file.exists()) {
-            file.delete()
+        // openRead also recovers the .bak of older Android AtomicFile implementations.
+        if (Files.notExists(file.toPath()) && Files.notExists(File(file.path + ".bak").toPath())) {
+            return Read.NotFound
+        }
+        val bytes = AtomicFile(file).readFully()
+        Read.Found(decryptPayload(bytes, slot, getOrCreateSecretKey(create = false)))
+    }.getOrElse { Read.Failed }
+
+    // Old byte 0 is just the IV length. The high bit marks new slot-authenticated files,
+    // which must never fall back to legacy decryption on an authentication failure.
+    private const val AAD_FLAG = 0x80
+
+    internal fun decryptPayload(blob: ByteArray, slot: String, key: SecretKey): ByteArray {
+        require(blob.isNotEmpty())
+        val header = blob[0].toInt() and 0xff
+        val ivLength = header and 0x7f
+        require(ivLength in 12..16 && blob.size >= 1 + ivLength + GCM_TAG_BITS / 8)
+        val iv = GCMParameterSpec(GCM_TAG_BITS, blob, 1, ivLength)
+        fun decrypt(withSlot: Boolean): ByteArray {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, iv)
+            if (withSlot) cipher.updateAAD(slot.encodeToByteArray())
+            return cipher.doFinal(blob, 1 + ivLength, blob.size - 1 - ivLength)
+        }
+        return try {
+            decrypt(withSlot = true)
+        } catch (error: GeneralSecurityException) {
+            if (header and AAD_FLAG != 0) throw error
+            decrypt(withSlot = false)
         }
     }
 
-    private fun writeEncryptedBytes(context: Context, slot: String, plaintext: ByteArray): Boolean {
-        return runCatching {
-            val encoded = encryptPayload(plaintext)
-            val dest = slotFile(context, slot)
-            val tmp = File(dest.parentFile, "${dest.name}.tmp")
-            tmp.writeBytes(encoded)
-            if (!tmp.renameTo(dest)) {
-                dest.writeBytes(encoded)
-                tmp.delete()
-            }
-            true
-        }.getOrDefault(false)
-    }
-
-    private sealed class EncryptedReadResult {
-        data class Found(val bytes: ByteArray) : EncryptedReadResult()
-        data object NotFound : EncryptedReadResult()
-        data object Failed : EncryptedReadResult()
-    }
-
-    private fun readEncryptedBytes(context: Context, slot: String): ByteArray? =
-        (readEncryptedResult(context, slot) as? EncryptedReadResult.Found)?.bytes
-
-    private fun readEncryptedResult(context: Context, slot: String): EncryptedReadResult {
-        val file = slotFile(context, slot)
-        if (!file.exists()) return EncryptedReadResult.NotFound
-        return runCatching {
-            val blob = file.readBytes()
-            if (blob.size < 14) return EncryptedReadResult.Failed
-            val ivLength = blob[0].toInt() and 0xFF
-            if (ivLength !in 12..16 || blob.size <= 1 + ivLength) return EncryptedReadResult.Failed
-            val iv = blob.copyOfRange(1, 1 + ivLength)
-            val ciphertext = blob.copyOfRange(1 + ivLength, blob.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            EncryptedReadResult.Found(cipher.doFinal(ciphertext))
-        }.getOrElse { EncryptedReadResult.Failed }
-    }
-
-    private fun encryptPayload(plaintext: ByteArray): ByteArray {
-        val secretKey = getOrCreateSecretKey()
+    internal fun encryptPayload(plaintext: ByteArray, slot: String, key: SecretKey): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(slot.encodeToByteArray())
         val iv = cipher.iv
-        val ciphertext = cipher.doFinal(plaintext)
-        val output = ByteArray(1 + iv.size + ciphertext.size)
-        output[0] = iv.size.toByte()
-        System.arraycopy(iv, 0, output, 1, iv.size)
-        System.arraycopy(ciphertext, 0, output, 1 + iv.size, ciphertext.size)
-        return output
+        require(iv.size in 12..16)
+        return byteArrayOf((iv.size or AAD_FLAG).toByte()) + iv + cipher.doFinal(plaintext)
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun getOrCreateSecretKey(create: Boolean = true): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getEntry(MASTER_KEY_ALIAS, null) as? KeyStore.SecretKeyEntry
         if (existing != null) {
             return existing.secretKey
         }
-        if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+        if (!create || keyStore.containsAlias(MASTER_KEY_ALIAS)) {
             throw IllegalStateException("AndroidKeyStore master key alias exists but could not be loaded")
         }
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)

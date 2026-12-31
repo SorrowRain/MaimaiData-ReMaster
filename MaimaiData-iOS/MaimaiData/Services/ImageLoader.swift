@@ -100,7 +100,7 @@ final class CoverImageCache: @unchecked Sendable {
 
     // MARK: - Player Decoration Images (share the memory + disk cache with song covers)
     //
-    // Avatar icons, nameplates and frames all persist through this cache
+    // Avatar icons and nameplates persist through this cache
     // (memory + `MaimaiCovers` disk files, isolated by key prefix) instead of
     // being re-fetched over a throwaway session on every B50 render. Candidate
     // URLs are `[URL]` lists so a future Cloudflare R2 mirror can be prepended
@@ -126,14 +126,6 @@ final class CoverImageCache: @unchecked Sendable {
         [URL(string: "https://assets2.lxns.net/maimai/plate/\(plateId).png")].compactMap { $0 }
     }
 
-    static func playerFrameCacheKey(for frameId: Int) -> String {
-        "player_frame_\(frameId)"
-    }
-
-    static func playerFrameURLs(for frameId: Int) -> [URL] {
-        [URL(string: "https://assets2.lxns.net/maimai/frame/\(frameId).png")].compactMap { $0 }
-    }
-
     func cachedMemoryPlayerIcon(for iconId: Int) -> UIImage? {
         memory.object(forKey: Self.playerIconCacheKey(for: iconId) as NSString)
     }
@@ -150,16 +142,10 @@ final class CoverImageCache: @unchecked Sendable {
                                   urls: Self.playerPlateURLs(for: plateId), coalescing: coalescing)
     }
 
-    func loadPlayerFrame(frameId: Int) async -> UIImage? {
-        guard frameId > 0 else { return nil }
-        return await loadCachedImage(keyString: Self.playerFrameCacheKey(for: frameId),
-                                  urls: Self.playerFrameURLs(for: frameId))
-    }
-
     private func loadCachedImage(
         keyString: String, urls: [URL], coalescing: Bool = true, maxPixelSize: Int? = nil
     ) async -> UIImage? {
-        guard !urls.isEmpty else { return nil }
+        guard !Task.isCancelled, !urls.isEmpty else { return nil }
         let memoryKey = Self.memoryKey(keyString, maxPixelSize: maxPixelSize)
         let key = memoryKey as NSString
         if let cached = memory.object(forKey: key) {
@@ -181,6 +167,7 @@ final class CoverImageCache: @unchecked Sendable {
         } else {
             await operation()
         }
+        guard !Task.isCancelled else { return nil }
         if let loaded {
             memory.setObject(loaded, forKey: key, cost: Self.imageMemoryCost(loaded))
         }
@@ -220,6 +207,7 @@ final class CoverImageCache: @unchecked Sendable {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: diskFile.path)
             return decodeImage(data, maxPixelSize: maxPixelSize)
         }).value {
+            guard !Task.isCancelled else { return nil }
             if maxPixelSize != nil { return diskImage }
             return await diskImage.byPreparingForDisplay() ?? diskImage
         }
@@ -227,7 +215,7 @@ final class CoverImageCache: @unchecked Sendable {
         for url in urls {
             guard !Task.isCancelled else { return nil }
             if let data = await downloadImageData(url: url, session: session),
-               let rawImg = decodeImage(data, maxPixelSize: maxPixelSize) {
+               !Task.isCancelled, let rawImg = decodeImage(data, maxPixelSize: maxPixelSize) {
                 try? data.write(to: diskFile, options: .atomic)
                 Task.detached(priority: .background) {
                     await diskMaintenance.recordWriteAndTrimIfNeeded(
@@ -346,6 +334,7 @@ struct CoverImageView: View {
             }
         }
         .task(id: key) { @MainActor in
+            guard !Task.isCancelled else { return }
             guard let song else {
                 loaded = nil
                 return
@@ -361,7 +350,9 @@ struct CoverImageView: View {
             withAnimation(.easeOut(duration: 0.18)) {
                 loaded = (key, original)
                 if let onAmbientCover {
-                    onAmbientCover(cache.ambientCover(for: song, from: original))
+                    let ambient = cache.ambientCover(for: song, from: original)
+                    guard !Task.isCancelled else { return }
+                    onAmbientCover(ambient)
                 }
             }
         }

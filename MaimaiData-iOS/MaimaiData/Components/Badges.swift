@@ -381,6 +381,7 @@ struct PlayerAvatarView: View {
         .clipShape(shape)
         .accessibilityHidden(true)
         .task(id: identity?.resolvedIconId) {
+            guard !Task.isCancelled else { return }
             guard let iconId = identity?.resolvedIconId, iconId > 0 else {
                 image = nil
                 return
@@ -390,7 +391,9 @@ struct PlayerAvatarView: View {
                 return
             }
             image = nil
-            image = await CoverImageCache.shared.loadPlayerIcon(iconId: iconId)
+            let fetched = await CoverImageCache.shared.loadPlayerIcon(iconId: iconId)
+            guard !Task.isCancelled else { return }
+            image = fetched
         }
     }
 }

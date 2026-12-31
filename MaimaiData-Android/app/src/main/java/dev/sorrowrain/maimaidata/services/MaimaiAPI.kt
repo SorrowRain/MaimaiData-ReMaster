@@ -30,6 +30,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -51,6 +52,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
 sealed class MaimaiAPIException(message: String) : Exception(message) {
+    class NoPlayerData : MaimaiAPIException("落雪暂无玩家数据，请先绑定或上传成绩")
+    class InvalidPayload(detail: String) : MaimaiAPIException(detail)
     class InvalidUrl : MaimaiAPIException("无效的请求地址")
     class HttpError(val code: Int, val serverMessage: String? = null) :
         MaimaiAPIException(serverMessage ?: "网络请求失败 (HTTP $code)")
@@ -131,6 +134,17 @@ object MaimaiAPI {
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
+    // Authentication exchanges and score writes are not safe to replay after a lost response.
+    private fun String.singleUseBody(media: okhttp3.MediaType? = JSON_MEDIA_TYPE): okhttp3.RequestBody {
+        val body = toRequestBody(media)
+        return object : okhttp3.RequestBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = body.contentLength()
+            override fun isOneShot() = true
+            override fun writeTo(sink: okio.BufferedSink) = body.writeTo(sink)
+        }
+    }
+
     val json: Json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -138,6 +152,8 @@ object MaimaiAPI {
     }
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -225,16 +241,18 @@ object MaimaiAPI {
 
     // 3. Diving-Fish Authentication & Full Records
 
-    fun shouldRetryLogin(error: Throwable): Boolean = when (error) {
-        is MaimaiAPIException.Unauthorized -> true
-        is MaimaiAPIException.HttpError -> error.code == 400 || error.code == 401 || error.code == 403
-        else -> false
-    }
+    fun shouldRetryLogin(error: Throwable): Boolean =
+        error is MaimaiAPIException.HttpError && (error.code == 401 || error.code == 403)
 
-    fun shouldRetryUploadLogin(error: Throwable): Boolean = when (error) {
-        is MaimaiAPIException.Unauthorized -> true
-        is MaimaiAPIException.HttpError -> error.code == 401 || error.code == 403
-        else -> false
+    fun shouldRetryUploadLogin(error: Throwable): Boolean = shouldRetryLogin(error)
+
+    internal fun decodeDivingFishRecords(status: Int, bytes: ByteArray): ProberRecordsResponse {
+        if (status !in 200..299) throw MaimaiAPIException.HttpError(status, extractErrorMessage(bytes))
+        val response = runCatching { json.decodeFromString<ProberRecordsResponse>(bytes.decodeToString()) }.getOrNull()
+        if (response == null || response.status.equals("error", ignoreCase = true) || response.success == false) {
+            throw MaimaiAPIException.InvalidPayload("水鱼成绩响应异常，请稍后重试")
+        }
+        return response
     }
 
     suspend fun loginDivingFish(username: String, password: String): String {
@@ -243,7 +261,7 @@ object MaimaiAPI {
             .url("$DIVING_FISH_BASE/api/maimaidxprober/login")
             .header("Content-Type", "application/json;charset=UTF-8")
             .header("User-Agent", DIVING_FISH_UA)
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .post(payload.singleUseBody())
             .build()
 
         val (code, headers, bytes) = executeRaw(request)
@@ -274,19 +292,7 @@ object MaimaiAPI {
             .get()
             .build()
         val (code, bytes) = executeAndRead(request, validate2xx = false)
-        if (code == 400 || code == 401 || code == 403) {
-            throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "水鱼登录已过期，请解绑后重新绑定")
-        }
-        if (code !in 200..299) {
-            throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
-        }
-        val decoded = withContext(Dispatchers.Default) {
-            json.decodeFromString<ProberRecordsResponse>(bytes.toString(Charsets.UTF_8))
-        }
-        if (decoded.status == "error") {
-            throw MaimaiAPIException.Unauthorized(decoded.message ?: "水鱼登录已过期，请解绑后重新绑定")
-        }
-        return decoded
+        return withContext(Dispatchers.Default) { decodeDivingFishRecords(code, bytes) }
     }
 
     suspend fun fetchDivingFishRecordsByImportToken(importToken: String): ProberRecordsResponse {
@@ -297,20 +303,7 @@ object MaimaiAPI {
             .get()
             .build()
         val (code, bytes) = executeAndRead(request, validate2xx = false)
-        if (code == 400 || code == 401 || code == 403) {
-            val msg = extractErrorMessage(bytes) ?: "成绩导入 Token 无效，请前往水鱼个人资料页核对"
-            throw MaimaiAPIException.Unauthorized(msg)
-        }
-        if (code !in 200..299) {
-            throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
-        }
-        val decoded = withContext(Dispatchers.Default) {
-            json.decodeFromString<ProberRecordsResponse>(bytes.toString(Charsets.UTF_8))
-        }
-        if (decoded.status == "error") {
-            throw MaimaiAPIException.Unauthorized(decoded.message ?: "成绩导入 Token 无效")
-        }
-        return decoded
+        return withContext(Dispatchers.Default) { decodeDivingFishRecords(code, bytes) }
     }
 
     // 4. LXNS OAuth 2.0 + PKCE & Personal API Key (`X-User-Token`)
@@ -345,12 +338,16 @@ object MaimaiAPI {
         } catch (_: Exception) {
             throw MaimaiAPIException.InvalidUrl()
         }
-        if (uri.scheme.isNullOrEmpty()) {
+        val expected = URI(LXNSConfiguration.REDIRECT_URI)
+        if (!uri.scheme.equals(expected.scheme, ignoreCase = true) ||
+            !uri.rawAuthority.equals(expected.rawAuthority, ignoreCase = true) ||
+            uri.rawPath != expected.rawPath || uri.rawFragment != null
+        ) {
             throw MaimaiAPIException.InvalidUrl()
         }
         val params = parseQueryParameters(uri.rawQuery)
         val state = params["state"]
-        if (state != expectedState) {
+        if (expectedState.isEmpty() || state != expectedState) {
             throw MaimaiAPIException.OAuthStateMismatch()
         }
         val err = params["error"]
@@ -419,25 +416,7 @@ object MaimaiAPI {
             .build()
 
         val (playerCode, playerBytes) = executeAndRead(playerReq, validate2xx = false)
-        if (playerCode == 401 || playerCode == 403) {
-            val msg = extractErrorMessage(playerBytes) ?: "落雪凭据无效或已过期，请重新授权或检查个人密钥"
-            throw MaimaiAPIException.Unauthorized(msg)
-        }
-        if (playerCode == 404) {
-            return LXNSPlayerAndScores(player = null, scores = emptyList())
-        }
-        if (playerCode !in 200..299) {
-            throw MaimaiAPIException.HttpError(playerCode, extractErrorMessage(playerBytes))
-        }
-        val playerEnv = withContext(Dispatchers.Default) {
-            json.decodeFromString<LXNSAPIEnvelope<LXNSPlayer>>(playerBytes.toString(Charsets.UTF_8))
-        }
-        if (!playerEnv.success) {
-            if (playerEnv.code == 404) {
-                return LXNSPlayerAndScores(player = null, scores = emptyList())
-            }
-            throw MaimaiAPIException.HttpError(playerEnv.code, playerEnv.message)
-        }
+        val player = withContext(Dispatchers.Default) { decodeLXNSData<LXNSPlayer>(playerCode, playerBytes) }
 
         val scoresReq = Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/user/maimai/player/scores")
@@ -447,23 +426,22 @@ object MaimaiAPI {
             .build()
 
         val (scoresCode, scoresBytes) = executeAndRead(scoresReq, validate2xx = false)
-        if (scoresCode == 401 || scoresCode == 403) {
-            val msg = extractErrorMessage(scoresBytes) ?: "落雪凭据缺少成绩读取权限或已过期"
-            throw MaimaiAPIException.Unauthorized(msg)
+        val scores = withContext(Dispatchers.Default) { decodeLXNSData<List<LXNSScore>>(scoresCode, scoresBytes) }
+        return LXNSPlayerAndScores(player, scores)
+    }
+
+    internal inline fun <reified T> decodeLXNSData(status: Int, bytes: ByteArray): T {
+        if (status == 404) throw MaimaiAPIException.NoPlayerData()
+        if (status == 401 || status == 403) {
+            throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "落雪凭据无效或已过期，请重新授权或检查个人密钥")
         }
-        if (scoresCode !in 200..299) {
-            throw MaimaiAPIException.HttpError(scoresCode, extractErrorMessage(scoresBytes))
-        }
-        val scoresEnv = withContext(Dispatchers.Default) {
-            json.decodeFromString<LXNSAPIEnvelope<List<LXNSScore>>>(scoresBytes.toString(Charsets.UTF_8))
-        }
-        if (!scoresEnv.success) {
-            throw MaimaiAPIException.HttpError(scoresEnv.code, scoresEnv.message)
-        }
-        return LXNSPlayerAndScores(
-            player = playerEnv.data,
-            scores = scoresEnv.data.orEmpty()
-        )
+        if (status !in 200..299) throw MaimaiAPIException.HttpError(status, extractErrorMessage(bytes))
+        val invalid = MaimaiAPIException.InvalidPayload("落雪玩家或成绩响应异常，请稍后重试")
+        val envelope = runCatching { json.decodeFromString<LXNSAPIEnvelope<T>>(bytes.decodeToString()) }.getOrNull()
+            ?: throw invalid
+        if (envelope.code == 404) throw MaimaiAPIException.NoPlayerData()
+        if (!envelope.success) throw invalid
+        return envelope.data ?: throw invalid
     }
 
     private suspend fun postLXNSOAuthToken(payload: Map<String, String>): LXNSOAuthTokenResponse {
@@ -472,7 +450,7 @@ object MaimaiAPI {
             .url("${LXNSConfiguration.API_BASE}/oauth/token")
             .header("Content-Type", "application/json")
             .header("User-Agent", APP_USER_AGENT)
-            .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
+            .post(bodyJson.singleUseBody())
             .build()
 
         val (code, bytes) = executeAndRead(request, validate2xx = false)
@@ -578,13 +556,13 @@ object MaimaiAPI {
         })
     }
 
-    private fun extractErrorMessage(bytes: ByteArray): String? {
+    internal fun extractErrorMessage(bytes: ByteArray): String? {
         if (bytes.isEmpty()) return null
         val obj = runCatching {
             json.parseToJsonElement(bytes.toString(Charsets.UTF_8)) as? JsonObject
         }.getOrNull() ?: return null
         for (key in listOf("message", "error_description", "error")) {
-            val text = obj[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            val text = (obj[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
             if (text != null) return text
         }
         return null
@@ -611,7 +589,9 @@ object MaimaiAPI {
             } catch (_: IllegalArgumentException) {
                 throw MaimaiAPIException.InvalidUrl()
             }
-            result.putIfAbsent(key, value)
+            if (result.putIfAbsent(key, value) != null && (key == "state" || key == "code")) {
+                throw MaimaiAPIException.OAuthStateMismatch()
+            }
         }
         return result
     }
@@ -695,15 +675,22 @@ object MaimaiAPI {
             .header("Content-Type", "application/json;charset=UTF-8")
             .header(authHeader, authValue)
             .header("User-Agent", DIVING_FISH_UA)
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .post(payload.singleUseBody())
             .build()
 
         val (code, bytes) = executeAndRead(request, validate2xx = false)
-        if (code == 401 || code == 403) {
-            throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "水鱼登录或导入 Token 已失效")
-        }
-        if (code !in 200..299) {
-            throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
+        if (code !in 200..299) throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
+        validateUploadBody(bytes)
+    }
+
+    internal fun validateUploadBody(bytes: ByteArray) {
+        val obj = runCatching { json.parseToJsonElement(bytes.decodeToString()) as? JsonObject }.getOrNull() ?: return
+        val payloads = listOfNotNull(obj, obj["data"] as? JsonObject)
+        if (payloads.any {
+                (it["status"] as? JsonPrimitive)?.contentOrNull.equals("error", ignoreCase = true) ||
+                    it["success"] == JsonPrimitive(false)
+            }) {
+            throw MaimaiAPIException.InvalidPayload("查分器拒绝了上传，请检查账号权限和成绩数据")
         }
     }
 
@@ -727,7 +714,7 @@ object MaimaiAPI {
             .header("Content-Type", "application/json")
             .header(headerField, headerValue)
             .header("User-Agent", APP_USER_AGENT)
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .post(body.singleUseBody())
             .build()
 
         val (code, bytes) = executeAndRead(request, validate2xx = false)
@@ -743,12 +730,7 @@ object MaimaiAPI {
         if (code !in 200..299) {
             throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
         }
-        val env = runCatching {
-            json.decodeFromString<LXNSAPIEnvelope<String>>(bytes.toString(Charsets.UTF_8))
-        }.getOrNull()
-        if (env != null && !env.success && env.code != 0) {
-            throw MaimaiAPIException.HttpError(env.code, env.message)
-        }
+        validateUploadBody(bytes)
     }
 
     // 6b. LXNS Player Profile Upload (best-effort)
@@ -812,7 +794,7 @@ object MaimaiAPI {
             .header("Content-Type", "application/json")
             .header(headerField, headerValue)
             .header("User-Agent", APP_USER_AGENT)
-            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .post(body.singleUseBody())
             .build()
 
         val (code, bytes) = executeAndRead(request, validate2xx = false)
@@ -828,12 +810,7 @@ object MaimaiAPI {
         if (code !in 200..299) {
             throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
         }
-        val env = runCatching {
-            json.decodeFromString<LXNSAPIEnvelope<String>>(bytes.toString(Charsets.UTF_8))
-        }.getOrNull()
-        if (env != null && !env.success && env.code != 0) {
-            throw MaimaiAPIException.HttpError(env.code, env.message)
-        }
+        validateUploadBody(bytes)
     }
 
     /**
@@ -897,6 +874,7 @@ object MaimaiAPI {
 
     private val syncBackendClient: OkHttpClient by lazy {
         httpClient.newBuilder()
+            .retryOnConnectionFailure(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(45, TimeUnit.SECONDS)
             .callTimeout(50, TimeUnit.SECONDS)
@@ -999,7 +977,7 @@ object MaimaiAPI {
         syncToken: String?,
         bodyJson: String?
     ): Request {
-        val body = (bodyJson ?: "").toRequestBody(if (bodyJson != null) JSON_MEDIA_TYPE else null)
+        val body = (bodyJson ?: "").singleUseBody(if (bodyJson != null) JSON_MEDIA_TYPE else null)
         val builder = Request.Builder()
             .url(url)
             .header("User-Agent", APP_USER_AGENT)

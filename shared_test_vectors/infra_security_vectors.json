@@ -110,7 +110,7 @@
     },
     {
       "input": "jwt_token=sample123; cookie:sample; password=sample; clientSecret=sample",
-      "expected": "jwt_token=[REDACTED]; cookie=[REDACTED]; password=[REDACTED]; clientSecret=[REDACTED]"
+      "expected": "jwt_token=[REDACTED]; cookie=[REDACTED]"
     },
     {
       "input": "hash=0123456789abcdef0123456789abcdef",
@@ -135,6 +135,66 @@
     {
       "input": "同步失败，请稍后重试。",
       "expected": "同步失败，请稍后重试。"
+    },
+    {
+      "input": "MAID261204103630ABCdef+/=",
+      "expected": "[REDACTED]"
+    },
+    {
+      "input": "扫描 maid1234, sGwCmAiDabc_2",
+      "expected": "扫描 [REDACTED], [REDACTED]"
+    },
+    {
+      "input": "contact dev.test+sync@sample.example",
+      "expected": "contact [REDACTED]"
+    },
+    {
+      "input": "userId=123456, friendCode: 0987654321",
+      "expected": "userId=[REDACTED], friendCode=[REDACTED]"
+    },
+    {
+      "input": "user_id: 1234&friend_code=9876",
+      "expected": "user_id=[REDACTED]&friend_code=[REDACTED]"
+    },
+    {
+      "input": "Authorization: Basic dGVzdDp0ZXN0",
+      "expected": "Authorization: Basic [REDACTED]"
+    },
+    {
+      "input": "code_verifier=abc_DEF-123&state=ok",
+      "expected": "code_verifier=[REDACTED]&state=ok"
+    },
+    {
+      "input": "passwd=one two,three; four",
+      "expected": "passwd=[REDACTED]"
+    },
+    {
+      "input": "pwd: test, next;more",
+      "expected": "pwd=[REDACTED]"
+    },
+    {
+      "input": "password='one two,three; four'",
+      "expected": "password=[REDACTED]"
+    },
+    {
+      "input": "Cookie: a=1; b=two; c=three",
+      "expected": "Cookie=[REDACTED]"
+    },
+    {
+      "input": "Set-Cookie: a=1; Path=/; HttpOnly",
+      "expected": "Set-Cookie=[REDACTED]"
+    },
+    {
+      "input": "Failed to connect to secret.example.org/192.0.2.1:443",
+      "expected": "Failed to connect to [HOST_REDACTED]"
+    },
+    {
+      "input": "Failed to connect to /[2001:db8::1]:443 after 5000ms",
+      "expected": "Failed to connect to [HOST_REDACTED] after 5000ms"
+    },
+    {
+      "input": "MaimaiData http=200 error_code=NETWORK_TIMEOUT",
+      "expected": "MaimaiData http=200 error_code=NETWORK_TIMEOUT"
     }
   ]
 }

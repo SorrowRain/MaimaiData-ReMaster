@@ -303,7 +303,7 @@ fun HelpFeedbackScreen(onBack: () -> Unit) {
                     AppCard {
                         AppInsetGroup {
                             if (EdgeServiceConfig.builtIn().isConfigured) {
-                                AppInsetRow(title = "发送反馈", subtitle = "提交问题或建议，可附带脱敏日志",
+                                AppInsetRow(title = "发送反馈", subtitle = "提交问题或建议，可选诊断附件",
                                     showsChevron = true, onClick = { showFeedback = true })
                                 AppInsetDivider()
                             }
@@ -702,21 +702,27 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
     val store = LocalDataStore.current
     val scope = rememberCoroutineScope()
     val toastState = rememberToastState()
-    val diagnostics = remember { FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.exportText()) }
-    val crashSummary = remember { FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context)) }
-    val hasAttachments = diagnostics.isNotBlank() || crashSummary.isNotBlank()
+    val diagnostics = remember {
+        FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.exportText()).takeIf { it.isNotBlank() }
+    }
+    val crashSummary = remember {
+        FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context)).takeIf { it.isNotBlank() }
+    }
+    val hasAttachments = diagnostics != null || crashSummary != null
     var category by rememberSaveable { mutableStateOf(FeedbackCategory.BUG) }
     var message by rememberSaveable { mutableStateOf("") }
     var contact by rememberSaveable { mutableStateOf("") }
-    var attach by rememberSaveable { mutableStateOf(hasAttachments) }
-    var showPreview by rememberSaveable { mutableStateOf(false) }
+    // Consent applies only to the snapshot shown in this sheet, never to newly loaded logs.
+    var attachDiagnostics by remember { mutableStateOf(false) }
+    var attachCrashSummary by remember { mutableStateOf(false) }
+    val selectedDiagnostics = if (attachDiagnostics) diagnostics else null
+    val selectedCrashSummary = if (attachCrashSummary) crashSummary else null
+    val canPreview = selectedDiagnostics != null || selectedCrashSummary != null
+    var attachmentPreview by remember(attachDiagnostics, attachCrashSummary) { mutableStateOf<String?>(null) }
     var isSubmitting by remember { mutableStateOf(false) }
     var receiptId by rememberSaveable { mutableStateOf<String?>(null) }
     var copiedReceipt by rememberSaveable { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    val preview = remember(attach, diagnostics, crashSummary) {
-        FeedbackService.buildAttachmentPreview(diagnostics.takeIf { attach }, crashSummary.takeIf { attach })
-    }
 
     val haptic = LocalHapticFeedback.current
     fun copyReceipt(value: String) {
@@ -728,9 +734,9 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
     }
     fun copyLog(value: String) {
         (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
-            ?.setPrimaryClip(ClipData.newPlainText("诊断日志", value))
+            ?.setPrimaryClip(ClipData.newPlainText("诊断附件", value))
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        toastState.show("已复制诊断日志")
+        toastState.show("已复制诊断内容")
     }
 
     val sheetState = rememberModalBottomSheetState(
@@ -811,63 +817,62 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                             AppSectionCard(title = "联系方式") {
                                 AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）")
                             }
-                            AppSectionCard(title = "诊断附件") {
-                                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+                            AppSectionCard(
+                                title = "诊断附件",
+                                subtitle = if (hasAttachments) "默认不附带。提交前可预览已选的脱敏内容。" else null
+                            ) {
+                                if (hasAttachments) {
                                     AppInsetGroup {
                                         AppInsetToggleRow(
-                                            title = "附带脱敏诊断日志",
-                                            checked = attach,
-                                            onCheckedChange = { enabled ->
-                                                attach = enabled
-                                                if (!enabled) showPreview = false
-                                            },
-                                            enabled = hasAttachments
+                                            title = if (diagnostics == null) "附带同步日志（暂无）" else "附带同步日志",
+                                            checked = attachDiagnostics,
+                                            onCheckedChange = { attachDiagnostics = it },
+                                            enabled = !isSubmitting && diagnostics != null
                                         )
                                         AppInsetDivider()
-                                        AppInsetRow(title = "复制同步诊断日志", subtitle = "仅复制脱敏后的同步日志",
-                                            modifier = if (diagnostics.isBlank()) Modifier else Modifier.copyOnLongPress("诊断日志") { copyLog(diagnostics) },
-                                            trailing = {
-                                                AppInlineButton(title = "复制", icon = Icons.Rounded.ContentCopy, onClick = {
-                                                    if (diagnostics.isBlank()) {
-                                                        toastState.show("暂无同步日志")
-                                                    } else {
-                                                        copyLog(diagnostics)
-                                                    }
-                                                })
-                                        })
-                                        if (hasAttachments) {
+                                        AppInsetToggleRow(
+                                            title = if (crashSummary == null) "附带崩溃摘要（暂无）" else "附带崩溃摘要",
+                                            checked = attachCrashSummary,
+                                            onCheckedChange = { attachCrashSummary = it },
+                                            enabled = !isSubmitting && crashSummary != null
+                                        )
+                                        if (diagnostics != null) {
                                             AppInsetDivider()
                                             AppInsetRow(
-                                                title = "查看日志内容",
-                                                modifier = Modifier.alpha(if (attach) 1f else 0.45f),
-                                                onClick = if (attach) ({ showPreview = !showPreview }) else null,
+                                                title = "复制同步诊断日志",
+                                                subtitle = "仅复制脱敏后的同步日志",
+                                                modifier = Modifier.copyOnLongPress("同步日志") { copyLog(diagnostics) },
                                                 trailing = {
-                                                    Icon(
-                                                        imageVector = if (showPreview) {
-                                                            Icons.Rounded.ExpandMore
-                                                        } else {
-                                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight
-                                                        },
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
+                                                    AppInlineButton(title = "复制", icon = Icons.Rounded.ContentCopy) { copyLog(diagnostics) }
                                                 }
                                             )
                                         }
-                                    }
-                                    if (!hasAttachments) {
-                                        Text(
-                                            text = "暂无可附带的诊断日志",
-                                            style = AppTheme.AppTypography.caption,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            // Offsets the plain inset group's bottom trim.
-                                            modifier = Modifier.fillMaxWidth().padding(top = AppTheme.itemSpacing)
+                                        AppInsetDivider()
+                                        AppInsetRow(
+                                            title = if (attachmentPreview == null) "预览已选附件" else "收起附件预览",
+                                            modifier = Modifier.alpha(if (canPreview) 1f else 0.45f),
+                                            onClick = if (canPreview) ({
+                                                attachmentPreview = if (attachmentPreview == null) {
+                                                    FeedbackService.buildAttachmentPreview(selectedDiagnostics, selectedCrashSummary)
+                                                } else null
+                                            }) else null,
+                                            trailing = {
+                                                Icon(
+                                                    imageVector = if (attachmentPreview == null) {
+                                                        Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                                                    } else {
+                                                        Icons.Rounded.ExpandMore
+                                                    },
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
                                         )
                                     }
-                                    if (showPreview && attach && preview.isNotEmpty()) {
+                                    attachmentPreview?.let { preview ->
                                         AppInsetGroup(
-                                            modifier = Modifier.padding(top = if (hasAttachments) AppTheme.itemSpacing else 0.dp),
+                                            modifier = Modifier.padding(top = AppTheme.itemSpacing),
                                             style = AppInsetStyle.Filled,
                                             padding = AppTheme.Space.m
                                         ) {
@@ -877,11 +882,17 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                                     .heightIn(max = 180.dp)
                                                     .verticalScroll(rememberScrollState())
                                             ) {
-                                                Text(preview, fontFamily = FontFamily.Monospace, style = AppTheme.AppTypography.caption,
-                                                    modifier = Modifier.fillMaxWidth().copyOnLongPress("诊断日志") { copyLog(preview) })
+                                                Text(preview, style = AppTheme.AppTypography.captionMono,
+                                                    modifier = Modifier.fillMaxWidth().copyOnLongPress("附件预览") { copyLog(preview) })
                                             }
                                         }
                                     }
+                                } else {
+                                    Text(
+                                        text = "暂无可附带的同步日志或崩溃摘要",
+                                        style = AppTheme.AppTypography.caption,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                             AppPrimaryButton(
@@ -894,7 +905,7 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                         try {
                                             receiptId = FeedbackService.submit(
                                                 context, category, message, contact,
-                                                diagnostics.takeIf { attach }, crashSummary.takeIf { attach }
+                                                diagnostics = selectedDiagnostics, crashSummary = selectedCrashSummary
                                             )
                                         } catch (error: FeedbackServiceException) {
                                             errorMessage = error.message

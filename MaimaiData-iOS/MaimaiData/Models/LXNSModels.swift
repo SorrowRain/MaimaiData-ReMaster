@@ -430,6 +430,19 @@ struct PlateCheckScope: Identifiable, Equatable, Hashable {
         hasJiangBadge: false
     )
 
+    /// An official CN group replaces its temporary current_<version> entry.
+    static func restore(_ savedId: String?, from scopes: [PlateCheckScope]) -> PlateCheckScope {
+        let first = scopes.first ?? fallback
+        guard let savedId else { return first }
+        if let exact = scopes.first(where: { $0.id == savedId }) { return exact }
+        let prefix = "current_"
+        guard savedId.hasPrefix(prefix),
+              let asset = MaimaiConstants.cnVersionAsset(for: String(savedId.dropFirst(prefix.count))) else {
+            return first
+        }
+        return scopes.first { $0.versionAsset == asset } ?? first
+    }
+
     var supportsRemaster: Bool {
         switch rule {
         case .explicitIds(_, let rem):

@@ -3,25 +3,30 @@ import SwiftUI
 @main
 struct MaimaiDataApp: App {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var store = DataStore()
+    // A hosted unit test must never open or migrate the phone's own accounts.
+    // DataStore.init itself can migrate credentials, before bootstrap runs.
+    @State private var store: DataStore? =
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil ? DataStore() : nil
 
     var body: some Scene {
         WindowGroup {
-            MainTabView()
-                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                .environment(store)
-                .environment(\.catalogRegion, store.serverRegion)
-                .task {
-                    // Unit tests load the app as TEST_HOST; do not hit the network or
-                    // replace fixtures while the test runner is attached.
-                    guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-                    await store.bootstrap()
-                }
-                .onChange(of: scenePhase) { _, newPhase in
-                    guard newPhase == .active,
-                          ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-                    Task { await store.checkAppUpdateIfNeeded(manual: false) }
-                }
+            if let store {
+                MainTabView()
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .environment(store)
+                    .environment(\.catalogRegion, store.serverRegion)
+                    .task {
+                        MaimaiAPI.clearLegacyProberCache()
+                        await store.bootstrap()
+                    }
+                    .onChange(of: scenePhase) { _, newPhase in
+                        guard newPhase == .active else { return }
+                        store.retryCredentialStoreIfNeeded()
+                        Task { await store.checkAppUpdateIfNeeded(manual: false) }
+                    }
+            } else {
+                Color.clear
+            }
         }
     }
 }

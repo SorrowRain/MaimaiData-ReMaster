@@ -565,7 +565,7 @@ fun PlayerAvatarView(
                 ImageRequest.Builder(context)
                     .data(CoverImageManager.playerIconUrl(iconId))
                     .memoryCacheKey(cacheKey)
-                    .diskCacheKey(cacheKey)
+                    .diskCacheKey(CoverImageManager.candidateDiskKey(cacheKey, CoverImageManager.playerIconUrl(iconId)))
                     .crossfade(true)
                     .build()
             }

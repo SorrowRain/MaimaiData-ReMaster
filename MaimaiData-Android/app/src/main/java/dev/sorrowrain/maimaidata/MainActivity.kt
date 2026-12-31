@@ -20,9 +20,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) {
-            dispatchOAuthCallbackIfPresent(intent)
-        }
+        // Restored activities can receive a new callback too. Dispatch consumes intent.data.
+        dispatchOAuthCallbackIfPresent(intent)
 
         setContent {
             MaimaiDataTheme {
@@ -58,7 +57,7 @@ class MainActivity : ComponentActivity() {
 
     private fun dispatchOAuthCallbackIfPresent(intent: Intent?) {
         val uri = intent?.data ?: return
-        if (uri.scheme == "maimaidata") {
+        if (uri.scheme == "maimaidata" && uri.encodedAuthority == "oauth" && uri.encodedPath == "/lxns") {
             intent.data = null
             dataStore.onOAuthCallbackIntent(uri.toString())
         }

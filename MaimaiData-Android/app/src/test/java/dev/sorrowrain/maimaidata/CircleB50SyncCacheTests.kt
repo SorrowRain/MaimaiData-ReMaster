@@ -290,17 +290,12 @@ class CircleB50SyncCacheTests {
     }
 
     @Test
-    fun testCoverImageManagerPlateAndFrameKeysAndURLs() {
+    fun testCoverImageManagerPlateAndIconKeysAndURLs() {
         assertEquals("player_plate_550101", CoverImageManager.playerPlateCacheKey(550101))
-        assertEquals("player_frame_123", CoverImageManager.playerFrameCacheKey(123))
         assertEquals("player_icon_42", CoverImageManager.playerIconCacheKey(42))
         assertEquals(
             listOf("https://assets2.lxns.net/maimai/plate/550101.png"),
             CoverImageManager.playerPlateURLs(550101)
-        )
-        assertEquals(
-            listOf("https://assets2.lxns.net/maimai/frame/123.png"),
-            CoverImageManager.playerFrameURLs(123)
         )
         assertEquals(
             listOf("https://assets2.lxns.net/maimai/icon/42.png"),
@@ -308,7 +303,6 @@ class CircleB50SyncCacheTests {
         )
         // Keys must stay isolated from each other and from song covers.
         assertFalse(CoverImageManager.playerPlateCacheKey(42) == CoverImageManager.playerIconCacheKey(42))
-        assertFalse(CoverImageManager.playerFrameCacheKey(42) == CoverImageManager.playerIconCacheKey(42))
     }
 
     // MARK: - TrophyMetadataCache persistence

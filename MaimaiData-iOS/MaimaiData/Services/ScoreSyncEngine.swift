@@ -396,10 +396,8 @@ enum ScoreSyncEngine {
         )
     }
 
-    static func computeCNRatingSnapshot(
-        records: [ProberRecord],
-        songsById: [Int: SongData]
-    ) -> CNRatingSnapshot {
+    static func best50(records: [ProberRecord], songsById: [Int: SongData],
+                       region: MaimaiConstants.ServerRegion) -> Best50Summary {
         var oldList: [ProberRecord] = []
         var newList: [ProberRecord] = []
 
@@ -411,7 +409,7 @@ enum ScoreSyncEngine {
                   song.chartArrayIndex(forRecordLevelIndex: rec.levelIndex) != nil else {
                 continue
             }
-            let projected = rec.projected(onto: song, region: .cn)
+            let projected = rec.projected(onto: song, region: region)
             if song.basicInfo.isNew {
                 newList.append(projected)
             } else {
@@ -428,13 +426,12 @@ enum ScoreSyncEngine {
         oldList.sort(by: b50Order)
         newList.sort(by: b50Order)
 
-        let b35 = oldList.prefix(35).reduce(0) { $0 + $1.computedRating }
-        let b15 = newList.prefix(15).reduce(0) { $0 + $1.computedRating }
-        return CNRatingSnapshot(
-            cnRating: b35 + b15,
-            b35Rating: b35,
-            b15Rating: b15
-        )
+        return Best50Summary(b35: Array(oldList.prefix(35)), b15: Array(newList.prefix(15)))
+    }
+
+    static func computeCNRatingSnapshot(records: [ProberRecord], songsById: [Int: SongData]) -> CNRatingSnapshot {
+        let summary = best50(records: records, songsById: songsById, region: .cn)
+        return CNRatingSnapshot(cnRating: summary.totalRating, b35Rating: summary.b35Rating, b15Rating: summary.b15Rating)
     }
 
     /// Mechanical 1:1 upgrade of v2 `ScoreProfile` entries to v3 `PlayerIdentity` without any merge heuristics.

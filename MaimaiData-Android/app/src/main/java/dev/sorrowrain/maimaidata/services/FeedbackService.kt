@@ -53,7 +53,8 @@ sealed class FeedbackServiceException(message: String) : Exception(message) {
 
 object FeedbackService {
     private val json = Json { encodeDefaults = false; ignoreUnknownKeys = true }
-    private val client = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+    private val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .callTimeout(12, TimeUnit.SECONDS).build()
     private val submitMutex = Mutex()
 
     fun sanitizeDiagnosticsForUpload(raw: String): String = raw.lineSequence()
@@ -90,10 +91,14 @@ object FeedbackService {
         if ((trimmedContact?.length ?: 0) > 200) {
             throw FeedbackServiceException.Invalid("联系方式不能超过 200 字")
         }
+        // Re-scrub legacy logs, crash details and errors pasted into the
+        // message at the send boundary. The explicit contact field is opt-in.
+        val safeMessage = SyncDiagnostics.redactSensitiveTokens(trimmedMessage)
+        if (safeMessage.length > 4000) throw FeedbackServiceException.Http(413)
         val cleanedDiagnostics = diagnostics?.let(::sanitizeDiagnosticsForUpload)?.takeIf { it.isNotBlank() }
         val cleanedCrash = crashSummary?.let(::sanitizeDiagnosticsForUpload)?.takeIf { it.isNotBlank() }
         if ((cleanedCrash?.length ?: 0) > 32768) throw FeedbackServiceException.Http(413)
-        val request = FeedbackRequest(category.wireValue, trimmedMessage, trimmedContact, "android",
+        val request = FeedbackRequest(category.wireValue, safeMessage, trimmedContact, "android",
             appVersion, osMajor, cleanedDiagnostics, cleanedCrash)
         val body = json.encodeToString(request).toByteArray(Charsets.UTF_8)
         if (body.size > 131072) throw FeedbackServiceException.Http(413)
@@ -140,12 +145,12 @@ object FeedbackService {
                     client.newCall(request).execute().use { response ->
                         onStatus(response.code)
                         if (response.code != 201) throw FeedbackServiceException.Http(response.code)
-                        if (crashSummary?.let(::sanitizeDiagnosticsForUpload)?.isNotBlank() == true) {
+                        val receipt = json.decodeFromString<FeedbackReceipt>(response.body?.string().orEmpty()).receiptId
+                        if (receipt.isBlank()) throw FeedbackServiceException.Network
+                        if (!crashSummary.isNullOrBlank() && sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context)) == crashSummary) {
                             CrashReportStore.clear(context)
                         }
                         prefs.edit().putLong(PreferenceKeys.feedbackLastSubmittedAt, System.currentTimeMillis()).apply()
-                        val receipt = json.decodeFromString<FeedbackReceipt>(response.body?.string().orEmpty()).receiptId
-                        if (receipt.isBlank()) throw FeedbackServiceException.Network
                         receipt
                     }
                 } catch (error: CancellationException) {

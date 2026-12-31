@@ -17,6 +17,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +46,7 @@ fun AccountManagementScreen(
 ) {
     val store = LocalDataStore.current
     val toastState = rememberToastState()
+    val scope = rememberCoroutineScope()
 
     var showAddSheet by remember { mutableStateOf(false) }
     var showResetConfirm by remember { mutableStateOf(false) }
@@ -95,7 +98,7 @@ fun AccountManagementScreen(
                                     )
                                 }
                                 Text(
-                                    text = "当前未能解码或读取安全存储中的玩家档案。为避免数据被覆盖，已暂时锁定修改操作；请重启应用后重试，如仍无法恢复可点击重置档案。",
+                                    text = "暂时无法读取全部档案或凭据，已锁定修改操作。请解锁设备并重新回到应用重试。仍无法恢复时可重置档案。",
                                     style = AppTheme.AppTypography.caption,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -172,13 +175,15 @@ fun AccountManagementScreen(
     if (showResetConfirm) {
         AppConfirmDialog(
             title = "重置安全存储档案",
-            message = "将清空无法解码的旧档案索引记录，以便重新添加账号。此操作无法撤销。",
+            message = "将清空所有成绩档案、游戏资料、同步历史和绑定凭据。收藏与应用设置会保留。此操作无法撤销。",
             confirmText = "重置档案",
             isDestructive = true,
             onConfirm = {
                 showResetConfirm = false
-                store.resetCredentialStoreAfterLoadFailure()
-                toastState.show("已重置档案存储，请重新绑定账号", durationMs = 2200L)
+                scope.launch {
+                    val reset = store.resetCredentialStoreAfterLoadFailure()
+                    toastState.show(if (reset) "已重置档案存储，请重新绑定账号" else "重置未完成，请解锁设备后重试", durationMs = 2200L)
+                }
             },
             onDismiss = { showResetConfirm = false }
         )

@@ -127,7 +127,7 @@ object LXNSCatalogConverter {
     ): List<SongData> {
         if (fallback == null || fallback.overrides.isEmpty()) return songs
         val maxMajor = songs.mapNotNull { it.basicInfo.version.toIntOrNull() }.maxOrNull() ?: 0
-        if (maxMajor >= 26000) return songs
+        if (maxMajor >= fallback.targetVersion) return songs
 
         return songs.map { song ->
             if (song.isUtage || song.numericId <= 0) return@map song
@@ -153,9 +153,7 @@ object LXNSCatalogConverter {
     fun normalizedCNB15Flags(songs: List<SongData>): List<SongData> {
         val maxVersion = songs.mapNotNull { it.basicInfo.version.toIntOrNull() }.maxOrNull() ?: 0
         if (maxVersion <= 0) return songs
-        // CN major versions step by 500 (…, 25000, 25500, 26000).
-        val currentMajor = maxVersion / 500 * 500
-        val threshold = if (currentMajor >= 26_000) currentMajor - 500 else currentMajor
+        val threshold = CatalogPolicy.cnB15Minimum(maxVersion)
         return songs.map { song ->
             val version = song.basicInfo.version.toIntOrNull()
             if (song.isUtage || version == null) return@map song
@@ -174,14 +172,7 @@ object LXNSCatalogConverter {
     ): CatalogConversionResult {
         val sortedVersions = songResponse.versions.sortedBy { it.version }
         val latestMajor = sortedVersions.lastOrNull()?.version ?: 25_500
-        // From CN 2027 (26000) on, B15 no longer clears: the two most recent
-        // majors (2026 + 2027) both count as `isNew`. Before 26000 only the
-        // latest major counts, as before.
-        val b15MinVersion: Int = if (latestMajor >= 26000 && sortedVersions.size >= 2) {
-            sortedVersions[sortedVersions.size - 2].version
-        } else {
-            latestMajor
-        }
+        val b15MinVersion = CatalogPolicy.cnB15Minimum(latestMajor)
 
         val aliasByBaseId = HashMap<Int, List<String>>(aliasResponse?.aliases?.size ?: 0)
         aliasResponse?.aliases?.forEach { item ->
@@ -199,7 +190,7 @@ object LXNSCatalogConverter {
         val existingMaxMajor = existingBaseline
             .mapNotNull { it.basicInfo.version.toIntOrNull() }
             .maxOrNull() ?: latestMajor
-        val didAdvanceMajorVersion = existingMaxMajor < latestMajor
+        val didAdvanceMajorVersion = CatalogPolicy.cnMajor(existingMaxMajor) < CatalogPolicy.cnMajor(latestMajor)
 
         fun resolveFromName(chartVersion: Int): String {
             if (sortedVersions.isEmpty()) return "舞萌DX"

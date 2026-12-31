@@ -359,10 +359,8 @@ object ScoreSyncEngine {
         )
     }
 
-    fun computeCNRatingSnapshot(
-        records: List<ProberRecord>,
-        songsById: Map<Int, SongData>
-    ): CNRatingSnapshot {
+    fun best50(records: List<ProberRecord>, songsById: Map<Int, SongData>,
+               region: MaimaiConstants.ServerRegion): Best50Summary {
         val oldList = ArrayList<ProberRecord>()
         val newList = ArrayList<ProberRecord>()
 
@@ -372,7 +370,7 @@ object ScoreSyncEngine {
             if (song.isUtage || song.isDisabled == true || song.chartArrayIndex(rec.levelIndex) == null) {
                 continue
             }
-            val projected = rec.projected(onto = song, region = MaimaiConstants.ServerRegion.CN)
+            val projected = rec.projected(onto = song, region = region)
             if (song.basicInfo.isNew) {
                 newList += projected
             } else {
@@ -392,13 +390,12 @@ object ScoreSyncEngine {
         oldList.sortWith(b50Order)
         newList.sortWith(b50Order)
 
-        val b35 = oldList.take(35).sumOf { it.computedRating }
-        val b15 = newList.take(15).sumOf { it.computedRating }
-        return CNRatingSnapshot(
-            cnRating = b35 + b15,
-            b35Rating = b35,
-            b15Rating = b15
-        )
+        return Best50Summary(oldList.take(35), newList.take(15))
+    }
+
+    fun computeCNRatingSnapshot(records: List<ProberRecord>, songsById: Map<Int, SongData>): CNRatingSnapshot {
+        val summary = best50(records, songsById, MaimaiConstants.ServerRegion.CN)
+        return CNRatingSnapshot(cnRating = summary.totalRating, b35Rating = summary.b35Rating, b15Rating = summary.b15Rating)
     }
 
     fun upgradeLegacyProfiles(

@@ -67,12 +67,50 @@ struct ChartStatEntry: Codable, Sendable {
 
 }
 
-struct ProberRecordsResponse: Codable {
+struct ProberRecordsResponse: Decodable {
+    enum CodingKeys: String, CodingKey {
+        case username, nickname, success, status, message
+        case scores = "records"
+    }
     let username: String?
     let nickname: String?
-    let records: [ProberRecord]?
+    let scores: [DivingFishScore]
+    var records: [ProberRecord] { scores.map(\.record) }
+    let success: Bool?
     let status: String?
     let message: String?
+}
+
+/// Missing source fields remain unknown until projection into the shared score model.
+struct DivingFishScore: Decodable {
+    let achievements: Double
+    let ds: Double?
+    let fc, fs, level: String?
+    let levelIndex: Int
+    let ra: Int?
+    let rate: String?
+    let songId: Int
+    let title, type: String
+    let dxScore, dxScoreSnake: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case achievements, ds
+        case fc, fs, level
+        case levelIndex = "level_index"
+        case ra, rate
+        case songId = "song_id"
+        case title, type
+        case dxScore
+        case dxScoreSnake = "dx_score"
+    }
+
+    var reportedDX: Int? { dxScore ?? dxScoreSnake }
+
+    var record: ProberRecord {
+        ProberRecord(achievements: achievements, ds: ds ?? 0, fc: fc ?? "", fs: fs ?? "", level: level ?? "-",
+                     levelIndex: levelIndex, ra: ra ?? 0, rate: rate ?? "d", songId: songId, title: title,
+                     type: type, dxScore: reportedDX ?? 0)
+    }
 }
 
 struct ProberRecord: Identifiable, Hashable {
@@ -236,48 +274,10 @@ func bestRatingStatistics(_ records: [ProberRecord]) -> (minimum: Int, average: 
 }
 
 extension ProberRecord: Codable {
-    enum CodingKeys: String, CodingKey {
-        case achievements, ds
-        case fc, fs, level
-        case levelIndex = "level_index"
-        case ra, rate
-        case songId = "song_id"
-        case title, type
-        case dxScore
-        case dxScoreSnake = "dx_score"
-    }
+    typealias CodingKeys = DivingFishScore.CodingKeys
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let achievements = try c.decode(Double.self, forKey: .achievements)
-        let ds = try c.decodeIfPresent(Double.self, forKey: .ds) ?? 0
-        let fc = try c.decodeIfPresent(String.self, forKey: .fc) ?? ""
-        let fs = try c.decodeIfPresent(String.self, forKey: .fs) ?? ""
-        let level = try c.decodeIfPresent(String.self, forKey: .level) ?? "-"
-        let levelIndex = try c.decode(Int.self, forKey: .levelIndex)
-        let ra = try c.decodeIfPresent(Int.self, forKey: .ra) ?? 0
-        let rate = try c.decodeIfPresent(String.self, forKey: .rate) ?? "d"
-        let songId = try c.decode(Int.self, forKey: .songId)
-        let title = try c.decode(String.self, forKey: .title)
-        let type = try c.decode(String.self, forKey: .type)
-        let dx = try c.decodeIfPresent(Int.self, forKey: .dxScore)
-            ?? c.decodeIfPresent(Int.self, forKey: .dxScoreSnake)
-            ?? 0
-        self.init(
-            achievements: achievements,
-            ds: ds,
-            fc: fc,
-            fs: fs,
-            level: level,
-            levelIndex: levelIndex,
-            ra: ra,
-            rate: rate,
-            songId: songId,
-            title: title,
-            type: type,
-            dxScore: dx,
-            apBonusEnabled: false
-        )
+        self = try DivingFishScore(from: decoder).record
     }
 
     func encode(to encoder: Encoder) throws {
@@ -484,6 +484,7 @@ struct AppReleaseInfo: Identifiable, Equatable {
     let notes: String
     let htmlURL: String
     var build: Int? = nil
+    var androidSha256: String? = nil
 
     private enum AtomError: Error {
         case invalidXML

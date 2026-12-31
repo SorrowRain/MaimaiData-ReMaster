@@ -1,5 +1,6 @@
 {
   "private": true,
-  "scripts": { "typecheck": "tsc --noEmit", "deploy": "wrangler deploy" },
+  "type": "module",
+  "scripts": { "test": "node --test test/*.test.mjs", "typecheck": "tsc --noEmit", "deploy": "wrangler deploy" },
   "devDependencies": { "@cloudflare/workers-types": "^4.20241127.0", "typescript": "^5.7.0", "wrangler": "^3.99.0" }
 }

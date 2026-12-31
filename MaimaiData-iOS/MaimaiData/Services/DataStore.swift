@@ -42,13 +42,12 @@ final class DataStore {
     }
 
     enum B50RenderOutcome {
-        case ready(Best50Renderer.RenderResult, isFresh: Bool)
+        case ready(Best50Renderer.RenderResult)
         case stale
     }
 
     private(set) var isRenderingB50 = false
     private(set) var b50RenderProgress = (completed: 0, total: 0)
-    private(set) var missingCoverCount = 0
     // Keep only the most recent ~34 MiB image. The key uses full value equality, not a randomized hash.
     @ObservationIgnored private var b50RenderCache: (key: B50RenderSignature, result: Best50Renderer.RenderResult)?
     @ObservationIgnored private var b50RenderTask: Task<B50RenderOutcome?, Never>?
@@ -66,8 +65,7 @@ final class DataStore {
         let total = signature.b35.count + signature.b15.count
         guard total > 0 else { return nil }
         if !forceRefresh, let cached = b50RenderCache, cached.key == signature {
-            missingCoverCount = cached.result.missingCoverCount
-            return .ready(cached.result, isFresh: false)
+            return .ready(cached.result)
         }
         let frozenSongs = songsById
         let identityId = activeIdentityId
@@ -95,8 +93,7 @@ final class DataStore {
                 backfillTrophyMetadata(identityId: identityId, trophyId: trophyId, name: trophy.name, color: trophy.color)
             }
             b50RenderCache = (isCurrent ? b50RenderSignature : signature, result)
-            missingCoverCount = result.missingCoverCount
-            return isCurrent ? .ready(result, isFresh: true) : .stale
+            return isCurrent ? .ready(result) : .stale
         }
         b50RenderTask = task
         return await task.value
@@ -168,7 +165,7 @@ final class DataStore {
     // Single-flight guard for rotating LXNS OAuth refresh tokens
     private var inFlightTokenRefreshTasks: [String: Task<String, Error>] = [:]
     private var suppressNextIdentityRestore = false
-    private var isApplyingIdentityBatch = false
+    @ObservationIgnored private let coordinator = SyncCoordinator()
     private(set) var credentialStoreLoadFailed = false
     private(set) var selfHostedConfig = SelfHostedEndpointConfig()
     var isCNDirectAvailable: Bool { edgeDirectConfigured || selfHostedConfig.isConfigured }
@@ -176,7 +173,7 @@ final class DataStore {
     func isSyncing(identityId: String, operation: SyncOperationKind) -> Bool {
         activeSyncTask?.identityId == identityId.lowercased() && activeSyncTask?.operation == operation
     }
-    private let syncHistoryStore: SyncHistoryStore
+    private let recordRepository: RecordRepository
     private var divingFishMusicTitles: [Int: String] = [:]
 
     private var lastUnknownSongCatalogRefreshDate: Date? {
@@ -220,12 +217,7 @@ final class DataStore {
     var searchHistory: [String] {
         didSet { UserDefaults.standard.set(searchHistory, forKey: Keys.searchHistory) }
     }
-    var identities: [PlayerIdentity] {
-        didSet {
-            guard !credentialStoreLoadFailed, !isApplyingIdentityBatch else { return }
-            _ = AccountCredentialStore.saveIdentities(identities)
-        }
-    }
+    private(set) var identities: [PlayerIdentity]
     var activeIdentityId: String? {
         didSet {
             guard oldValue != activeIdentityId else { return }
@@ -257,6 +249,12 @@ final class DataStore {
     }
     var lastCNCatalogSync: Date? {
         didSet { UserDefaults.standard.set(lastCNCatalogSync?.timeIntervalSince1970, forKey: Keys.cnCatalogSync) }
+    }
+    private var lastAliasSync: Date? {
+        didSet { UserDefaults.standard.set(lastAliasSync?.timeIntervalSince1970, forKey: Keys.aliasSync) }
+    }
+    private var lastPlateSync: Date? {
+        didSet { UserDefaults.standard.set(lastPlateSync?.timeIntervalSince1970, forKey: Keys.plateSync) }
     }
     var lastZetarakuSync: Date? {
         didSet { UserDefaults.standard.set(lastZetarakuSync?.timeIntervalSince1970, forKey: Keys.zetarakuSync) }
@@ -432,10 +430,6 @@ final class DataStore {
     private var cachedZetarakuURL: URL { appSupportDir.appendingPathComponent("zetaraku_data.json") }
     private var cachedDXDataIdMapURL: URL { appSupportDir.appendingPathComponent("dxdata_id_map.json") }
     private var cachedStatsURL: URL { appSupportDir.appendingPathComponent("chart_stats.json") }
-    private var cachedRecordsURL: URL? {
-        guard let activeIdentityId else { return nil }
-        return AccountCredentialStore.recordsFileURL(for: activeIdentityId, in: appSupportDir)
-    }
 
     init() {
         let ud = UserDefaults.standard
@@ -446,7 +440,7 @@ final class DataStore {
         CrashReportStore.shared.configure(directoryURL: supportDir)
 
         self.bootstrapService = BootstrapService(directoryURL: supportDir)
-        self.syncHistoryStore = SyncHistoryStore(directoryURL: supportDir)
+        self.recordRepository = RecordRepository(directoryURL: supportDir)
         self.favoriteIds = Set(ud.stringArray(forKey: Keys.favorites) ?? [])
         // Pinned wins any corrupt overlap so the two lists stay exclusive.
         let loadedPinned = Set(ud.stringArray(forKey: Keys.recommendPinnedCharts) ?? [])
@@ -477,11 +471,11 @@ final class DataStore {
                 ud.removeObject(forKey: Keys.customNickname)
             }
         }
-        self.isApplyingIdentityBatch = true
+        lastAliasSync = (ud.object(forKey: Keys.aliasSync) as? Double).map(Date.init(timeIntervalSince1970:))
+        lastPlateSync = (ud.object(forKey: Keys.plateSync) as? Double).map(Date.init(timeIntervalSince1970:))
         self.credentialStoreLoadFailed = loaded.loadFailed
         self.identities = initialIdentities
         self.activeIdentityId = loaded.activeIdentityId
-        self.isApplyingIdentityBatch = false
         AccountCredentialStore.deleteSelfHostedEndpointConfig()
         self.selfHostedConfig = SyncServiceConfig.builtIn()
 
@@ -528,50 +522,58 @@ final class DataStore {
         let zetarakuURL = cachedZetarakuURL
         let dxIdMapURL = cachedDXDataIdMapURL
         let statsURL = cachedStatsURL
-        let recordsURL = cachedRecordsURL
+        let currentIdentityId = activeIdentityId
+        await recoverArchives()
 
         let caches = await Task.detached(priority: .userInitiated) { () -> LocalCaches in
             var cache = LocalCaches()
-            if let data = try? Data(contentsOf: songsURL) {
-                cache.songs = try? JSONDecoder().decode([SongData].self, from: data)
+            cache.firstInstall = !FileManager.default.fileExists(atPath: songsURL.path)
+                && !FileManager.default.fileExists(atPath: platesURL.path)
+            if let data = try? Data(contentsOf: songsURL),
+               let songs = try? JSONDecoder().decode([SongData].self, from: data), !songs.isEmpty {
+                cache.songs = songs
+            } else if let url = Bundle.main.url(forResource: "songdata_seed", withExtension: "json"),
+                      let data = try? Data(contentsOf: url),
+                      let songs = try? JSONDecoder().decode([SongData].self, from: data), !songs.isEmpty {
+                cache.songs = songs
+                cache.songSeed = data
             }
-            if cache.songs == nil,
-               let seedURL = Bundle.main.url(forResource: "songdata_seed", withExtension: "json"),
-               let data = try? Data(contentsOf: seedURL),
-               let decoded = try? JSONDecoder().decode([SongData].self, from: data) {
-                try? data.write(to: songsURL, options: .atomic)
-                cache.songs = decoded
+            if let data = try? Data(contentsOf: platesURL),
+               let plates = try? JSONDecoder().decode(CNPlateCatalog.self, from: data), !plates.groups.isEmpty {
+                cache.plates = plates
+            } else if let url = Bundle.main.url(forResource: "plate_rules_seed", withExtension: "json"),
+                      let data = try? Data(contentsOf: url),
+                      let plates = try? JSONDecoder().decode(CNPlateCatalog.self, from: data), !plates.groups.isEmpty {
+                cache.plates = plates
+                cache.plateSeed = data
             }
-
-            if let pData = try? Data(contentsOf: platesURL) {
-                cache.plates = try? JSONDecoder().decode(CNPlateCatalog.self, from: pData)
+            if let data = try? Data(contentsOf: zetarakuURL),
+               let catalog = try? JSONDecoder().decode(ZetarakuCatalog.self, from: data), !catalog.songs.isEmpty {
+                cache.zetaraku = catalog
             }
-            if cache.plates == nil,
-               let pSeedURL = Bundle.main.url(forResource: "plate_rules_seed", withExtension: "json"),
-               let pData = try? Data(contentsOf: pSeedURL),
-               let pDecoded = try? JSONDecoder().decode(CNPlateCatalog.self, from: pData) {
-                try? pData.write(to: platesURL, options: .atomic)
-                cache.plates = pDecoded
+            if let data = try? Data(contentsOf: dxIdMapURL),
+               let ids = try? JSONDecoder().decode(DXDataIdMap.self, from: data), !ids.idsByKey.isEmpty {
+                cache.dxIdMap = ids
             }
-
-            if let zData = try? Data(contentsOf: zetarakuURL) {
-                cache.zetaraku = try? JSONDecoder().decode(ZetarakuCatalog.self, from: zData)
-            }
-            if let idData = try? Data(contentsOf: dxIdMapURL) {
-                cache.dxIdMap = try? JSONDecoder().decode(DXDataIdMap.self, from: idData)
-            }
-            if let data = try? Data(contentsOf: statsURL) {
-                cache.stats = try? JSONDecoder().decode(ChartStatsResponse.self, from: data)
-            }
-            if let recordsURL,
-               let data = try? Data(contentsOf: recordsURL),
-               let decoded = try? JSONDecoder().decode([ProberRecord].self, from: data) {
-                cache.records = ScoreSyncEngine.normalizeCachedRecords(decoded)
+            if let data = try? Data(contentsOf: statsURL),
+               let stats = try? JSONDecoder().decode(ChartStatsResponse.self, from: data), CatalogPolicy.usableStats(stats) > 0 {
+                cache.stats = stats
             }
             return cache
         }.value
 
-        let currentIdentityId = activeIdentityId
+        let firstInstall = caches.firstInstall && !UserDefaults.standard.bool(forKey: Keys.catalogInitialized)
+            && lastCNCatalogSync == nil && lastAliasSync == nil && lastPlateSync == nil
+        UserDefaults.standard.set(true, forKey: Keys.catalogInitialized)
+        if caches.songSeed != nil || caches.songs == nil {
+            lastCNCatalogSync = nil
+            lastAliasSync = nil
+            lastUnknownSongCatalogRefreshDate = nil
+        }
+        if caches.songs?.contains(where: { $0.alias?.isEmpty == false }) != true { lastAliasSync = nil }
+        if caches.plateSeed != nil || caches.plates == nil { lastPlateSync = nil }
+        if caches.zetaraku == nil { lastZetarakuSync = nil }
+        if caches.stats == nil { lastChartStatsSync = nil }
         plateCatalog = caches.plates
         zetarakuCatalog = caches.zetaraku
         dxDataIdMap = caches.dxIdMap
@@ -594,11 +596,31 @@ final class DataStore {
         rebuildPlateScopeCache()
 
         if let stats = caches.stats { applyChartStats(stats) }
-        if activeIdentityId == currentIdentityId && recordsEpoch == 0 {
-            setRecordsSnapshot(caches.records ?? [], ownerIdentityId: currentIdentityId)
+        if cnSnapshot == nil { prepareArchives(songs: [:]) }
+        if let currentIdentityId, activeIdentityId == currentIdentityId && recordsEpoch == 0 {
+            await restoreArchive(currentIdentityId, epoch: 0)
+        }
+        // Seed usability must not depend on free disk space. Only a pristine
+        // installation receives the initial quiet period, never a cache repair.
+        if let seed = caches.songSeed, await Self.cacheSeed(seed, to: songsURL), firstInstall {
+            lastCNCatalogSync = Date()
+            if cnSongs.contains(where: { $0.alias?.isEmpty == false }) { lastAliasSync = Date() }
+        }
+        if let seed = caches.plateSeed, await Self.cacheSeed(seed, to: platesURL), firstInstall {
+            lastPlateSync = Date()
         }
         isLoadingLocalData = false
         prefetchBest50Covers()
+    }
+
+    nonisolated private static func cacheSeed(_ data: Data, to file: URL) async -> Bool {
+        do {
+            try data.write(to: file, options: .atomic)
+            return true
+        } catch {
+            SyncDiagnostics.shared.record(operation: "catalog_sync", message: "内置数据缓存写入失败，继续使用内存数据")
+            return false
+        }
     }
 
     func bootstrap() async {
@@ -672,19 +694,20 @@ final class DataStore {
         defer { isCheckingAppUpdate = false }
 
         do {
-            let latest: AppReleaseInfo
-            let source: String
-            if EdgeServiceConfig.builtIn().isConfigured {
-                (latest, source) = try await bootstrapService.latestRelease(manual: manual)
-                applyBootstrapState()
-            } else {
-                latest = try await MaimaiAPI.fetchLatestGitHubRelease(timeout: manual ? 12 : 6)
-                source = "github"
+            if manual {
+                appUpdateMessage = nil
+                appUpdateToast = nil
             }
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.appUpdateCheck)
             let currentShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-
             let currentBuild = Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "")
+            let check = try await bootstrapService.latestRelease(manual: manual, currentVersion: currentShort,
+                                                                  currentBuild: currentBuild, knownUpdate: knownAppUpdate)
+            applyBootstrapState()
+            let latest = check.release
+            let source = check.source.rawValue
+            if check.source != .cache {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.appUpdateCheck)
+            }
             latestKnownRelease = latest
             let isNewer = latest.isNewer(than: currentShort, currentBuild: currentBuild)
             finishDiagnostic("update_check", isNewer ? "发现新版本（来源：\(source)）" : "当前已是最新版本", since: start)
@@ -702,6 +725,8 @@ final class DataStore {
                 let buildText = currentBuild.map { " (\($0))" } ?? ""
                 appUpdateToast = "当前已是最新版本（v\(currentShort)\(buildText)）"
             }
+        } catch is CancellationError {
+            return
         } catch {
             recordDiagnosticFailure(operation: "update_check", error: error, since: start, message: "检查更新失败")
             if manual {
@@ -751,6 +776,7 @@ final class DataStore {
         }.value
         cnSongs = rawSnapshot.songs
         cnSongsById = displaySnapshot.songsById
+        prepareArchives(songs: cnSongsById)
         return displaySnapshot
     }
 
@@ -905,16 +931,18 @@ final class DataStore {
             let m = (try? Data(contentsOf: idURL)).flatMap { try? JSONDecoder().decode(DXDataIdMap.self, from: $0) }
             return (z, m)
         }).value
-        if let diskIdMap, dxDataIdMap == nil {
+        if let diskIdMap, !diskIdMap.idsByKey.isEmpty, dxDataIdMap == nil {
             dxDataIdMap = diskIdMap
         }
-        if let diskCatalog {
+        if let diskCatalog, !diskCatalog.songs.isEmpty {
             guard regionEpoch == epoch else { return }
             zetarakuCatalog = diskCatalog
             await applyZetarakuCatalog(diskCatalog, for: region, epoch: epoch)
             await refreshZetarakuIfStale()
             return
         }
+        guard regionEpoch == epoch else { return }
+        lastZetarakuSync = nil
         await syncZetarakuCatalog()
     }
 
@@ -928,35 +956,22 @@ final class DataStore {
     /// - Automatic periodic sync runs at most once every 7 days;
     /// - Manual "检查更新" enforces a 10-minute cooldown when all local caches are already fresh.
     func syncAllCatalogsAndRules(force: Bool = false) async {
-        guard !isSyncingSongs else { return }
-
-        if force {
-            if !songs.isEmpty, let lastCN = lastCNCatalogSync,
-               let lastZ = lastZetarakuSync,
-               Date().timeIntervalSince(min(lastCN, lastZ)) < SyncPolicy.catalogManualCooldown,
-               !cnSongs.isEmpty,
-               plateCatalog != nil,
-               zetarakuCatalog != nil {
-                catalogSyncToast = "当前已是最新数据"
-                return
-            }
-        } else {
-            if lastCNCatalogSync == nil, !cnSongs.isEmpty, plateCatalog != nil {
-                // Record seed baseline date on first launch; do not burst APIs on cold install.
-                lastCNCatalogSync = Date()
-                return
-            }
-            let cnFresh = lastCNCatalogSync.map { Date().timeIntervalSince($0) < SyncPolicy.catalogAutoRefresh } ?? false
-            let zFresh = (serverRegion == .cn && zetarakuCatalog == nil)
-                || (lastZetarakuSync.map { Date().timeIntervalSince($0) < SyncPolicy.catalogAutoRefresh } ?? false)
-            if cnFresh && zFresh && !cnSongs.isEmpty && plateCatalog != nil {
-                return
-            }
+        guard !isSyncingSongs, !isLoadingLocalData else { return }
+        let now = Date()
+        let interval = force ? SyncPolicy.catalogManualCooldown : SyncPolicy.catalogAutoRefresh
+        func stale(_ stamp: Date?) -> Bool { CatalogPolicy.needsRefresh(stamp, now: now, interval: interval) }
+        let needSongs = cnSongs.isEmpty || stale(lastCNCatalogSync)
+        let needAliases = cnSongs.isEmpty || stale(lastAliasSync)
+        let needPlates = plateCatalog == nil || stale(lastPlateSync)
+        let needZetaraku = (force || serverRegion != .cn || zetarakuCatalog != nil) && stale(lastZetarakuSync)
+        guard needSongs || needAliases || needPlates || needZetaraku else {
+            if force { catalogSyncToast = "当前已是最新数据" }
+            return
         }
 
         let start = startDiagnostic("catalog_sync", "开始曲库同步（\(force ? "手动" : "自动")，区服：\(serverRegion.rawValue)）")
-        async let cnOutcome: (songs: [SongData]?, error: Error?) = performLXNSCatalogSync()
-        async let zOutcome: Error? = performZetarakuSync()
+        async let cnOutcome = performLXNSCatalogSync(songs: needSongs, aliases: needAliases, plates: needPlates)
+        async let zOutcome: Error? = needZetaraku ? performZetarakuSync() : nil
         let (cnResult, zErr) = await (cnOutcome, zOutcome)
         let cnErr = cnResult.error
 
@@ -980,22 +995,24 @@ final class DataStore {
 
         if let cnErr { recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: cnErr, since: start, message: "曲库同步失败") }
         if let zErr { recordDiagnosticFailure(operation: "catalog_sync", error: zErr, since: start, message: "外服曲库同步失败") }
+        let updated = serverRegion == .cn ? cnResult.primaryUpdated : needZetaraku && zErr == nil
+        if updated && syncNotice?.kind == .songs { syncNotice = nil }
+        let regionError = serverRegion == .cn ? (needSongs && !cnResult.primaryUpdated ? cnErr : nil) : zErr
         if cnErr == nil && zErr == nil {
             finishDiagnostic("catalog_sync", "曲库同步完成（曲目=\(songs.count)）", since: start)
+            if force { catalogSyncToast = "已更新至最新数据" }
+        } else if (force || regionError != nil), let err = regionError ?? cnErr ?? zErr {
+            if force { catalogSyncMessage = "部分数据同步失败：\(err.localizedDescription)" }
+            showCatalogFailure(err, regionFetchFailed: regionError != nil)
         }
+    }
 
-        if force {
-            if cnErr == nil && zErr == nil {
-                catalogSyncToast = "已更新至最新数据"
-                syncNotice = nil
-            } else if let err = cnErr ?? zErr {
-                catalogSyncMessage = "部分数据同步失败：\(err.localizedDescription)"
-                syncNotice = DataSyncNotice(
-                    kind: .songs,
-                    message: "曲库与规则同步未完全成功，正在使用本地缓存数据。\n\(err.localizedDescription)"
-                )
-            }
-        }
+    private func showCatalogFailure(_ error: Error, regionFetchFailed: Bool) {
+        syncNotice = DataSyncNotice(kind: .songs, message: CatalogPolicy.failureMessage(
+            region: serverRegion, displayedRegion: catalogRegion,
+            hasVisibleSongs: songs.contains { $0.isDisabled != true },
+            regionFetchFailed: regionFetchFailed, detail: error.localizedDescription
+        ))
     }
 
     private func refreshZetarakuIfStale() async {
@@ -1023,11 +1040,9 @@ final class DataStore {
         } else {
             finishDiagnostic("catalog_sync", "外服曲库同步完成（曲目=\(songs.count)）", since: start)
         }
-        if let err, serverRegion != .cn {
-            syncNotice = DataSyncNotice(
-                kind: .songs,
-                message: "\(serverRegion.shortName)曲库获取失败，正在使用本地缓存。\n\(err.localizedDescription)"
-            )
+        if serverRegion != .cn {
+            if let err { showCatalogFailure(err, regionFetchFailed: true) }
+            else if syncNotice?.kind == .songs { syncNotice = nil }
         }
     }
 
@@ -1047,7 +1062,7 @@ final class DataStore {
 
         let (zResult, fetchedIdMap) = await (zetarakuTask, dxIdTask)
 
-        if let fetchedIdMap {
+        if let fetchedIdMap, CatalogPolicy.accepts(fetchedIdMap.idsByKey.count, replacing: dxDataIdMap?.idsByKey.count ?? 0) {
             dxDataIdMap = fetchedIdMap
             if let encoded = try? JSONEncoder().encode(fetchedIdMap) {
                 try? encoded.write(to: cachedDXDataIdMapURL, options: .atomic)
@@ -1056,49 +1071,81 @@ final class DataStore {
 
         switch zResult {
         case .success(let (raw, decoded)):
-            zetarakuCatalog = decoded
-            if (try? raw.write(to: cachedZetarakuURL, options: .atomic)) != nil {
-                lastZetarakuSync = Date()
+            guard CatalogPolicy.accepts(decoded.songs.count, replacing: zetarakuCatalog?.songs.count ?? 0) else {
+                return MaimaiAPIError.invalidPayload("外服曲库为空或异常缩减")
             }
-            return nil
+            do {
+                try raw.write(to: cachedZetarakuURL, options: .atomic)
+                zetarakuCatalog = decoded
+                lastZetarakuSync = Date()
+                return nil
+            } catch { return error }
         case .failure(let error):
             return error
         }
     }
 
-    private func performLXNSCatalogSync() async -> (songs: [SongData]?, error: Error?) {
-        guard !isFetchingCNSongs else { return (nil, nil) }
+    private func performLXNSCatalogSync(songs: Bool = true, aliases: Bool = false,
+                                        plates: Bool = false) async -> (songs: [SongData]?, error: Error?, primaryUpdated: Bool) {
+        guard songs || aliases || plates, !isFetchingCNSongs else { return (nil, nil, false) }
         isFetchingCNSongs = true
         defer { isFetchingCNSongs = false }
-        do {
-            // Sequential requests stay well under LXNS's 5 req/s rate limit and avoid Cloudflare burst throttling.
-            let songResp = try await MaimaiAPI.fetchLXNSSongCatalog()
-            let aliasResp = await fetchCatalogSupplement("曲目别名", channel: "lxns") { try await MaimaiAPI.fetchLXNSAliases() }
-            let plateResp = await fetchCatalogSupplement("牌子规则", channel: "lxns") { try await MaimaiAPI.fetchLXNSPlates() }
 
-            let baselineSnapshot = cnSongs
-            let (convertedSongs, convertedPlates) = await Task.detached(priority: .userInitiated) { () -> ([SongData], CNPlateCatalog?) in
-                let catalogResult = LXNSCatalogConverter.convertCatalog(
-                    songResponse: songResp,
-                    aliasResponse: aliasResp,
-                    existingBaseline: baselineSnapshot
-                )
-                let platesResult = plateResp.map { LXNSCatalogConverter.extractPlateCatalog(from: $0) }
-                return (catalogResult.songs, platesResult)
-            }.value
-
-            let encodedSongs = try JSONEncoder().encode(convertedSongs)
-            try encodedSongs.write(to: cachedSongsURL, options: .atomic)
-            if let convertedPlates, let encodedPlates = try? JSONEncoder().encode(convertedPlates) {
-                try? encodedPlates.write(to: cachedPlatesURL, options: .atomic)
-                plateCatalog = convertedPlates
-            }
-
-            lastCNCatalogSync = Date()
-            return (convertedSongs, nil)
-        } catch {
-            return (nil, error)
+        // Keep LXNS requests sequential. Failed supplements must not advance
+        // their own timestamps or discard a successful primary download.
+        var failure: Error?
+        var pending = cnSongs
+        var gotSongs = false
+        var gotAliases = false
+        var persisted: [SongData]?
+        if songs {
+            do {
+                let response = try await MaimaiAPI.fetchLXNSSongCatalog()
+                let baseline = pending
+                let converted = await Task.detached(priority: .userInitiated) {
+                    LXNSCatalogConverter.convertCatalog(songResponse: response, aliasResponse: nil, existingBaseline: baseline)
+                }.value
+                let previous = baseline.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+                let newest = converted.songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
+                guard CatalogPolicy.accepts(converted.songs.count, replacing: baseline.count),
+                      CatalogPolicy.acceptsVersion(min(newest, converted.latestMajorVersion), replacing: previous) else {
+                    throw MaimaiAPIError.invalidPayload("国服曲库为空、版本回退或异常缩减，已保留原有曲库")
+                }
+                pending = converted.songs
+                gotSongs = true
+            } catch { failure = error }
         }
+        if aliases, !pending.isEmpty {
+            do {
+                let response = try await MaimaiAPI.fetchLXNSAliases()
+                pending = try CatalogPolicy.applying(response, to: pending)
+                gotAliases = true
+            } catch { failure = failure ?? error }
+        }
+        if gotSongs || gotAliases {
+            do {
+                let url = cachedSongsURL
+                try await Task.detached(priority: .utility) { [pending] in
+                    try JSONEncoder().encode(pending).write(to: url, options: .atomic)
+                }.value
+                persisted = pending
+                if gotSongs { lastCNCatalogSync = Date() }
+                if gotAliases { lastAliasSync = Date() }
+            } catch { failure = failure ?? error }
+        }
+        if plates {
+            do {
+                let response = try await MaimaiAPI.fetchLXNSPlates()
+                let catalog = LXNSCatalogConverter.extractPlateCatalog(from: response)
+                guard CatalogPolicy.accepts(catalog.groups.count, replacing: plateCatalog?.groups.count ?? 0) else {
+                    throw MaimaiAPIError.invalidPayload("牌子规则为空或异常缩减，已保留原有规则")
+                }
+                try JSONEncoder().encode(catalog).write(to: cachedPlatesURL, options: .atomic)
+                plateCatalog = catalog
+                lastPlateSync = Date()
+            } catch { failure = failure ?? error }
+        }
+        return (persisted, failure, gotSongs && persisted != nil)
     }
 
     private func fetchCatalogSupplement<T>(_ label: String, channel: String? = nil,
@@ -1129,6 +1176,9 @@ final class DataStore {
         defer { isSyncingStats = false }
         do {
             let (raw, decoded) = try await MaimaiAPI.fetchChartStats()
+            guard CatalogPolicy.accepts(CatalogPolicy.usableStats(decoded), replacing: chartStats.count) else {
+                throw MaimaiAPIError.invalidPayload("拟合数据为空或异常缩减，已保留原有数据")
+            }
             try raw.write(to: cachedStatsURL, options: .atomic)
             lastChartStatsSync = Date()
             applyChartStats(decoded)
@@ -1153,7 +1203,7 @@ final class DataStore {
         identityId: String?,
         operation: SyncOperationKind,
         channel: String? = nil,
-        _ work: () async throws -> T
+        _ work: @escaping @MainActor () async throws -> T
     ) async throws -> T {
         let (name, label, defaultChannel): (String, String, String?) = switch operation {
         case .bind: ("bind", "绑定同步渠道", nil)
@@ -1168,28 +1218,94 @@ final class DataStore {
         let start = startDiagnostic(name, "开始\(label)", channel: channel)
         let targetId = identityId?.lowercased()
         let selectionEpoch = identitySelectionEpoch
-        var didStart = false
-        do {
-            try ensureCredentialStoreWritable()
-            guard activeSyncTask == nil else { throw MaimaiAPIError.syncInProgress }
-            didStart = true
+        try ensureCredentialStoreWritable()
+        if let targetId, !identities.contains(where: { $0.id == targetId }) { throw CancellationError() }
+        return try await coordinator.run(id: targetId, binding: operation == .bind) { [self] in
             lastSyncFailure = nil
             activeSyncTask = ActiveSyncTask(identityId: targetId, operation: operation)
             defer { activeSyncTask = nil }
-            let result = try await work()
-            lastSyncFailure = nil
-            finishDiagnostic(name, "\(label)结束", since: start, channel: channel)
-            return result
-        } catch {
-            if didStart, selectionEpoch == identitySelectionEpoch, let targetId,
-               identities.contains(where: { $0.id == targetId }),
-               operation != .bind, operation != .writeback,
-               let message = Self.recordSyncFailureMessage(error) {
-                lastSyncFailure = (targetId, message)
+            do {
+                let result = try await work()
+                try Task.checkCancellation()
+                lastSyncFailure = nil
+                finishDiagnostic(name, "\(label)结束", since: start, channel: channel)
+                return result
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if selectionEpoch == identitySelectionEpoch, let targetId,
+                   identities.contains(where: { $0.id == targetId }),
+                   operation != .bind, operation != .writeback,
+                   let message = Self.recordSyncFailureMessage(error) {
+                    lastSyncFailure = (targetId, message)
+                }
+                recordDiagnosticFailure(operation: name, channel: channel, error: error, since: start, message: "\(label)失败")
+                throw error
             }
-            recordDiagnosticFailure(operation: name, channel: channel, error: error, since: start, message: "\(label)失败")
+        }
+    }
+
+    private func ticket(for id: String, allowNew: Bool = false) throws -> SyncGenerations.Ticket {
+        try Task.checkCancellation()
+        try ensureCredentialStoreWritable()
+        guard let ticket = SyncGenerations.current,
+              allowNew || identities.contains(where: { $0.id == id }) else { throw CancellationError() }
+        try ticket.check(id)
+        return ticket
+    }
+
+    private func protectCredentials<T>(_ work: () throws -> T) throws -> T {
+        do { return try work() }
+        catch let error as AccountCredentialStore.StorageError {
+            if error == .read || error == .rollback { credentialStoreLoadFailed = true }
             throw error
         }
+    }
+
+    private func persist(_ list: [PlayerIdentity]) throws {
+        try ensureCredentialStoreWritable()
+        guard AccountCredentialStore.saveIdentities(list) else { throw AccountCredentialStore.StorageError.write }
+        identities = list
+    }
+
+    private func updateSyncedIdentity(_ id: String, _ change: (inout PlayerIdentity) -> Void) throws {
+        let current = try ticket(for: id)
+        var list = identities
+        guard let index = list.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        change(&list[index])
+        try current.commit(for: id) { try persist(list) }
+    }
+
+    private func channelSecret<T: ChannelSecret>(_ type: T.Type, for id: String) throws -> T {
+        _ = try ticket(for: id)
+        guard let key = identities.first(where: { $0.id == id })?.bindingKey(for: T.channel) else {
+            throw CancellationError()
+        }
+        let value = try protectCredentials {
+            try AccountCredentialStore.checkedSecret(AccountCredentialStore.loadSecret(type, for: id), accountKey: key)
+        }
+        guard let value else { throw MaimaiAPIError.unauthorized("未找到已绑定的凭据，请重新绑定") }
+        return value
+    }
+
+    private func saveRotatedSecret<T: ChannelSecret>(_ secret: T, for id: String) throws {
+        let current = try ticket(for: id)
+        guard let key = identities.first(where: { $0.id == id })?.bindingKey(for: T.channel),
+              secret.accountKey == key else { throw AccountCredentialStore.StorageError.accountMismatch }
+        try current.commit(for: id) {
+            guard AccountCredentialStore.saveSecret(secret, for: id) ||
+                    AccountCredentialStore.saveSecret(secret, for: id) else { throw AccountCredentialStore.StorageError.write }
+        }
+    }
+
+    private func commitBinding<T: ChannelSecret>(_ secret: T, id: String, list: [PlayerIdentity]) throws {
+        let current = try ticket(for: id, allowNew: true)
+        var list = list
+        guard let index = list.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
+        try list[index].recordBindingChange(T.channel, from: identities.first(where: { $0.id == id }))
+        try protectCredentials {
+            try current.commit(for: id) { try AccountCredentialStore.commitBinding(secret, for: id, identities: list) }
+        }
+        identities = list
     }
 
     nonisolated static func recordSyncFailureMessage(_ error: Error) -> String? {
@@ -1203,6 +1319,21 @@ final class DataStore {
         return (error as? MaimaiAPIError)?.recoveryMessage ?? error.localizedDescription
     }
 
+    private func observations(_ id: String, _ collect: @escaping @Sendable () -> [SourceSample]) async throws -> [ArchiveObservation] {
+        guard let identity = identities.first(where: { $0.id == id }) else { throw CancellationError() }
+        return await Task.detached(priority: .utility) { collect().map { $0.observation(for: identity) } }.value
+    }
+
+    /// Called only after a durable binding. A failed first import can be retried without signing in again.
+    private func finishBinding<T>(_ id: String, makeActive: Bool, _ work: () async throws -> T) async throws -> T {
+        do { return try await work() }
+        catch {
+            _ = try ticket(for: id)
+            if makeActive && activeIdentityId != id { activeIdentityId = id }
+            throw initialRecordSyncFailure(error, for: id)
+        }
+    }
+
     private func initialRecordSyncFailure(_ error: Error, for identityId: String) -> Error {
         guard let message = Self.recordSyncFailureMessage(error) else { return error }
         let failure = MaimaiAPIError.recordSyncFailedAfterLogin(message)
@@ -1212,8 +1343,32 @@ final class DataStore {
         return failure
     }
 
-    func loadHistory(for identityId: String) -> [SyncHistoryEntry] {
-        syncHistoryStore.loadHistory(for: identityId)
+    private func recoverArchives() async {
+        guard !credentialStoreLoadFailed else { return }
+        let repository = recordRepository
+        let players = identities
+        await Task.detached(priority: .utility) {
+            do {
+                try repository.recoverDeletions(identities: players) { id in
+                    let cleared = AccountCredentialStore.deleteAllChannelSecrets(for: id)
+                    return AccountCredentialStore.deleteLegacyProfileSecret(for: id) && cleared
+                }
+            } catch {
+                SyncDiagnostics.shared.record(operation: "archive", message: "档案清理未完成，将稍后重试")
+            }
+        }.value
+    }
+
+    private func prepareArchives(songs: [Int: SongData]) {
+        guard !credentialStoreLoadFailed else { return }
+        let players = identities
+        let repository = recordRepository
+        Task.detached(priority: .utility) {
+            for player in players {
+                do { try repository.prepare(player, songs: songs) }
+                catch { SyncDiagnostics.shared.record(operation: "archive", message: "档案迁移或历史补算未完成，已保留原数据") }
+            }
+        }
     }
 
     func switchIdentity(to identityId: String) {
@@ -1239,96 +1394,118 @@ final class DataStore {
             return
         }
         list[idx].customNickname = trimmed
-        identities = list
+        try? persist(list)
     }
 
-    func exportSyncDiagnosticLog() -> String {
-        SyncDiagnostics.shared.exportText()
-    }
 
-    func removeIdentity(id identityId: String) {
-        guard !credentialStoreLoadFailed else { return }
-        let lower = identityId.lowercased()
-        if identities.contains(where: { $0.id == lower }) {
-            SyncDiagnostics.shared.record(operation: "action", message: "移除成绩档案")
+    private func oldBackendToken(for id: String, removing channel: SyncChannelKind?) throws -> String? {
+        guard channel == nil || channel == .selfHosted,
+              let binding = identities.first(where: { $0.id == id })?.selfHosted else { return nil }
+        let secret = try protectCredentials {
+            try AccountCredentialStore.loadSecret(SelfHostedSecret.self, for: id).value()
         }
-        if lastSyncFailure?.identityId == lower { lastSyncFailure = nil }
-        let wasActive = (activeIdentityId == lower)
-        inFlightTokenRefreshTasks.removeValue(forKey: lower)?.cancel()
+        guard let secret, secret.accountKey == nil || secret.accountKey == String(binding.externalUserId) else { return nil }
+        return secret.syncToken
+    }
 
-        let shSecret = AccountCredentialStore.loadSelfHostedSecret(for: lower)
-        let endpointCfg = selfHostedConfig
-        if !shSecret.syncToken.isEmpty && !shSecret.syncToken.hasPrefix("direct:") && endpointCfg.isConfigured {
-            Task.detached(priority: .utility) {
-                try? await MaimaiAPI.syncBackendUnbind(config: endpointCfg, syncToken: shSecret.syncToken)
+    private func revokeBackendToken(_ token: String?) {
+        let endpoint = selfHostedConfig
+        guard endpoint.isConfigured, let token, !token.isEmpty, !token.hasPrefix("direct:") else { return }
+        Task.detached(priority: .utility) { try? await MaimaiAPI.syncBackendUnbind(config: endpoint, syncToken: token) }
+    }
+
+    func removeIdentity(id: String) async throws {
+        try await removeBinding(nil, id: id.lowercased())
+    }
+
+    func unbindChannel(_ channel: SyncChannelKind, from identityId: String) async throws {
+        try await removeBinding(channel, id: identityId.lowercased())
+    }
+
+    private func removeBinding(_ channel: SyncChannelKind?, id: String) async throws {
+        try ensureCredentialStoreWritable()
+        inFlightTokenRefreshTasks[id]?.cancel()
+        try await coordinator.mutate(id: id) {
+            if let rotating = inFlightTokenRefreshTasks[id] { _ = await rotating.result }
+            guard let idx = identities.firstIndex(where: { $0.id == id }) else { return }
+            let oldToken = try oldBackendToken(for: id, removing: channel)
+            let repository = recordRepository
+            if channel == nil {
+                try await Task.detached(priority: .utility) { try repository.planDeletion(id) }.value
             }
-        }
-
-        AccountCredentialStore.deleteAllChannelSecrets(for: lower)
-        AccountCredentialStore.deleteLegacyProfileSecret(for: lower)
-        let recordFile = AccountCredentialStore.recordsFileURL(for: lower, in: appSupportDir)
-        try? FileManager.default.removeItem(at: recordFile)
-        let legacyRecordFile = AccountCredentialStore.legacyProfileRecordsFileURL(for: lower, in: appSupportDir)
-        try? FileManager.default.removeItem(at: legacyRecordFile)
-        try? syncHistoryStore.deleteHistory(for: lower)
-
-        var updated = identities
-        updated.removeAll { $0.id == lower }
-        identities = updated
-
-        if wasActive {
-            activeIdentityId = updated.first?.id
-            if activeIdentityId == nil {
-                recordsEpoch += 1
-                setRecordsSnapshot([], ownerIdentityId: nil)
+            var updated = identities
+            if let channel {
+                switch channel {
+                case .selfHosted: updated[idx].selfHosted = nil
+                case .lxns: updated[idx].lxns = nil
+                case .divingFish: updated[idx].divingFish = nil
+                }
+                try updated[idx].recordBindingChange(channel, from: identities[idx])
+                updated[idx].hasMixedScoreSources = true
+            } else {
+                updated.remove(at: idx)
             }
+            // Publish only after durable metadata. Never delete a still-referenced key.
+            do { try persist(updated) }
+            catch {
+                if channel == nil { await recoverArchives() }
+                throw error
+            }
+            if lastSyncFailure?.identityId == id { lastSyncFailure = nil }
+            if channel == nil, activeIdentityId == id { activeIdentityId = updated.first?.id }
+            let deleted: Bool
+            if let channel {
+                deleted = AccountCredentialStore.deleteSecret(channel, for: id)
+            } else {
+                let removed = AccountCredentialStore.deleteAllChannelSecrets(for: id)
+                deleted = AccountCredentialStore.deleteLegacyProfileSecret(for: id) && removed
+                if deleted {
+                    try await Task.detached(priority: .utility) { try repository.delete(id) }.value
+                }
+            }
+            revokeBackendToken(oldToken)
+            guard deleted else { credentialStoreLoadFailed = true; throw AccountCredentialStore.StorageError.write }
+            SyncDiagnostics.shared.record(operation: "action", channel: channel?.rawValue,
+                                          message: channel == nil ? "移除成绩档案" : "解绑同步渠道")
         }
     }
 
-    func resetCredentialStoreAfterLoadFailure() {
-        guard credentialStoreLoadFailed else { return }
-        AccountCredentialStore.resetIdentitiesAfterLoadFailure()
-        isApplyingIdentityBatch = true
+    func retryCredentialStoreIfNeeded() {
+        guard credentialStoreLoadFailed, !coordinator.busy else { return }
+        let loaded = AccountCredentialStore.loadOrMigrateIdentities(appSupportDir: appSupportDir)
+        guard !loaded.loadFailed, AccountCredentialStore.boundSecretsReadable(loaded.identities) else { return }
+        credentialStoreLoadFailed = false
+        identities = loaded.identities
+        let selectionEpoch = identitySelectionEpoch
+        Task {
+            await recoverArchives()
+            prepareArchives(songs: cnSongsById)
+            guard selectionEpoch == identitySelectionEpoch, !credentialStoreLoadFailed else { return }
+            if activeIdentityId == loaded.activeIdentityId { restoreCachedRecords() }
+            else { activeIdentityId = loaded.activeIdentityId }
+        }
+    }
+
+    func resetCredentialStoreAfterLoadFailure() async -> Bool {
+        guard credentialStoreLoadFailed, !coordinator.busy else { return false }
+        let repository = recordRepository
+        do {
+            try await coordinator.mutate(id: nil) {
+                try await Task.detached(priority: .utility) {
+                    try repository.reset { AccountCredentialStore.resetIdentitiesAfterLoadFailure() }
+                }.value
+            }
+        } catch { return false }
         credentialStoreLoadFailed = false
         identities = []
         suppressNextIdentityRestore = true
         activeIdentityId = nil
-        isApplyingIdentityBatch = false
+        suppressNextIdentityRestore = false
+        lastSyncFailure = nil
         recordsEpoch += 1
+        isRestoringCachedRecords = false
         setRecordsSnapshot([], ownerIdentityId: nil)
-    }
-
-    func unbindChannel(_ channel: SyncChannelKind, from identityId: String) async throws {
-        try ensureCredentialStoreWritable()
-        let lower = identityId.lowercased()
-        guard let idx = identities.firstIndex(where: { $0.id == lower }) else { return }
-        var updated = identities
-
-        switch channel {
-        case .selfHosted:
-            let shSecret = AccountCredentialStore.loadSelfHostedSecret(for: lower)
-            let endpointCfg = selfHostedConfig
-            if !shSecret.syncToken.isEmpty && !shSecret.syncToken.hasPrefix("direct:") && endpointCfg.isConfigured {
-                Task.detached(priority: .utility) {
-                    try? await MaimaiAPI.syncBackendUnbind(config: endpointCfg, syncToken: shSecret.syncToken)
-                }
-            }
-            AccountCredentialStore.deleteSelfHostedSecret(for: lower)
-            updated[idx].selfHosted = nil
-
-        case .lxns:
-            inFlightTokenRefreshTasks.removeValue(forKey: lower)?.cancel()
-            AccountCredentialStore.deleteLXNSSecret(for: lower)
-            updated[idx].lxns = nil
-
-        case .divingFish:
-            AccountCredentialStore.deleteDivingFishSecret(for: lower)
-            updated[idx].divingFish = nil
-        }
-
-        updated[idx].hasMixedScoreSources = true
-        identities = updated
-        SyncDiagnostics.shared.record(operation: "action", channel: channel.rawValue, message: "解绑同步渠道")
+        return true
     }
 
     private func loadDirectSyncConfig() async throws -> LoadedDirectSyncConfig {
@@ -1361,7 +1538,7 @@ final class DataStore {
         initialFullSync: Bool,
         targetIdentityId: String? = nil
     ) async throws -> (identity: PlayerIdentity, recordCount: Int) {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "selfHosted") {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "selfHosted") { [self] in
             let endpoint = selfHostedConfig
             let resp: SyncBackendResponse
             let usedVersion: Int64?
@@ -1377,9 +1554,7 @@ final class DataStore {
                 guard endpoint.isConfigured else {
                     throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
                 }
-                resp = try await Task {
-                    try await MaimaiAPI.syncBackendBind(config: endpoint, qrContent: qrContent, fullSync: initialFullSync)
-                }.value
+                resp = try await MaimaiAPI.syncBackendBind(config: endpoint, qrContent: qrContent, fullSync: initialFullSync)
             }
             guard let syncToken = resp.syncToken, !syncToken.isEmpty else {
                 throw MaimaiAPIError.httpError(-1, "服务端未返回同步令牌")
@@ -1414,16 +1589,7 @@ final class DataStore {
                 return UUID().uuidString.lowercased()
             }()
 
-            let previousToken = AccountCredentialStore.loadSelfHostedSecret(for: resolvedId).syncToken
-            guard AccountCredentialStore.saveSelfHostedSecret(SelfHostedSecret(syncToken: syncToken), for: resolvedId) else {
-                throw MaimaiAPIError.httpError(-1, "保存国服直连凭据失败")
-            }
-            if endpoint.isConfigured && !previousToken.isEmpty && !previousToken.hasPrefix("direct:") && previousToken != syncToken {
-                Task.detached(priority: .utility) {
-                    try? await MaimaiAPI.syncBackendUnbind(config: endpoint, syncToken: previousToken)
-                }
-            }
-
+            let previousToken = try oldBackendToken(for: resolvedId, removing: .selfHosted)
             let mode: SyncMode = initialFullSync ? .full : .quick
             let nowMs = resp.syncedAtUnixMs > 0
                 ? resp.syncedAtUnixMs
@@ -1477,52 +1643,41 @@ final class DataStore {
             var list = identities
             if let idx = list.firstIndex(where: { $0.id == resolvedId }) {
                 list[idx].selfHosted = binding
-                list[idx].lastSyncMode = mode
-                list[idx].lastSyncedAtEpochMs = nowMs
-                if initialFullSync {
-                    list[idx].lastFullSyncAtEpochMs = nowMs
-                    list[idx].hasMixedScoreSources = false
-                }
             } else {
-                list.append(
-                    PlayerIdentity(
-                        id: resolvedId,
-                        label: displayName,
-                        selfHosted: binding,
-                        lastSyncMode: mode,
-                        lastSyncedAtEpochMs: nowMs,
-                        lastFullSyncAtEpochMs: initialFullSync ? nowMs : nil
-                    )
-                )
+                list.append(PlayerIdentity(id: resolvedId, label: displayName, selfHosted: binding))
             }
-            identities = list
-
-            let lookup = scoreImportSongLookup()
-            let incoming = await Task.detached(priority: .userInitiated) {
-                ScoreSyncEngine.normalizeBackendRecords(resp.records, songsById: lookup, region: .cn)
-            }.value
-
-            let existingRecords = initialFullSync ? [] : await loadRecordsSnapshot(for: resolvedId)
-            let merged = initialFullSync
-                ? ScoreSyncEngine.applyFullSync(incoming: incoming)
-                : ScoreSyncEngine.mergeQuickSync(existing: existingRecords, incoming: incoming)
+            try commitBinding(SelfHostedSecret(syncToken: syncToken), id: resolvedId, list: list)
+            if previousToken != syncToken { revokeBackendToken(previousToken) }
 
             let shouldMakeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == resolvedId)
-            try await installFetchedRecords(merged, for: resolvedId, syncMode: mode, makeActive: shouldMakeActive)
-            await refreshCNCatalogIfUnknownSongsFound(in: merged, for: resolvedId)
-            let completionMessage = usedVersion.map { "绑定国服直连成功（客户端直连，配置版本 \($0)，共 \(merged.count) 条）" }
-                ?? "绑定国服直连成功（共 \(merged.count) 条）"
-            SyncDiagnostics.shared.record(operation: "bind_cn", message: completionMessage)
+            return try await finishBinding(resolvedId, makeActive: shouldMakeActive) {
+                let lookup = scoreImportSongLookup()
+                let incoming = await Task.detached(priority: .userInitiated) {
+                    ScoreSyncEngine.normalizeBackendRecords(resp.records, songsById: lookup, region: .cn)
+                }.value
 
-            let updatedIdentity = identities.first(where: { $0.id == resolvedId }) ?? list.last!
-            return (updatedIdentity, merged.count)
+                let existingRecords = initialFullSync ? [] : try await loadRecordsSnapshot(for: resolvedId)
+                let merged = initialFullSync
+                    ? ScoreSyncEngine.applyFullSync(incoming: incoming)
+                    : ScoreSyncEngine.mergeQuickSync(existing: existingRecords, incoming: incoming)
+
+                try await installFetchedRecords(merged, for: resolvedId, syncMode: mode, makeActive: shouldMakeActive, syncedAt: nowMs,
+                    observations: observations(resolvedId) { SourceSample.backend(resp, full: initialFullSync) })
+                await refreshCNCatalogIfUnknownSongsFound(in: merged, for: resolvedId)
+                let completionMessage = usedVersion.map { "绑定国服直连成功（客户端直连，配置版本 \($0)，共 \(merged.count) 条）" }
+                    ?? "绑定国服直连成功（共 \(merged.count) 条）"
+                SyncDiagnostics.shared.record(operation: "bind_cn", message: completionMessage)
+
+                let updatedIdentity = identities.first(where: { $0.id == resolvedId }) ?? list.last!
+                return (updatedIdentity, merged.count)
+            }
         }
     }
 
     /// 0B. CN Direct Quick Sync (preserves local FC/FS badges)
     @discardableResult
     func quickSyncSelfHosted(identityId: String? = nil, writeback: Bool = false) async throws -> WritebackSummary? {
-        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .quickSync) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .quickSync) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   let identity = identities.first(where: { $0.id == targetId }),
                   let binding = identity.selfHosted else {
@@ -1550,47 +1705,34 @@ final class DataStore {
                 guard selfHostedConfig.isConfigured else {
                     throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
                 }
-                let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
+                let secret = try channelSecret(SelfHostedSecret.self, for: targetId)
                 guard !secret.syncToken.isEmpty else {
                     throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
                 }
 
                 let endpoint = selfHostedConfig
-                resp = try await Task {
-                    try await MaimaiAPI.syncBackendQuick(config: endpoint, syncToken: secret.syncToken)
-                }.value
+                resp = try await MaimaiAPI.syncBackendQuick(config: endpoint, syncToken: secret.syncToken)
             }
 
             let nowMs = resp.syncedAtUnixMs > 0
                 ? resp.syncedAtUnixMs
                 : Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-            var list = identities
-            if let idx = list.firstIndex(where: { $0.id == targetId }) {
-                if let uname = resp.profile.userName, !uname.isEmpty {
-                    list[idx].selfHosted?.displayName = uname
-                }
-                if let pr = resp.profile.playerRating {
-                    list[idx].selfHosted?.playerRating = pr
-                }
-                // Quick sync carries empty decoration ids: positive-only apply
-                // keeps any previously known icon/nameplate/trophy intact.
-                if var shBinding = list[idx].selfHosted {
-                    applyCNProfileDecoration(to: &shBinding, profile: resp.profile)
-                    list[idx].selfHosted = shBinding
-                }
-                list[idx].lastSyncMode = .quick
-                list[idx].lastSyncedAtEpochMs = nowMs
-                identities = list
-            }
-
+            guard resp.profile.userId == binding.externalUserId else { throw AccountCredentialStore.StorageError.accountMismatch }
             let lookup = scoreImportSongLookup()
             let incoming = await Task.detached(priority: .userInitiated) {
                 ScoreSyncEngine.normalizeBackendRecords(resp.records, songsById: lookup, region: .cn)
             }.value
-            let existing = await loadRecordsSnapshot(for: targetId)
+            let existing = try await loadRecordsSnapshot(for: targetId)
             let merged = ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: incoming)
 
-            try await installFetchedRecords(merged, for: targetId, syncMode: .quick, makeActive: false)
+            try await installFetchedRecords(merged, for: targetId, syncMode: .quick, makeActive: false, syncedAt: nowMs,
+                observations: observations(targetId) { SourceSample.backend(resp, full: false) }) { current in
+                guard var hosted = current.selfHosted else { return }
+                if let name = resp.profile.userName, !name.isEmpty { hosted.displayName = name }
+                if let rating = resp.profile.playerRating { hosted.playerRating = rating }
+                applyCNProfileDecoration(to: &hosted, profile: resp.profile)
+                current.selfHosted = hosted
+            }
             await refreshCNCatalogIfUnknownSongsFound(in: merged, for: targetId)
             let completionMessage = usedVersion.map { "快速同步完成（客户端直连，配置版本 \($0)，共 \(merged.count) 条）" }
                 ?? "快速同步完成（共 \(merged.count) 条）"
@@ -1610,7 +1752,7 @@ final class DataStore {
         qrContent: String,
         writeback: Bool = false
     ) async throws -> WritebackSummary? {
-        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .fullSync) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .fullSync) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   let identity = identities.first(where: { $0.id == targetId }),
                   let binding = identity.selfHosted else {
@@ -1629,46 +1771,33 @@ final class DataStore {
                 guard selfHostedConfig.isConfigured else {
                     throw MaimaiAPIError.unauthorized("当前版本暂不支持国服直连")
                 }
-                let secret = AccountCredentialStore.loadSelfHostedSecret(for: targetId)
+                let secret = try channelSecret(SelfHostedSecret.self, for: targetId)
                 guard !secret.syncToken.isEmpty else {
                     throw MaimaiAPIError.unauthorized("国服直连已失效，请重新绑定")
                 }
 
                 let endpoint = selfHostedConfig
-                resp = try await Task {
-                    try await MaimaiAPI.syncBackendFull(config: endpoint, syncToken: secret.syncToken, qrContent: qrContent)
-                }.value
+                resp = try await MaimaiAPI.syncBackendFull(config: endpoint, syncToken: secret.syncToken, qrContent: qrContent)
             }
 
             let nowMs = resp.syncedAtUnixMs > 0
                 ? resp.syncedAtUnixMs
                 : Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-            var list = identities
-            if let idx = list.firstIndex(where: { $0.id == targetId }) {
-                if let uname = resp.profile.userName, !uname.isEmpty {
-                    list[idx].selfHosted?.displayName = uname
-                }
-                if let pr = resp.profile.playerRating {
-                    list[idx].selfHosted?.playerRating = pr
-                }
-                if var shBinding = list[idx].selfHosted {
-                    applyCNProfileDecoration(to: &shBinding, profile: resp.profile)
-                    list[idx].selfHosted = shBinding
-                }
-                list[idx].lastSyncMode = .full
-                list[idx].lastSyncedAtEpochMs = nowMs
-                list[idx].lastFullSyncAtEpochMs = nowMs
-                list[idx].hasMixedScoreSources = false
-                identities = list
-            }
-
+            guard resp.profile.userId == binding.externalUserId else { throw AccountCredentialStore.StorageError.accountMismatch }
             let lookup = scoreImportSongLookup()
             let incoming = await Task.detached(priority: .userInitiated) {
                 ScoreSyncEngine.normalizeBackendRecords(resp.records, songsById: lookup, region: .cn)
             }.value
             let replaced = ScoreSyncEngine.applyFullSync(incoming: incoming)
 
-            try await installFetchedRecords(replaced, for: targetId, syncMode: .full, makeActive: false)
+            try await installFetchedRecords(replaced, for: targetId, syncMode: .full, makeActive: false, syncedAt: nowMs,
+                observations: observations(targetId) { SourceSample.backend(resp, full: true) }) { current in
+                guard var hosted = current.selfHosted else { return }
+                if let name = resp.profile.userName, !name.isEmpty { hosted.displayName = name }
+                if let rating = resp.profile.playerRating { hosted.playerRating = rating }
+                applyCNProfileDecoration(to: &hosted, profile: resp.profile)
+                current.selfHosted = hosted
+            }
             await refreshCNCatalogIfUnknownSongsFound(in: replaced, for: targetId)
             let completionMessage = usedVersion.map { "完整同步完成（客户端直连，配置版本 \($0)，共 \(replaced.count) 条）" }
                 ?? "完整同步完成（共 \(replaced.count) 条）"
@@ -1687,7 +1816,7 @@ final class DataStore {
         password: String,
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") { [self] in
             let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
             let cookie = try await MaimaiAPI.login(username: trimmedUser, password: password)
 
@@ -1699,7 +1828,8 @@ final class DataStore {
                 nickname: "",
                 boundAtEpochMs: nowMs
             )
-            let targetId = resolveOrCreateIdentity(
+            let targetId = try resolveOrCreateIdentity(
+                secret: DivingFishSecret(username: trimmedUser, password: password, cookie: cookie),
                 targetIdentityId: targetIdentityId,
                 matchingDFKey: trimmedUser,
                 defaultLabel: trimmedUser
@@ -1709,13 +1839,6 @@ final class DataStore {
                 }
                 identity.divingFish = binding
             }
-            guard AccountCredentialStore.saveDivingFishSecret(
-                DivingFishSecret(username: trimmedUser, password: password, cookie: cookie, importToken: ""),
-                for: targetId
-            ) else {
-                throw MaimaiAPIError.httpError(-1, "保存水鱼凭据失败")
-            }
-
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
@@ -1725,17 +1848,12 @@ final class DataStore {
                 SyncDiagnostics.shared.record(operation: "bind", channel: "divingFish", message: "绑定水鱼账号（保留国服直连成绩）")
                 return
             }
-            do {
+            try await finishBinding(targetId, makeActive: makeActive) {
                 let mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(
                     targetIdentityId: targetIdentityId,
                     resolvedIdentity: resolvedIdentity
                 )
                 try await performPullDivingFish(for: targetId, mergeExisting: mergeExisting, makeActive: makeActive)
-            } catch {
-                if makeActive && activeIdentityId != targetId {
-                    activeIdentityId = targetId
-                }
-                throw initialRecordSyncFailure(error, for: targetId)
             }
         }
     }
@@ -1746,11 +1864,9 @@ final class DataStore {
         remarkName: String = "",
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "divingFish") { [self] in
             let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resp = try await Task {
-                try await MaimaiAPI.fetchPlayerRecords(importToken: token)
-            }.value
+            let resp = try await retryScoreRead { try await MaimaiAPI.fetchPlayerRecords(importToken: token) }
 
             let trimmedRemark = remarkName.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedUsername = (resp.username?.isEmpty == false) ? resp.username! : trimmedRemark
@@ -1765,7 +1881,8 @@ final class DataStore {
                 nickname: resolvedNickname,
                 boundAtEpochMs: nowMs
             )
-            let targetId = resolveOrCreateIdentity(
+            let targetId = try resolveOrCreateIdentity(
+                secret: DivingFishSecret(username: resolvedUsername, importToken: token),
                 targetIdentityId: targetIdentityId,
                 matchingDFKey: accountKey,
                 defaultLabel: resolvedNickname.isEmpty ? resolvedUsername : resolvedNickname
@@ -1774,18 +1891,7 @@ final class DataStore {
                     identity.hasMixedScoreSources = true
                 }
                 identity.divingFish = binding
-                if identity.selfHosted == nil {
-                    identity.lastSyncMode = .divingFish
-                    identity.lastSyncedAtEpochMs = nowMs
-                }
             }
-            guard AccountCredentialStore.saveDivingFishSecret(
-                DivingFishSecret(username: resolvedUsername, password: "", cookie: "", importToken: token),
-                for: targetId
-            ) else {
-                throw MaimaiAPIError.httpError(-1, "保存水鱼导入 Token 失败")
-            }
-
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
@@ -1795,25 +1901,18 @@ final class DataStore {
                 SyncDiagnostics.shared.record(operation: "bind", channel: "divingFish", message: "绑定水鱼导入密钥（保留国服直连成绩）")
                 return
             }
-            let fetched = resp.records ?? []
-            let finalRecords: [ProberRecord]
-            if ScoreSyncEngine.shouldMergeBindingRecords(
-                targetIdentityId: targetIdentityId,
-                resolvedIdentity: resolvedIdentity
-            ) {
-                let existing = await loadRecordsSnapshot(for: targetId)
-                if !existing.isEmpty, let listIdx = identities.firstIndex(where: { $0.id == targetId }) {
-                    var list = identities
-                    list[listIdx].hasMixedScoreSources = true
-                    identities = list
-                }
-                finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: fetched)
+            try await finishBinding(targetId, makeActive: makeActive) {
+                let fetched = resp.records
+                let merge = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: targetIdentityId, resolvedIdentity: resolvedIdentity)
+                let existing = merge ? try await loadRecordsSnapshot(for: targetId) : []
+                let finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: fetched)
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: fetched)
-            } else {
-                finalRecords = ScoreSyncEngine.applyFullSync(incoming: fetched)
+                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .divingFish, makeActive: makeActive,
+                    observations: observations(targetId) { [.divingFish(resp)] }) {
+                    if !existing.isEmpty { $0.hasMixedScoreSources = true }
+                }
+                await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
             }
-            try await installFetchedRecords(finalRecords, for: targetId, syncMode: .divingFish, makeActive: makeActive)
-            await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
         }
     }
 
@@ -1823,16 +1922,17 @@ final class DataStore {
         targetIdentityId: String? = nil
     ) async throws {
         let start = DispatchTime.now().uptimeNanoseconds
+        let authorization = coordinator.generations.capture(targetIdentityId)
         let code: String
         let verifier: String
         do {
             try ensureCredentialStoreWritable()
             guard !isSyncingRecords else { throw MaimaiAPIError.syncInProgress }
 
-            verifier = PKCEHelper.generateCodeVerifier()
+            verifier = try PKCEHelper.generateCodeVerifier()
             let challenge = PKCEHelper.codeChallengeS256(for: verifier)
-            let state = PKCEHelper.randomURLSafeString(byteCount: 16)
-            let nonce = PKCEHelper.randomURLSafeString(byteCount: 16)
+            let state = try PKCEHelper.randomURLSafeString(byteCount: 16)
+            let nonce = try PKCEHelper.randomURLSafeString(byteCount: 16)
             guard let authorizeURL = MaimaiAPI.buildLXNSAuthorizeURL(
                 state: state,
                 nonce: nonce,
@@ -1845,13 +1945,14 @@ final class DataStore {
                 url: authorizeURL,
                 callbackScheme: LXNSConfiguration.callbackScheme
             )
+            try authorization.check(targetIdentityId)
             code = try MaimaiAPI.parseOAuthCallback(url: callbackURL, expectedState: state)
         } catch {
             recordDiagnosticFailure(operation: "bind", channel: "lxns", error: error, since: start, message: "落雪授权失败")
             throw error
         }
 
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") { [self] in
             let tokenResp = try await MaimaiAPI.exchangeLXNSCode(code: code, codeVerifier: verifier)
             let expiresAt = Int64((Date().timeIntervalSince1970 + Double(tokenResp.expiresIn)).rounded())
             let userInfo = try? await MaimaiAPI.fetchLXNSUserInfo(accessToken: tokenResp.accessToken)
@@ -1873,7 +1974,9 @@ final class DataStore {
                 hasWriteScope: hasWriteScope,
                 boundAtEpochMs: nowMs
             )
-            let targetId = resolveOrCreateIdentity(
+            let targetId = try resolveOrCreateIdentity(
+                secret: LXNSSecret(accessToken: tokenResp.accessToken, refreshToken: tokenResp.refreshToken ?? "",
+                                   accessTokenExpiresAtEpochSec: expiresAt, grantedScopes: grantedScopes),
                 targetIdentityId: targetIdentityId,
                 matchingLXNSKey: accountKey,
                 defaultLabel: binding.displayName
@@ -1891,19 +1994,6 @@ final class DataStore {
                 identity.lxns = preservedBinding
             }
 
-            guard AccountCredentialStore.saveLXNSSecret(
-                LXNSSecret(
-                    personalToken: "",
-                    accessToken: tokenResp.accessToken,
-                    refreshToken: tokenResp.refreshToken ?? "",
-                    accessTokenExpiresAtEpochSec: expiresAt,
-                    grantedScopes: grantedScopes
-                ),
-                for: targetId
-            ) else {
-                throw MaimaiAPIError.httpError(-1, "保存落雪令牌失败")
-            }
-
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
@@ -1913,17 +2003,12 @@ final class DataStore {
                 SyncDiagnostics.shared.record(operation: "bind", channel: "lxns", message: "绑定落雪账号（保留国服直连成绩）")
                 return
             }
-            do {
+            try await finishBinding(targetId, makeActive: makeActive) {
                 let mergeExisting = ScoreSyncEngine.shouldMergeBindingRecords(
                     targetIdentityId: targetIdentityId,
                     resolvedIdentity: resolvedIdentity
                 )
                 try await performPullLXNS(for: targetId, mergeExisting: mergeExisting, makeActive: makeActive)
-            } catch {
-                if makeActive && activeIdentityId != targetId {
-                    activeIdentityId = targetId
-                }
-                throw initialRecordSyncFailure(error, for: targetId)
             }
         }
     }
@@ -1934,11 +2019,9 @@ final class DataStore {
         remarkName: String = "",
         targetIdentityId: String? = nil
     ) async throws {
-        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") {
+        try await runRecordSync(identityId: targetIdentityId, operation: .bind, channel: "lxns") { [self] in
             let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            let (player, lxScores) = try await Task {
-                try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token)
-            }.value
+            let (player, lxScores) = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token) }
 
             let trimmedRemark = remarkName.trimmingCharacters(in: .whitespacesAndNewlines)
             let accountKey = player?.friendCode.map { "fc_\($0)" } ?? "lxns_pt_\(token.sha256Hex.prefix(16))"
@@ -1963,7 +2046,8 @@ final class DataStore {
                 frameId: playerDecoration.positiveFrameId,
                 star: playerDecoration.totalAwake
             )
-            let targetId = resolveOrCreateIdentity(
+            let targetId = try resolveOrCreateIdentity(
+                secret: LXNSSecret(personalToken: token, grantedScopes: LXNSConfiguration.scopes),
                 targetIdentityId: targetIdentityId,
                 matchingLXNSKey: accountKey,
                 defaultLabel: nickname
@@ -1976,17 +2060,6 @@ final class DataStore {
                     fillMissingLXNSDecoration(from: identity.lxns, to: &preservedBinding)
                 }
                 identity.lxns = preservedBinding
-                if identity.selfHosted == nil {
-                    identity.lastSyncMode = .lxns
-                    identity.lastSyncedAtEpochMs = nowMs
-                }
-            }
-
-            guard AccountCredentialStore.saveLXNSSecret(
-                LXNSSecret(personalToken: token, grantedScopes: LXNSConfiguration.scopes),
-                for: targetId
-            ) else {
-                throw MaimaiAPIError.httpError(-1, "保存落雪密钥失败")
             }
 
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
@@ -1999,33 +2072,26 @@ final class DataStore {
                 return
             }
 
-            let lookup = scoreImportSongLookup()
-            let converted = await Task.detached(priority: .userInitiated) {
-                LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
-            }.value
-            let finalRecords: [ProberRecord]
-            if ScoreSyncEngine.shouldMergeBindingRecords(
-                targetIdentityId: targetIdentityId,
-                resolvedIdentity: resolvedIdentity
-            ) {
-                let existing = await loadRecordsSnapshot(for: targetId)
-                if !existing.isEmpty, let listIdx = identities.firstIndex(where: { $0.id == targetId }) {
-                    var list = identities
-                    list[listIdx].hasMixedScoreSources = true
-                    identities = list
-                }
-                finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: converted)
+            try await finishBinding(targetId, makeActive: makeActive) {
+                let lookup = scoreImportSongLookup()
+                let converted = await Task.detached(priority: .userInitiated) {
+                    LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
+                }.value
+                let merge = ScoreSyncEngine.shouldMergeBindingRecords(targetIdentityId: targetIdentityId, resolvedIdentity: resolvedIdentity)
+                let existing = merge ? try await loadRecordsSnapshot(for: targetId) : []
+                let finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: converted)
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: converted)
-            } else {
-                finalRecords = ScoreSyncEngine.applyFullSync(incoming: converted)
+                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: makeActive,
+                    observations: observations(targetId) { [.lxns(player, lxScores)] }) {
+                    if !existing.isEmpty { $0.hasMixedScoreSources = true }
+                }
+                await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
             }
-            try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: makeActive)
-            await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
         }
     }
 
     func pullFromLXNS(identityId: String? = nil) async throws {
-        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullLXNS) {
+        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullLXNS) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   let identity = identities.first(where: { $0.id == targetId }),
                   identity.lxns != nil else {
@@ -2042,7 +2108,7 @@ final class DataStore {
     }
 
     func pullFromDivingFish(identityId: String? = nil) async throws {
-        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullDivingFish) {
+        try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullDivingFish) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   let identity = identities.first(where: { $0.id == targetId }),
                   identity.divingFish != nil else {
@@ -2060,7 +2126,7 @@ final class DataStore {
 
     @discardableResult
     func pullMergedProbers(identityId: String? = nil) async throws -> SyncOutcome {
-        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullMerged) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .pullMerged) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   let identity = identities.first(where: { $0.id == targetId }),
                   identity.lxns != nil,
@@ -2071,18 +2137,18 @@ final class DataStore {
                 throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
             }
             let start = DispatchTime.now().uptimeNanoseconds
-            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord]), Error> = {
+            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample), Error> = {
                 do {
-                    return .success(try await withTransientRetry { try await self.fetchLXNSRecordsRaw(for: targetId) })
+                    return .success(try await self.fetchLXNSRecordsRaw(for: targetId))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
                     return .failure(error)
                 }
             }()
-            async let dfResult: Result<(username: String?, nickname: String?, records: [ProberRecord]), Error> = {
+            async let dfResult: Result<ProberRecordsResponse, Error> = {
                 do {
-                    return .success(try await withTransientRetry { try await self.fetchDivingFishRecordsRaw(for: targetId) })
+                    return .success(try await self.fetchDivingFishRecordsRaw(for: targetId))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -2092,70 +2158,58 @@ final class DataStore {
 
             let (lxRes, dfRes) = try await (lxnsResult, dfResult)
             let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-            let existing = await loadRecordsSnapshot(for: targetId)
+            let existing = try await loadRecordsSnapshot(for: targetId)
 
             switch (lxRes, dfRes) {
             case let (.success(lx), .success(df)):
-                var list = identities
-                if let idx = list.firstIndex(where: { $0.id == targetId }) {
-                    if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
-                    if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
-                    if var lxnsBinding = list[idx].lxns {
-                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
-                        list[idx].lxns = lxnsBinding
-                    }
-                    if let uname = df.username, !uname.isEmpty { list[idx].divingFish?.username = uname }
-                    if let nick = df.nickname, !nick.isEmpty { list[idx].divingFish?.nickname = nick }
-                    list[idx].lastSyncMode = .lxns
-                    list[idx].lastSyncedAtEpochMs = nowMs
-                    list[idx].hasMixedScoreSources = true
-                    identities = list
-                }
                 let withDF = existing.isEmpty
                     ? ScoreSyncEngine.applyFullSync(incoming: df.records)
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: df.records)
                 let finalRecords = ScoreSyncEngine.mergeQuickSync(existing: withDF, incoming: lx.records)
-                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false)
+                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false, syncedAt: nowMs,
+                    observations: observations(targetId) { [lx.sample, .divingFish(df)] }) { identity in
+                    if let name = lx.playerName, !name.isEmpty { identity.lxns?.displayName = name }
+                    if let fc = lx.friendCode { identity.lxns?.friendCode = fc }
+                    if var lxnsBinding = identity.lxns {
+                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
+                        identity.lxns = lxnsBinding
+                    }
+                    if let uname = df.username, !uname.isEmpty { identity.divingFish?.username = uname }
+                    if let nick = df.nickname, !nick.isEmpty { identity.divingFish?.nickname = nick }
+                    identity.hasMixedScoreSources = true
+                }
                 await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
                 SyncDiagnostics.shared.record(operation: "pull_merged", message: "双查分器合并同步完成（共 \(finalRecords.count) 条）")
                 return SyncOutcome()
 
             case let (.success(lx), .failure(dfErr)):
-                var list = identities
-                if let idx = list.firstIndex(where: { $0.id == targetId }) {
-                    if let name = lx.playerName, !name.isEmpty { list[idx].lxns?.displayName = name }
-                    if let fc = lx.friendCode { list[idx].lxns?.friendCode = fc }
-                    if var lxnsBinding = list[idx].lxns {
-                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
-                        list[idx].lxns = lxnsBinding
-                    }
-                    list[idx].lastSyncMode = .lxns
-                    list[idx].lastSyncedAtEpochMs = nowMs
-                    list[idx].hasMixedScoreSources = true
-                    identities = list
-                }
                 let finalRecords = existing.isEmpty
                     ? ScoreSyncEngine.applyFullSync(incoming: lx.records)
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: lx.records)
-                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false)
+                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false, syncedAt: nowMs,
+                    observations: observations(targetId) { [lx.sample, SourceSample(source: "divingFish", coverage: "failed")] }) { identity in
+                    if let name = lx.playerName, !name.isEmpty { identity.lxns?.displayName = name }
+                    if let fc = lx.friendCode { identity.lxns?.friendCode = fc }
+                    if var lxnsBinding = identity.lxns {
+                        applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
+                        identity.lxns = lxnsBinding
+                    }
+                    identity.hasMixedScoreSources = true
+                }
                 await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
                 recordDiagnosticFailure(operation: "pull_merged", channel: "divingFish", error: dfErr, since: start, message: "双查分器合并同步失败")
                 return SyncOutcome(warningMessage: "水鱼同步失败（已合并落雪与本地最佳成绩）：\(dfErr.localizedDescription)")
 
             case let (.failure(lxErr), .success(df)):
-                var list = identities
-                if let idx = list.firstIndex(where: { $0.id == targetId }) {
-                    if let uname = df.username, !uname.isEmpty { list[idx].divingFish?.username = uname }
-                    if let nick = df.nickname, !nick.isEmpty { list[idx].divingFish?.nickname = nick }
-                    list[idx].lastSyncMode = .divingFish
-                    list[idx].lastSyncedAtEpochMs = nowMs
-                    list[idx].hasMixedScoreSources = true
-                    identities = list
-                }
                 let finalRecords = existing.isEmpty
                     ? ScoreSyncEngine.applyFullSync(incoming: df.records)
                     : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: df.records)
-                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .divingFish, makeActive: false)
+                try await installFetchedRecords(finalRecords, for: targetId, syncMode: .divingFish, makeActive: false, syncedAt: nowMs,
+                    observations: observations(targetId) { [SourceSample(source: "lxns", coverage: "failed"), .divingFish(df)] }) { identity in
+                    if let uname = df.username, !uname.isEmpty { identity.divingFish?.username = uname }
+                    if let nick = df.nickname, !nick.isEmpty { identity.divingFish?.nickname = nick }
+                    identity.hasMixedScoreSources = true
+                }
                 await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: targetId)
                 recordDiagnosticFailure(operation: "pull_merged", channel: "lxns", error: lxErr, since: start, message: "双查分器合并同步失败")
                 return SyncOutcome(warningMessage: "落雪同步失败（已合并水鱼与本地最佳成绩）：\(lxErr.localizedDescription)")
@@ -2172,12 +2226,12 @@ final class DataStore {
     }
 
     func writebackToBoundProbers(identityId: String? = nil) async throws -> WritebackSummary {
-        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .writeback) {
+        return try await runRecordSync(identityId: identityId ?? activeIdentityId, operation: .writeback) { [self, activeIdentityId] in
             guard let targetId = (identityId ?? activeIdentityId)?.lowercased(),
                   identities.contains(where: { $0.id == targetId }) else {
                 throw MaimaiAPIError.unauthorized("请先选择要上传的成绩档案")
             }
-            let localRecords = await loadRecordsSnapshot(for: targetId)
+            let localRecords = try await loadRecordsSnapshot(for: targetId)
             return try await performWriteback(for: targetId, localRecords: localRecords)
         }
     }
@@ -2215,15 +2269,19 @@ final class DataStore {
         }
     }
 
-    private func resolveOrCreateIdentity(
+    private func resolveOrCreateIdentity<T: ChannelSecret>(
+        secret: T,
         targetIdentityId: String?,
         matchingSelfHostedId: Int64? = nil,
         matchingLXNSKey: String? = nil,
         matchingDFKey: String? = nil,
         defaultLabel: String,
         mutate: (inout PlayerIdentity) -> Void
-    ) -> String {
+    ) throws -> String {
         var list = identities
+        if let targetIdentityId, !list.contains(where: { $0.id == targetIdentityId.lowercased() }) {
+            throw CancellationError()
+        }
         let targetIdx: Int? = {
             if let explicit = targetIdentityId?.lowercased(),
                let i = list.firstIndex(where: { $0.id == explicit }) {
@@ -2260,7 +2318,7 @@ final class DataStore {
             list.append(created)
             resolvedId = created.id
         }
-        identities = list
+        try commitBinding(secret, id: resolvedId, list: list)
         return resolvedId
     }
 
@@ -2278,7 +2336,7 @@ final class DataStore {
         return false
     }
 
-    private func withTransientRetry<T>(_ work: () async throws -> T) async throws -> T {
+    private func retryScoreRead<T>(_ work: () async throws -> T) async throws -> T {
         do {
             return try await work()
         } catch {
@@ -2308,12 +2366,12 @@ final class DataStore {
 
     private func fetchDivingFishRecordsRaw(
         for identityId: String
-    ) async throws -> (username: String?, nickname: String?, records: [ProberRecord]) {
+    ) async throws -> ProberRecordsResponse {
         guard let identity = identities.first(where: { $0.id == identityId }),
               let df = identity.divingFish else {
             throw MaimaiAPIError.unauthorized("当前档案未绑定水鱼查分器")
         }
-        var secret = AccountCredentialStore.loadDivingFishSecret(for: identityId)
+        var secret = try channelSecret(DivingFishSecret.self, for: identityId)
 
         let resp: ProberRecordsResponse
         switch df.authMethod {
@@ -2322,7 +2380,7 @@ final class DataStore {
             let password = secret.password
             var cookie = secret.cookie
 
-            let (fetchedResp, usedCookie) = try await Task { () -> (ProberRecordsResponse, String) in
+            let (fetchedResp, usedCookie) = try await { () async throws -> (ProberRecordsResponse, String) in
                 if cookie.isEmpty {
                     guard !username.isEmpty, !password.isEmpty else {
                         throw MaimaiAPIError.unauthorized("水鱼登录已过期，请解绑后重新绑定")
@@ -2330,19 +2388,19 @@ final class DataStore {
                     cookie = try await MaimaiAPI.login(username: username, password: password)
                 }
                 do {
-                    let r = try await MaimaiAPI.fetchPlayerRecords(cookie: cookie)
+                    let r = try await retryScoreRead { try await MaimaiAPI.fetchPlayerRecords(cookie: cookie) }
                     return (r, cookie)
                 } catch where MaimaiAPI.shouldRetryLogin(after: error) {
                     guard !username.isEmpty, !password.isEmpty else { throw error }
                     let newCookie = try await MaimaiAPI.login(username: username, password: password)
-                    let r = try await MaimaiAPI.fetchPlayerRecords(cookie: newCookie)
+                    let r = try await retryScoreRead { try await MaimaiAPI.fetchPlayerRecords(cookie: newCookie) }
                     return (r, newCookie)
                 }
-            }.value
+            }()
 
             if usedCookie != secret.cookie {
                 secret.cookie = usedCookie
-                AccountCredentialStore.saveDivingFishSecret(secret, for: identityId)
+                try saveRotatedSecret(secret, for: identityId)
             }
             resp = fetchedResp
 
@@ -2351,15 +2409,16 @@ final class DataStore {
             guard !token.isEmpty else {
                 throw MaimaiAPIError.unauthorized("未找到保存的水鱼导入密钥，请解绑后重新绑定")
             }
-            resp = try await Task {
-                try await MaimaiAPI.fetchPlayerRecords(importToken: token)
-            }.value
+            resp = try await retryScoreRead { try await MaimaiAPI.fetchPlayerRecords(importToken: token) }
 
         default:
             throw MaimaiAPIError.unauthorized("水鱼认证方式不受支持")
         }
 
-        return (resp.username, resp.nickname, resp.records ?? [])
+        if !df.accountKey.hasPrefix("df_token_"), let username = resp.username, !username.isEmpty, username != df.accountKey {
+            throw AccountCredentialStore.StorageError.accountMismatch
+        }
+        return resp
     }
 
     // MARK: - Decoration Merge Helpers
@@ -2478,18 +2537,18 @@ final class DataStore {
         var list = identities
         guard let idx = list.firstIndex(where: { $0.id == lower }) else { return }
         if list[idx].applyTrophyMetadata(trophyId: trophyId, name: name, color: color) {
-            identities = list
+            try? persist(list)
         }
     }
 
     private func fetchLXNSRecordsRaw(
         for identityId: String
-    ) async throws -> (playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord]) {
+    ) async throws -> (playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample) {
         guard let identity = identities.first(where: { $0.id == identityId }),
               let lxns = identity.lxns else {
             throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
         }
-        let secret = AccountCredentialStore.loadLXNSSecret(for: identityId)
+        let secret = try channelSecret(LXNSSecret.self, for: identityId)
 
         let player: LXNSPlayer?
         let lxScores: [LXNSScore]
@@ -2498,18 +2557,14 @@ final class DataStore {
         case .lxnsOAuth:
             let initialToken = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
             do {
-                (player, lxScores) = try await Task {
-                    try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: initialToken)
-                }.value
+                (player, lxScores) = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: initialToken) }
             } catch MaimaiAPIError.unauthorized {
                 let refreshedToken = try await validLXNSAccessToken(
                     for: identityId,
                     forceRefresh: true,
                     failedAccessToken: initialToken
                 )
-                (player, lxScores) = try await Task {
-                    try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: refreshedToken)
-                }.value
+                (player, lxScores) = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: refreshedToken) }
             }
 
         case .lxnsPersonalToken:
@@ -2517,9 +2572,7 @@ final class DataStore {
             guard !token.isEmpty else {
                 throw MaimaiAPIError.unauthorized("未找到保存的落雪个人密钥，请解绑后重新绑定")
             }
-            (player, lxScores) = try await Task {
-                try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token)
-            }.value
+            (player, lxScores) = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token) }
 
         default:
             throw MaimaiAPIError.unauthorized("落雪认证方式不受支持")
@@ -2530,39 +2583,29 @@ final class DataStore {
             LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
         }.value
         let decoration = player?.decoration ?? PlayerDecoration()
-        return (player?.name, player?.friendCode, decoration, converted)
+        if let bound = lxns.friendCode, bound > 0, let actual = player?.friendCode, actual > 0, bound != actual {
+            throw AccountCredentialStore.StorageError.accountMismatch
+        }
+        let sample = await Task.detached(priority: .utility) { SourceSample.lxns(player, lxScores) }.value
+        return (player?.name, player?.friendCode, decoration, converted, sample)
     }
 
     private func performPullDivingFish(for identityId: String, mergeExisting: Bool, makeActive: Bool) async throws {
         let fetched = try await fetchDivingFishRecordsRaw(for: identityId)
 
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-        var list = identities
-        if let idx = list.firstIndex(where: { $0.id == identityId }) {
+        let existing = mergeExisting ? try await loadRecordsSnapshot(for: identityId) : []
+        let finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: fetched.records)
+            : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: fetched.records)
+        try await installFetchedRecords(finalRecords, for: identityId, syncMode: .divingFish, makeActive: makeActive,
+            observations: observations(identityId) { [.divingFish(fetched)] }) { identity in
             if let uname = fetched.username, !uname.isEmpty {
-                list[idx].divingFish?.username = uname
+                identity.divingFish?.username = uname
             }
             if let nick = fetched.nickname, !nick.isEmpty {
-                list[idx].divingFish?.nickname = nick
+                identity.divingFish?.nickname = nick
             }
-            list[idx].lastSyncMode = .divingFish
-            list[idx].lastSyncedAtEpochMs = nowMs
-            if mergeExisting {
-                list[idx].hasMixedScoreSources = true
-            }
-            identities = list
+            if mergeExisting { identity.hasMixedScoreSources = true }
         }
-
-        let incoming = fetched.records
-        let finalRecords: [ProberRecord]
-        if mergeExisting {
-            let existing = await loadRecordsSnapshot(for: identityId)
-            finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: incoming)
-                : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: incoming)
-        } else {
-            finalRecords = ScoreSyncEngine.applyFullSync(incoming: incoming)
-        }
-        try await installFetchedRecords(finalRecords, for: identityId, syncMode: .divingFish, makeActive: makeActive)
         await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: identityId)
         SyncDiagnostics.shared.record(operation: "pull_df", channel: "divingFish", message: "同步水鱼成绩完成（共 \(finalRecords.count) 条）")
     }
@@ -2570,36 +2613,23 @@ final class DataStore {
     private func performPullLXNS(for identityId: String, mergeExisting: Bool, makeActive: Bool) async throws {
         let fetched = try await fetchLXNSRecordsRaw(for: identityId)
 
-        let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
-        var list = identities
-        if let idx = list.firstIndex(where: { $0.id == identityId }) {
+        let existing = mergeExisting ? try await loadRecordsSnapshot(for: identityId) : []
+        let finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: fetched.records)
+            : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: fetched.records)
+        try await installFetchedRecords(finalRecords, for: identityId, syncMode: .lxns, makeActive: makeActive,
+            observations: observations(identityId) { [fetched.sample] }) { identity in
             if let name = fetched.playerName, !name.isEmpty {
-                list[idx].lxns?.displayName = name
+                identity.lxns?.displayName = name
             }
             if let fc = fetched.friendCode {
-                list[idx].lxns?.friendCode = fc
+                identity.lxns?.friendCode = fc
             }
-            if var lxnsBinding = list[idx].lxns {
+            if var lxnsBinding = identity.lxns {
                 applyLXNSDecoration(fetched.decoration, to: &lxnsBinding)
-                list[idx].lxns = lxnsBinding
+                identity.lxns = lxnsBinding
             }
-            list[idx].lastSyncMode = .lxns
-            list[idx].lastSyncedAtEpochMs = nowMs
-            if mergeExisting {
-                list[idx].hasMixedScoreSources = true
-            }
-            identities = list
+            if mergeExisting { identity.hasMixedScoreSources = true }
         }
-
-        let finalRecords: [ProberRecord]
-        if mergeExisting {
-            let existing = await loadRecordsSnapshot(for: identityId)
-            finalRecords = existing.isEmpty ? ScoreSyncEngine.applyFullSync(incoming: fetched.records)
-                : ScoreSyncEngine.mergeQuickSync(existing: existing, incoming: fetched.records)
-        } else {
-            finalRecords = ScoreSyncEngine.applyFullSync(incoming: fetched.records)
-        }
-        try await installFetchedRecords(finalRecords, for: identityId, syncMode: .lxns, makeActive: makeActive)
         await refreshCNCatalogIfUnknownSongsFound(in: finalRecords, for: identityId)
         SyncDiagnostics.shared.record(operation: "pull_lxns", channel: "lxns", message: "同步落雪成绩完成（共 \(finalRecords.count) 条）")
     }
@@ -2621,15 +2651,13 @@ final class DataStore {
                 guard let df = identity.divingFish else { continue }
                 let start = startDiagnostic("writeback", "开始上传水鱼成绩", channel: "divingFish")
                 do {
-                    let outcome = try await withTransientRetry {
-                        try await writebackToDivingFish(
-                            identityId: identityId,
-                            binding: df,
-                            localRecords: localRecords,
-                            songsById: titleLookup,
-                            cnSongsById: cnCatalog
-                        )
-                    }
+                    let outcome = try await writebackToDivingFish(
+                        identityId: identityId,
+                        binding: df,
+                        localRecords: localRecords,
+                        songsById: titleLookup,
+                        cnSongsById: cnCatalog
+                    )
                     results.append(WritebackChannelStatus(
                         channel: .divingFish,
                         uploadedCount: outcome.uploadedCount,
@@ -2659,15 +2687,12 @@ final class DataStore {
                 guard let lxns = identity.lxns else { continue }
                 let start = startDiagnostic("writeback", "开始上传落雪成绩", channel: "lxns")
                 do {
-                    let outcome = try await withTransientRetry {
-                        try await writebackToLXNS(
-                            identityId: identityId,
-                            binding: lxns,
-                            localRecords: localRecords,
-                            songsById: titleLookup,
-                            cnSongsById: cnCatalog
-                        )
-                    }
+                    let outcome = try await writebackToLXNS(
+                        identityId: identityId,
+                        binding: lxns,
+                        localRecords: localRecords,
+                        cnSongsById: cnCatalog
+                    )
                     results.append(WritebackChannelStatus(
                         channel: .lxns,
                         uploadedCount: outcome.uploadedCount,
@@ -2708,48 +2733,10 @@ final class DataStore {
         songsById: [Int: SongData],
         cnSongsById: [Int: SongData]
     ) async throws -> (uploadedCount: Int, skippedCount: Int, sampleSkippedIds: [Int]) {
-        var secret = AccountCredentialStore.loadDivingFishSecret(for: identityId)
+        let cloudRecords = try await fetchDivingFishRecordsRaw(for: identityId).records
+        var secret = try channelSecret(DivingFishSecret.self, for: identityId)
         let username = binding.username.isEmpty ? secret.username : binding.username
         let password = secret.password
-        var cookie = secret.cookie
-
-        let cloudResp: ProberRecordsResponse
-        switch binding.authMethod {
-        case .divingFishPassword:
-            let (resp, usedCookie) = try await Task { () -> (ProberRecordsResponse, String) in
-                if cookie.isEmpty {
-                    guard !username.isEmpty, !password.isEmpty else {
-                        throw MaimaiAPIError.unauthorized("水鱼凭据已过期，请解绑后重新绑定")
-                    }
-                    cookie = try await MaimaiAPI.login(username: username, password: password)
-                }
-                do {
-                    return (try await MaimaiAPI.fetchPlayerRecords(cookie: cookie), cookie)
-                } catch where MaimaiAPI.shouldRetryLogin(after: error) {
-                    guard !username.isEmpty, !password.isEmpty else { throw error }
-                    let freshCookie = try await MaimaiAPI.login(username: username, password: password)
-                    return (try await MaimaiAPI.fetchPlayerRecords(cookie: freshCookie), freshCookie)
-                }
-            }.value
-            if usedCookie != secret.cookie {
-                secret.cookie = usedCookie
-                AccountCredentialStore.saveDivingFishSecret(secret, for: identityId)
-            }
-            cloudResp = resp
-
-        case .divingFishImportToken:
-            guard !secret.importToken.isEmpty else {
-                throw MaimaiAPIError.unauthorized("缺少水鱼成绩导入密钥")
-            }
-            cloudResp = try await Task {
-                try await MaimaiAPI.fetchPlayerRecords(importToken: secret.importToken)
-            }.value
-
-        default:
-            return (0, 0, [])
-        }
-
-        let cloudRecords = cloudResp.records ?? []
         let needsTitleMap = ScoreSyncEngine.needsDivingFishTitleMap(
             localRecords: localRecords,
             cloudRecords: cloudRecords,
@@ -2782,26 +2769,27 @@ final class DataStore {
 
         switch binding.authMethod {
         case .divingFishPassword:
-            let finalCookie = try await Task { () -> String in
+            let finalCookie = try await { () async throws -> String in
                 do {
+                    _ = try ticket(for: identityId)
                     try await MaimaiAPI.uploadDivingFishRecords(uploads, cookie: secret.cookie)
                     return secret.cookie
                 } catch where MaimaiAPI.shouldRetryUploadLogin(after: error) {
                     guard !username.isEmpty, !password.isEmpty else { throw error }
                     let freshCookie = try await MaimaiAPI.login(username: username, password: password)
+                    _ = try ticket(for: identityId)
                     try await MaimaiAPI.uploadDivingFishRecords(uploads, cookie: freshCookie)
                     return freshCookie
                 }
-            }.value
+            }()
             if finalCookie != secret.cookie {
                 secret.cookie = finalCookie
-                AccountCredentialStore.saveDivingFishSecret(secret, for: identityId)
+                try saveRotatedSecret(secret, for: identityId)
             }
 
         case .divingFishImportToken:
-            try await Task {
-                try await MaimaiAPI.uploadDivingFishRecords(uploads, importToken: secret.importToken)
-            }.value
+            _ = try ticket(for: identityId)
+            try await MaimaiAPI.uploadDivingFishRecords(uploads, importToken: secret.importToken)
 
         default:
             break
@@ -2809,52 +2797,22 @@ final class DataStore {
         return (uploads.count, result.skippedDeletedCount, result.sampleSkippedSongIds)
     }
 
+    private func requireLXNSWrite(_ id: String) throws {
+        let secret = try channelSecret(LXNSSecret.self, for: id)
+        guard identities.first(where: { $0.id == id })?.lxns?.hasWriteScope == true,
+              secret.allowsWrite(fallback: true) else {
+            throw MaimaiAPIError.unauthorized("落雪授权缺少写入权限，请重新授权")
+        }
+    }
+
     private func writebackToLXNS(
         identityId: String,
         binding: LXNSBinding,
         localRecords: [ProberRecord],
-        songsById: [Int: SongData],
         cnSongsById: [Int: SongData]
     ) async throws -> (uploadedCount: Int, skippedCount: Int, sampleSkippedIds: [Int]) {
-        let secret = AccountCredentialStore.loadLXNSSecret(for: identityId)
-        let lxScores: [LXNSScore]
-        var resolvedBearer: String?
-
-        switch binding.authMethod {
-        case .lxnsOAuth:
-            let initialToken = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
-            do {
-                (_, lxScores) = try await Task {
-                    try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: initialToken)
-                }.value
-                resolvedBearer = initialToken
-            } catch MaimaiAPIError.unauthorized {
-                let refreshed = try await validLXNSAccessToken(
-                    for: identityId,
-                    forceRefresh: true,
-                    failedAccessToken: initialToken
-                )
-                (_, lxScores) = try await Task {
-                    try await MaimaiAPI.fetchLXNSPlayerAndScores(bearerToken: refreshed)
-                }.value
-                resolvedBearer = refreshed
-            }
-
-        case .lxnsPersonalToken:
-            guard !secret.personalToken.isEmpty else {
-                throw MaimaiAPIError.unauthorized("缺少落雪个人密钥")
-            }
-            (_, lxScores) = try await Task {
-                try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: secret.personalToken)
-            }.value
-
-        default:
-            return (0, 0, [])
-        }
-
-        let cloudRecords = await Task.detached(priority: .userInitiated) {
-            LXNSCatalogConverter.convertScores(lxScores, songsById: songsById)
-        }.value
+        let cloudRecords = try await fetchLXNSRecordsRaw(for: identityId).records
+        let secret = try channelSecret(LXNSSecret.self, for: identityId)
         let result = ScoreSyncEngine.buildLXNSWriteback(
             localRecords: localRecords,
             cloudRecords: cloudRecords,
@@ -2869,42 +2827,30 @@ final class DataStore {
         do {
             switch binding.authMethod {
             case .lxnsOAuth:
-                let bearer: String
-                if let resolvedBearer {
-                    bearer = resolvedBearer
-                } else {
-                    bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
-                }
+                let bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
                 do {
-                    try await Task {
-                        try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: bearer)
-                    }.value
+                    try requireLXNSWrite(identityId)
+                    try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: bearer)
                 } catch MaimaiAPIError.unauthorized {
                     let refreshed = try await validLXNSAccessToken(
                         for: identityId,
                         forceRefresh: true,
                         failedAccessToken: bearer
                     )
-                    try await Task {
-                        try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: refreshed)
-                    }.value
+                    try requireLXNSWrite(identityId)
+                    try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: refreshed)
                 }
 
             case .lxnsPersonalToken:
-                try await Task {
-                    try await MaimaiAPI.uploadLXNSScores(uploads, personalToken: secret.personalToken)
-                }.value
+                _ = try ticket(for: identityId)
+                try await MaimaiAPI.uploadLXNSScores(uploads, personalToken: secret.personalToken)
 
             default:
                 break
             }
         } catch let error as MaimaiAPIError {
             if case .httpError(let status, _) = error, status == 403 {
-                var list = identities
-                if let idx = list.firstIndex(where: { $0.id == identityId.lowercased() }) {
-                    list[idx].lxns?.hasWriteScope = false
-                    identities = list
-                }
+                try updateSyncedIdentity(identityId) { $0.lxns?.hasWriteScope = false }
             }
             throw error
         }
@@ -2942,17 +2888,15 @@ final class DataStore {
             switch binding.authMethod {
             case .lxnsOAuth:
                 let bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
-                try await Task {
-                    try await MaimaiAPI.uploadLXNSPlayerProfile(payload, bearerToken: bearer)
-                }.value
+                try requireLXNSWrite(identityId)
+                try await MaimaiAPI.uploadLXNSPlayerProfile(payload, bearerToken: bearer)
             case .lxnsPersonalToken:
-                let token = AccountCredentialStore.loadLXNSSecret(for: identityId).personalToken
+                let token = try channelSecret(LXNSSecret.self, for: identityId).personalToken
                 guard !token.isEmpty else {
                     throw MaimaiAPIError.unauthorized("缺少落雪个人密钥")
                 }
-                try await Task {
-                    try await MaimaiAPI.uploadLXNSPlayerProfile(payload, personalToken: token)
-                }.value
+                _ = try ticket(for: identityId)
+                try await MaimaiAPI.uploadLXNSPlayerProfile(payload, personalToken: token)
             default:
                 return
             }
@@ -2974,7 +2918,7 @@ final class DataStore {
             return try await existingTask.value
         }
 
-        let currentSecret = AccountCredentialStore.loadLXNSSecret(for: lower)
+        let currentSecret = try channelSecret(LXNSSecret.self, for: lower)
         let alreadyRotatedSinceFailure = failedAccessToken != nil
             && !currentSecret.accessToken.isEmpty
             && currentSecret.accessToken != failedAccessToken
@@ -2993,22 +2937,17 @@ final class DataStore {
         let task = Task<String, Error> { @MainActor in
             defer { inFlightTokenRefreshTasks[lower] = nil }
             let refreshed = try await MaimaiAPI.refreshLXNSToken(refreshToken: refreshTokenToUse)
-            guard identities.contains(where: { $0.id == lower && $0.lxns != nil }) else {
-                throw MaimaiAPIError.unauthorized("该落雪绑定已被移除")
-            }
-            var updated = AccountCredentialStore.loadLXNSSecret(for: lower)
+            _ = try ticket(for: lower)
+            var updated = currentSecret
             updated.accessToken = refreshed.accessToken
             if let newRefresh = refreshed.refreshToken, !newRefresh.isEmpty {
                 updated.refreshToken = newRefresh
             }
             updated.accessTokenExpiresAtEpochSec = Int64((Date().timeIntervalSince1970 + Double(refreshed.expiresIn)).rounded())
-            if let newScope = refreshed.scope, !newScope.isEmpty {
-                updated.grantedScopes = newScope
-            }
-            let persisted = AccountCredentialStore.saveLXNSSecret(updated, for: lower)
-                || AccountCredentialStore.saveLXNSSecret(updated, for: lower)
-            guard persisted else {
-                throw MaimaiAPIError.unauthorized("落雪授权令牌保存失败，请解绑后重新绑定")
+            if let newScope = refreshed.scope { updated.grantedScopes = newScope }
+            try saveRotatedSecret(updated, for: lower)
+            if refreshed.scope != nil {
+                try updateSyncedIdentity(lower) { $0.lxns?.hasWriteScope = updated.allowsWrite(fallback: false) }
             }
             return refreshed.accessToken
         }
@@ -3028,47 +2967,47 @@ final class DataStore {
         return map
     }
 
-    private func loadRecordsSnapshot(for identityId: String) async -> [ProberRecord] {
+    private func loadRecordsSnapshot(for identityId: String) async throws -> [ProberRecord] {
         let lower = identityId.lowercased()
-        if lower == activeIdentityId && recordsOwnerIdentityId == lower && !records.isEmpty {
-            return records
-        }
-        let url = AccountCredentialStore.recordsFileURL(for: lower, in: appSupportDir)
-        return await Task.detached(priority: .utility) {
-            guard let data = try? Data(contentsOf: url),
-                  let decoded = try? JSONDecoder().decode([ProberRecord].self, from: data) else {
-                return []
-            }
-            return ScoreSyncEngine.normalizeCachedRecords(decoded)
-        }.value
+        let current = try ticket(for: lower)
+        let repository = recordRepository
+        guard let player = identities.first(where: { $0.id == lower }) else { throw CancellationError() }
+        let disk = try await Task.detached(priority: .utility) { try repository.load(player) }.value
+        try current.check(lower)
+        if disk.isEmpty, recordsOwnerIdentityId == lower, !records.isEmpty { throw RecordRepository.Failure.unreadable }
+        return disk
     }
 
     private func installFetchedRecords(
         _ fetched: [ProberRecord],
         for identityId: String,
         syncMode: SyncMode,
-        makeActive: Bool
+        makeActive: Bool,
+        syncedAt: Int64 = Int64((Date().timeIntervalSince1970 * 1000).rounded()),
+        observations: [ArchiveObservation],
+        update: (inout PlayerIdentity) -> Void = { _ in }
     ) async throws {
         let lower = identityId.lowercased()
-        let fileURL = AccountCredentialStore.recordsFileURL(for: lower, in: appSupportDir)
-        let encoded = try JSONEncoder().encode(fetched)
-        try await Task.detached(priority: .userInitiated) {
-            try encoded.write(to: fileURL, options: .atomic)
+        let current = try ticket(for: lower)
+        let repository = recordRepository
+        guard let player = identities.first(where: { $0.id == lower }) else { throw CancellationError() }
+        let hasMemoryRecords = recordsOwnerIdentityId == lower && !records.isEmpty
+        let catalog = cnSongsById
+        let committed = try await Task.detached(priority: .userInitiated) {
+            try repository.save(fetched, for: player, ticket: current, mode: syncMode, time: syncedAt,
+                                observations: observations, songs: catalog, hasMemoryRecords: hasMemoryRecords)
         }.value
-
-        let historyLookup = cnSongsById
-        if !historyLookup.isEmpty {
-            let historyStore = syncHistoryStore
-            Task.detached(priority: .utility) {
-                try? historyStore.appendSnapshot(
-                    identityId: lower,
-                    syncMode: syncMode,
-                    records: fetched,
-                    songsById: historyLookup
-                )
+        if catalog.isEmpty && !cnSongsById.isEmpty { prepareArchives(songs: cnSongsById) }
+        try updateSyncedIdentity(lower) { identity in
+            update(&identity)
+            identity.lastSyncMode = syncMode
+            identity.lastSyncedAtEpochMs = syncedAt
+            if syncMode == .full {
+                identity.lastFullSyncAtEpochMs = syncedAt
+                identity.hasMixedScoreSources = false
             }
         }
-
+        _ = try ticket(for: lower)
         if makeActive && activeIdentityId != lower {
             isRestoringCachedRecords = false
             suppressNextIdentityRestore = true
@@ -3077,7 +3016,7 @@ final class DataStore {
         if activeIdentityId == lower {
             recordsEpoch += 1
             isRestoringCachedRecords = false
-            setRecordsSnapshot(fetched, ownerIdentityId: lower)
+            setRecordsSnapshot(committed, ownerIdentityId: lower)
             prefetchBest50Covers()
         }
     }
@@ -3144,18 +3083,22 @@ final class DataStore {
             isRestoringCachedRecords = false
             return
         }
-        let url = AccountCredentialStore.recordsFileURL(for: targetId, in: appSupportDir)
-        Task(priority: .userInitiated) {
-            let cached = await Task.detached(priority: .utility) { () -> [ProberRecord]? in
-                guard let data = try? Data(contentsOf: url),
-                      let decoded = try? JSONDecoder().decode([ProberRecord].self, from: data) else { return nil }
-                return ScoreSyncEngine.normalizeCachedRecords(decoded)
-            }.value
-            guard activeIdentityId == targetId,
-                  recordsEpoch == epoch else { return }
-            isRestoringCachedRecords = false
-            setRecordsSnapshot(cached ?? [], ownerIdentityId: targetId)
+        Task(priority: .userInitiated) { await restoreArchive(targetId, epoch: epoch) }
+    }
+
+    private func restoreArchive(_ id: String, epoch: Int) async {
+        guard !credentialStoreLoadFailed else { isRestoringCachedRecords = false; return }
+        let repository = recordRepository
+        guard let player = identities.first(where: { $0.id == id }) else { return }
+        let result = await Task.detached(priority: .userInitiated) { try repository.load(player) }.result
+        guard activeIdentityId == id, recordsEpoch == epoch else { return }
+        isRestoringCachedRecords = false
+        switch result {
+        case .success(let restored):
+            setRecordsSnapshot(restored, ownerIdentityId: id)
             prefetchBest50Covers()
+        case .failure(let error):
+            lastSyncFailure = (id, error.localizedDescription)
         }
     }
 
@@ -3294,40 +3237,7 @@ final class DataStore {
 
     private func rebuildBest50Summary() {
         recommendationRevision &+= 1
-        let region = serverRegion
-        var oldList: [ProberRecord] = []
-        var newList: [ProberRecord] = []
-        for rec in records {
-            if rec.type == "utage" || rec.levelIndex >= 10 || rec.songId >= 100_000 {
-                continue
-            }
-            guard let song = songsById[rec.songId],
-                  !song.isUtage,
-                  song.isDisabled != true,
-                  song.chartArrayIndex(forRecordLevelIndex: rec.levelIndex) != nil else { continue }
-            let projected = rec.projected(onto: song, region: region)
-            if song.basicInfo.isNew {
-                newList.append(projected)
-            } else {
-                oldList.append(projected)
-            }
-        }
-        oldList.sort(by: Self.recordOrder)
-        newList.sort(by: Self.recordOrder)
-        best50Summary = Best50Summary(b35: Array(oldList.prefix(35)), b15: Array(newList.prefix(15)))
-    }
-
-    private static func recordOrder(_ lhs: ProberRecord, _ rhs: ProberRecord) -> Bool {
-        if lhs.computedRating != rhs.computedRating {
-            return lhs.computedRating > rhs.computedRating
-        }
-        if lhs.achievements != rhs.achievements {
-            return lhs.achievements > rhs.achievements
-        }
-        if lhs.songId != rhs.songId {
-            return lhs.songId < rhs.songId
-        }
-        return lhs.levelIndex < rhs.levelIndex
+        best50Summary = ScoreSyncEngine.best50(records: records, songsById: songsById, region: serverRegion)
     }
 
     var displayPlayerName: String {
@@ -3340,12 +3250,14 @@ final class DataStore {
 }
 
 private struct LocalCaches {
+    var firstInstall = false
+    var songSeed: Data?
+    var plateSeed: Data?
     var songs: [SongData]?
     var plates: CNPlateCatalog?
     var zetaraku: ZetarakuCatalog?
     var dxIdMap: DXDataIdMap?
     var stats: ChartStatsResponse?
-    var records: [ProberRecord]?
 }
 
 private struct SongSnapshot {

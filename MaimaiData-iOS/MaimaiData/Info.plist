@@ -38,9 +38,9 @@
 		<string>Torus-SemiBold.otf</string>
 	</array>
 	<key>SyncServiceHost</key>
-	<string>$(SYNC_SERVICE_HOST)</string>
+	<string>$(DEBUG_SYNC_SERVICE_HOST)</string>
 	<key>SyncServiceAccessKey</key>
-	<string>$(SYNC_SERVICE_ACCESS_KEY)</string>
+	<string>$(DEBUG_SYNC_SERVICE_ACCESS_KEY)</string>
 	<key>EdgeServiceBaseURL</key>
 	<string>$(EDGE_SERVICE_BASE_URL)</string>
 	<key>EdgePublicKeyK1</key>

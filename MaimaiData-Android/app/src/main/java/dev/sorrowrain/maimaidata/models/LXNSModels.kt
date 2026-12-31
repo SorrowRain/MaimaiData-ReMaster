@@ -25,8 +25,8 @@ object LXNSConfiguration {
 
 @Serializable
 data class LXNSAPIEnvelope<T>(
-    val success: Boolean = false,
-    val code: Int = 0,
+    val success: Boolean,
+    val code: Int,
     val message: String? = null,
     val data: T? = null
 )
@@ -148,8 +148,8 @@ data class LXNSScore(
 
 @Serializable
 data class LXNSSongListResponse(
-    val songs: List<LXNSSong> = emptyList(),
-    val versions: List<LXNSVersion> = emptyList()
+    val songs: List<LXNSSong>,
+    val versions: List<LXNSVersion>
 )
 
 @Serializable
@@ -175,8 +175,8 @@ data class LXNSSong(
 
 @Serializable
 data class LXNSSongDifficulties(
-    val standard: List<LXNSSongDifficulty> = emptyList(),
-    val dx: List<LXNSSongDifficulty> = emptyList(),
+    val standard: List<LXNSSongDifficulty>,
+    val dx: List<LXNSSongDifficulty>,
     val utage: List<LXNSSongDifficultyUtage>? = null
 )
 
@@ -265,18 +265,18 @@ data class LXNSSongDifficultyUtage(
 
 @Serializable
 data class LXNSAliasListResponse(
-    val aliases: List<LXNSAliasEntry> = emptyList()
+    val aliases: List<LXNSAliasEntry>
 )
 
 @Serializable
 data class LXNSAliasEntry(
     @SerialName("song_id") val songId: Int,
-    val aliases: List<String> = emptyList()
+    val aliases: List<String>
 )
 
 @Serializable
 data class LXNSPlateListResponse(
-    val plates: List<LXNSPlate> = emptyList()
+    val plates: List<LXNSPlate>
 )
 
 @Serializable
@@ -393,5 +393,16 @@ data class PlateCheckScope(
             goal = Goal.STANDARD,
             hasJiangBadge = false
         )
+
+        /** An official CN group replaces its temporary current_<version> entry. */
+        fun restore(savedId: String?, scopes: List<PlateCheckScope>): PlateCheckScope {
+            val first = scopes.firstOrNull() ?: fallback
+            if (savedId == null) return first
+            scopes.firstOrNull { it.id == savedId }?.let { return it }
+            val prefix = "current_"
+            if (!savedId.startsWith(prefix)) return first
+            val asset = MaimaiConstants.cnVersionAsset(savedId.removePrefix(prefix)) ?: return first
+            return scopes.firstOrNull { it.versionAsset == asset } ?: first
+        }
     }
 }

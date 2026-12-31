@@ -152,20 +152,21 @@ final class CN2027Tests: XCTestCase {
     // MARK: - B15 two-generation rule
 
     private func makeLXNSCatalogJSON(versions: [(title: String, version: Int)], songVersions: [Int]) throws -> Data {
-        let versionItems = versions.enumerated().map { idx, entry in
-            #"{"id": \#(idx), "title": "\#(entry.title)", "version": \#(entry.version)}"#
-        }.joined(separator: ",")
-        let songItems = songVersions.enumerated().map { offset, cver in
-            let sid = 11001 + offset
-            return """
-            {"id": \(sid), "title": "Song \(cver)", "artist": "A", "genre": "maimai", "bpm": 150, \
-            "version": \(cver), "difficulties": {"standard": [], "dx": [\
-            {"type": "dx", "difficulty": 3, "level": "14+", "level_value": 14.7, "note_designer": "-", \
-            "version": \(cver), "notes": {"tap": 100, "hold": 10, "slide": 10, "touch": 10, "break": 5}}]}}
-            """
-        }.joined(separator: ",")
-        let json = "{\"versions\": [\(versionItems)], \"songs\": [\(songItems)]}"
-        return Data(json.utf8)
+        let versionItems: [[String: Any]] = versions.enumerated().map { index, version in
+            ["id": index, "title": version.title, "version": version.version]
+        }
+        let songItems: [[String: Any]] = songVersions.enumerated().map { offset, version in
+            let chart: [String: Any] = [
+                "type": "dx", "difficulty": 3, "level": "14+", "level_value": 14.7,
+                "note_designer": "-", "version": version,
+                "notes": ["tap": 100, "hold": 10, "slide": 10, "touch": 10, "break": 5]
+            ]
+            return [
+                "id": 11001 + offset, "title": "Song \(version)", "artist": "A", "genre": "maimai",
+                "bpm": 150, "version": version, "difficulties": ["standard": [], "dx": [chart]]
+            ]
+        }
+        return try JSONSerialization.data(withJSONObject: ["versions": versionItems, "songs": songItems])
     }
 
     func testCNB15SpansTwoGenerationsFrom2027() throws {

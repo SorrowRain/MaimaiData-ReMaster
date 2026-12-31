@@ -6,7 +6,7 @@
 2. 为存储桶创建对象生命周期规则，将 `feedback/` 前缀下的对象在 90 天后删除。
 3. 将 `wrangler.toml.example` 复制为 `wrangler.toml`，填写自定义域名路由并在 Cloudflare 配置该域名。
 4. 生产环境必须配置 Cloudflare WAF 速率限制，覆盖 `POST /v1/feedback` 与 `GET /v1/config/*`。Worker 自带的缓存计数为尽力限制，各数据中心和并发请求之间不会严格同步。
-5. 安装开发依赖，按需设置通知地址并部署。
+5. 安装开发依赖，按需设置通知地址并部署。通知只包含回执号、平台和类别，正文、联系方式和附件保存在私有 R2 中。升级已有通用 Webhook 时，请确认接收端支持这三项字段。可用 Node.js 24 执行 `node --test test/*.test.mjs` 离线核对通知内容。
 
    ```sh
    npm install

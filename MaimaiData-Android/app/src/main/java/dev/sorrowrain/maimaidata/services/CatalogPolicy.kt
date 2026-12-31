@@ -1,0 +1,53 @@
+package dev.sorrowrain.maimaidata.services
+
+import dev.sorrowrain.maimaidata.models.ChartStatsResponse
+import dev.sorrowrain.maimaidata.models.LXNSAliasListResponse
+import dev.sorrowrain.maimaidata.models.MaimaiConstants
+import dev.sorrowrain.maimaidata.models.SongData
+
+/** Use converted row counts, since one source song can yield multiple charts. */
+internal object CatalogPolicy {
+    // A CN major spans 500 version codes. Patch numbers can vary across mirrors.
+    fun cnMajor(version: Int): Int = version / 500 * 500
+
+    fun cnB15Minimum(version: Int): Int {
+        val major = cnMajor(version)
+        return if (major >= 26_000) major - 500 else major
+    }
+
+    fun acceptsVersion(next: Int, previous: Int): Boolean = next > 0 && cnMajor(next) >= cnMajor(previous)
+
+    fun accepts(count: Int, previous: Int): Boolean =
+        count > 0 && (previous < 100 || count >= (previous + 1) / 2)
+
+    fun needsRefresh(last: Long?, now: Long, interval: Long): Boolean =
+        last == null || now - last !in 0L until interval
+
+    // Only the visible region's nonempty projection is a usable fallback.
+    fun failureMessage(
+        region: MaimaiConstants.ServerRegion, displayedRegion: MaimaiConstants.ServerRegion?,
+        hasVisibleSongs: Boolean, regionFetchFailed: Boolean, detail: String
+    ): String {
+        if (!regionFetchFailed) return "部分曲库或规则未能更新，请稍后重试。\n$detail"
+        val hint = if (displayedRegion == region && hasVisibleSongs) "正在使用本地缓存" else "请稍后重试"
+        return "${region.shortName}曲库获取失败，$hint。\n$detail"
+    }
+
+    fun usableStats(response: ChartStatsResponse): Int =
+        response.charts.count { it.key.toIntOrNull() != null && it.value.isNotEmpty() }
+
+    /** Aliases share the song file but can be retried without requesting songs again. */
+    fun applying(response: LXNSAliasListResponse, songs: List<SongData>): List<SongData> {
+        val byId = response.aliases.filter { it.aliases.isNotEmpty() }.associate { it.songId to it.aliases }
+        var matches = 0
+        val result = songs.map { song ->
+            val aliases = byId[song.numericId] ?: byId[song.baseJacketId] ?: return@map song
+            matches++
+            song.copy(alias = aliases)
+        }
+        if (!accepts(matches, songs.count { !it.alias.isNullOrEmpty() })) {
+            throw MaimaiAPIException.InvalidPayload("别名数据为空或异常缩减，已保留原有别名")
+        }
+        return result
+    }
+}

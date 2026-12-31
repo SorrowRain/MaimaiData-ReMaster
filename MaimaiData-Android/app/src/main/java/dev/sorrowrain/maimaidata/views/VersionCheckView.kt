@@ -81,11 +81,7 @@ fun VersionCheckScreen(
 
     val savedScopeId = store.activeVersionCheckScopeId
     val activeScope = remember(scopes, savedScopeId) {
-        if (savedScopeId != null) {
-            scopes.firstOrNull { it.id == savedScopeId } ?: scopes.firstOrNull() ?: PlateCheckScope.fallback
-        } else {
-            scopes.firstOrNull() ?: PlateCheckScope.fallback
-        }
+        PlateCheckScope.restore(savedScopeId, scopes)
     }
 
     val availableDifficulties = remember(activeScope.supportsRemaster) {

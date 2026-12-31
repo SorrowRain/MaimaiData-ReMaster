@@ -98,6 +98,8 @@ final class SyncDiagnostics {
             case .httpError(let status, _): return (http(status), "http")
             case .backendError(let status, let code, _, _):
                 return (http(status), backendCodes.contains(code) ? code : "backend")
+            case .noPlayerData: return (404, "no_player_data")
+            case .invalidPayload: return (nil, "bad_payload")
             case .invalidURL: return (nil, "invalid_url")
             case .missingCookie: return (nil, "missing_cookie")
             case .unauthorized: return (nil, "unauthorized")
@@ -124,14 +126,14 @@ final class SyncDiagnostics {
     func exportText() -> String {
         queue.sync {
             if !entries.isEmpty {
-                return entries.joined(separator: "\n")
+                return Self.redactSensitiveTokens(in: entries.joined(separator: "\n"))
             }
             guard let fileURL,
                   let data = try? Data(contentsOf: fileURL),
                   let text = String(data: data, encoding: .utf8) else {
                 return ""
             }
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Self.redactSensitiveTokens(in: text).trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
@@ -173,14 +175,19 @@ final class SyncDiagnostics {
     }
 
     private static let redactionRegexes: [(regex: NSRegularExpression, template: String)] = {
+        // Cookies and passwords can contain punctuation and spaces. Treat
+        // the rest of that line as private, including every cookie pair.
         let specs: [(String, String)] = [
-            (#"(?i)Bearer\s+\S+"#, "Bearer [REDACTED]"),
-            (#"SGWCMAID[A-Za-z0-9+/=_-]*"#, "[REDACTED]"),
-            (#"(?i)jwt_token=[^;\s]+"#, "jwt_token=[REDACTED]"),
+            (#"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:password|passwd|pwd|cookie))['"]?[ \t]*[:=][^\r\n]*"#, "$1=[REDACTED]"),
+            (#"(?i)(authorization['"]?[ \t]*[:=][ \t]*['"]?basic[ \t]+)[^\s'"]+"#, "$1[REDACTED]"),
+            (#"(?i)(\bbasic[ \t]+)[A-Za-z0-9+/_=-]{8,}"#, "$1[REDACTED]"),
+            (#"(?i)Bearer[ \t]+\S+"#, "Bearer [REDACTED]"),
+            (#"(?i)(?<![A-Za-z0-9])(?:SGWC)?MAID[A-Za-z0-9+/=_-]+"#, "[REDACTED]"),
             (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"#, "[REDACTED]"),
-            (#"https?://[^\s'"<>]+"#, "[URL_REDACTED]"),
-            (#"(?i)(host\s+['"]?)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(['"]?)"#, "$1[HOST_REDACTED]$2"),
-            (#"(?i)([A-Za-z0-9_-]*(?:token|secret|password|cookie|key)|(?<![A-Za-z0-9_-])code)['"]?\s*[:=]\s*['"]?[^\s,;'"&}]+['"]?"#, "$1=[REDACTED]"),
+            (#"(?i)https?://[^\s'"<>]+"#, "[URL_REDACTED]"),
+            (#"(?i)((?:(?:failed to connect to|could(?:n't| not) connect to|connect(?:ion)? failed(?: to)?|unknownhostexception:|\bhost)[ \t]+|\bhost[ \t]*[:=][ \t]*)['"]?)(?!\[HOST_REDACTED\])[^\s'"<>,;]+"#, "$1[HOST_REDACTED]"),
+            (#"(?i)(?<![A-Za-z0-9_-])([A-Za-z0-9_-]*(?:token|secret|key)|code(?:_verifier)?|user_?id|friend_?code)['"]?[ \t]*[:=][ \t]*['"]?[^\s,;'"&}]+['"]?"#, "$1=[REDACTED]"),
+            (#"(?i)[a-z0-9._%+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}"#, "[REDACTED]"),
             (#"\b[A-Fa-f0-9]{32,}\b"#, "[REDACTED]")
         ]
         return specs.compactMap { pattern, template in
@@ -189,7 +196,7 @@ final class SyncDiagnostics {
         }
     }()
 
-    private static func redactSensitiveTokens(in text: String) -> String {
+    static func redactSensitiveTokens(in text: String) -> String {
         var current = text
         for entry in redactionRegexes {
             let range = NSRange(current.startIndex..., in: current)

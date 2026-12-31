@@ -22,14 +22,14 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(BootstrapPayload.self, from: Data(newPayload.utf8)).latestRelease?.build, 11)
         let edge = EdgeReleaseInfo(version: "1.2.4", notes: "edge", androidDownloadUrl: "https://example.com/app.apk", build: 11)
         let github = AppReleaseInfo(version: "1.2.4", notes: "github", htmlURL: "https://example.com/release", build: 12)
-        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload"), github)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload")?.notes, "edge")
         var sameBuild = github
         sameBuild.build = 11
         XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: sameBuild, platform: "android", iosChannel: "sideload")?.notes, "edge")
         sameBuild.build = nil
         XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: sameBuild, platform: "android", iosChannel: "sideload")?.build, 11)
         let higherVersion = AppReleaseInfo(version: "1.2.5", notes: "new version", htmlURL: github.htmlURL)
-        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: higherVersion, platform: "android", iosChannel: "sideload"), higherVersion)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: higherVersion, platform: "android", iosChannel: "sideload")?.notes, "edge")
     }
 
     func testBootstrapFilteringReleaseMergeAndActiveFlags() throws {
@@ -86,7 +86,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         edge.androidDownloadUrl = "http://edge.example/app.apk"
         XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: nil, platform: "android", iosChannel: "sideload")?.htmlURL, edge.githubReleaseUrl)
         edge.version = "1.0.0"
-        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload"), github)
+        XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload")?.notes, "edge")
         edge.version = "3.0.0"
         XCTAssertEqual(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "android", iosChannel: "sideload")?.notes, "edge")
         XCTAssertNil(BootstrapService.mergeLatestRelease(edge: edge, github: github, platform: "ios", iosChannel: "appStore"))
@@ -450,7 +450,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
 
         let tlsError = CNDirectSyncError(.tls)
         XCTAssertTrue(tlsError.isConfigRefreshable)
-        XCTAssertFalse(tlsError.isAmbiguousLogin)
+        XCTAssertTrue(tlsError.isAmbiguousLogin)
         XCTAssertTrue(CNDirectSyncEngine.isTLSError(NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted)))
         XCTAssertFalse(CNDirectSyncEngine.isTLSError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
     }
@@ -709,38 +709,14 @@ final class SyncEngineAndIdentityTests: XCTestCase {
 
         let bundle = try loadVectors()
         let songsById = Dictionary(uniqueKeysWithValues: bundle.songs.map { ($0.numericId, $0) })
-        let store = SyncHistoryStore(directoryURL: tempDir)
+        let store = RecordRepository(directoryURL: tempDir)
         let targetId = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
-
-        try store.appendSnapshot(
-            identityId: targetId,
-            syncMode: .quick,
-            records: bundle.cnRatingSnapshot.records,
-            songsById: songsById,
-            timestampEpochMs: 100
-        )
-        try store.appendSnapshot(
-            identityId: targetId,
-            syncMode: .full,
-            records: bundle.cnRatingSnapshot.records,
-            songsById: songsById,
-            timestampEpochMs: 200
-        )
-        try store.appendSnapshot(
-            identityId: targetId,
-            syncMode: .full,
-            records: bundle.cnRatingSnapshot.records,
-            songsById: songsById,
-            timestampEpochMs: 300
-        )
-
-        let histFile = store.historyFileURL(for: targetId)
-        let handle = try FileHandle(forWritingTo: histFile)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data("not-valid-json\n".utf8))
-        try handle.close()
-
-        let entries = store.loadHistory(for: targetId)
+        let observation = ArchiveObservation(source: "cn.full", bindingId: targetId, bindingVersion: 0, coverage: "complete")
+        for (time, mode) in [(100, SyncMode.quick), (200, .full), (300, .full)] {
+            try store.save(bundle.cnRatingSnapshot.records, for: PlayerIdentity(id: targetId), ticket: SyncGenerations().capture(targetId),
+                           mode: mode, time: Int64(time), observations: [observation], songs: songsById)
+        }
+        let entries = try store.loadHistory(for: PlayerIdentity(id: targetId))
         XCTAssertEqual(entries.count, 3)
         XCTAssertFalse(entries[0].isBadgeBaseline)
         XCTAssertTrue(entries[1].isBadgeBaseline)
@@ -748,12 +724,12 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(entries[1].cnRating, 914) // 911 vector total + 3 CN AP+1 bonuses (2027)
         XCTAssertEqual(entries[1].playedSongsCount, 4)
 
-        try store.deleteHistory(for: targetId)
-        XCTAssertTrue(store.loadHistory(for: targetId).isEmpty)
+        try store.delete(targetId)
+        XCTAssertTrue(try store.loadHistory(for: PlayerIdentity(id: targetId)).isEmpty)
     }
 
     func testUploadRetryPolicyAndBuddyProjection() throws {
-        XCTAssertTrue(MaimaiAPI.shouldRetryUploadLogin(after: MaimaiAPIError.unauthorized("expired")))
+        XCTAssertFalse(MaimaiAPI.shouldRetryUploadLogin(after: MaimaiAPIError.unauthorized("expired")))
         XCTAssertTrue(MaimaiAPI.shouldRetryUploadLogin(after: MaimaiAPIError.httpError(401, nil)))
         XCTAssertTrue(MaimaiAPI.shouldRetryUploadLogin(after: MaimaiAPIError.httpError(403, nil)))
         XCTAssertFalse(MaimaiAPI.shouldRetryUploadLogin(after: MaimaiAPIError.httpError(400, "invalid payload")))
@@ -1265,7 +1241,7 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertNil(recovered[0].lastSyncMode)
     }
 
-    func testSyncHistoryStoreRepairsTornLineBeforeAppending() throws {
+    func testPendingHistoryUsesScoresFromItsOwnBatch() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("maimai_hist_torn_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1273,22 +1249,23 @@ final class SyncEngineAndIdentityTests: XCTestCase {
 
         let bundle = try loadVectors()
         let songsById = Dictionary(uniqueKeysWithValues: bundle.songs.map { ($0.numericId, $0) })
-        let store = SyncHistoryStore(directoryURL: tempDir)
-        let targetId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-
-        try Data("{\"broken\":1".utf8).write(to: store.historyFileURL(for: targetId))
-        try store.appendSnapshot(
-            identityId: targetId,
-            syncMode: .quick,
-            records: bundle.cnRatingSnapshot.records,
-            songsById: songsById,
-            timestampEpochMs: 500
-        )
-
-        let entries = store.loadHistory(for: targetId)
-        XCTAssertEqual(entries.count, 1)
-        XCTAssertEqual(entries[0].timestampEpochMs, 500)
-        XCTAssertEqual(entries[0].cnRating, 914) // 911 vector total + 3 CN AP+1 bonuses (2027)
+        let store = RecordRepository(directoryURL: tempDir)
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let sample = ArchiveObservation(source: "cn.full", bindingId: id, bindingVersion: 0, coverage: "complete")
+        let records = bundle.cnRatingSnapshot.records
+        let reduced = Array(records.prefix(1))
+        try store.save(records, for: PlayerIdentity(id: id), ticket: SyncGenerations().capture(id), mode: .full, time: 500,
+                       observations: [sample], songs: [:])
+        try store.save(reduced, for: PlayerIdentity(id: id), ticket: SyncGenerations().capture(id), mode: .full, time: 600,
+                       observations: [sample], songs: [:])
+        XCTAssertTrue(try store.loadHistory(for: PlayerIdentity(id: id)).isEmpty)
+        try store.prepare(PlayerIdentity(id: id), songs: songsById)
+        try store.prepare(PlayerIdentity(id: id), songs: songsById)
+        let entries = try store.loadHistory(for: PlayerIdentity(id: id))
+        XCTAssertEqual(entries.map(\.timestampEpochMs), [500, 600])
+        XCTAssertEqual(entries.map(\.isBadgeBaseline), [true, false])
+        XCTAssertEqual(entries.map(\.cnRating), [914, 280])
+        XCTAssertEqual(try store.load(PlayerIdentity(id: id)), reduced)
     }
 
     func testSyncDiagnosticsRedactsSensitiveTokens() {

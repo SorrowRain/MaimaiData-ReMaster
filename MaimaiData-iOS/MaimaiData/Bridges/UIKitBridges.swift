@@ -304,14 +304,16 @@ final class WebAuthSessionRunner: NSObject, ASWebAuthenticationPresentationConte
 }
 
 enum PKCEHelper {
-    static func randomURLSafeString(byteCount: Int = 32) -> String {
+    static func randomURLSafeString(byteCount: Int = 32) throws -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw MaimaiAPIError.oauthDenied("无法生成安全的授权参数，请稍后重试")
+        }
         return base64URLEncode(Data(bytes))
     }
 
-    static func generateCodeVerifier() -> String {
-        randomURLSafeString(byteCount: 48)
+    static func generateCodeVerifier() throws -> String {
+        try randomURLSafeString(byteCount: 48)
     }
 
     static func codeChallengeS256(for verifier: String) -> String {

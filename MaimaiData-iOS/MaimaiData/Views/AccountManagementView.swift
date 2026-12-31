@@ -43,12 +43,14 @@ struct AccountManagementView: View {
         }
         .alert("重置安全存储档案", isPresented: $showResetConfirm) {
             Button("重置档案", role: .destructive) {
-                store.resetCredentialStoreAfterLoadFailure()
-                toast.show("已重置档案存储，请重新绑定账号", duration: 2.2)
+                Task {
+                    let reset = await store.resetCredentialStoreAfterLoadFailure()
+                    toast.show(reset ? "已重置档案存储，请重新绑定账号" : "重置未完成，请解锁设备后重试", duration: 2.2)
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清空无法解码的旧档案索引记录，以便重新添加账号。此操作无法撤销。")
+            Text("将清空所有成绩档案、游戏资料、同步历史和绑定凭据。收藏与应用设置会保留。此操作无法撤销。")
         }
     }
 
@@ -68,7 +70,7 @@ struct AccountManagementView: View {
                         showResetConfirm = true
                     }
                 }
-                Text("当前未能解码或读取 Keychain 中的玩家档案。为避免数据被覆盖，已暂时锁定修改操作；请重启应用或解锁设备后重试，如仍无法恢复可点击重置档案。")
+                Text("暂时无法读取全部档案或凭据，已锁定修改操作。请解锁设备并重新回到应用重试。仍无法恢复时可重置档案。")
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

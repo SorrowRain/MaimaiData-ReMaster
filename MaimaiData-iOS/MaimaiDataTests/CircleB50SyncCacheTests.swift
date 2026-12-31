@@ -250,27 +250,21 @@ final class CircleB50SyncCacheTests: XCTestCase {
         XCTAssertEqual(full.size, CGSize(width: 800, height: 400))
     }
 
-    func testCoverImageCachePlateAndFrameKeysAndURLs() {
+    func testCoverImageCachePlateAndIconKeysAndURLs() {
         XCTAssertEqual(CoverImageCache.playerPlateCacheKey(for: 550101), "player_plate_550101")
-        XCTAssertEqual(CoverImageCache.playerFrameCacheKey(for: 123), "player_frame_123")
         XCTAssertEqual(CoverImageCache.playerIconCacheKey(for: 42), "player_icon_42")
         XCTAssertEqual(CoverImageCache.playerPlateURLs(for: 550101).map(\.absoluteString),
                        ["https://assets2.lxns.net/maimai/plate/550101.png"])
-        XCTAssertEqual(CoverImageCache.playerFrameURLs(for: 123).map(\.absoluteString),
-                       ["https://assets2.lxns.net/maimai/frame/123.png"])
         XCTAssertEqual(CoverImageCache.playerIconURLs(for: 42).map(\.absoluteString),
                        ["https://assets2.lxns.net/maimai/icon/42.png"])
         // Keys must stay isolated from each other and from song covers.
         XCTAssertNotEqual(CoverImageCache.playerPlateCacheKey(for: 42), CoverImageCache.playerIconCacheKey(for: 42))
-        XCTAssertNotEqual(CoverImageCache.playerFrameCacheKey(for: 42), CoverImageCache.playerPlateCacheKey(for: 42))
     }
 
     func testCoverImageCacheDecorationLoadRejectsNonPositiveIds() async {
         let plate = await CoverImageCache.shared.loadPlayerPlate(plateId: 0)
-        let frame = await CoverImageCache.shared.loadPlayerFrame(frameId: -1)
         let icon = await CoverImageCache.shared.loadPlayerIcon(iconId: 0)
         XCTAssertNil(plate)
-        XCTAssertNil(frame)
         XCTAssertNil(icon)
     }
 

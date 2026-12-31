@@ -73,7 +73,7 @@ enum LXNSCatalogConverter {
     static func applyCN2027DSFallbackIfNeeded(to songs: [SongData], fallback: CN2027DSFallback?) -> [SongData] {
         guard let fallback, !fallback.overrides.isEmpty else { return songs }
         let maxMajor = songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
-        guard maxMajor < 26000 else { return songs }
+        guard maxMajor < fallback.targetVersion else { return songs }
 
         return songs.map { song in
             guard !song.isUtage, song.numericId > 0,
@@ -112,9 +112,7 @@ enum LXNSCatalogConverter {
     static func normalizedCNB15Flags(_ songs: [SongData]) -> [SongData] {
         let maxVersion = songs.compactMap { Int($0.basicInfo.version) }.max() ?? 0
         guard maxVersion > 0 else { return songs }
-        // CN major versions step by 500 (…, 25000, 25500, 26000).
-        let currentMajor = maxVersion / 500 * 500
-        let threshold = currentMajor >= 26_000 ? currentMajor - 500 : currentMajor
+        let threshold = CatalogPolicy.cnB15Minimum(maxVersion)
         return songs.map { song in
             guard !song.isUtage, let version = Int(song.basicInfo.version) else { return song }
             let isNew = version >= threshold
@@ -156,14 +154,7 @@ enum LXNSCatalogConverter {
     ) -> (songs: [SongData], latestMajorVersion: Int) {
         let sortedVersions = songResponse.versions.sorted { $0.version < $1.version }
         let latestMajor = sortedVersions.last?.version ?? 25500
-        // From CN 2027 (26000) on, B15 no longer clears: the two most recent
-        // majors (2026 + 2027) both count as `isNew`. Before 26000 only the
-        // latest major counts, as before.
-        let b15MinVersion: Int = if latestMajor >= 26000, sortedVersions.count >= 2 {
-            sortedVersions[sortedVersions.count - 2].version
-        } else {
-            latestMajor
-        }
+        let b15MinVersion = CatalogPolicy.cnB15Minimum(latestMajor)
 
         var aliasByBaseId: [Int: [String]] = [:]
         if let aliasResponse {
@@ -180,7 +171,7 @@ enum LXNSCatalogConverter {
             uniquingKeysWith: { first, _ in first }
         )
         let existingMaxMajor: Int = existingBaseline.compactMap { Int($0.basicInfo.version) }.max() ?? latestMajor
-        let didAdvanceMajorVersion = existingMaxMajor < latestMajor
+        let didAdvanceMajorVersion = CatalogPolicy.cnMajor(existingMaxMajor) < CatalogPolicy.cnMajor(latestMajor)
 
         func resolveFromName(for chartVersion: Int) -> String {
             guard !sortedVersions.isEmpty else { return "舞萌DX" }

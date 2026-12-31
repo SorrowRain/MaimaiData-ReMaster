@@ -275,7 +275,7 @@ private struct HelpFeedbackView: View {
                         VStack(spacing: 0) {
                             if EdgeServiceConfig.builtIn().isConfigured {
                                 Button { showFeedback = true } label: {
-                                    AppInsetRow(title: "发送反馈", subtitle: "提交问题或建议，可附带脱敏日志", showsChevron: true)
+                                    AppInsetRow(title: "发送反馈", subtitle: "提交问题或建议，可选诊断附件", showsChevron: true)
                                 }
                                 .buttonStyle(.plain)
                                 AppInsetDivider()
@@ -579,34 +579,27 @@ struct FeedbackSheet: View {
     @State private var category: FeedbackCategory = .bug
     @State private var message = ""
     @State private var contact = ""
-    @State private var attach = true
-    @State private var showPreview = false
+    @State private var attachDiagnostics = false
+    @State private var attachCrashSummary = false
+    @State private var attachmentPreview: String?
     @State private var isSubmitting = false
     @State private var receiptId: String?
     @State private var copiedReceipt = false
     @State private var errorMessage: String?
     @State private var toast = ToastState()
 
-    @State private var diagnostics: String
-    @State private var crashSummary: String
+    @State private var diagnostics: String?
+    @State private var crashSummary: String?
 
     init() {
         let diagnostics = FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.shared.exportText())
         let crashSummary = FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.shared.loadSummary())
-        _diagnostics = State(initialValue: diagnostics)
-        _crashSummary = State(initialValue: crashSummary)
-        _attach = State(initialValue: !diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !crashSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        _diagnostics = State(initialValue: diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : diagnostics)
+        _crashSummary = State(initialValue: crashSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : crashSummary)
     }
 
-    private var preview: String {
-        FeedbackService.buildAttachmentPreview(diagnostics: attach ? diagnostics : nil,
-                                               crashSummary: attach ? crashSummary : nil)
-    }
-    private var hasAttachments: Bool {
-        !diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-            !crashSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    private var selectedDiagnostics: String? { attachDiagnostics ? diagnostics : nil }
+    private var selectedCrashSummary: String? { attachCrashSummary ? crashSummary : nil }
 
     var body: some View {
         NavigationStack {
@@ -645,63 +638,7 @@ struct FeedbackSheet: View {
                         AppSectionCard(title: "联系方式") {
                             AppTextField(placeholder: "QQ / 邮箱（可选，便于跟进）", text: $contact)
                         }
-                        AppSectionCard(title: "诊断附件") {
-                            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                                AppInsetGroup {
-                                    VStack(spacing: 0) {
-                                        AppInsetToggleRow(title: "附带脱敏诊断日志", isOn: $attach)
-                                            .disabled(!hasAttachments)
-                                            .onChange(of: attach) { _, enabled in
-                                                if !enabled { showPreview = false }
-                                            }
-                                        AppInsetDivider()
-                                        AppInsetRow(title: "复制同步诊断日志", subtitle: "仅复制脱敏后的同步日志") {
-                                            AppInlineButton(title: "复制", icon: "doc.on.doc") {
-                                                if diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                                    toast.show("暂无同步日志")
-                                                } else {
-                                                    copyLog(diagnostics)
-                                                }
-                                            }
-                                        }
-                                        .modifier(CopyableContextModifier(value: diagnostics, label: "诊断日志", onCopy: { value, _ in copyLog(value) }))
-                                        if hasAttachments {
-                                            AppInsetDivider()
-                                            Button { showPreview.toggle() } label: {
-                                                AppInsetRow(title: "查看日志内容") {
-                                                    Image(systemName: showPreview ? "chevron.down" : "chevron.right")
-                                                        .font(AppTheme.Typography.captionBold)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            .buttonStyle(.plain)
-                                            .disabled(!attach)
-                                            .opacity(attach ? 1 : 0.45)
-                                        }
-                                    }
-                                }
-                                if !hasAttachments {
-                                    Text("暂无可附带的诊断日志")
-                                        .font(AppTheme.Typography.caption)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        // Offsets the plain inset group's bottom trim.
-                                        .padding(.top, AppTheme.itemSpacing)
-                                }
-                                if showPreview && attach && !preview.isEmpty {
-                                    AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
-                                        ScrollView {
-                                            Text(preview)
-                                                .font(AppTheme.Typography.caption.monospaced())
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .modifier(CopyableContextModifier(value: preview, label: "诊断日志", onCopy: { value, _ in copyLog(value) }))
-                                        }
-                                        .frame(maxHeight: 180)
-                                    }
-                                    .padding(.top, hasAttachments ? AppTheme.itemSpacing : 0)
-                                }
-                            }
-                        }
+                        attachmentCard
                         AppPrimaryButton(title: "提交反馈", isLoading: isSubmitting, isDisabled: isSubmitting || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                             Task { await submit() }
                         }
@@ -727,6 +664,65 @@ struct FeedbackSheet: View {
         .appSheetContainer()
     }
 
+    private var attachmentCard: some View {
+        let hasAttachments = diagnostics != nil || crashSummary != nil
+        let canPreview = selectedDiagnostics != nil || selectedCrashSummary != nil
+        return AppSectionCard(title: "诊断附件", subtitle: hasAttachments ? "默认不附带。提交前可预览已选的脱敏内容。" : nil) {
+            if hasAttachments {
+                AppInsetGroup {
+                    VStack(spacing: 0) {
+                        AppInsetToggleRow(title: diagnostics == nil ? "附带同步日志（暂无）" : "附带同步日志", isOn: $attachDiagnostics)
+                            .disabled(isSubmitting || diagnostics == nil)
+                        AppInsetDivider()
+                        AppInsetToggleRow(title: crashSummary == nil ? "附带崩溃摘要（暂无）" : "附带崩溃摘要", isOn: $attachCrashSummary)
+                            .disabled(isSubmitting || crashSummary == nil)
+                        if let diagnostics {
+                            AppInsetDivider()
+                            AppInsetRow(title: "复制同步诊断日志", subtitle: "仅复制脱敏后的同步日志") {
+                                AppInlineButton(title: "复制", icon: "doc.on.doc") { copyLog(diagnostics) }
+                            }
+                            .modifier(CopyableContextModifier(value: diagnostics, label: "同步日志", onCopy: { value, _ in copyLog(value) }))
+                        }
+                        AppInsetDivider()
+                        Button {
+                            attachmentPreview = attachmentPreview == nil
+                                ? FeedbackService.buildAttachmentPreview(diagnostics: selectedDiagnostics, crashSummary: selectedCrashSummary)
+                                : nil
+                        } label: {
+                            AppInsetRow(title: attachmentPreview == nil ? "预览已选附件" : "收起附件预览") {
+                                Image(systemName: attachmentPreview == nil ? "chevron.right" : "chevron.down")
+                                    .font(AppTheme.Typography.captionBold)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canPreview)
+                        .opacity(canPreview ? 1 : 0.45)
+                    }
+                }
+                if let attachmentPreview {
+                    AppInsetGroup(style: .filled, padding: AppTheme.Space.m) {
+                        ScrollView {
+                            Text(attachmentPreview)
+                                .font(AppTheme.Typography.captionMono)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .modifier(CopyableContextModifier(value: attachmentPreview, label: "附件预览", onCopy: { value, _ in copyLog(value) }))
+                        }
+                        .frame(maxHeight: 180)
+                    }
+                    .padding(.top, AppTheme.itemSpacing)
+                }
+            } else {
+                Text("暂无可附带的同步日志或崩溃摘要")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onChange(of: attachDiagnostics) { attachmentPreview = nil }
+        .onChange(of: attachCrashSummary) { attachmentPreview = nil }
+    }
+
     private func copyReceipt(_ value: String) {
         UIPasteboard.general.string = value
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -737,7 +733,7 @@ struct FeedbackSheet: View {
     private func copyLog(_ value: String) {
         UIPasteboard.general.string = value
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        toast.show("已复制诊断日志")
+        toast.show("已复制诊断内容")
     }
 
     private func submit() async {
@@ -745,7 +741,7 @@ struct FeedbackSheet: View {
         defer { isSubmitting = false }
         do {
             receiptId = try await FeedbackService.shared.submit(category: category, message: message, contact: contact,
-                diagnostics: attach ? diagnostics : nil, crashSummary: attach ? crashSummary : nil)
+                diagnostics: selectedDiagnostics, crashSummary: selectedCrashSummary)
         } catch { errorMessage = error.localizedDescription }
     }
 }

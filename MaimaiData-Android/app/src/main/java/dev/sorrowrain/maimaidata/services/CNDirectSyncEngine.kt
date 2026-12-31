@@ -60,18 +60,22 @@ internal class CNDirectSyncError(val category: Category, val status: Int? = null
     enum class Category { TRANSPORT, TLS, TITLE_DECRYPT, TITLE_HTTP, AIME_HTTP, BAD_PAYLOAD }
     val isConfigRefreshable: Boolean get() = category == Category.TITLE_DECRYPT || category == Category.TLS ||
         (category == Category.TITLE_HTTP && status != null && status in 400..599)
-    val isAmbiguousLogin: Boolean get() = category == Category.TRANSPORT ||
+    val isAmbiguousLogin: Boolean get() = category == Category.TRANSPORT || category == Category.TLS ||
         category == Category.TITLE_DECRYPT || category == Category.BAD_PAYLOAD ||
         (category == Category.TITLE_HTTP && status != null && status in 500..599)
 }
 
-internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
+internal class CNDirectSyncEngine(
+    private val config: DirectSyncRemoteConfig,
+    profileFields: Map<String, Map<String, String>> = emptyMap()
+) {
+    private val archive = DirectArchive(profileFields)
     private val aime = clientBuilder(config.requestTimeoutSec, config.aimeCaCertPem, "aime").build()
     private val title = clientBuilder(config.requestTimeoutSec, config.titleCaCertPem, "title").build()
 
     private fun clientBuilder(timeout: Int, pemValue: String?, aliasPrefix: String): OkHttpClient.Builder =
         OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
-            .followRedirects(false).retryOnConnectionFailure(false).callTimeout(timeout.toLong(), TimeUnit.SECONDS)
+            .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).callTimeout(timeout.toLong(), TimeUnit.SECONDS)
             .connectTimeout(0, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).writeTimeout(0, TimeUnit.SECONDS)
             .apply { configureCaTrust(pemValue, aliasPrefix) }
 
@@ -145,14 +149,16 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
     )
     @Serializable internal data class LogoutResponse(val returnCode: Int? = null)
     @Serializable internal data class MusicPage(
+        val userId: Long? = null, val rivalId: Long? = null, val length: Int? = null,
         val nextIndex: Long = 0, val userMusicList: List<Song>? = null, val userRivalMusicList: List<Song>? = null
     ) {
         @Serializable internal data class Song(
-            val musicId: Int = 0, val userMusicDetailList: List<Detail>? = null, val userRivalMusicDetailList: List<Detail>? = null
+            val length: Int? = null, val musicId: Int = 0, val userMusicDetailList: List<Detail>? = null, val userRivalMusicDetailList: List<Detail>? = null
         )
         @Serializable internal data class Detail(
-            val musicId: Int = 0, val level: Int = 0, val playCount: Int = 0, val achievement: Int = 0,
-            val comboStatus: Int = 0, val syncStatus: Int = 0, val deluxscoreMax: Int = 0
+            val musicId: Int = 0, val level: Int? = null, val playCount: Int? = null, val achievement: Int? = null,
+            val comboStatus: Int? = null, val syncStatus: Int? = null, val deluxscoreMax: Int? = null,
+            val scoreRank: Int? = null, val extNum1: Int? = null, val extNum2: Int? = null
         )
     }
 
@@ -244,7 +250,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
 
     private fun response(profile: SyncBackendProfileDTO, records: List<SyncBackendRecordDTO>, full: Boolean) =
         SyncBackendResponse("direct:${profile.userId}", if (full) "full" else "quick", profile,
-            records, records.size, System.currentTimeMillis())
+            records, records.size, System.currentTimeMillis()).also { it.sourceSamples = archive.finish(full) }
 
     private suspend fun rivalName(uid: Long, failOnTransport: Boolean = false): String = try {
         val rival = trace<Rival>("UserRivalData") {
@@ -283,7 +289,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             .header("User-Agent", "WC_AIME_LIB").header("Content-Type", "application/json")
             .post(JsonObject(payload("chipID" to chipID, "openGameID" to "MAID", "key" to key, "qrCode" to hash,
                 "timestamp" to ts, "titlekey" to "SDGB")).toString().encodeToByteArray().oneShotBody()).build()
-        return retry(allowed = true, decrypt = false) {
+        return retry(RequestKind.QR_LOOKUP) {
             val (body, code) = send(request, aime)
             onResponse(code, 0)
             if (code != 200) throw CNDirectSyncError(CNDirectSyncError.Category.AIME_HTTP, code)
@@ -373,10 +379,12 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
         var next = 0L
         val seen = mutableSetOf(0L)
         val records = mutableListOf<SyncBackendRecordDTO>()
+        val keys = mutableSetOf<String>()
         val start = System.nanoTime()
         val step = if (full) "UserMusic" else "UserRivalMusic"
         var pages = 0
         var songCount = 0
+        var detailCount = 0
         fun completed(): List<SyncBackendRecordDTO> {
             breadcrumb("$step 完成（页数=$pages, 曲目=$songCount, 谱面=${records.size}）", start, status = 200)
             return records
@@ -389,20 +397,27 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
                     ("userRivalMusicLevelList" to JsonArray(listOf(0, 1, 2, 3, 4, 10).map { JsonObject(payload("level" to it)) }))
                 val page: MusicPage = callTitle(if (full) "GetUserMusicApi" else "GetUserRivalMusicApi", body,
                     ua = uid.toString(), cookies = cookies.orEmpty())
-                val songs = (if (full) page.userMusicList else page.userRivalMusicList).orEmpty()
+                val songs = page.validatedSongs(full, uid)
+                val samples = mutableListOf<ArchiveChart>()
                 if (songs.isEmpty()) return completed()
-                songCount += songs.size
+                songCount = checkedTotal(songCount, songs.size)
                 for (song in songs) {
-                    for (detail in (if (full) song.userMusicDetailList else song.userRivalMusicDetailList).orEmpty()) {
-                        if (full && detail.playCount <= 0) continue
+                    val details = (if (full) song.userMusicDetailList else song.userRivalMusicDetailList).orEmpty()
+                    detailCount = checkedTotal(detailCount, details.size)
+                    for (detail in details) {
                         val id = if (full && detail.musicId > 0) detail.musicId else song.musicId
-                        if (id <= 0) continue
-                        records += SyncBackendRecordDTO(id, canonicalizeLevelIndex(id, detail.level),
-                            scaleAchievement(detail.achievement), detail.deluxscoreMax,
-                            if (full) mapComboStatus(detail.comboStatus) else if (detail.achievement >= 1_010_000) "app" else "",
-                            if (full) mapSyncStatus(detail.syncStatus) else "")
+                        val sample = detail.archived(id, full)
+                        if (!keys.add(sample.key)) throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD)
+                        samples.add(sample)
+                        if (full && detail.playCount == 0) continue
+                        val achievement = detail.achievement ?: 0
+                        records += SyncBackendRecordDTO(id, canonicalizeLevelIndex(id, sample.levelIndex),
+                            scaleAchievement(achievement), detail.deluxscoreMax ?: 0,
+                            if (full) sample.fc.orEmpty() else if (achievement >= 1_010_000) "app" else "",
+                            if (full) sample.fs.orEmpty() else "")
                     }
                 }
+                archive.append(samples)
                 val candidate = page.nextIndex
                 if (candidate <= 0) return completed()
                 if (!seen.add(candidate)) throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD, 200)
@@ -425,10 +440,25 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             .headers(titleRequestHeaders(hash, ua, config.titleMaiEncoding, cookies))
             .post(encrypt(JsonObject(payload.toSortedMap()).toString().encodeToByteArray(), config.titleAesKey,
                 config.titleAesIv).oneShotBody()).build()
-        return retry(allowed = retryable, decrypt = true) {
+        return retry(if (retryable) RequestKind.READ else RequestKind.SESSION) {
             val (body, status) = send(request, client, onCookies)
             if (status != 200) throw CNDirectSyncError(CNDirectSyncError.Category.TITLE_HTTP, status)
-            try { decode<T>(decrypt(body, config.titleAesKey, config.titleAesIv)) }
+            try {
+                val data = decrypt(body, config.titleAesKey, config.titleAesIv)
+                val value = decode<T>(data)
+                val source = when (api) {
+                    "GetUserDataApi" -> "cn.profile"
+                    "GetUserPreviewApi" -> "cn.preview"
+                    "GetUserRivalDataApi" -> "cn.rival"
+                    else -> null
+                }
+                if (source != null) {
+                    val expected = (payload["userId"] as? JsonPrimitive)?.content?.toLongOrNull()
+                        ?: throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD)
+                    archive.profile(source, data, expected)
+                }
+                value
+            }
             catch (error: CNDirectSyncError) { throw CNDirectSyncError(error.category, status) }
         }
     }
@@ -439,7 +469,7 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWithException(CNDirectSyncError(if (e is SSLException) CNDirectSyncError.Category.TLS else CNDirectSyncError.Category.TRANSPORT))
+                    continuation.resumeWithException(transferFailure(e))
                 }
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
@@ -448,28 +478,46 @@ internal class CNDirectSyncEngine(private val config: DirectSyncRemoteConfig) {
                                 .joinToString("; ") { "${it.name}=${it.value}" })
                             if (response.code != 200) return@use ByteArray(0) to response.code
                             val source = response.body?.source() ?: throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD)
-                            if (source.request(MAX_BODY.toLong() + 1)) throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD)
-                            source.readByteArray() to response.code
+                            readBoundedBody(source) to response.code
                         }
                     }
                     val error = result.exceptionOrNull()
-                    if (error is IOException) continuation.resumeWithException(CNDirectSyncError(CNDirectSyncError.Category.TRANSPORT))
+                    if (error is IOException) continuation.resumeWithException(transferFailure(error))
                     else continuation.resumeWith(result)
                 }
             })
         }
 
-    private suspend inline fun <T> retry(allowed: Boolean, decrypt: Boolean, operation: () -> T): T {
-        try { return operation() }
-        catch (error: CNDirectSyncError) {
-            if (!allowed || !(error.category == CNDirectSyncError.Category.TRANSPORT ||
-                (decrypt && error.category == CNDirectSyncError.Category.TITLE_DECRYPT))) throw error
-            delay(200)
-            return operation()
-        }
-    }
+    enum class RequestKind { QR_LOOKUP, SESSION, READ }
 
     companion object {
+        internal fun transferFailure(error: IOException): CNDirectSyncError =
+            CNDirectSyncError(if (error is SSLException) CNDirectSyncError.Category.TLS else CNDirectSyncError.Category.TRANSPORT)
+
+        internal suspend inline fun <T> retry(kind: RequestKind, operation: () -> T): T {
+            try { return operation() }
+            catch (error: CNDirectSyncError) {
+                if (kind != RequestKind.READ || (error.category != CNDirectSyncError.Category.TRANSPORT &&
+                        error.category != CNDirectSyncError.Category.TITLE_DECRYPT)) throw error
+                delay(200)
+                return operation()
+            }
+        }
+
+        internal const val MAX_MUSIC_RECORDS = 50_000
+
+        internal fun checkedTotal(count: Int, incoming: Int): Int {
+            if (count !in 0..MAX_MUSIC_RECORDS || incoming !in 0..(MAX_MUSIC_RECORDS - count)) {
+                throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD, 200)
+            }
+            return count + incoming
+        }
+
+        internal fun readBoundedBody(source: okio.BufferedSource, limit: Int = MAX_BODY): ByteArray {
+            if (source.request(limit.toLong() + 1)) throw CNDirectSyncError(CNDirectSyncError.Category.BAD_PAYLOAD)
+            return source.readByteArray()
+        }
+
         private const val MAX_BODY = 16 * 1024 * 1024
         private const val MAX_PAGINATION_PAGES = 200
         private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }

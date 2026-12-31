@@ -30,15 +30,7 @@ struct VersionCheckView: View {
     }
 
     private var activeScope: PlateCheckScope {
-        let items = scopes
-        guard !items.isEmpty else {
-            return .fallback
-        }
-        if let savedId = store.activeVersionCheckScopeId,
-           let matched = items.first(where: { $0.id == savedId }) {
-            return matched
-        }
-        return items[0]
+        PlateCheckScope.restore(store.activeVersionCheckScopeId, from: scopes)
     }
 
     private func availableDifficulties(for scope: PlateCheckScope) -> [DifficultyType] {

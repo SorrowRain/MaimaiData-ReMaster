@@ -279,11 +279,32 @@ class ScoreProfileAndLXNSTests {
     fun testBundledSeedSongsAndPlateRulesDecodeCleanly() {
         val songSeedFile = resolveAssetFile("songdata_seed.json")
         val songs = MaimaiAPI.json.decodeFromString<List<SongData>>(songSeedFile.readText(Charsets.UTF_8))
-        assertTrue(songs.size >= 1400)
+        assertTrue(songs.size >= 1438)
+        assertEquals(songs.size, songs.map { it.id }.toSet().size)
+        assertTrue(songs.all { it.releaseDateSortKey > 0 })
+        assertTrue(songs.any { it.basicInfo.from == "舞萌DX 2027" && it.basicInfo.isNew })
+        assertTrue(songs.any { it.basicInfo.from == "舞萌DX 2026" && it.basicInfo.isNew })
+        val uma = songs.single { it.id == "56" }
+        assertEquals(listOf(6.0, 9.0, 9.7, 13.4), uma.ds)
+        assertEquals(listOf(6.0, 8.3, 9.7, 13.4), uma.oldDs)
+        assertEquals(listOf(listOf(218, 8, 2, 2), listOf(318, 6, 8, 2)), uma.charts.take(2).map { it.notes })
+        val zen = songs.single { it.id == "853" }
+        assertEquals(listOf(4.0, 7.7, 10.7, 13.3), zen.ds)
+        assertEquals(listOf(4.0, 7.0, 9.0, 13.0), zen.oldDs)
+        assertEquals(listOf(listOf(143, 8, 5, 6), listOf(242, 14, 16, 4)), zen.charts.take(2).map { it.notes })
 
         val plateSeedFile = resolveAssetFile("plate_rules_seed.json")
         val plateCatalog = MaimaiAPI.json.decodeFromString<CNPlateCatalog>(plateSeedFile.readText(Charsets.UTF_8))
-        assertTrue(plateCatalog.groups.size >= 19)
+        assertTrue(plateCatalog.groups.size >= 20)
+        val cai = plateCatalog.groups.single { it.id == "彩" }
+        assertEquals(81, cai.basicToMasterSongIds.size)
+        val scopes = LXNSCatalogConverter.buildPlateScopes(MaimaiConstants.ServerRegion.CN, plateCatalog.groups, songs)
+        val legacyId = "current_舞萌DX 2026"
+        assertEquals("彩", PlateCheckScope.restore(legacyId, scopes).id)
+        val temporary = PlateCheckScope(legacyId, cai.title, cai.versionAsset, PlateCheckScope.Rule.ExplicitIds(emptySet(), emptySet()))
+        assertEquals(temporary, PlateCheckScope.restore(legacyId, scopes + temporary))
+        assertEquals(scopes.first(), PlateCheckScope.restore("current_unknown", scopes))
+        assertEquals(PlateCheckScope.fallback, PlateCheckScope.restore(legacyId, emptyList()))
 
         val shinGroup = plateCatalog.groups.firstOrNull { it.id == "真" }
         assertNotNull(shinGroup)

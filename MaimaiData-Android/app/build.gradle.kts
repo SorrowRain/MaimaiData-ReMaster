@@ -31,9 +31,6 @@ fun resolveBuildProperty(key: String, envKey: String): String {
 fun escapeBuildConfigLiteral(value: String): String =
     value.replace("\\", "\\\\").replace("\"", "\\\"")
 
-val syncServiceHost = resolveBuildProperty("syncService.host", "SYNC_SERVICE_HOST")
-val syncServiceAccessKey = resolveBuildProperty("syncService.accessKey", "SYNC_SERVICE_ACCESS_KEY")
-
 val edgeServiceBaseUrl = resolveBuildProperty("edgeService.baseUrl", "EDGE_SERVICE_BASE_URL")
 val edgePublicKeyK1 = resolveBuildProperty("edgeService.publicKeyK1", "EDGE_PUBLIC_KEY_K1")
 val edgePublicKeyK2 = resolveBuildProperty("edgeService.publicKeyK2", "EDGE_PUBLIC_KEY_K2")
@@ -41,6 +38,7 @@ val edgePublicKeyK2 = resolveBuildProperty("edgeService.publicKeyK2", "EDGE_PUBL
 android {
     namespace = "dev.sorrowrain.maimaidata"
     compileSdk = 35
+    sourceSets.getByName("main").assets.srcDir("../../shared_archive")
 
     defaultConfig {
         applicationId = "dev.sorrowrain.maimaidata"
@@ -48,9 +46,6 @@ android {
         targetSdk = 35
         versionCode = 13
         versionName = "1.2.5"
-
-        buildConfigField("String", "SYNC_SERVICE_HOST", "\"${escapeBuildConfigLiteral(syncServiceHost)}\"")
-        buildConfigField("String", "SYNC_SERVICE_ACCESS_KEY", "\"${escapeBuildConfigLiteral(syncServiceAccessKey)}\"")
 
         buildConfigField("String", "EDGE_SERVICE_BASE_URL", "\"${escapeBuildConfigLiteral(edgeServiceBaseUrl)}\"")
         buildConfigField("String", "EDGE_PUBLIC_KEY_K1", "\"${escapeBuildConfigLiteral(edgePublicKeyK1)}\"")
@@ -81,7 +76,16 @@ android {
     }
 
     buildTypes {
+        debug {
+            val host = resolveBuildProperty("syncService.host", "SYNC_SERVICE_HOST")
+            val key = resolveBuildProperty("syncService.accessKey", "SYNC_SERVICE_ACCESS_KEY")
+            buildConfigField("String", "SYNC_SERVICE_HOST", "\"${escapeBuildConfigLiteral(host)}\"")
+            buildConfigField("String", "SYNC_SERVICE_ACCESS_KEY", "\"${escapeBuildConfigLiteral(key)}\"")
+        }
         release {
+            // Ship only public Edge configuration. The legacy backend key is for local debugging.
+            buildConfigField("String", "SYNC_SERVICE_HOST", "\"\"")
+            buildConfigField("String", "SYNC_SERVICE_ACCESS_KEY", "\"\"")
             isMinifyEnabled = true
             isShrinkResources = true
             val releaseSigning = signingConfigs.findByName("release")
@@ -128,6 +132,7 @@ dependencies {
     implementation(libs.androidx.camera.view)
     implementation(libs.zxing.core)
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.sqlite.framework)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
 
@@ -146,5 +151,6 @@ dependencies {
     implementation(libs.coil.network.okhttp)
 
     testImplementation(libs.junit)
+    testImplementation(libs.sqlite.jdbc)
     testImplementation(libs.kotlinx.coroutines.test)
 }

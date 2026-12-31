@@ -4,6 +4,8 @@ import VisionKit
 import SwiftUI
 import UIKit
 
+private let playerQRCodeGuide = "从微信公众号获取玩家码，有效期 10 分钟。可扫码、从相册识码或长按输入框粘贴二维码文本。请勿在游玩时同步。"
+
 private enum ChannelSecondaryAuthRoute: Hashable {
     case lxnsPersonalToken
     case divingFishImportToken
@@ -30,7 +32,7 @@ struct AddIdentitySheet: View {
                 VStack(spacing: AppTheme.cardSpacing) {
                     AppSectionCard(
                         title: "选择成绩来源",
-                        subtitle: "添加后还可以在档案详情里继续绑定其他账号"
+                        subtitle: "已有查分器成绩？选择对应平台，之后可在档案详情中绑定其他账号。"
                     ) {
                         AppInsetGroup {
                             VStack(spacing: 0) {
@@ -128,9 +130,9 @@ struct FullSyncSheet: View {
 
     private var cardSubtitle: String {
         if store.identities.count > 1 {
-            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记；扫码、从相册识码，或长按输入框粘贴二维码文本"
+            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记。\(playerQRCodeGuide)"
         }
-        return "扫码、从相册识码，或长按输入框粘贴二维码文本"
+        return playerQRCodeGuide
     }
 
     var body: some View {
@@ -273,7 +275,7 @@ private struct ChannelBindFormView: View {
     private var cnDirectSection: some View {
         AppSectionCard(
             title: "玩家二维码",
-            subtitle: "扫码、从相册识码，或长按输入框粘贴二维码文本"
+            subtitle: playerQRCodeGuide
         ) {
             VStack(spacing: AppTheme.Space.m) {
                 QRInputRow(input: $qrInput, isSubmitting: isSubmitting) {
@@ -291,6 +293,12 @@ private struct ChannelBindFormView: View {
                     KeyboardDismiss.hide()
                     Task { await submitCNDirectBind() }
                 }
+
+                Text("首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。要更新 FC 和 FS 标记，请用新玩家码完整同步。")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -736,9 +744,9 @@ private extension SyncChannelKind {
 
     var sourceSubtitle: String {
         switch self {
-        case .selfHosted: return "用微信玩家二维码同步"
-        case .lxns: return "用落雪账号授权"
-        case .divingFish: return "用水鱼账号登录"
+        case .selfHosted: return "用微信玩家码同步国服成绩"
+        case .lxns: return "网页授权或使用个人 API 密钥"
+        case .divingFish: return "账号密码或成绩导入密钥"
         }
     }
 }

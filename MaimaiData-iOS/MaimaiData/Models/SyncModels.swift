@@ -351,7 +351,7 @@ struct LXNSBinding: Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.authMethod = (try? c.decodeIfPresent(ScoreAuthMethod.self, forKey: .authMethod)) ?? .lxnsOAuth
+        self.authMethod = try c.decodeIfPresent(ScoreAuthMethod.self, forKey: .authMethod) ?? .lxnsOAuth
         self.accountKey = try c.decodeIfPresent(String.self, forKey: .accountKey) ?? ""
         self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
         self.friendCode = try c.decodeIfPresent(Int64.self, forKey: .friendCode)
@@ -441,7 +441,7 @@ struct DivingFishBinding: Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.authMethod = (try? c.decodeIfPresent(ScoreAuthMethod.self, forKey: .authMethod)) ?? .divingFishPassword
+        self.authMethod = try c.decodeIfPresent(ScoreAuthMethod.self, forKey: .authMethod) ?? .divingFishPassword
         self.accountKey = try c.decodeIfPresent(String.self, forKey: .accountKey) ?? ""
         self.username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
         self.nickname = try c.decodeIfPresent(String.self, forKey: .nickname) ?? ""
@@ -454,6 +454,7 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
     var label: String
     var customNickname: String
     var hasMixedScoreSources: Bool
+    var archiveLinks: [String: ArchiveLink] = [:]
     var selfHosted: SelfHostedBinding?
     var lxns: LXNSBinding?
     var divingFish: DivingFishBinding?
@@ -462,7 +463,7 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
     var lastFullSyncAtEpochMs: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case id, label, customNickname, hasMixedScoreSources
+        case id, label, customNickname, hasMixedScoreSources, archiveLinks
         case selfHosted, lxns, divingFish
         case lastSyncMode, lastSyncedAtEpochMs, lastFullSyncAtEpochMs
     }
@@ -496,6 +497,7 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
         self.id = try c.decode(String.self, forKey: .id).lowercased()
         self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
         self.customNickname = try c.decodeIfPresent(String.self, forKey: .customNickname) ?? ""
+        archiveLinks = try c.decodeIfPresent([String: ArchiveLink].self, forKey: .archiveLinks) ?? [:]
         self.hasMixedScoreSources = try c.decodeIfPresent(Bool.self, forKey: .hasMixedScoreSources) ?? false
         self.selfHosted = try c.decodeIfPresent(SelfHostedBinding.self, forKey: .selfHosted)
         self.lxns = try c.decodeIfPresent(LXNSBinding.self, forKey: .lxns)
@@ -725,23 +727,48 @@ struct SelfHostedEndpointConfig: Codable, Equatable {
     }
 }
 
-struct SelfHostedSecret: Codable, Equatable {
-    var syncToken: String = ""
+protocol ChannelSecret: Codable {
+    static var channel: SyncChannelKind { get }
+    var accountKey: String? { get set }
 }
 
-struct LXNSSecret: Codable, Equatable {
+extension PlayerIdentity {
+    func bindingKey(for channel: SyncChannelKind) -> String? {
+        switch channel {
+        case .selfHosted: return selfHosted.map { String($0.externalUserId) }
+        case .lxns: return lxns?.accountKey
+        case .divingFish: return divingFish?.accountKey
+        }
+    }
+}
+
+struct SelfHostedSecret: ChannelSecret, Equatable {
+    static let channel = SyncChannelKind.selfHosted
+    var syncToken: String = ""
+    var accountKey: String?
+}
+
+struct LXNSSecret: ChannelSecret, Equatable {
+    static let channel = SyncChannelKind.lxns
     var personalToken: String = ""
     var accessToken: String = ""
     var refreshToken: String = ""
     var accessTokenExpiresAtEpochSec: Int64?
     var grantedScopes: String?
+    var accountKey: String?
+
+    func allowsWrite(fallback: Bool) -> Bool {
+        grantedScopes?.split(whereSeparator: \.isWhitespace).contains("write_player") ?? fallback
+    }
 }
 
-struct DivingFishSecret: Codable, Equatable {
+struct DivingFishSecret: ChannelSecret, Equatable {
+    static let channel = SyncChannelKind.divingFish
     var username: String = ""
     var password: String = ""
     var cookie: String = ""
     var importToken: String = ""
+    var accountKey: String?
 }
 
 // MARK: - Self-Hosted Proxy DTOs
@@ -858,6 +885,8 @@ struct SyncBackendResponse: Codable, Equatable {
     let recordCount: Int
     let syncedAtUnixMs: Int64
     let cached: Bool?
+    // Sanitized observations only. Intentionally absent from CodingKeys and the upload payloads.
+    var sourceSamples: [SourceSample] = []
 
     enum CodingKeys: String, CodingKey {
         case syncToken, mode, profile, records, recordCount, syncedAtUnixMs, cached
@@ -1005,4 +1034,54 @@ struct SyncHistoryEntry: Codable, Equatable {
     let recordCount: Int
     let playedSongsCount: Int
     let isBadgeBaseline: Bool
+}
+
+/// Kept only with secure identity metadata. A removed binding must not make a
+/// previously used archive look like an empty slot for an unrelated player.
+struct ArchiveLink: Codable, Hashable {
+    let id: String
+    let version: Int64
+    let accountProof: String?
+    let friendProof: String?
+}
+
+extension PlayerIdentity {
+    private func archiveProof(_ channel: SyncChannelKind, _ value: String?) -> String? {
+        guard let value, !value.isEmpty else { return nil }
+        return "\(id)|\(channel.rawValue)|\(value)".sha256Hex
+    }
+
+    func archiveLink(for channel: SyncChannelKind) -> ArchiveLink {
+        if let saved = archiveLinks[channel.rawValue] { return saved }
+        // Pre-upgrade identities already have a random UUID. The source name
+        // is part of the database key, so old bindings need no extra keychain write.
+        return ArchiveLink(id: id, version: 0, accountProof: nil, friendProof: nil)
+    }
+
+    mutating func recordBindingChange(_ channel: SyncChannelKind, from previous: PlayerIdentity?) throws {
+        let existing = previous?.archiveLink(for: channel)
+        let oldKey = previous?.bindingKey(for: channel)
+        let previousProof = archiveProof(channel, oldKey) ?? existing?.accountProof
+        let oldFriend = channel == .lxns ? previous?.lxns?.friendCode : nil
+        let newFriend = channel == .lxns ? lxns?.friendCode : nil
+        let previousFriend = archiveProof(channel, oldFriend.flatMap { $0 > 0 ? "fc_\($0)" : nil }) ?? existing?.friendProof
+        let nextFriend = archiveProof(channel, newFriend.flatMap { $0 > 0 ? "fc_\($0)" : nil })
+        let nextProof = archiveProof(channel, bindingKey(for: channel))
+        if nextProof != nil, previousProof != nil {
+            let sameAccount = nextProof == previousProof
+            let sameFriend = previousFriend != nil && previousFriend == nextFriend
+            guard (sameAccount || sameFriend),
+                  nextFriend == nil || previousFriend == nil || sameFriend else {
+                throw MaimaiAPIError.unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
+            }
+        }
+        guard (0..<Int64.max).contains(existing?.version ?? 0) else {
+            throw MaimaiAPIError.unauthorized("档案绑定版本异常，已保留原数据")
+        }
+        archiveLinks[channel.rawValue] = ArchiveLink(
+            id: oldKey == nil && previous?.archiveLinks[channel.rawValue] == nil
+                ? UUID().uuidString.lowercased() : (existing?.id ?? id),
+            version: (existing?.version ?? 0) + 1,
+            accountProof: nextProof ?? previousProof, friendProof: nextFriend ?? previousFriend)
+    }
 }

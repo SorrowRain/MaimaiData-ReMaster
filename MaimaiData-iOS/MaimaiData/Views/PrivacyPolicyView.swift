@@ -18,11 +18,11 @@ struct PrivacyPolicyView: View {
                 }
                 AppSectionCard(title: "隐私说明") {
                     VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                        policyBlock("本地数据与凭据", "成绩缓存、收藏、历史记录及账号凭据均仅保存在本机（凭据经系统安全存储加密），开发者无法访问。")
+                        policyBlock("本地数据与凭据", "同步时，本机会按档案保存成绩、游玩次数、玩家资料、游戏内设置和历次变化，具体以各来源返回的内容为准。解绑后保留档案，删除档案会清除这些记录。收藏、推分偏好和区服由本机共用。账号凭据由系统安全存储单独保护。")
                         AppInsetDivider()
-                        policyBlock("第三方服务直连", "曲库与查分数据由设备直接请求落雪（LXNS）、水鱼（Diving-Fish）、GitHub、Zetaraku、DXRating、Cloudflare 及对应区服官方成绩接口。")
+                        policyBlock("第三方服务直连", "曲库与查分数据由设备直接请求落雪（LXNS）、水鱼（Diving-Fish）、GitHub、Zetaraku、DXRating、Cloudflare 及对应区服官方成绩接口。向查分器回传成绩时，只发送目标平台所需的成绩数据。应用不会自动上传档案做云备份。")
                         AppInsetDivider()
-                        policyBlock("主动问题反馈", "仅在你主动提交反馈时，上传填写的内容及勾选的脱敏日志至 Cloudflare 边缘服务，90 天后自动清理，与上方统计开关无关。")
+                        policyBlock("主动问题反馈", "提交时会向 Cloudflare 边缘服务发送反馈内容、你填写的联系方式、平台、应用版本和系统主版本。同步日志和崩溃摘要默认关闭，可分别勾选并在发送前预览脱敏内容。反馈按 90 天保留策略清理，与上方统计开关无关。")
                     }
                 }
             }

@@ -67,7 +67,20 @@ final class BootstrapService {
     private let defaults: UserDefaults
     private let cacheURL: URL
     private var cached: Cached?
-    private var inFlight: Task<BootstrapPayload?, Never>?
+    // Carry provenance with this fetch, including for callers sharing the in-flight task.
+    // A verified disk fallback can advertise an update but cannot prove currency.
+    private struct Refresh {
+        let payload: BootstrapPayload?
+        let confirmedOnline: Bool
+    }
+
+    enum ReleaseSource: String { case edge, github, cache }
+    struct ReleaseCheck: Equatable {
+        let release: AppReleaseInfo
+        let source: ReleaseSource
+    }
+
+    private var inFlight: Task<Refresh, Never>?
     private let session: URLSession
 
     init(directoryURL: URL, defaults: UserDefaults = .standard, config: EdgeServiceConfig = .builtIn()) {
@@ -110,25 +123,53 @@ final class BootstrapService {
     }
 
     func refreshIfNeeded(force: Bool = false, maxCacheAgeSec: TimeInterval = 21_600) async -> BootstrapPayload? {
-        guard config.isConfigured else { return nil }
-        if let inFlight { return await inFlight.value }
-        let elapsed = Date().timeIntervalSince1970 - defaults.double(forKey: PreferenceKeys.bootstrapLastCheck)
-        if !force, let cached, elapsed >= 0, elapsed < maxCacheAgeSec { return cached.payload }
-        let task = Task { await self.fetch() }
-        inFlight = task
-        let payload = await task.value
-        inFlight = nil
-        return payload
+        await refresh(force: force, maxCacheAgeSec: maxCacheAgeSec).payload
     }
 
-    func latestRelease(manual: Bool) async throws -> (release: AppReleaseInfo, source: String) {
-        async let bootstrap = refreshIfNeeded(force: manual)
+    private func refresh(force: Bool, maxCacheAgeSec: TimeInterval = 21_600) async -> Refresh {
+        guard config.isConfigured else { return Refresh(payload: nil, confirmedOnline: false) }
+        if let inFlight { return await inFlight.value }
+        let elapsed = Date().timeIntervalSince1970 - defaults.double(forKey: PreferenceKeys.bootstrapLastCheck)
+        if !force, let cached, elapsed >= 0, elapsed < maxCacheAgeSec {
+            return Refresh(payload: cached.payload, confirmedOnline: false)
+        }
+        let task = Task { await self.fetch() }
+        inFlight = task
+        let result = await task.value
+        inFlight = nil
+        return result
+    }
+
+    func latestRelease(manual: Bool, currentVersion: String, currentBuild: Int?,
+                       knownUpdate: AppReleaseInfo?) async throws -> ReleaseCheck {
+        async let bootstrap = refresh(force: manual)
         async let github = try? MaimaiAPI.fetchLatestGitHubRelease(timeout: manual ? 12 : 6)
-        let edge = await bootstrap?.latestRelease
-        let edgeRelease = Self.mergeLatestRelease(edge: edge, github: nil, platform: "ios", iosChannel: Self.iosChannel)
-        let release = await Self.mergeLatestRelease(edge: edge, github: github, platform: "ios", iosChannel: Self.iosChannel)
-        guard let release else { throw URLError(.badServerResponse) }
-        return (release, release == edgeRelease ? "edge" : "github")
+        let (result, atom) = await (bootstrap, github)
+        try Task.checkCancellation()
+        guard let check = Self.resolveReleaseCheck(edge: result.payload?.latestRelease, edgeConfirmed: result.confirmedOnline,
+                                                   github: atom, platform: "ios", iosChannel: Self.iosChannel,
+                                                   currentVersion: currentVersion, currentBuild: currentBuild,
+                                                   knownUpdate: knownUpdate) else { throw URLError(.badServerResponse) }
+        return check
+    }
+
+    nonisolated static func resolveReleaseCheck(edge: EdgeReleaseInfo?, edgeConfirmed: Bool, github: AppReleaseInfo?,
+                                                platform: String, iosChannel: String, currentVersion: String,
+                                                currentBuild: Int?, knownUpdate: AppReleaseInfo?) -> ReleaseCheck? {
+        guard platform != "ios" || iosChannel != "appStore" else { return nil }
+        let selected = mergeLatestRelease(edge: edge, github: github, platform: platform, iosChannel: iosChannel)
+        if edgeConfirmed || github != nil {
+            guard let selected else { return nil }
+            let signed = mergeLatestRelease(edge: edge, github: nil, platform: platform, iosChannel: iosChannel)
+            return ReleaseCheck(release: selected, source: selected == signed ? .edge : .github)
+        }
+        // Offline, keep a known update available. On Android an applicable
+        // signed release still takes precedence over a previously seen Atom entry.
+        let candidates = platform == "android" ? [selected, knownUpdate] : [knownUpdate, selected]
+        guard let update = candidates.compactMap({ $0 }).first(where: {
+            $0.isNewer(than: currentVersion, currentBuild: currentBuild)
+        }) else { return nil }
+        return ReleaseCheck(release: update, source: .cache)
     }
 
     private func verified(_ data: Data) -> Cached? {
@@ -147,7 +188,7 @@ final class BootstrapService {
         return disk
     }
 
-    private func fetch() async -> BootstrapPayload? {
+    private func fetch() async -> Refresh {
         let start = DispatchTime.now().uptimeNanoseconds
         var status: Int?
         func log(_ message: String, code: String? = nil) {
@@ -158,10 +199,10 @@ final class BootstrapService {
         let disk = loadVerifiedDisk()
         let fallback = disk ?? cached
         cached = fallback
-        func failure(_ reason: String) -> BootstrapPayload? {
+        func failure(_ reason: String) -> Refresh {
             let detail = fallback.map { "\(reason)，沿用版本 \($0.envelope.header.configVersion)" } ?? reason
             log("边缘引导配置拉取失败（\(detail)）", code: reason)
-            return fallback?.payload
+            return Refresh(payload: fallback?.payload, confirmedOnline: false)
         }
         guard let url = URL(string: config.baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/bootstrap") else { return failure("invalid_url") }
         var request = URLRequest(url: url)
@@ -204,7 +245,7 @@ final class BootstrapService {
             defaults.set(Array(Self.pruneDismissedKeys(dismissed, against: cached?.payload.announcements ?? [])),
                          forKey: PreferenceKeys.bootstrapDismissedKeys)
         } catch { return failure(SyncDiagnostics.failureFields(error).code) }
-        return cached?.payload
+        return Refresh(payload: cached?.payload, confirmedOnline: true)
     }
 
     nonisolated private static func date(_ value: String?) -> Date? {
@@ -254,15 +295,24 @@ final class BootstrapService {
     nonisolated static func mergeLatestRelease(edge: EdgeReleaseInfo?, github: AppReleaseInfo?,
                                    platform: String, iosChannel: String) -> AppReleaseInfo? {
         if platform == "ios" && iosChannel == "appStore" { return nil }
-        var edgeRelease: AppReleaseInfo?
-        if let edge {
-            let preferred = platform == "android" ? edge.androidDownloadUrl :
-                (iosChannel == "testFlight" ? edge.iosTestFlightUrl : edge.githubReleaseUrl)
-            if let url = httpsURL(preferred) ?? httpsURL(edge.githubReleaseUrl) {
-                edgeRelease = AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url, build: edge.build)
+        guard let edge else { return github }
+        if platform == "android" {
+            // Only the signed release can supply the APK and its optional digest.
+            // An invalid advertised digest disables that link, even if Atom is newer.
+            let hash = edge.androidSha256
+            let valid = hash == nil || hash?.range(of: #"\A[0-9a-fA-F]{64}\z"#, options: .regularExpression) != nil
+            if valid, let url = httpsURL(edge.androidDownloadUrl) {
+                return AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url, build: edge.build,
+                                      androidSha256: hash?.lowercased())
             }
+            if let url = httpsURL(edge.githubReleaseUrl) {
+                return AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url, build: edge.build)
+            }
+            return valid ? github : nil
         }
-        guard let edgeRelease else { return github }
+        let preferred = iosChannel == "testFlight" ? edge.iosTestFlightUrl : edge.githubReleaseUrl
+        guard let url = httpsURL(preferred) ?? httpsURL(edge.githubReleaseUrl) else { return github }
+        let edgeRelease = AppReleaseInfo(version: edge.version, notes: edge.notes, htmlURL: url, build: edge.build)
         guard let github else { return edgeRelease }
         return github.isNewer(than: edgeRelease.version, currentBuild: edgeRelease.build) ? github : edgeRelease
     }

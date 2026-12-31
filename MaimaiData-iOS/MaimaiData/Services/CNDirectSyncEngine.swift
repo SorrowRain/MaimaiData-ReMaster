@@ -14,7 +14,10 @@ struct CNDirectSyncError: LocalizedError {
     let category: Category
     let status: Int?
 
-    init(_ category: Category, status: Int? = nil) {
+    private let rejectedBeforeSending: Bool
+
+    init(_ category: Category, status: Int? = nil, rejectedBeforeSending: Bool = false) {
+        self.rejectedBeforeSending = rejectedBeforeSending
         self.category = category
         self.status = status
     }
@@ -23,7 +26,7 @@ struct CNDirectSyncError: LocalizedError {
         category == .titleDecrypt || category == .tls || (category == .titleHTTP && (400...599).contains(status ?? 0))
     }
     var isAmbiguousLogin: Bool {
-        [.transport, .titleDecrypt, .badPayload].contains(category) ||
+        (category == .tls && !rejectedBeforeSending) || [.transport, .titleDecrypt, .badPayload].contains(category) ||
             (category == .titleHTTP && (500...599).contains(status ?? 0))
     }
     var errorDescription: String? { "国服直连服务器暂时不可用，请稍后再试" }
@@ -32,6 +35,15 @@ struct CNDirectSyncError: LocalizedError {
 final class CNDirectSyncEngine: Sendable {
     private static let maxBody = 16 * 1024 * 1024
     private static let maxPaginationPages = 200
+    static let maxMusicRecords = 50_000
+
+    static func checkedTotal(_ count: Int, adding incoming: Int) throws -> Int {
+        guard (0...maxMusicRecords).contains(count), (0...(maxMusicRecords - count)).contains(incoming) else {
+            throw CNDirectSyncError(.badPayload, status: 200)
+        }
+        return count + incoming
+    }
+    private let archive = DirectArchive()
     private let config: DirectSyncRemoteConfig
     private let aimeURL: URL
     private let titleURL: URL
@@ -62,6 +74,7 @@ final class CNDirectSyncEngine: Sendable {
         let options = URLSessionConfiguration.ephemeral
         options.connectionProxyDictionary = [:]
         options.httpShouldSetCookies = false
+        options.httpCookieAcceptPolicy = .never
         options.httpCookieStorage = nil
         options.urlCache = nil
         options.timeoutIntervalForRequest = TimeInterval(timeout)
@@ -69,7 +82,19 @@ final class CNDirectSyncEngine: Sendable {
         return URLSession(configuration: options, delegate: trust, delegateQueue: nil)
     }
 
-    private class PinnedTrust: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private final class PinnedTrust: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        // Per-task state keeps a rejected challenge from contaminating a subsequent request.
+        private let lock = NSLock()
+        private var transfers: [ObjectIdentifier: Transfer] = [:]
+
+        func register(_ transfer: Transfer, for task: URLSessionTask) {
+            lock.withLock { transfers[ObjectIdentifier(task)] = transfer }
+        }
+
+        private func transfer(for task: URLSessionTask) -> Transfer? {
+            lock.withLock { transfers[ObjectIdentifier(task)] }
+        }
+
         let anchors: [SecCertificate]
 
         init(anchors: [SecCertificate]) {
@@ -93,15 +118,32 @@ final class CNDirectSyncEngine: Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }
 
-        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge) async
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge) async
             -> (URLSession.AuthChallengeDisposition, URLCredential?) {
             guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
                   let trust = challenge.protectionSpace.serverTrust else { return (.performDefaultHandling, nil) }
             guard !anchors.isEmpty else { return (.performDefaultHandling, nil) }
             guard SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess,
                   SecTrustSetAnchorCertificatesOnly(trust, false) == errSecSuccess,
-                  SecTrustEvaluateWithError(trust, nil) else { return (.cancelAuthenticationChallenge, nil) }
+                  SecTrustEvaluateWithError(trust, nil) else {
+                transfer(for: task)?.rejectTrust()
+                return (.cancelAuthenticationChallenge, nil)
+            }
             return (.useCredential, URLCredential(trust: trust))
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            completionHandler(transfer(for: dataTask)?.receive(response) ?? .cancel)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+            transfer(for: dataTask)?.receive(data, task: dataTask)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            let transfer = lock.withLock { transfers.removeValue(forKey: ObjectIdentifier(task)) }
+            transfer?.finish(task, error: error)
         }
     }
 
@@ -358,14 +400,16 @@ final class CNDirectSyncEngine: Sendable {
     struct LoginResponse: Decodable, Equatable { let returnCode: Int }
     struct LogoutResponse: Decodable, Equatable { let returnCode: Int? }
     struct MusicPage: Decodable {
-        let nextIndex: Int?
+        let nextIndex, length: Int?
+        let userId, rivalId: Int64?
         let userMusicList, userRivalMusicList: [Song]?
         struct Song: Decodable {
-            let musicId: Int?
+            let musicId, length: Int?
             let userMusicDetailList, userRivalMusicDetailList: [Detail]?
         }
         struct Detail: Decodable {
             let musicId, level, playCount, achievement, comboStatus, syncStatus, deluxscoreMax: Int?
+            let scoreRank, extNum1, extNum2: Int?
         }
     }
 
@@ -456,9 +500,11 @@ final class CNDirectSyncEngine: Sendable {
     }
 
     private func response(_ profile: SyncBackendProfileDTO, _ records: [SyncBackendRecordDTO], full: Bool) -> SyncBackendResponse {
-        SyncBackendResponse(syncToken: "direct:\(profile.userId)", mode: full ? "full" : "quick",
+        var result = SyncBackendResponse(syncToken: "direct:\(profile.userId)", mode: full ? "full" : "quick",
             profile: profile, records: records, recordCount: records.count,
             syncedAtUnixMs: Int64(Date().timeIntervalSince1970 * 1000))
+        result.sourceSamples = archive.finish(full: full)
+        return result
     }
 
     private func rivalName(_ uid: Int64, failOnTransport: Bool = false) async throws -> String {
@@ -503,7 +549,7 @@ final class CNDirectSyncEngine: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: ["chipID": chipID, "openGameID": "MAID",
                                                      "key": key, "qrCode": hash, "timestamp": ts, "titlekey": "SDGB"])
-        return try await Self.retry(allowed: true, decrypt: false) {
+        return try await Self.retry(.qrLookup) {
             let (body, http) = try await self.send(request, via: self.aime)
             onResponse(http.statusCode, 0)
             guard http.statusCode == 200 else { throw CNDirectSyncError(.aimeHTTP, status: http.statusCode) }
@@ -563,15 +609,41 @@ final class CNDirectSyncEngine: Sendable {
     }
     #endif
 
-    // One delegate-driven request: completion-handler tasks do not deliver response headers early.
-    private final class LoginTransfer: PinnedTrust, URLSessionDataDelegate, @unchecked Sendable {
+    struct ResponseBuffer {
+        let limit: Int
+        private(set) var bytes = Data()
+        private(set) var exceeded = false
+
+        init(limit: Int = CNDirectSyncEngine.maxBody) { self.limit = limit }
+
+        mutating func accept(expectedLength: Int64) -> Bool {
+            if expectedLength > limit { exceeded = true }
+            return !exceeded
+        }
+
+        mutating func append(_ data: Data) -> Bool {
+            guard !exceeded, data.count <= limit - bytes.count else {
+                exceeded = true
+                return false
+            }
+            bytes.append(data)
+            return true
+        }
+    }
+
+    // All requests stream through one bounded buffer per task. Login additionally needs
+    // the response cookies for cleanup even if consuming the body fails or is cancelled.
+    private final class Transfer: @unchecked Sendable {
         private let lock = NSLock()
         private var task: URLSessionDataTask?
         private var continuation: CheckedContinuation<(Data, URLResponse), Error>?
         private var cancelled = false
+        private var trustRejected = false
+
+        func rejectTrust() { lock.withLock { trustRejected = true } }
         // Delegate callbacks are serialized; the caller reads cookies only after completion.
-        private var body = Data()
-        private var tooLarge = false
+        private var body = ResponseBuffer()
+        private var discardedResponse: HTTPURLResponse?
         private(set) var cookies = ""
 
         func load(_ request: URLRequest, in session: URLSession) async throws -> (Data, URLResponse) {
@@ -583,7 +655,13 @@ final class CNDirectSyncEngine: Sendable {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
+                    guard let delegate = session.delegate as? PinnedTrust else {
+                        lock.unlock()
+                        continuation.resume(throwing: CNDirectSyncError(.badPayload))
+                        return
+                    }
                     let task = session.dataTask(with: request)
+                    delegate.register(self, for: task)
                     self.task = task
                     self.continuation = continuation
                     task.resume()
@@ -598,38 +676,42 @@ final class CNDirectSyncEngine: Sendable {
             }
         }
 
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        func receive(_ response: URLResponse) -> URLSession.ResponseDisposition {
             if let response = response as? HTTPURLResponse, let url = response.url,
                let headers = response.allHeaderFields as? [String: String] {
                 cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
                     .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             }
-            completionHandler(.allow)
-        }
-
-        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            guard (dataTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
-            guard data.count <= CNDirectSyncEngine.maxBody - body.count else {
-                tooLarge = true
-                dataTask.cancel()
-                return
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                discardedResponse = http
+                return .cancel
             }
-            body.append(data)
+            return body.accept(expectedLength: response.expectedContentLength) ? .allow : .cancel
         }
 
-        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        func receive(_ data: Data, task: URLSessionDataTask) {
+            guard discardedResponse == nil else { return }
+            if !body.append(data) { task.cancel() }
+        }
+
+        func finish(_ task: URLSessionTask, error: Error?) {
             lock.lock()
+            let rejected = trustRejected
             let continuation = self.continuation
             self.continuation = nil
             self.task = nil
             lock.unlock()
-            if tooLarge {
+            if rejected {
+                continuation?.resume(throwing: CNDirectSyncEngine.transferFailure(
+                    error ?? URLError(.cancelled), trustRejected: true, sentBytes: task.countOfBytesSent))
+            } else if let discardedResponse {
+                continuation?.resume(returning: (Data(), discardedResponse))
+            } else if body.exceeded {
                 continuation?.resume(throwing: CNDirectSyncError(.badPayload))
             } else if let error {
                 continuation?.resume(throwing: error)
             } else if let response = task.response {
-                continuation?.resume(returning: (body, response))
+                continuation?.resume(returning: (body.bytes, response))
             } else {
                 continuation?.resume(throwing: CNDirectSyncError(.badPayload))
             }
@@ -642,13 +724,11 @@ final class CNDirectSyncEngine: Sendable {
         let session: [String: any Sendable] = ["userId": uid, "accessCode": "", "regionId": chip.regionId,
                                               "placeId": chip.placeId, "clientId": chip.clientId, "loginDateTime": ts]
         let loginPayload = session.merging(["dateTime": ts, "isContinue": false, "genericFlag": 0, "token": token]) { _, new in new }
-        let transfer = LoginTransfer(anchors: titleTrust.anchors)
-        let loginSession = Self.makeSession(timeout: config.requestTimeoutSec, trust: transfer)
-        defer { loginSession.invalidateAndCancel() }
+        let transfer = Transfer()
         let login: LoginResponse
         let start = DispatchTime.now().uptimeNanoseconds
         do {
-            login = try await callTitle("UserLoginApi", loginPayload, ua: chip.clientId, via: loginSession, retryable: false, loginTransfer: transfer)
+            login = try await callTitle("UserLoginApi", loginPayload, ua: chip.clientId, retryable: false, loginTransfer: transfer)
         } catch {
             let fields = SyncDiagnostics.failureFields(error)
             breadcrumb("UserLogin 失败（\(fields.code)）", since: start, status: fields.status, code: fields.code)
@@ -734,9 +814,10 @@ final class CNDirectSyncEngine: Sendable {
         let full = cookies != nil
         var next = 0, seen: Set<Int> = [0]
         var records: [SyncBackendRecordDTO] = []
+        var keys = Set<String>()
         let start = DispatchTime.now().uptimeNanoseconds
         let step = full ? "UserMusic" : "UserRivalMusic"
-        var pages = 0, songCount = 0
+        var pages = 0, songCount = 0, detailCount = 0
         func completed() -> [SyncBackendRecordDTO] {
             breadcrumb("\(step) 完成（页数=\(pages), 曲目=\(songCount), 谱面=\(records.count)）", since: start, status: 200)
             return records
@@ -752,15 +833,20 @@ final class CNDirectSyncEngine: Sendable {
                 }
                 let page: MusicPage = try await callTitle(full ? "GetUserMusicApi" : "GetUserRivalMusicApi", payload,
                                                           ua: String(uid), cookies: cookies ?? "")
-                let songs = (full ? page.userMusicList : page.userRivalMusicList) ?? []
+                let songs = try page.validatedSongs(full: full, expected: uid)
+                var samples: [ArchiveChart] = []
                 if songs.isEmpty { return completed() }
-                songCount += songs.count
+                songCount = try Self.checkedTotal(songCount, adding: songs.count)
                 for song in songs {
-                    for detail in (full ? song.userMusicDetailList : song.userRivalMusicDetailList) ?? [] {
-                        if full, (detail.playCount ?? 0) <= 0 { continue }
+                    let details = (full ? song.userMusicDetailList : song.userRivalMusicDetailList) ?? []
+                    detailCount = try Self.checkedTotal(detailCount, adding: details.count)
+                    for detail in details {
                         let candidate = detail.musicId ?? 0
                         let id = full && candidate > 0 ? candidate : (song.musicId ?? 0)
-                        guard id > 0 else { continue }
+                        let sample = try detail.archived(songId: id, full: full)
+                        guard keys.insert(sample.key).inserted else { throw CNDirectSyncError(.badPayload) }
+                        samples.append(sample)
+                        if full && detail.playCount == 0 { continue }
                         let achievement = detail.achievement ?? 0
                         records.append(SyncBackendRecordDTO(songId: id, levelIndex: Self.canonicalizeLevelIndex(id, detail.level ?? 0),
                             achievements: Self.scaleAchievement(achievement), dxScore: detail.deluxscoreMax ?? 0,
@@ -768,6 +854,7 @@ final class CNDirectSyncEngine: Sendable {
                             fs: full ? Self.mapSyncStatus(detail.syncStatus ?? 0) : ""))
                     }
                 }
+                archive.append(samples)
                 let candidate = page.nextIndex ?? 0
                 if candidate <= 0 { return completed() }
                 guard seen.insert(candidate).inserted else { throw CNDirectSyncError(.badPayload, status: 200) }
@@ -790,7 +877,7 @@ final class CNDirectSyncEngine: Sendable {
 
     private func callTitle<T: Decodable>(_ api: String, _ payload: [String: any Sendable], ua: String,
         cookies: String = "", via session: URLSession? = nil, retryable: Bool = true,
-        loginTransfer: LoginTransfer? = nil) async throws -> T {
+        loginTransfer: Transfer? = nil) async throws -> T {
         let resolvedApi = config.resolvedTitleApiName(api)
         let hash = Self.apiHash(resolvedApi, config.titleObfuscateParam, salt: config.titleApiHashSalt)
         let url = titleURL.appendingPathComponent(hash)
@@ -801,10 +888,17 @@ final class CNDirectSyncEngine: Sendable {
         }
         request.httpBody = try Self.encrypt(JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes]),
                                            config.titleAesKey, config.titleAesIv)
-        return try await Self.retry(allowed: retryable, decrypt: true) {
+        return try await Self.retry(retryable ? .read : .session) {
             let (body, response) = try await self.send(request, via: session ?? self.title, loginTransfer: loginTransfer)
             guard response.statusCode == 200 else { throw CNDirectSyncError(.titleHTTP, status: response.statusCode) }
-            do { return try Self.decode(Self.decrypt(body, self.config.titleAesKey, self.config.titleAesIv)) }
+            do {
+                let data = try Self.decrypt(body, self.config.titleAesKey, self.config.titleAesIv)
+                let value: T = try Self.decode(data)
+                if let source = DirectArchive.profileSource(api), let expected = payload["userId"] as? Int64 {
+                    try self.archive.profile(source, data: data, expected: expected)
+                }
+                return value
+            }
             catch let error as CNDirectSyncError { throw CNDirectSyncError(error.category, status: response.statusCode) }
         }
     }
@@ -814,22 +908,24 @@ final class CNDirectSyncEngine: Sendable {
         catch { throw CNDirectSyncError(.badPayload) }
     }
 
-    private func send(_ request: URLRequest, via session: URLSession, loginTransfer: LoginTransfer? = nil) async throws
+    private func send(_ request: URLRequest, via session: URLSession, loginTransfer: Transfer? = nil) async throws
         -> (Data, HTTPURLResponse) {
         do {
-            let result: (Data, URLResponse)
-            if let loginTransfer { result = try await loginTransfer.load(request, in: session) }
-            else { result = try await session.data(for: request) }
-            let (body, response) = result
+            let (body, response) = try await (loginTransfer ?? Transfer()).load(request, in: session)
+            try Task.checkCancellation()
             guard let http = response as? HTTPURLResponse else { throw CNDirectSyncError(.badPayload) }
             guard http.statusCode == 200 else { return (Data(), http) }
-            guard body.count <= Self.maxBody else { throw CNDirectSyncError(.badPayload) }
             return (body, http)
         } catch let error as CNDirectSyncError { throw error }
         catch {
             try Task.checkCancellation()
-            throw CNDirectSyncError(Self.isTLSError(error) ? .tls : .transport)
+            throw Self.transferFailure(error)
         }
+    }
+
+    static func transferFailure(_ error: Error, trustRejected: Bool = false, sentBytes: Int64? = nil) -> CNDirectSyncError {
+        CNDirectSyncError(trustRejected || isTLSError(error) ? .tls : .transport,
+                          rejectedBeforeSending: trustRejected && sentBytes == 0)
     }
 
     static func isTLSError(_ error: Error) -> Bool {
@@ -846,9 +942,11 @@ final class CNDirectSyncEngine: Sendable {
         ].contains(nsError.code)
     }
 
-    private static func retry<T>(allowed: Bool, decrypt: Bool, operation: () async throws -> T) async throws -> T {
+    enum RequestKind { case qrLookup, session, read }
+
+    static func retry<T>(_ kind: RequestKind, operation: () async throws -> T) async throws -> T {
         do { return try await operation() }
-        catch let error as CNDirectSyncError where allowed && (error.category == .transport || (decrypt && error.category == .titleDecrypt)) {
+        catch let error as CNDirectSyncError where kind == .read && (error.category == .transport || error.category == .titleDecrypt) {
             try await Task.sleep(for: .milliseconds(200))
             return try await operation()
         }

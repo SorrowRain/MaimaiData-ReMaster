@@ -1,4 +1,8 @@
 name: MaimaiData
+packages:
+  GRDB:
+    url: https://github.com/groue/GRDB.swift.git
+    exactVersion: 7.12.1
 schemes:
   MaimaiData:
     build:
@@ -37,8 +41,13 @@ targets:
   MaimaiData:
     type: application
     platform: iOS
+    dependencies:
+      - package: GRDB
+        product: GRDB
     sources:
-      - path: MaimaiData # Includes all Services sources (including CN direct sync).
+      - path: ../shared_archive/player_fields_v1.json
+        buildPhase: resources
+      - path: MaimaiData # Includes CN direct sync, SyncCoordinator, RecordRepository, ArchiveDatabase, ArchiveMigration and CatalogPolicy.
         excludes:
           - "Resources/B50Assets"
       # CiRCLE sheet art ships as loose WebP files (folder reference copied
@@ -57,8 +66,8 @@ targets:
         EdgeServiceBaseURL: $(EDGE_SERVICE_BASE_URL)
         EdgePublicKeyK1: $(EDGE_PUBLIC_KEY_K1)
         EdgePublicKeyK2: $(EDGE_PUBLIC_KEY_K2)
-        SyncServiceHost: $(SYNC_SERVICE_HOST)
-        SyncServiceAccessKey: $(SYNC_SERVICE_ACCESS_KEY)
+        SyncServiceHost: $(DEBUG_SYNC_SERVICE_HOST)
+        SyncServiceAccessKey: $(DEBUG_SYNC_SERVICE_ACCESS_KEY)
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
             CFBundleURLName: dev.0xsr.maimaidata.oauth
@@ -76,11 +85,18 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: true
+      configs:
+        Debug:
+          DEBUG_SYNC_SERVICE_HOST: $(SYNC_SERVICE_HOST)
+          DEBUG_SYNC_SERVICE_ACCESS_KEY: $(SYNC_SERVICE_ACCESS_KEY)
+        Release:
+          DEBUG_SYNC_SERVICE_HOST: ""
+          DEBUG_SYNC_SERVICE_ACCESS_KEY: ""
   MaimaiDataTests:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: MaimaiDataTests
+      - path: MaimaiDataTests # Includes SyncSafetyTests alongside the shared vectors.
       - path: ../shared_test_vectors
         type: folder
         buildPhase: resources

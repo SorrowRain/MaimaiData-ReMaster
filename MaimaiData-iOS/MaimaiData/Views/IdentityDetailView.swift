@@ -116,12 +116,15 @@ struct IdentityDetailView: View {
             isPresented: $showDeleteConfirm
         ) {
             Button("移除", role: .destructive) {
-                store.removeIdentity(id: normalizedId)
-                dismiss()
+                Task {
+                    await runAction(failureTitle: "移除档案失败") {
+                        try await store.removeIdentity(id: normalizedId)
+                    }
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("确定要移除玩家档案「\(identity?.primaryDisplayName ?? "")」、已绑定凭据及本地缓存成绩吗？")
+            Text("确定要移除玩家档案「\(identity?.primaryDisplayName ?? "")」、游戏资料、成绩、同步历史和绑定凭据吗？")
         }
         .errorAlert(alertTitle, message: $errorMessage)
     }

@@ -140,11 +140,12 @@ function receiptId(now: Date): string {
   return `FB-${now.toISOString().slice(2, 10).replaceAll('-', '')}-${suffix}`;
 }
 
-async function notify(url: string, receipt: string, data: Record<string, string>): Promise<void> {
+async function notify(url: string, receipt: string, platform: string, category: string): Promise<void> {
   try {
     const hostname = new URL(url).hostname.toLowerCase();
-    const text = `反馈 ${receipt}\n${data.platform} ${data.appVersion}\n${data.category}: ${data.message}`;
-    let body: unknown = { receiptId: receipt, ...data };
+    // Both fields are allowlisted by validFeedback. Free text stays in private R2.
+    const text = `反馈 ${receipt}\n${platform} · ${category}`;
+    let body: unknown = { receiptId: receipt, platform, category };
     if (hostname === 'discord.com' || hostname.endsWith('.discord.com')) body = { content: text.slice(0, 2000), allowed_mentions: { parse: [] } };
     else if (hostname === 'open.feishu.cn' || hostname === 'open.larksuite.com') body = { msg_type: 'text', content: { text: text.replace(/</g, '&lt;').replace(/>/g, '&gt;') } };
     else if (hostname === 'oapi.dingtalk.com') body = { msgtype: 'text', text: { content: text } };
@@ -170,7 +171,7 @@ async function feedback(request: Request, env: Env, ctx: ExecutionContext): Prom
   const key = `feedback/${now.toISOString().slice(0, 7)}/${receipt}.json`;
   const stored = await env.EDGE_BUCKET.put(key, JSON.stringify(data), { onlyIf: { etagDoesNotMatch: '*' }, httpMetadata: { contentType: 'application/json' } });
   if (!stored) return json({ error: 'Receipt collision, please retry' }, 503);
-  if (env.FEEDBACK_WEBHOOK_URL?.trim()) ctx.waitUntil(notify(env.FEEDBACK_WEBHOOK_URL.trim(), receipt, data));
+  if (env.FEEDBACK_WEBHOOK_URL?.trim()) ctx.waitUntil(notify(env.FEEDBACK_WEBHOOK_URL.trim(), receipt, data.platform, data.category));
   return json({ receiptId: receipt }, 201);
 }
 
@@ -179,8 +180,11 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === '/v1/bootstrap') {
       if (request.method !== 'GET') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET' } });
-      recordMetrics(request, env);
-      return serveObject(request, env, ctx, 'bootstrap/s1.json');
+      const response = await serveObject(request, env, ctx, 'bootstrap/s1.json');
+      if (response.status === 200 || response.status === 304) {
+        try { recordMetrics(request, env); } catch { /* Metrics must never block bootstrap. */ }
+      }
+      return response;
     }
     const config = path.match(/^\/v1\/config\/(s\d+\.json)$/);
     const release = path.match(/^\/releases\/([A-Za-z0-9._-]+\.apk)$/);

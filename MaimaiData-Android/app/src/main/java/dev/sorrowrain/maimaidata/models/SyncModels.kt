@@ -1,5 +1,8 @@
 package dev.sorrowrain.maimaidata.models
 
+import dev.sorrowrain.maimaidata.services.MaimaiAPIException
+import dev.sorrowrain.maimaidata.services.sha256Hex
+import dev.sorrowrain.maimaidata.services.SourceSample
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.util.Calendar
@@ -273,7 +276,8 @@ data class PlayerIdentity(
     val divingFish: DivingFishBinding? = null,
     val lastSyncMode: SyncMode? = null,
     val lastSyncedAtEpochMs: Long? = null,
-    val lastFullSyncAtEpochMs: Long? = null
+    val lastFullSyncAtEpochMs: Long? = null,
+    val archiveLinks: Map<String, ArchiveLink> = emptyMap()
 ) {
     val hasAnyChannel: Boolean
         get() = selfHosted != null || lxns != null || divingFish != null
@@ -524,10 +528,21 @@ data class SelfHostedEndpointConfig(
         get() = serverBaseURL.isNotBlank() && accessKey.isNotBlank()
 }
 
+sealed interface ChannelSecret {
+    val accountKey: String?
+}
+
+fun PlayerIdentity.bindingKey(channel: SyncChannelKind): String? = when (channel) {
+    SyncChannelKind.SELF_HOSTED -> selfHosted?.externalUserId?.toString()
+    SyncChannelKind.LXNS -> lxns?.accountKey
+    SyncChannelKind.DIVING_FISH -> divingFish?.accountKey
+}
+
 @Serializable
 data class SelfHostedSecret(
-    val syncToken: String = ""
-)
+    val syncToken: String = "",
+    override val accountKey: String? = null
+) : ChannelSecret
 
 @Serializable
 data class LXNSSecret(
@@ -535,16 +550,21 @@ data class LXNSSecret(
     val accessToken: String = "",
     val refreshToken: String = "",
     val accessTokenExpiresAtEpochSec: Long? = null,
-    val grantedScopes: String? = null
-)
+    val grantedScopes: String? = null,
+    override val accountKey: String? = null
+) : ChannelSecret {
+    fun allowsWrite(fallback: Boolean): Boolean =
+        grantedScopes?.split(Regex("\\s+"))?.contains("write_player") ?: fallback
+}
 
 @Serializable
 data class DivingFishSecret(
     val username: String = "",
     val password: String = "",
     val cookie: String = "",
-    val importToken: String = ""
-)
+    val importToken: String = "",
+    override val accountKey: String? = null
+) : ChannelSecret
 
 // Self-Hosted Proxy DTOs
 
@@ -599,7 +619,10 @@ data class SyncBackendResponse(
     val recordCount: Int = 0,
     val syncedAtUnixMs: Long = 0L,
     val cached: Boolean? = null
-)
+) {
+    @kotlinx.serialization.Transient
+    internal var sourceSamples: List<SourceSample> = emptyList()
+}
 
 @Serializable
 data class SyncBackendErrorEnvelope(
@@ -690,3 +713,46 @@ data class SyncHistoryEntry(
     val playedSongsCount: Int,
     val isBadgeBaseline: Boolean
 )
+
+/** Only stored in protected identity metadata. Never included in the archive or an upload. */
+@Serializable
+data class ArchiveLink(val id: String, val version: Long, val accountProof: String?, val friendProof: String?)
+
+private val SyncChannelKind.archiveKey: String get() = when (this) {
+    SyncChannelKind.SELF_HOSTED -> "selfHosted"
+    SyncChannelKind.LXNS -> "lxns"
+    SyncChannelKind.DIVING_FISH -> "divingFish"
+}
+
+// An older binding can safely use the existing profile UUID in its source namespace.
+fun PlayerIdentity.archiveLink(channel: SyncChannelKind): ArchiveLink =
+    archiveLinks[channel.archiveKey] ?: ArchiveLink(id, 0, null, null)
+
+fun PlayerIdentity.recordBindingChange(channel: SyncChannelKind, previous: PlayerIdentity?): PlayerIdentity {
+    val key = channel.archiveKey
+    fun proof(value: String?) = value?.takeIf { it.isNotEmpty() }?.let { "$id|$key|$it".sha256Hex() }
+    fun friendOf(identity: PlayerIdentity?) = if (channel == SyncChannelKind.LXNS) {
+        proof(identity?.lxns?.friendCode?.takeIf { it > 0L }?.let { "fc_$it" })
+    } else null
+    val existing = previous?.archiveLink(channel)
+    val oldKey = previous?.bindingKey(channel)
+    val previousProof = proof(oldKey) ?: existing?.accountProof
+    val previousFriend = friendOf(previous) ?: existing?.friendProof
+    val nextFriend = friendOf(this)
+    val nextProof = proof(bindingKey(channel))
+    if (nextProof != null && previousProof != null) {
+        val sameFriend = previousFriend != null && previousFriend == nextFriend
+        if ((nextProof != previousProof && !sameFriend) ||
+            (nextFriend != null && previousFriend != null && !sameFriend)) {
+            throw MaimaiAPIException.Unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
+        }
+    }
+    if ((existing?.version ?: 0L) !in 0L until Long.MAX_VALUE) {
+        throw MaimaiAPIException.Unauthorized("档案绑定版本异常，已保留原数据")
+    }
+    val link = ArchiveLink(
+        if (oldKey == null && previous?.archiveLinks?.get(key) == null) UUID.randomUUID().toString() else existing?.id ?: id,
+        (existing?.version ?: 0) + 1, nextProof ?: previousProof, nextFriend ?: previousFriend
+    )
+    return copy(archiveLinks = archiveLinks + (key to link))
+}

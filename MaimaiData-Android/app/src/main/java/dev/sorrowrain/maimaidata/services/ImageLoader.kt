@@ -169,7 +169,7 @@ object CoverImageManager {
 
     // Player Decoration Images (share the memory + disk cache with song covers)
     //
-    // Avatar icons, nameplates and frames all persist through this cache
+    // Avatar icons and nameplates persist through this cache
     // (memory + Coil disk cache, isolated by key prefix) instead of being
     // re-fetched over a throwaway session on every B50 render. Candidate
     // URLs are lists so a future Cloudflare R2 mirror can be prepended
@@ -184,13 +184,6 @@ object CoverImageManager {
 
     fun playerPlateURLs(plateId: Int): List<String> = listOf(playerPlateUrl(plateId))
 
-    fun playerFrameCacheKey(frameId: Int): String = "player_frame_$frameId"
-
-    fun playerFrameUrl(frameId: Int): String =
-        "https://assets2.lxns.net/maimai/frame/$frameId.png"
-
-    fun playerFrameURLs(frameId: Int): List<String> = listOf(playerFrameUrl(frameId))
-
     suspend fun loadPlayerIconBitmap(context: Context, iconId: Int, deadlineNanos: Long? = null): Bitmap? {
         if (iconId <= 0) return null
         return loadDecorationBitmap(context, playerIconCacheKey(iconId), playerIconURLs(iconId), deadlineNanos)
@@ -199,11 +192,6 @@ object CoverImageManager {
     suspend fun loadPlayerPlateBitmap(context: Context, plateId: Int, deadlineNanos: Long? = null): Bitmap? {
         if (plateId <= 0) return null
         return loadDecorationBitmap(context, playerPlateCacheKey(plateId), playerPlateURLs(plateId), deadlineNanos)
-    }
-
-    suspend fun loadPlayerFrameBitmap(context: Context, frameId: Int): Bitmap? {
-        if (frameId <= 0) return null
-        return loadDecorationBitmap(context, playerFrameCacheKey(frameId), playerFrameURLs(frameId))
     }
 
     private fun ImageRequest.Builder.withDeadline(deadlineNanos: Long?): ImageRequest.Builder = apply {
@@ -227,7 +215,7 @@ object CoverImageManager {
                     val request = ImageRequest.Builder(appContext)
                         .data(url)
                         .memoryCacheKey(cacheKey)
-                        .diskCacheKey(cacheKey)
+                        .diskCacheKey(candidateDiskKey(cacheKey, url))
                         .withDeadline(deadlineNanos)
                         .build()
                     val result = loader.execute(request)
@@ -250,6 +238,10 @@ object CoverImageManager {
             }
             null
         }
+
+    // A successful HTTP response may contain an HTML error page. Coil can
+    // cache the bytes before decoding, so isolate candidates on disk.
+    internal fun candidateDiskKey(cacheKey: String, url: String): String = "$cacheKey|$url"
 
     // Coil sizes UI images to layout constraints. Only a full-resolution request
     // may occupy the original's memory key. All variants share the same disk bytes.
@@ -276,7 +268,7 @@ object CoverImageManager {
                 val requestBuilder = ImageRequest.Builder(appContext)
                     .data(url)
                     .memoryCacheKey(memKey)
-                    .diskCacheKey(song.coverCacheKey)
+                    .diskCacheKey(candidateDiskKey(song.coverCacheKey, url))
                     .withDeadline(deadlineNanos)
                 if (targetPx > 0) {
                     requestBuilder.size(Size(targetPx, targetPx))
@@ -360,7 +352,7 @@ fun CoverImageView(
         ImageRequest.Builder(context)
             .data(currentUrl)
             .memoryCacheKey(CoverImageManager.coverMemoryKey(song.coverCacheKey, targetPx = null))
-            .diskCacheKey(song.coverCacheKey)
+            .diskCacheKey(CoverImageManager.candidateDiskKey(song.coverCacheKey, currentUrl))
             .apply { if (needsAmbientCover) allowHardware(false) }
             .crossfade(true)
             .build()
@@ -379,7 +371,7 @@ fun CoverImageView(
             }
         },
         onError = {
-            index = if (index + 1 < urls.size) index + 1 else urls.size
+            if (urls.getOrNull(index) == currentUrl) index++
         },
         modifier = modifier
     )

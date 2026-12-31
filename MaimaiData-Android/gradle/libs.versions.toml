@@ -12,10 +12,14 @@ okhttp = "4.12.0"
 browser = "1.8.0"
 coil = "3.0.4"
 junit = "4.13.2"
+androidxSqlite = "2.6.2"
+sqliteJdbc = "3.46.1.0"
 camera = "1.4.2"
 zxing = "3.5.3"
 
 [libraries]
+androidx-sqlite-framework = { group = "androidx.sqlite", name = "sqlite-framework", version.ref = "androidxSqlite" }
+sqlite-jdbc = { group = "org.xerial", name = "sqlite-jdbc", version.ref = "sqliteJdbc" }
 androidx-camera-camera2 = { group = "androidx.camera", name = "camera-camera2", version.ref = "camera" }
 androidx-camera-lifecycle = { group = "androidx.camera", name = "camera-lifecycle", version.ref = "camera" }
 androidx-camera-view = { group = "androidx.camera", name = "camera-view", version.ref = "camera" }
