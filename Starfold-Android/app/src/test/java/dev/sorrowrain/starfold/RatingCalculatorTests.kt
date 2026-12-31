@@ -160,7 +160,7 @@ class RatingCalculatorTests {
 
     @Test
     fun testAppReleaseInfoUsesHighestBuildAtomTag() {
-        val releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        val releases = "https://github.com/SorrowRain/Starfold/releases/tag/"
         val tags = listOf("v1.2.3-build.99", "v1.2.4-build.11", "v1.2.4", "v1.2.4-build.10")
         for (orderedTags in listOf(tags, tags.reversed())) {
             val entries = orderedTags.joinToString("") { "<entry><link rel=\"alternate\" href=\"$releases$it\"/></entry>" }
@@ -174,14 +174,14 @@ class RatingCalculatorTests {
 
     @Test
     fun testAppReleaseInfoUsesHighestStableAtomTag() {
-        val releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        val releases = "https://github.com/SorrowRain/Starfold/releases/tag/"
         assertEquals(releases.removeSuffix("/tag/") + ".atom", ProjectLinks.RELEASE_FEED)
         val feed = """
             <?xml version="1.0" encoding="UTF-8"?>
             <feed xmlns="http://www.w3.org/2005/Atom">
               <entry><link rel="alternate" href="${releases}nightly"/></entry>
               <entry><link rel="alternate" href="${releases}v9.9.9-beta"/></entry>
-              <entry><link rel="alternate" href="https://github.com/Other/MaimaiData-ReMaster/releases/tag/v9.0.0"/></entry>
+              <entry><link rel="alternate" href="https://github.com/Other/Starfold/releases/tag/v9.0.0"/></entry>
               <entry><link rel="alternate" href="${releases}v2147483648.0.0"/></entry>
               <entry><link rel="alternate" href="${releases}v1.9.9"/></entry>
               <entry>
@@ -205,7 +205,7 @@ class RatingCalculatorTests {
     @Test
     fun testAppReleaseInfoRejectsInvalidAtomFeeds() {
         val namespace = "http://www.w3.org/2005/Atom"
-        val release = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"
+        val release = "https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"
         val link = """<link rel="alternate" href="$release"/>"""
         val entry = "<entry>$link</entry>"
         val openFeed = """<feed xmlns="$namespace">"""
@@ -237,7 +237,7 @@ class RatingCalculatorTests {
         val feed = """
             <atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
               <atom:entry>
-                <atom:link rel="alternate" href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"/>
+                <atom:link rel="alternate" href="https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"/>
                 <atom:content type="html"><![CDATA[<h2>更新</h2><p><strong>&quot;修复&apos;</strong><br/>&#20013;&#x1F600;&nbsp;&amp;lt;</p>]]></atom:content>
               </atom:entry>
             </atom:feed>
@@ -253,7 +253,7 @@ class RatingCalculatorTests {
         val feed = """
             <feed xmlns="http://www.w3.org/2005/Atom">
               <entry>
-                <link rel="alternate" href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"/>
+                <link rel="alternate" href="https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"/>
                 $content
               </entry>
             </feed>

@@ -132,7 +132,7 @@ final class RatingCalculatorTests: XCTestCase {
     }
 
     func testAppReleaseInfoUsesHighestBuildAtomTag() throws {
-        let releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        let releases = "https://github.com/SorrowRain/Starfold/releases/tag/"
         let tags = ["v1.2.3-build.99", "v1.2.4-build.11", "v1.2.4", "v1.2.4-build.10"]
         for orderedTags in [tags, Array(tags.reversed())] {
             let entries = orderedTags.map { "<entry><link rel=\"alternate\" href=\"\(releases)\($0)\"/></entry>" }.joined()
@@ -145,14 +145,14 @@ final class RatingCalculatorTests: XCTestCase {
     }
 
     func testAppReleaseInfoUsesHighestStableAtomTag() throws {
-        let releases = "https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/"
+        let releases = "https://github.com/SorrowRain/Starfold/releases/tag/"
         XCTAssertEqual(ProjectLinks.releaseFeed.absoluteString, releases.replacingOccurrences(of: "/tag/", with: ".atom"))
         let feed = """
         <?xml version="1.0" encoding="UTF-8"?>
         <feed xmlns="http://www.w3.org/2005/Atom">
           <entry><link rel="alternate" href="\(releases)v9.9.9-beta"/></entry>
           <entry><link rel="alternate" href="\(releases)nightly"/></entry>
-          <entry><link rel="alternate" href="https://github.com/Other/MaimaiData-ReMaster/releases/tag/v9.0.0"/></entry>
+          <entry><link rel="alternate" href="https://github.com/Other/Starfold/releases/tag/v9.0.0"/></entry>
           <entry><link rel="alternate" href="\(releases)v2147483648.0.0"/></entry>
           <entry><link rel="alternate" href="\(releases)v1.9.9"/></entry>
           <entry>
@@ -176,7 +176,7 @@ final class RatingCalculatorTests: XCTestCase {
 
     func testAppReleaseInfoRejectsInvalidAtomFeeds() throws {
         let link = """
-        <link rel="alternate" href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"/>
+        <link rel="alternate" href="https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"/>
         """
         let entry = "<entry>\(link)</entry>"
         let openFeed = "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
@@ -208,7 +208,7 @@ final class RatingCalculatorTests: XCTestCase {
         let feed = """
         <atom:feed xmlns:atom="http://www.w3.org/2005/Atom">
           <atom:entry>
-            <atom:link rel="alternate" href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"/>
+            <atom:link rel="alternate" href="https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"/>
             <atom:content type="html"><![CDATA[<h2>更新</h2><p><strong>&quot;修复&apos;</strong><br/>&#20013;&#x1F600;&nbsp;&amp;lt;</p>]]></atom:content>
           </atom:entry>
         </atom:feed>
@@ -222,7 +222,7 @@ final class RatingCalculatorTests: XCTestCase {
         let feed = """
         <feed xmlns="http://www.w3.org/2005/Atom">
           <entry>
-            <link rel="alternate" href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/tag/v1.2.1"/>
+            <link rel="alternate" href="https://github.com/SorrowRain/Starfold/releases/tag/v1.2.1"/>
             <content type="text">  \(text)末  </content>
           </entry>
         </feed>

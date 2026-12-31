@@ -4,16 +4,16 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/SorrowRain/MaimaiData-ReMaster?style=flat&amp;logo=github&amp;label=Release&amp;labelColor=162F4C&amp;color=1573CF"></a>
+  <a href="https://github.com/SorrowRain/Starfold/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/SorrowRain/Starfold?style=flat&amp;logo=github&amp;label=Release&amp;labelColor=162F4C&amp;color=1573CF"></a>
   <a href="#安装"><img alt="iOS 17+" src="https://img.shields.io/badge/iOS-17%2B-2878C8?style=flat&amp;logo=apple&amp;labelColor=162F4C"></a>
   <a href="#安装"><img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-098467?style=flat&amp;logo=android&amp;logoColor=white&amp;labelColor=162F4C"></a>
   <a href="LICENSE"><img alt="Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-7955B7?style=flat&amp;labelColor=162F4C"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest"><strong>下载 APK / IPA</strong></a> ·
+  <a href="https://github.com/SorrowRain/Starfold/releases/latest"><strong>下载 APK / IPA</strong></a> ·
   <a href="#安装">TestFlight 邀请</a> ·
-  <a href="https://github.com/SorrowRain/MaimaiData-ReMaster/issues">反馈问题</a>
+  <a href="https://github.com/SorrowRain/Starfold/issues">反馈问题</a>
 </p>
 
 <picture>
@@ -30,7 +30,7 @@
 
 ## 安装
 
-- **Android 8.0+**　从 [GitHub Releases](https://github.com/SorrowRain/MaimaiData-ReMaster/releases/latest) 下载已签名的 `.apk` 安装。
+- **Android 8.0+**　从 [GitHub Releases](https://github.com/SorrowRain/Starfold/releases/latest) 下载已签名的 `.apk` 安装。
 - **iOS 17+**　加入 QQ 交流群 **1016143695** 获取 TestFlight 邀请，或下载 `-unsigned.ipa` 自签安装。
 
 请直接覆盖升级以保留已有档案。自签用户请沿用原签名身份和应用标识。
