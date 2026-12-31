@@ -1,4 +1,5 @@
 import CoreImage
+import SwiftUI
 import UIKit
 
 /// Offscreen renderer for shareable song info cards (`390pt × @3x = 1170px` mobile viewport width,
@@ -1039,15 +1040,7 @@ enum SongCardRenderer {
         default: base = UIColor(hex: 0x94A3B8)
         }
         if isSelected {
-            let fg: UIColor
-            switch difficulty {
-            case .basic: fg = UIColor(hex: 0x183C12)
-            case .advanced: fg = UIColor(hex: 0x4B3700)
-            case .expert: fg = UIColor(hex: 0x681B28)
-            case .master: fg = .black
-            default: fg = .white
-            }
-            return (base, fg, nil)
+            return (base, UIColor(difficulty.readableForeground), nil)
         } else {
             let fg: UIColor
             switch difficulty {

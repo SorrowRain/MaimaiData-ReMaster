@@ -547,10 +547,7 @@ final class DataStore {
                 cache.plates = plates
                 cache.plateSeed = data
             }
-            if let data = try? Data(contentsOf: zetarakuURL),
-               let catalog = try? JSONDecoder().decode(ZetarakuCatalog.self, from: data), !catalog.songs.isEmpty {
-                cache.zetaraku = catalog
-            }
+            cache.zetaraku = Self.loadZetarakuCache(from: zetarakuURL)
             if let data = try? Data(contentsOf: dxIdMapURL),
                let ids = try? JSONDecoder().decode(DXDataIdMap.self, from: data), !ids.idsByKey.isEmpty {
                 cache.dxIdMap = ids
@@ -923,18 +920,25 @@ final class DataStore {
         prefetchBest50Covers()
     }
 
+    nonisolated private static func loadZetarakuCache(from url: URL) -> ZetarakuCatalog? {
+        guard let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode(ZetarakuCatalog.self, from: data),
+              CatalogPolicy.acceptsZetaraku(catalog, replacing: nil) else { return nil }
+        return catalog
+    }
+
     private func loadOrFetchZetaraku(for region: MaimaiConstants.ServerRegion, epoch: Int) async {
         let zURL = cachedZetarakuURL
         let idURL = cachedDXDataIdMapURL
         let (diskCatalog, diskIdMap) = await Task.detached(priority: .userInitiated, operation: { () -> (ZetarakuCatalog?, DXDataIdMap?) in
-            let z = (try? Data(contentsOf: zURL)).flatMap { try? JSONDecoder().decode(ZetarakuCatalog.self, from: $0) }
+            let z = Self.loadZetarakuCache(from: zURL)
             let m = (try? Data(contentsOf: idURL)).flatMap { try? JSONDecoder().decode(DXDataIdMap.self, from: $0) }
             return (z, m)
         }).value
         if let diskIdMap, !diskIdMap.idsByKey.isEmpty, dxDataIdMap == nil {
             dxDataIdMap = diskIdMap
         }
-        if let diskCatalog, !diskCatalog.songs.isEmpty {
+        if let diskCatalog {
             guard regionEpoch == epoch else { return }
             zetarakuCatalog = diskCatalog
             await applyZetarakuCatalog(diskCatalog, for: region, epoch: epoch)
@@ -955,7 +959,7 @@ final class DataStore {
     /// - Cold install uses bundled seeds without hitting upstream servers;
     /// - Automatic periodic sync runs at most once every 7 days;
     /// - Manual "检查更新" enforces a 10-minute cooldown when all local caches are already fresh.
-    func syncAllCatalogsAndRules(force: Bool = false) async {
+    func syncAllCatalogsAndRules(force: Bool = false, notifySettings: Bool = false) async {
         guard !isSyncingSongs, !isLoadingLocalData else { return }
         let now = Date()
         let interval = force ? SyncPolicy.catalogManualCooldown : SyncPolicy.catalogAutoRefresh
@@ -965,7 +969,7 @@ final class DataStore {
         let needPlates = plateCatalog == nil || stale(lastPlateSync)
         let needZetaraku = (force || serverRegion != .cn || zetarakuCatalog != nil) && stale(lastZetarakuSync)
         guard needSongs || needAliases || needPlates || needZetaraku else {
-            if force { catalogSyncToast = "当前已是最新数据" }
+            if notifySettings { catalogSyncToast = "当前已是最新数据" }
             return
         }
 
@@ -1000,9 +1004,9 @@ final class DataStore {
         let regionError = serverRegion == .cn ? (needSongs && !cnResult.primaryUpdated ? cnErr : nil) : zErr
         if cnErr == nil && zErr == nil {
             finishDiagnostic("catalog_sync", "曲库同步完成（曲目=\(songs.count)）", since: start)
-            if force { catalogSyncToast = "已更新至最新数据" }
+            if notifySettings { catalogSyncToast = "已更新至最新数据" }
         } else if (force || regionError != nil), let err = regionError ?? cnErr ?? zErr {
-            if force { catalogSyncMessage = "部分数据同步失败：\(err.localizedDescription)" }
+            if notifySettings { catalogSyncMessage = "部分数据同步失败：\(err.localizedDescription)" }
             showCatalogFailure(err, regionFetchFailed: regionError != nil)
         }
     }
@@ -1062,20 +1066,25 @@ final class DataStore {
 
         let (zResult, fetchedIdMap) = await (zetarakuTask, dxIdTask)
 
-        if let fetchedIdMap, CatalogPolicy.accepts(fetchedIdMap.idsByKey.count, replacing: dxDataIdMap?.idsByKey.count ?? 0) {
-            dxDataIdMap = fetchedIdMap
-            if let encoded = try? JSONEncoder().encode(fetchedIdMap) {
-                try? encoded.write(to: cachedDXDataIdMapURL, options: .atomic)
-            }
-        }
-
         switch zResult {
         case .success(let (raw, decoded)):
-            guard CatalogPolicy.accepts(decoded.songs.count, replacing: zetarakuCatalog?.songs.count ?? 0) else {
-                return MaimaiAPIError.invalidPayload("外服曲库为空或异常缩减")
+            let previous = zetarakuCatalog
+            let url = cachedZetarakuURL
+            let idMapURL = cachedDXDataIdMapURL
+            let idMap = fetchedIdMap.flatMap {
+                CatalogPolicy.accepts($0.idsByKey.count, replacing: dxDataIdMap?.idsByKey.count ?? 0) ? $0 : nil
             }
             do {
-                try raw.write(to: cachedZetarakuURL, options: .atomic)
+                try await Task.detached(priority: .utility) {
+                    guard CatalogPolicy.acceptsZetaraku(decoded, replacing: previous) else {
+                        throw MaimaiAPIError.invalidPayload("外服曲库为空或异常缩减")
+                    }
+                    try raw.write(to: url, options: .atomic)
+                    if let idMap, let encoded = try? JSONEncoder().encode(idMap) {
+                        try? encoded.write(to: idMapURL, options: .atomic)
+                    }
+                }.value
+                if let idMap { dxDataIdMap = idMap }
                 zetarakuCatalog = decoded
                 lastZetarakuSync = Date()
                 return nil
@@ -1159,11 +1168,11 @@ final class DataStore {
         }
     }
 
-    func refreshChartStatsIfStale(force: Bool = false) async {
+    func refreshChartStatsIfStale(force: Bool = false, notifySettings: Bool = false) async {
         guard !isSyncingStats else { return }
         if force {
             if let last = lastChartStatsSync, Date().timeIntervalSince(last) < SyncPolicy.statsManualCooldown, !chartStats.isEmpty {
-                catalogSyncToast = "当前已是最新数据"
+                if notifySettings { catalogSyncToast = "当前已是最新数据" }
                 return
             }
         } else {
@@ -1183,16 +1192,14 @@ final class DataStore {
             lastChartStatsSync = Date()
             applyChartStats(decoded)
             finishDiagnostic("stats_sync", "拟合定数同步完成（条目=\(chartStats.values.reduce(0) { $0 + $1.count })）", since: start)
-            if force {
-                catalogSyncToast = "拟合定数已刷新"
-                syncNotice = nil
-            }
+            if notifySettings { catalogSyncToast = "拟合定数已刷新" }
+            if syncNotice?.kind == .stats { syncNotice = nil }
         } catch {
             recordDiagnosticFailure(operation: "stats_sync", error: error, since: start, message: "拟合定数同步失败")
-            catalogSyncMessage = force ? "拟合定数获取失败：\(error.localizedDescription)" : nil
+            if notifySettings { catalogSyncMessage = "拟合定数获取失败：\(error.localizedDescription)" }
             syncNotice = DataSyncNotice(
                 kind: .stats,
-                message: "拟合定数获取失败，正在使用本地数据。可前往「设置与数据」重试。"
+                message: chartStats.isEmpty ? "暂时无法获取拟合定数。" : "拟合定数更新失败，仍显示上次的数据。"
             )
         }
     }
@@ -1428,6 +1435,10 @@ final class DataStore {
         try await coordinator.mutate(id: id) {
             if let rotating = inFlightTokenRefreshTasks[id] { _ = await rotating.result }
             guard let idx = identities.firstIndex(where: { $0.id == id }) else { return }
+            if let channel {
+                guard identities[idx].bindingKey(for: channel) != nil else { return }
+                try protectCredentials { try AccountCredentialStore.checkUnbind(identities[idx], channel: channel) }
+            }
             let oldToken = try oldBackendToken(for: id, removing: channel)
             let repository = recordRepository
             if channel == nil {
@@ -1464,7 +1475,11 @@ final class DataStore {
                 }
             }
             revokeBackendToken(oldToken)
-            guard deleted else { credentialStoreLoadFailed = true; throw AccountCredentialStore.StorageError.write }
+            guard deleted else {
+                // A committed channel removal can be retried without locking the remaining bindings.
+                if channel == nil { credentialStoreLoadFailed = true }
+                throw AccountCredentialStore.StorageError.write
+            }
             SyncDiagnostics.shared.record(operation: "action", channel: channel?.rawValue,
                                           message: channel == nil ? "移除成绩档案" : "解绑同步渠道")
         }
@@ -1961,6 +1976,16 @@ final class DataStore {
                 if let sub = userInfo?.sub, !sub.isEmpty { return "oidc_\(sub)" }
                 return "lxns_oauth_\(UUID().uuidString.lowercased())"
             }()
+            // Existing archives (including CN-only ones) must verify the player before replacing credentials.
+            // A brand new archive pins its player on first pull and can retry that pull after a network error.
+            let verifyBeforeCommit = targetIdentityId != nil || identities.contains { $0.lxns?.accountKey == accountKey }
+            let friendCode: Int64?
+            if verifyBeforeCommit {
+                let player = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayer(bearerToken: tokenResp.accessToken) }
+                friendCode = player.friendCode.flatMap { $0 > 0 ? $0 : nil }
+            } else {
+                friendCode = nil
+            }
             let lxUsername = userInfo?.displayUsername ?? ""
             let grantedScopes = tokenResp.scope
             let hasWriteScope = grantedScopes?.split(whereSeparator: \.isWhitespace).contains("write_player") ?? true
@@ -1970,7 +1995,7 @@ final class DataStore {
                 authMethod: .lxnsOAuth,
                 accountKey: accountKey,
                 displayName: lxUsername.isEmpty ? "落雪用户" : lxUsername,
-                friendCode: nil,
+                friendCode: friendCode,
                 hasWriteScope: hasWriteScope,
                 boundAtEpochMs: nowMs
             )
@@ -2024,7 +2049,8 @@ final class DataStore {
             let (player, lxScores) = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayerAndScores(personalToken: token) }
 
             let trimmedRemark = remarkName.trimmingCharacters(in: .whitespacesAndNewlines)
-            let accountKey = player?.friendCode.map { "fc_\($0)" } ?? "lxns_pt_\(token.sha256Hex.prefix(16))"
+            let friendCode = player?.friendCode.flatMap { $0 > 0 ? $0 : nil }
+            let accountKey = LXNSBinding.personalTokenAccountKey(token: token, friendCode: friendCode)
             let nickname = (player?.name.isEmpty == false) ? player!.name : (trimmedRemark.isEmpty ? "落雪用户" : trimmedRemark)
             let nowMs = Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
 
@@ -2033,7 +2059,7 @@ final class DataStore {
                 authMethod: .lxnsPersonalToken,
                 accountKey: accountKey,
                 displayName: nickname,
-                friendCode: player?.friendCode,
+                friendCode: friendCode,
                 hasWriteScope: true,
                 boundAtEpochMs: nowMs,
                 iconId: playerDecoration.positiveIconId,
@@ -2137,7 +2163,7 @@ final class DataStore {
                 throw MaimaiAPIError.unauthorized("已绑定国服直连，请使用快速同步或完整同步")
             }
             let start = DispatchTime.now().uptimeNanoseconds
-            async let lxnsResult: Result<(playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample), Error> = {
+            async let lxnsResult: Result<(playerName: String?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample), Error> = {
                 do {
                     return .success(try await self.fetchLXNSRecordsRaw(for: targetId))
                 } catch is CancellationError {
@@ -2169,7 +2195,6 @@ final class DataStore {
                 try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false, syncedAt: nowMs,
                     observations: observations(targetId) { [lx.sample, .divingFish(df)] }) { identity in
                     if let name = lx.playerName, !name.isEmpty { identity.lxns?.displayName = name }
-                    if let fc = lx.friendCode { identity.lxns?.friendCode = fc }
                     if var lxnsBinding = identity.lxns {
                         applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
                         identity.lxns = lxnsBinding
@@ -2189,7 +2214,6 @@ final class DataStore {
                 try await installFetchedRecords(finalRecords, for: targetId, syncMode: .lxns, makeActive: false, syncedAt: nowMs,
                     observations: observations(targetId) { [lx.sample, SourceSample(source: "divingFish", coverage: "failed")] }) { identity in
                     if let name = lx.playerName, !name.isEmpty { identity.lxns?.displayName = name }
-                    if let fc = lx.friendCode { identity.lxns?.friendCode = fc }
                     if var lxnsBinding = identity.lxns {
                         applyLXNSDecoration(lx.decoration, to: &lxnsBinding)
                         identity.lxns = lxnsBinding
@@ -2541,9 +2565,18 @@ final class DataStore {
         }
     }
 
+    private func confirmLXNSPlayer(_ friendCode: Int64?, for identityId: String, forUpload: Bool) throws {
+        _ = try ticket(for: identityId)
+        guard let current = identities.first(where: { $0.id == identityId }) else { throw CancellationError() }
+        let confirmed = try current.confirmingLXNSPlayer(friendCode, forUpload: forUpload)
+        if confirmed != current {
+            try updateSyncedIdentity(identityId) { $0 = confirmed }
+        }
+    }
+
     private func fetchLXNSRecordsRaw(
-        for identityId: String
-    ) async throws -> (playerName: String?, friendCode: Int64?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample) {
+        for identityId: String, forUpload: Bool = false
+    ) async throws -> (playerName: String?, decoration: PlayerDecoration, records: [ProberRecord], sample: SourceSample) {
         guard let identity = identities.first(where: { $0.id == identityId }),
               let lxns = identity.lxns else {
             throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋")
@@ -2578,16 +2611,14 @@ final class DataStore {
             throw MaimaiAPIError.unauthorized("落雪认证方式不受支持")
         }
 
+        try confirmLXNSPlayer(player?.friendCode, for: identityId, forUpload: forUpload)
         let lookup = scoreImportSongLookup()
         let converted = await Task.detached(priority: .userInitiated) {
             LXNSCatalogConverter.convertScores(lxScores, songsById: lookup)
         }.value
         let decoration = player?.decoration ?? PlayerDecoration()
-        if let bound = lxns.friendCode, bound > 0, let actual = player?.friendCode, actual > 0, bound != actual {
-            throw AccountCredentialStore.StorageError.accountMismatch
-        }
         let sample = await Task.detached(priority: .utility) { SourceSample.lxns(player, lxScores) }.value
-        return (player?.name, player?.friendCode, decoration, converted, sample)
+        return (player?.name, decoration, converted, sample)
     }
 
     private func performPullDivingFish(for identityId: String, mergeExisting: Bool, makeActive: Bool) async throws {
@@ -2620,9 +2651,6 @@ final class DataStore {
             observations: observations(identityId) { [fetched.sample] }) { identity in
             if let name = fetched.playerName, !name.isEmpty {
                 identity.lxns?.displayName = name
-            }
-            if let fc = fetched.friendCode {
-                identity.lxns?.friendCode = fc
             }
             if var lxnsBinding = identity.lxns {
                 applyLXNSDecoration(fetched.decoration, to: &lxnsBinding)
@@ -2797,12 +2825,13 @@ final class DataStore {
         return (uploads.count, result.skippedDeletedCount, result.sampleSkippedSongIds)
     }
 
-    private func requireLXNSWrite(_ id: String) throws {
+    private func requireLXNSWrite(_ id: String) throws -> LXNSSecret {
         let secret = try channelSecret(LXNSSecret.self, for: id)
         guard identities.first(where: { $0.id == id })?.lxns?.hasWriteScope == true,
               secret.allowsWrite(fallback: true) else {
             throw MaimaiAPIError.unauthorized("落雪授权缺少写入权限，请重新授权")
         }
+        return secret
     }
 
     private func writebackToLXNS(
@@ -2811,8 +2840,7 @@ final class DataStore {
         localRecords: [ProberRecord],
         cnSongsById: [Int: SongData]
     ) async throws -> (uploadedCount: Int, skippedCount: Int, sampleSkippedIds: [Int]) {
-        let cloudRecords = try await fetchLXNSRecordsRaw(for: identityId).records
-        let secret = try channelSecret(LXNSSecret.self, for: identityId)
+        let cloudRecords = try await fetchLXNSRecordsRaw(for: identityId, forUpload: true).records
         let result = ScoreSyncEngine.buildLXNSWriteback(
             localRecords: localRecords,
             cloudRecords: cloudRecords,
@@ -2820,16 +2848,15 @@ final class DataStore {
         )
         let uploads = result.uploads
         guard !uploads.isEmpty else {
-            await bestEffortUploadLXNSPlayerProfile(identityId: identityId, binding: binding)
             return (0, result.skippedDeletedCount, result.sampleSkippedSongIds)
         }
 
         do {
             switch binding.authMethod {
             case .lxnsOAuth:
-                let bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
+                // The preceding read has already refreshed and verified this credential.
+                let bearer = try requireLXNSWrite(identityId).accessToken
                 do {
-                    try requireLXNSWrite(identityId)
                     try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: bearer)
                 } catch MaimaiAPIError.unauthorized {
                     let refreshed = try await validLXNSAccessToken(
@@ -2837,12 +2864,14 @@ final class DataStore {
                         forceRefresh: true,
                         failedAccessToken: bearer
                     )
-                    try requireLXNSWrite(identityId)
+                    _ = try requireLXNSWrite(identityId)
+                    let player = try await retryScoreRead { try await MaimaiAPI.fetchLXNSPlayer(bearerToken: refreshed) }
+                    try confirmLXNSPlayer(player.friendCode, for: identityId, forUpload: true)
                     try await MaimaiAPI.uploadLXNSScores(uploads, bearerToken: refreshed)
                 }
 
             case .lxnsPersonalToken:
-                _ = try ticket(for: identityId)
+                let secret = try channelSecret(LXNSSecret.self, for: identityId)
                 try await MaimaiAPI.uploadLXNSScores(uploads, personalToken: secret.personalToken)
 
             default:
@@ -2854,57 +2883,7 @@ final class DataStore {
             }
             throw error
         }
-        await bestEffortUploadLXNSPlayerProfile(identityId: identityId, binding: binding)
         return (uploads.count, result.skippedDeletedCount, result.sampleSkippedSongIds)
-    }
-
-    /// Best-effort LXNS player-profile upload alongside the score writeback:
-    /// when this archive has a CN-direct profile and the LXNS credential can
-    /// write, the known profile fields ride along so LXNS shows the same
-    /// name/rating/decoration. Failures are recorded in diagnostics only and
-    /// never change the score upload's outcome (this function does not throw).
-    private func bestEffortUploadLXNSPlayerProfile(identityId: String, binding: LXNSBinding) async {
-        guard binding.hasWriteScope,
-              let identity = identities.first(where: { $0.id == identityId.lowercased() }),
-              let hosted = identity.selfHosted,
-              !identity.needsLXNSReauthForWrite else {
-            return
-        }
-        let decoration = identity.resolvedDecoration
-        let payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
-            name: hosted.displayName,
-            rating: hosted.playerRating,
-            courseRank: decoration.courseRank,
-            classRank: decoration.classRank,
-            star: hosted.totalAwake ?? decoration.totalAwake,
-            iconId: decoration.iconId,
-            nameplateId: decoration.nameplateId,
-            frameId: decoration.frameId,
-            trophyId: decoration.trophyId
-        )
-        guard !payload.isEmpty else { return }
-        let start = startDiagnostic("writeback_profile", "开始上传落雪玩家信息", channel: "lxns")
-        do {
-            switch binding.authMethod {
-            case .lxnsOAuth:
-                let bearer = try await validLXNSAccessToken(for: identityId, forceRefresh: false)
-                try requireLXNSWrite(identityId)
-                try await MaimaiAPI.uploadLXNSPlayerProfile(payload, bearerToken: bearer)
-            case .lxnsPersonalToken:
-                let token = try channelSecret(LXNSSecret.self, for: identityId).personalToken
-                guard !token.isEmpty else {
-                    throw MaimaiAPIError.unauthorized("缺少落雪个人密钥")
-                }
-                _ = try ticket(for: identityId)
-                try await MaimaiAPI.uploadLXNSPlayerProfile(payload, personalToken: token)
-            default:
-                return
-            }
-            finishDiagnostic("writeback_profile", "落雪玩家信息上传成功", since: start, channel: "lxns")
-        } catch {
-            recordDiagnosticFailure(operation: "writeback_profile", channel: "lxns", error: error,
-                                    since: start, message: "落雪玩家信息上传失败（不影响成绩上传）")
-        }
     }
 
     /// Serializes LXNS refresh-token exchange per identity and persists rotated `refresh_token` immediately.

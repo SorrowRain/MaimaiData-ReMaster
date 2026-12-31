@@ -267,6 +267,7 @@ object AppTheme {
         val input = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Medium, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val rowMetric = TextStyle(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val body = TextStyle(fontSize = 15.sp, lineHeight = 22.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
+        val bodySecondary = TextStyle(fontSize = 14.sp, lineHeight = 21.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
 
         // Compact Record Cells & Outside Section Headers
         val sectionHeader = TextStyle(fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)

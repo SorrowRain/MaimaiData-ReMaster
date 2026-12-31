@@ -316,8 +316,6 @@ internal fun difficultyBadgeAppearance(
         )
     }
     val foreground = when {
-        // Black clears normal-text contrast on the locked Master purple.
-        isSelected && difficulty == DifficultyType.MASTER -> Color.Black
         isSelected -> difficulty.readableForeground
         difficulty == DifficultyType.UNKNOWN -> MaterialTheme.colorScheme.onSurface
         isDark -> difficulty.boardMainColor

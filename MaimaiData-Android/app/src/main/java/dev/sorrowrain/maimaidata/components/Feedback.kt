@@ -56,6 +56,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -84,7 +85,9 @@ import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import dev.sorrowrain.maimaidata.theme.AppSurfaceLevel
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
@@ -639,7 +642,8 @@ fun AppTopBar(
 }
 
 /**
- * Standard ModalBottomSheet centered header with left action (back or close) and balanced spacer.
+ * Center the sheet title when possible. Reserve the action first so long titles
+ * can use the trailing space without pushing the back button onto two lines.
  */
 @Composable
 fun AppSheetHeader(
@@ -649,40 +653,36 @@ fun AppSheetHeader(
     enabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    Row(
+    Layout(
         modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier.weight(1f),
-            contentAlignment = Alignment.CenterStart
-        ) {
-            if (onBack != null) {
-                TextButton(onClick = onBack, enabled = enabled) {
-                    Text(
-                        text = "返回",
-                        style = AppTheme.AppTypography.rowTitle,
-                        color = AppTheme.accentText
-                    )
-                }
-            } else {
-                TextButton(onClick = onClose, enabled = enabled) {
-                    Text(
-                        text = "关闭",
-                        style = AppTheme.AppTypography.rowTitle,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+        content = {
+            TextButton(onClick = onBack ?: onClose, enabled = enabled) {
+                Text(
+                    text = if (onBack != null) "返回" else "关闭",
+                    style = AppTheme.AppTypography.rowTitle,
+                    color = if (onBack != null) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
+                )
             }
+            Text(
+                text = title,
+                style = AppTheme.AppTypography.cardTitle,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
-        Text(
-            text = title,
-            style = AppTheme.AppTypography.cardTitle,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-        Box(modifier = Modifier.weight(1f))
+    ) { children, constraints ->
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val action = children[0].measure(loose)
+        val start = action.width + AppTheme.Space.xs.roundToPx()
+        val label = children[1].measure(loose.offset(horizontal = -start))
+        val width = constraints.constrainWidth(start + label.width)
+        val height = maxOf(action.height, label.height, constraints.minHeight)
+        layout(width, height) {
+            action.placeRelative(0, (height - action.height) / 2)
+            label.placeRelative(maxOf(start, (width - label.width) / 2), (height - label.height) / 2)
+        }
     }
 }
 

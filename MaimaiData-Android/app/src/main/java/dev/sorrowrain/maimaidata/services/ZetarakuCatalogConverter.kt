@@ -384,6 +384,19 @@ object ZetarakuCatalogConverter {
         }
     }
 
+    // Each available chart type produces exactly one song in both validation and conversion.
+    private fun sheetGroups(song: ZetarakuSong, region: MaimaiConstants.ServerRegion): List<Pair<String, List<ZetarakuSheet>>> {
+        val active = song.sheets.filter { isSheetAvailable(it, region) }
+        if (active.isEmpty()) return emptyList()
+        return listOf("std", "dx", "utage").mapNotNull { type ->
+            val group = active.filter { it.type == type }
+            if (group.isEmpty()) null else type to group
+        }
+    }
+
+    internal fun convertedSongCount(catalog: ZetarakuCatalog, region: MaimaiConstants.ServerRegion): Int =
+        catalog.songs.sumOf { sheetGroups(it, region).size }
+
     fun convertWithMigrations(
         catalog: ZetarakuCatalog,
         region: MaimaiConstants.ServerRegion,
@@ -495,15 +508,12 @@ object ZetarakuCatalogConverter {
         val migratedPairs = ArrayList<MigratedIdPair>()
 
         catalog.songs.forEachIndexed { catalogIdx, zSong ->
-            val activeSheets = zSong.sheets.filter { isSheetAvailable(it, region) }
-            if (activeSheets.isEmpty()) return@forEachIndexed
+            val groups = sheetGroups(zSong, region)
+            if (groups.isEmpty()) return@forEachIndexed
 
             val mappedGenre = mapCategoryToCNGenre(zSong.category)
 
-            for (sheetType in listOf("std", "dx", "utage")) {
-                val rawGroup = activeSheets.filter { it.type == sheetType }
-                if (rawGroup.isEmpty()) continue
-
+            for ((sheetType, rawGroup) in groups) {
                 if (sheetType == "utage") {
                     val matchedCN = cnUtageByTitle[zSong.title]
                     val fromVersion = effectiveVersion(rawGroup[0], zSong.version, region)

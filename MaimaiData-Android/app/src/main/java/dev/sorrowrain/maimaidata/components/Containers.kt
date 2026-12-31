@@ -17,10 +17,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -35,7 +39,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,17 +71,39 @@ import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 
+/** Paint the sheet surface behind the entire scroll viewport, including during navigation. */
+@Composable
+internal fun AppSheetScrollColumn(
+    modifier: Modifier = Modifier,
+    adjustForKeyboard: Boolean = true,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .navigationBarsPadding()
+            .then(if (adjustForKeyboard) Modifier.imePadding() else Modifier)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
+            .padding(bottom = AppTheme.Space.l),
+        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing),
+        content = content
+    )
+}
+
 // Measuring placeholders with the restored state permanently clamps the saved offset.
 // A loaded empty collection is real content and must still be measured.
 internal inline fun <S : ScrollableState, T : Any> S.withLoadedContent(
     data: T?,
+    mounted: Boolean,
     loading: () -> Unit,
-    content: (S, T) -> Unit
+    content: (S, T?) -> Unit
 ) {
-    if (data == null) loading() else content(this, data)
+    if (!mounted && data == null) loading() else content(this, data)
 }
 
-/** Keep the navigation bar mounted, but attach restored scroll state only to the finished content. */
+/** Delay the first measurement. Later refreshes keep controls mounted and clear only the results. */
 @Composable
 internal fun <S : ScrollableState, T : Any> AppDeferredScrollScaffold(
     title: String,
@@ -80,15 +111,20 @@ internal fun <S : ScrollableState, T : Any> AppDeferredScrollScaffold(
     scrollState: S,
     data: T?,
     loadingMessage: String,
-    content: @Composable (PaddingValues, S, T) -> Unit
+    content: @Composable (PaddingValues, S, T?) -> Unit
 ) {
+    // A restored scroll state must wait for its own first result again.
+    var mounted by remember(scrollState) { mutableStateOf(false) }
     Scaffold(
         topBar = { AppTopBar(title = title, onBack = onBack) },
         containerColor = Color.Transparent
     ) { innerPadding ->
-        scrollState.withLoadedContent(data, loading = {
+        scrollState.withLoadedContent(data, mounted, loading = {
             AppLoadingState(message = loadingMessage, modifier = Modifier.padding(innerPadding))
-        }) { state, loaded -> content(innerPadding, state, loaded) }
+        }) { state, current ->
+            if (!mounted) SideEffect { mounted = true }
+            content(innerPadding, state, current)
+        }
     }
 }
 
@@ -244,14 +280,27 @@ private fun SectionCardSlice(
 /** Keep section, course and plate headers on the same large-text breakpoint. */
 internal fun shouldStackHeader(fontScale: Float): Boolean = fontScale >= 1.2f
 
+/** Visual hierarchy for [AppSectionHeader] / [AppSectionCard]. */
+enum class AppSectionHeaderStyle {
+    /** Default card section header (`cardTitle` 17sp bold + `caption` 12sp). */
+    Standard,
+
+    /**
+     * Subordinate card header inside a sheet that already displays a primary [AppSheetHeader]
+     * (`songTitle` 15sp semibold + `bodySecondary` 14sp/21sp readable guidance).
+     */
+    SheetSubordinate
+}
+
 /**
- * Section header with title, optional caption subtitle, and trailing slot, flush with card content.
+ * Section header with title, optional subtitle, and trailing slot, flush with card content.
  */
 @Composable
 fun AppSectionHeader(
     title: String,
     subtitle: String? = null,
     modifier: Modifier = Modifier,
+    style: AppSectionHeaderStyle = AppSectionHeaderStyle.Standard,
     trailing: (@Composable () -> Unit)? = null
 ) {
     val stackTrailing = trailing != null && shouldStackHeader(LocalDensity.current.fontScale)
@@ -261,7 +310,7 @@ fun AppSectionHeader(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SectionHeaderTitles(title = title, subtitle = subtitle, modifier = Modifier.fillMaxWidth())
+            SectionHeaderTitles(title = title, subtitle = subtitle, style = style, modifier = Modifier.fillMaxWidth())
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterEnd
@@ -275,7 +324,7 @@ fun AppSectionHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SectionHeaderTitles(title = title, subtitle = subtitle, modifier = Modifier.weight(1f))
+            SectionHeaderTitles(title = title, subtitle = subtitle, style = style, modifier = Modifier.weight(1f))
             if (trailing != null) {
                 Box(contentAlignment = Alignment.CenterEnd) {
                     trailing()
@@ -289,21 +338,23 @@ fun AppSectionHeader(
 private fun SectionHeaderTitles(
     title: String,
     subtitle: String?,
+    style: AppSectionHeaderStyle,
     modifier: Modifier = Modifier
 ) {
+    val isSheetSubordinate = style == AppSectionHeaderStyle.SheetSubordinate
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+        verticalArrangement = Arrangement.spacedBy(if (isSheetSubordinate) AppTheme.Space.xs else 2.dp)
     ) {
         Text(
             text = title,
-            style = AppTheme.AppTypography.cardTitle,
+            style = if (isSheetSubordinate) AppTheme.AppTypography.songTitle else AppTheme.AppTypography.cardTitle,
             color = MaterialTheme.colorScheme.onSurface
         )
         if (!subtitle.isNullOrEmpty()) {
             Text(
                 text = subtitle,
-                style = AppTheme.AppTypography.caption,
+                style = if (isSheetSubordinate) AppTheme.AppTypography.bodySecondary else AppTheme.AppTypography.caption,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
@@ -311,7 +362,7 @@ private fun SectionHeaderTitles(
 }
 
 /**
- * Titled content / data card combining [AppCard] with an internal bold [AppSectionHeader].
+ * Titled content / data card combining [AppCard] with an internal [AppSectionHeader].
  */
 @Composable
 fun AppSectionCard(
@@ -320,19 +371,22 @@ fun AppSectionCard(
     modifier: Modifier = Modifier,
     padding: Dp = AppTheme.cardPadding,
     trailing: (@Composable () -> Unit)? = null,
+    headerStyle: AppSectionHeaderStyle = AppSectionHeaderStyle.Standard,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    val headerSpacing = if (headerStyle == AppSectionHeaderStyle.SheetSubordinate) AppTheme.Space.l else 14.dp
     AppCard(
         modifier = modifier,
         padding = padding
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(headerSpacing)
         ) {
             AppSectionHeader(
                 title = title,
                 subtitle = subtitle,
+                style = headerStyle,
                 trailing = trailing
             )
             content()

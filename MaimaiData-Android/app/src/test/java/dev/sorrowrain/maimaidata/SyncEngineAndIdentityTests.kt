@@ -10,9 +10,14 @@ import dev.sorrowrain.maimaidata.models.DivingFishUploadRecordDTO
 import dev.sorrowrain.maimaidata.models.LXNSBinding
 import dev.sorrowrain.maimaidata.models.LXNSPlayer
 import dev.sorrowrain.maimaidata.models.LXNSConfiguration
+import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSUploadScoreDTO
+import dev.sorrowrain.maimaidata.models.LXNSUploadScoresRequest
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
+import dev.sorrowrain.maimaidata.models.archiveLink
+import dev.sorrowrain.maimaidata.models.confirmingLXNSPlayer
+import dev.sorrowrain.maimaidata.models.recordBindingChange
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.ScoreAuthMethod
 import dev.sorrowrain.maimaidata.models.ScoreProfile
@@ -40,6 +45,7 @@ import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.CrashReportStore
 import dev.sorrowrain.maimaidata.models.AppReleaseInfo
 import dev.sorrowrain.maimaidata.services.AccountCredentialStore
+import dev.sorrowrain.maimaidata.services.LXNSCatalogConverter
 import dev.sorrowrain.maimaidata.services.MaimaiAPI
 import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.services.ScoreSyncEngine
@@ -48,6 +54,7 @@ import dev.sorrowrain.maimaidata.services.SongFilter
 import dev.sorrowrain.maimaidata.services.SyncDiagnostics
 import dev.sorrowrain.maimaidata.services.ArchiveObservation
 import dev.sorrowrain.maimaidata.services.RecordRepository
+import dev.sorrowrain.maimaidata.services.SourceSample
 import dev.sorrowrain.maimaidata.services.SyncGenerations
 import dev.sorrowrain.maimaidata.services.SyncServiceConfig
 import dev.sorrowrain.maimaidata.services.recordSyncFailureMessage
@@ -62,6 +69,7 @@ import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -684,6 +692,74 @@ class SyncEngineAndIdentityTests {
         assertEquals(bundle.cnRatingSnapshot.expected.cnRating + 3, snapshot.cnRating)
         assertEquals(bundle.cnRatingSnapshot.expected.b35Rating + 2, snapshot.b35Rating)
         assertEquals(bundle.cnRatingSnapshot.expected.b15Rating + 1, snapshot.b15Rating)
+    }
+
+    @Test
+    fun testDivingFishKeepsCatalogConfirmedIdeographicSpace() {
+        val space = "\u3000"
+        val normal = loadVectors().songs.first { it.numericId == 10008 }
+        val songs = mapOf(11422 to normal.copy(id = "11422", title = space), 10008 to normal)
+        fun score(id: Int, achievement: Double, title: String) =
+            ProberRecord(achievements = achievement, ds = 13.0, levelIndex = 3, songId = id, title = title, type = "DX")
+        val local = listOf(score(11422, 99.0, "Fallback"))
+        val cloud = listOf(score(11422, 98.0, space))
+        assertFalse(ScoreSyncEngine.needsDivingFishTitleMap(local, cloud, songs))
+        for (remote in listOf(emptyList(), cloud)) {
+            val uploads = ScoreSyncEngine.buildDivingFishWriteback(local, remote, emptyMap(), songs, mapOf(11422 to space)).uploads
+            assertEquals(listOf(space), uploads.map { it.title })
+        }
+        val other = listOf(score(10008, 99.0, "Fallback"))
+        val blank = listOf(score(10008, 98.0, space))
+        assertTrue(ScoreSyncEngine.needsDivingFishTitleMap(other, blank, songs))
+        val result = ScoreSyncEngine.buildDivingFishWriteback(other, blank, songs, songs, mapOf(10008 to "  \n"))
+        assertEquals(listOf(normal.title), result.uploads.map { it.title })
+    }
+
+    @Test
+    fun testMergedStandardAndDXWritebackAfterArchiveReopen() {
+        val directory = Files.createTempDirectory("maimai_merged_writeback").toFile()
+        try {
+            val songs = loadVectors().songs.associateBy { it.numericId }
+            val player = PlayerIdentity()
+            val dfBody = """
+            {"records":[
+              {"song_id":8,"type":"SD","level_index":3,"title":"Track","achievements":99.4321,"dxScore":1250,"fc":"fcp","fs":"fsd"},
+              {"song_id":10008,"type":"DX","level_index":3,"title":"Track","achievements":100.1234,"dx_score":2345,"fc":"fc","fs":"fsdp"}
+            ]}
+            """
+            val lxBody = """
+            {"success":true,"code":200,"data":[
+              {"id":8,"type":"dx","level_index":3,"achievements":100.1234,"dx_score":0,"fc":"ap","fs":null},
+              {"id":8,"type":"standard","level_index":3,"achievements":99.4322,"dx_score":1250,"fc":"fcp","fs":"fsd"}
+            ]}
+            """
+            val df = MaimaiAPI.decodeDivingFishRecords(200, dfBody.encodeToByteArray())
+            val lx = MaimaiAPI.decodeLXNSData<List<LXNSScore>>(200, lxBody.encodeToByteArray())
+            val lxRecords = LXNSCatalogConverter.convertScores(lx, songs)
+            val merged = ScoreSyncEngine.mergeQuickSync(ScoreSyncEngine.applyFullSync(df.records), lxRecords)
+            RecordRepository(directory, ::TestArchiveDatabase).save(merged, player, SyncGenerations().capture(player.id),
+                SyncMode.LXNS, 500, listOf(SourceSample.lxns(null, lx).observation(player),
+                                         SourceSample.divingFish(df).observation(player)), songs)
+
+            // Only the SD achievement improved by 0.0001. DX combines LXNS FC with Diving-Fish FS and DX score.
+            val saved = RecordRepository(directory, ::TestArchiveDatabase).load(player)
+            assertEquals(listOf(8, 10008), saved.map { it.songId })
+            val dfUploads = ScoreSyncEngine.buildDivingFishWriteback(saved, df.records, songs, songs).uploads
+            val lxUploads = ScoreSyncEngine.buildLXNSWriteback(saved, lxRecords, songs).uploads
+            val expectedDF = """
+            [{"title":"Track","type":"SD","level_index":3,"achievements":99.4322,"dxScore":1250,"fc":"fcp","fs":"fsd"},
+             {"title":"Track","type":"DX","level_index":3,"achievements":100.1234,"dxScore":2345,"fc":"ap","fs":"fsdp"}]
+            """
+            val expectedLX = """
+            {"scores":[{"id":8,"type":"dx","level_index":3,"achievements":100.1234,"dx_score":2345,"fc":"ap","fs":"fsdp"}]}
+            """
+            val json = MaimaiAPI.json
+            val lxRequest = LXNSUploadScoresRequest(lxUploads)
+            assertEquals(json.parseToJsonElement(expectedDF), json.parseToJsonElement(json.encodeToString(dfUploads)))
+            assertEquals(json.parseToJsonElement(expectedLX), json.parseToJsonElement(json.encodeToString(lxRequest)))
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test
@@ -1412,6 +1488,68 @@ class SyncEngineAndIdentityTests {
         assertEquals("player_icon_42", CoverImageManager.playerIconCacheKey(42))
         assertFalse(CoverImageManager.playerIconCacheKey(42) == "jacket_42")
         assertEquals("https://assets2.lxns.net/maimai/icon/42.png", CoverImageManager.playerIconUrl(42))
+    }
+
+    @Test
+    fun testLXNSReauthorizationChecksPlayerEvenAfterUnbinding() {
+        val channel = SyncChannelKind.LXNS
+        val binding = LXNSBinding(ScoreAuthMethod.LXNS_OAUTH, "oidc_synthetic", "A", 101L, true, 1L)
+        val first = PlayerIdentity(lxns = binding).recordBindingChange(channel, null)
+        val removed = first.copy(lxns = null).recordBindingChange(channel, first)
+        val restored = Json.decodeFromString<PlayerIdentity>(Json.encodeToString(removed))
+        // Older OAuth reauthorization could clear the live code while retaining the proof.
+        val cleared = first.copy(lxns = binding.copy(friendCode = null))
+        for (code in listOf(null, 0L, -1L, 202L)) {
+            for (old in listOf(first, restored, cleared)) {
+                val candidate = old.copy(lxns = binding.copy(friendCode = code))
+                assertThrows(MaimaiAPIException.InvalidPayload::class.java) { candidate.recordBindingChange(channel, old) }
+            }
+            assertThrows(MaimaiAPIException.InvalidPayload::class.java) { cleared.confirmingLXNSPlayer(code) }
+            assertThrows(MaimaiAPIException.InvalidPayload::class.java) { cleared.confirmingLXNSPlayer(code, forUpload = true) }
+        }
+        val stale = first.copy(lxns = binding.copy(friendCode = 202L))
+        assertThrows(MaimaiAPIException.InvalidPayload::class.java) { stale.confirmingLXNSPlayer(202L) }
+        val matching = binding.copy(authMethod = ScoreAuthMethod.LXNS_PERSONAL_TOKEN, accountKey = "fc_101")
+        val rebound = restored.copy(lxns = matching).recordBindingChange(channel, restored)
+        assertEquals(first.archiveLink(channel).id, rebound.archiveLink(channel).id)
+        assertEquals(3L, rebound.archiveLink(channel).version)
+        assertEquals(rebound, rebound.confirmingLXNSPlayer(101L, forUpload = true))
+    }
+
+    @Test
+    fun testLXNSFirstConfirmedPlayerPinsWithoutChangingScopeOrGeneration() {
+        val channel = SyncChannelKind.LXNS
+        val binding = LXNSBinding(ScoreAuthMethod.LXNS_OAUTH, "oidc_synthetic", "A", null, false, 1L)
+        val legacy = PlayerIdentity(lxns = binding)
+        for (original in listOf(legacy, legacy.recordBindingChange(channel, null))) {
+            assertEquals(original, original.confirmingLXNSPlayer(null))
+            assertThrows(MaimaiAPIException.InvalidPayload::class.java) { original.confirmingLXNSPlayer(0L, forUpload = true) }
+            val confirmed = original.confirmingLXNSPlayer(101L)
+            assertEquals(binding.copy(friendCode = 101L), confirmed.lxns)
+            assertEquals(original.archiveLink(channel).version, confirmed.archiveLink(channel).version)
+            assertEquals(original.archiveLink(channel).id, confirmed.archiveLink(channel).id)
+            assertTrue(confirmed.archiveLink(channel).friendProof != null)
+            assertEquals(confirmed, confirmed.confirmingLXNSPlayer(101L))
+            assertThrows(MaimaiAPIException.InvalidPayload::class.java) { confirmed.confirmingLXNSPlayer(202L, forUpload = true) }
+        }
+        val keyOnly = legacy.copy(lxns = binding.copy(accountKey = "fc_101", authMethod = ScoreAuthMethod.LXNS_PERSONAL_TOKEN))
+        assertThrows(MaimaiAPIException.InvalidPayload::class.java) { keyOnly.confirmingLXNSPlayer(null) }
+        assertThrows(MaimaiAPIException.InvalidPayload::class.java) { keyOnly.confirmingLXNSPlayer(202L) }
+        assertEquals(101L, keyOnly.confirmingLXNSPlayer(101L).lxns?.friendCode)
+    }
+
+    @Test
+    fun testLXNSNonPositiveFriendCodesNeverMatchDifferentPersonalTokens() {
+        val first = LXNSBinding.personalTokenAccountKey("synthetic-a", null)
+        assertTrue(first.startsWith("lxns_pt_"))
+        assertEquals(first, LXNSBinding.personalTokenAccountKey("synthetic-a", 0L))
+        assertEquals(first, LXNSBinding.personalTokenAccountKey("synthetic-a", -1L))
+        assertFalse(first == LXNSBinding.personalTokenAccountKey("synthetic-b", 0L))
+        assertEquals("fc_101", LXNSBinding.personalTokenAccountKey("synthetic-b", 101L))
+        val invalid = LXNSBinding(ScoreAuthMethod.LXNS_PERSONAL_TOKEN, "fc_0", "A", 0L, true, 1L)
+        assertThrows(MaimaiAPIException.InvalidPayload::class.java) {
+            PlayerIdentity(lxns = invalid).recordBindingChange(SyncChannelKind.LXNS, null)
+        }
     }
 
 }

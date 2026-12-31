@@ -217,6 +217,15 @@ data class LXNSBinding(
     val frameId: Int? = null,
     val star: Int? = null
 ) {
+    companion object {
+        fun personalTokenAccountKey(token: String, friendCode: Long?): String =
+            friendCode?.takeIf { it > 0 }?.let { "fc_$it" } ?: "lxns_pt_${token.sha256Hex().take(16)}"
+    }
+
+    // Some legacy bindings carry the friend code only in the account key.
+    internal val accountFriendCode: Long?
+        get() = if (accountKey.startsWith("fc_")) accountKey.drop(3).toLongOrNull()?.takeIf { it > 0 } else null
+
     /**
      * Applies a freshly fetched LXNS decoration (returns the updated copy).
      * Absent fields retain the current values; a new trophy id replaces the
@@ -728,24 +737,60 @@ private val SyncChannelKind.archiveKey: String get() = when (this) {
 fun PlayerIdentity.archiveLink(channel: SyncChannelKind): ArchiveLink =
     archiveLinks[channel.archiveKey] ?: ArchiveLink(id, 0, null, null)
 
+private fun PlayerIdentity.archiveProof(channel: SyncChannelKind, value: String?): String? =
+    value?.takeIf { it.isNotEmpty() }?.let { "$id|${channel.archiveKey}|$it".sha256Hex() }
+
+private fun PlayerIdentity.friendProof(code: Long?): String? =
+    archiveProof(SyncChannelKind.LXNS, code?.takeIf { it > 0 }?.let { "fc_$it" })
+
+// An OAuth subject identifies the login, not necessarily the same game player.
+private fun PlayerIdentity.verifiedLXNSFriendCode(reported: Long?, forUpload: Boolean = false): Long? {
+    val actual = reported?.takeIf { it > 0 }
+    val saved = archiveLink(SyncChannelKind.LXNS).friendProof
+    val known = listOfNotNull(lxns?.friendCode?.takeIf { it > 0 }, lxns?.accountFriendCode)
+    if (actual == null && (forUpload || saved != null || known.isNotEmpty())) {
+        throw MaimaiAPIException.InvalidPayload("落雪未返回有效好友码，无法确认玩家身份，请稍后重试")
+    }
+    if (known.any { it != actual } || (saved != null && saved != friendProof(actual))) {
+        throw MaimaiAPIException.InvalidPayload("落雪玩家与档案不一致，请通过「添加档案」绑定新玩家")
+    }
+    return actual
+}
+
+// Pin the first confirmed player before merging or uploading, without changing the binding generation.
+internal fun PlayerIdentity.confirmingLXNSPlayer(reported: Long?, forUpload: Boolean = false): PlayerIdentity {
+    val binding = lxns ?: throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
+    val actual = verifiedLXNSFriendCode(reported, forUpload) ?: return this
+    val channel = SyncChannelKind.LXNS
+    val link = archiveLink(channel)
+    if (binding.friendCode == actual && link.friendProof != null) return this
+    return copy(
+        lxns = binding.copy(friendCode = actual),
+        archiveLinks = archiveLinks + (channel.archiveKey to link.copy(friendProof = friendProof(actual)))
+    )
+}
+
 fun PlayerIdentity.recordBindingChange(channel: SyncChannelKind, previous: PlayerIdentity?): PlayerIdentity {
     val key = channel.archiveKey
-    fun proof(value: String?) = value?.takeIf { it.isNotEmpty() }?.let { "$id|$key|$it".sha256Hex() }
-    fun friendOf(identity: PlayerIdentity?) = if (channel == SyncChannelKind.LXNS) {
-        proof(identity?.lxns?.friendCode?.takeIf { it > 0L }?.let { "fc_$it" })
-    } else null
     val existing = previous?.archiveLink(channel)
     val oldKey = previous?.bindingKey(channel)
-    val previousProof = proof(oldKey) ?: existing?.accountProof
-    val previousFriend = friendOf(previous) ?: existing?.friendProof
-    val nextFriend = friendOf(this)
-    val nextProof = proof(bindingKey(channel))
-    if (nextProof != null && previousProof != null) {
-        val sameFriend = previousFriend != null && previousFriend == nextFriend
-        if ((nextProof != previousProof && !sameFriend) ||
-            (nextFriend != null && previousFriend != null && !sameFriend)) {
-            throw MaimaiAPIException.Unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
+    val previousProof = archiveProof(channel, oldKey) ?: existing?.accountProof
+    val oldBinding = if (channel == SyncChannelKind.LXNS) previous?.lxns else null
+    val newBinding = if (channel == SyncChannelKind.LXNS) lxns else null
+    val oldCode = oldBinding?.friendCode?.takeIf { it > 0 } ?: oldBinding?.accountFriendCode
+    val previousFriend = existing?.friendProof ?: friendProof(oldCode)
+    val nextFriend = friendProof(newBinding?.friendCode)
+    if (newBinding != null) {
+        previous?.verifiedLXNSFriendCode(newBinding.friendCode)
+        if (newBinding.accountKey.startsWith("fc_") &&
+            (newBinding.accountFriendCode == null || newBinding.accountFriendCode != newBinding.friendCode)) {
+            throw MaimaiAPIException.InvalidPayload("落雪好友码与账号不匹配，请重新绑定")
         }
+    }
+    val nextProof = archiveProof(channel, bindingKey(channel))
+    if (nextProof != null && previousProof != null && nextProof != previousProof &&
+        (previousFriend == null || previousFriend != nextFriend)) {
+        throw MaimaiAPIException.Unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
     }
     if ((existing?.version ?: 0L) !in 0L until Long.MAX_VALUE) {
         throw MaimaiAPIException.Unauthorized("档案绑定版本异常，已保留原数据")

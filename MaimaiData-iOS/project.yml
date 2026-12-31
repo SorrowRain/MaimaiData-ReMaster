@@ -32,8 +32,8 @@ settings:
     DEVELOPMENT_TEAM: D5F492VR43
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.10"
-    MARKETING_VERSION: "1.2.5"
-    CURRENT_PROJECT_VERSION: "13"
+    MARKETING_VERSION: "1.3.0"
+    CURRENT_PROJECT_VERSION: "14"
     # Neither target defines App Intents or shortcuts.
     LM_SKIP_METADATA_EXTRACTION: true
 

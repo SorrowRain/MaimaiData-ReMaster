@@ -69,12 +69,17 @@ fun RatingCalculatorScreen(
     var preferredDecPart by rememberSaveable { mutableIntStateOf(8) }
     var customAchiInput by rememberSaveable { mutableStateOf("") }
 
-    // Target total rating reverse state
+    // The draft may have changed since the last calculation.
     var targetRatingInput by rememberSaveable { mutableStateOf("15000") }
-    var targetRows by remember {
-        mutableStateOf(RatingCalculator.reverseCalculate(targetTotalRating = 15000))
+    var submittedTarget by rememberSaveable { mutableIntStateOf(15000) }
+    val targetRows = remember(submittedTarget) {
+        RatingCalculator.reverseCalculate(targetTotalRating = submittedTarget)
     }
-    var targetError by remember { mutableStateOf<String?>(null) }
+    val targetError = when {
+        submittedTarget <= 0 -> "请输入大于 0 的目标 Rating"
+        targetRows.isEmpty() -> "当前目标无法生成达成率建议，请检查数值范围"
+        else -> null
+    }
 
     val clampedIntPart = intPart.coerceIn(MaimaiConstants.MIN_LEVEL_INTEGER, MaimaiConstants.MAX_LEVEL_INTEGER)
     val effectiveDecPart = MaimaiConstants.effectiveDecimalDigit(clampedIntPart, preferredDecPart)
@@ -104,14 +109,7 @@ fun RatingCalculatorScreen(
 
     fun runReverseCalculation() {
         focusManager.clearFocus()
-        val target = targetRatingInput.trim().toIntOrNull() ?: 0
-        val rows = RatingCalculator.reverseCalculate(targetTotalRating = target)
-        targetRows = rows
-        targetError = when {
-            target <= 0 -> "请输入大于 0 的目标 Rating"
-            rows.isEmpty() -> "当前目标无法生成达成率建议，请检查数值范围"
-            else -> null
-        }
+        submittedTarget = targetRatingInput.trim().toIntOrNull() ?: 0
     }
 
     AppPageBackground {
@@ -288,7 +286,7 @@ fun RatingCalculatorScreen(
                                         modifier = Modifier.size(15.dp)
                                     )
                                     Text(
-                                        text = targetError.orEmpty(),
+                                        text = targetError,
                                         style = AppTheme.AppTypography.caption,
                                         color = AppTheme.destructiveText
                                     )

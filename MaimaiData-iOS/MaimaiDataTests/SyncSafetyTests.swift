@@ -73,20 +73,83 @@ final class SyncSafetyTests: XCTestCase {
             let history = directory.appendingPathComponent("history_identity_\(id).jsonl")
             let foreign = SyncHistoryEntry(identityId: UUID().uuidString, timestampEpochMs: 1, syncMode: .full,
                 cnRating: 1, b35Rating: 1, b15Rating: 0, recordCount: 1, playedSongsCount: 1, isBadgeBaseline: true)
+            let local = SyncHistoryEntry(identityId: id, timestampEpochMs: 1, syncMode: .full,
+                cnRating: 2, b35Rating: 2, b15Rating: 0, recordCount: 1, playedSongsCount: 1, isBadgeBaseline: true)
+            let lines = try JSONEncoder().encode(local) + Data([10]) + JSONEncoder().encode(foreign)
             let primary = Data("[".utf8) + (try JSONEncoder().encode(score())) + Data(",{},null]".utf8)
             let spare = try JSONEncoder().encode([score(2)])
             try primary.write(to: file)
             try spare.write(to: backup)
             try Data("[broken".utf8).write(to: quarantine)
-            try JSONEncoder().encode(foreign).write(to: history)
+            try lines.write(to: history)
             XCTAssertThrowsError(try store.load(PlayerIdentity(id: id))) { XCTAssertEqual($0 as? RecordRepository.Failure, .foreignHistory) }
+            XCTAssertEqual(try Data(contentsOf: history), lines)
+            let root = directory.appendingPathComponent("ScoreArchives")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(id + ".sqlite").path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent(id + ".ready").path))
+            let staging = root.appendingPathComponent(id + ".import")
+            XCTAssertEqual(try ArchiveDatabase(staging, create: false).scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='batches'"), "0")
             XCTAssertEqual(try Data(contentsOf: file), primary)
             XCTAssertEqual(try Data(contentsOf: backup), spare)
             XCTAssertTrue(FileManager.default.fileExists(atPath: quarantine.path))
-            try FileManager.default.removeItem(at: history)
-            XCTAssertEqual(try store.load(PlayerIdentity(id: id)).map(\.songId), [1, 2])
+            try JSONEncoder().encode(local).write(to: history)
+            try Data("torn".utf8).write(to: staging)
+            try Data("torn".utf8).write(to: root.appendingPathComponent(id + ".import-journal"))
+            let reopened = RecordRepository(directoryURL: directory)
+            XCTAssertEqual(try reopened.load(PlayerIdentity(id: id)).map(\.songId), [1, 2])
+            XCTAssertEqual(try reopened.loadHistory(for: PlayerIdentity(id: id)), [local])
             XCTAssertTrue([file, backup, quarantine].allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
             XCTAssertEqual(try database(directory).scalar("SELECT COUNT(*) FROM observations"), "0")
+        }
+    }
+
+    func testEmptyPrimaryRetainsBackupOnlyAsVariant() throws {
+        try withDirectory { directory in
+            let player = PlayerIdentity(id: id)
+            let primary = directory.appendingPathComponent("records_identity_\(id).json")
+            let backup = primary.appendingPathExtension("bak")
+            try Data("[]".utf8).write(to: primary)
+            try JSONEncoder().encode([score(2)]).write(to: backup)
+            try Data("[broken".utf8).write(to: primary.appendingPathExtension("corrupt.1"))
+            for _ in 0..<2 {
+                XCTAssertTrue(try RecordRepository(directoryURL: directory).load(player).isEmpty)
+            }
+            let db = try database(directory)
+            let variant = try XCTUnwrap(db.scalar("SELECT payload FROM legacy_variants WHERE name=?", [backup.lastPathComponent]))
+            XCTAssertEqual(try JSONDecoder().decode(ProberRecord.self, from: Data(variant.utf8)), score(2))
+            XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM display_scores"), "0")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
+        }
+    }
+
+    func testLegacyPrimaryWinsWithoutFollowingAnotherOwnersFile() throws {
+        try withDirectory { directory in
+            let files = FileManager.default
+            let store = RecordRepository(directoryURL: directory)
+            let other = PlayerIdentity()
+            let otherFile = directory.appendingPathComponent("records_identity_\(other.id).json")
+            let old = directory.appendingPathComponent("records_identity_\(id).json")
+            let backup = old.appendingPathExtension("bak")
+            let pending = old.appendingPathExtension(UUID().uuidString.lowercased() + ".tmp")
+            let foreign = try JSONEncoder().encode([score(3)])
+            try foreign.write(to: otherFile)
+            try files.createSymbolicLink(at: old, withDestinationURL: otherFile)
+            XCTAssertThrowsError(try store.load(PlayerIdentity(id: id)))
+            XCTAssertEqual(try Data(contentsOf: otherFile), foreign)
+            try files.removeItem(at: old)
+            // 1.2.5 wrote camel-case dxScore. An uncommitted Android temporary file is not a backup.
+            let primary = #"[{"song_id":1,"level_index":3,"achievements":99.25,"dxScore":1777,"title":"Track","type":"SD"}]"#
+            try Data(primary.utf8).write(to: old)
+            try JSONEncoder().encode([score(2)]).write(to: backup)
+            try foreign.write(to: pending)
+            let records = try store.load(PlayerIdentity(id: id))
+            XCTAssertEqual(records.map(\.songId), [1])
+            XCTAssertEqual(records.first?.dxScore, 1777)
+            let db = try database(directory)
+            XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM legacy_variants WHERE name=?", [backup.lastPathComponent]), "1")
+            XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM legacy_files"), "2")
+            XCTAssertTrue([old, backup, pending].allSatisfy { !files.fileExists(atPath: $0.path) })
+            XCTAssertEqual(try store.load(other).map(\.songId), [3])
         }
     }
 
@@ -123,12 +186,23 @@ final class SyncSafetyTests: XCTestCase {
         try withDirectory { directory in
             let file = directory.appendingPathComponent("records_profile_\(id).json")
             try Data("[{},null]".utf8).write(to: file)
+            try Data("[]".utf8).write(to: file.appendingPathExtension("bak"))
             let store = RecordRepository(directoryURL: directory)
             for _ in 0..<2 {
                 XCTAssertThrowsError(try store.load(PlayerIdentity(id: id))) { XCTAssertEqual($0 as? RecordRepository.Failure, .corrupt) }
                 XCTAssertThrowsError(try save(store, [score()]))
             }
             XCTAssertThrowsError(try save(store, [], full: true))
+            // The replacement failed after the first display score and source rows were written.
+            XCTAssertThrowsError(try save(store, [score(), score()], full: true)) {
+                XCTAssertEqual($0 as? RecordRepository.Failure, .invalidBatch)
+            }
+            XCTAssertEqual(try Data(contentsOf: file), Data("[{},null]".utf8))
+            XCTAssertEqual(try database(directory).rows("SELECT current_count,cleanup_pending FROM archive"), [["-1", "1"]])
+            for table in ["display_scores", "observations", "chart_versions", "profile_fields", "batches"] {
+                XCTAssertEqual(try database(directory).scalar("SELECT COUNT(*) FROM " + table), "0")
+            }
+            XCTAssertThrowsError(try save(RecordRepository(directoryURL: directory), [score(2)]))
             try save(store, [score()], full: true)
             XCTAssertEqual(try store.load(PlayerIdentity(id: id)).first?.fs, "fsd")
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
@@ -195,6 +269,40 @@ final class SyncSafetyTests: XCTestCase {
         }
     }
 
+    func testSQLiteFullRollsBackBatchAndRetryCommitsOnce() throws {
+        try withDirectory { directory in
+            let player = PlayerIdentity(id: id)
+            let ticket = SyncGenerations().capture(id)
+            try save(RecordRepository(directoryURL: directory), [score()])
+            do {
+                let db = try database(directory)
+                let pages = try XCTUnwrap(db.scalar("PRAGMA page_count"))
+                XCTAssertEqual(try db.scalar("PRAGMA max_page_count=" + pages), pages)
+                // Restrict only this connection. The next growth forces SQLITE_FULL.
+                XCTAssertThrowsError(try db.transaction(ticket: ticket, owner: id) { session in
+                    let seq = try SyncHistoryStore.insert(session, batch: ticket.batchId, mode: .full, time: 7, records: [score(2)])
+                    try session.run("UPDATE display_scores SET end_seq=?", [seq])
+                    try RecordRepository.insertScore(score(2), seq: seq, db: session)
+                    try session.run("UPDATE chart_versions SET play_count=99")
+                    try session.run("UPDATE display_scores SET title=zeroblob(1048576) WHERE end_seq IS NULL")
+                }) { error in
+                    XCTAssertTrue(String(describing: error).lowercased().contains("full"), "\(error)")
+                }
+                XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM batches"), "1")
+                XCTAssertEqual(try db.scalar("SELECT play_count FROM chart_versions"), "12")
+                XCTAssertEqual(try db.scalar("SELECT COUNT(*) FROM display_scores"), "1")
+            }
+            let reopened = RecordRepository(directoryURL: directory)
+            XCTAssertEqual(try reopened.load(player), [score()])
+            for _ in 0..<2 {
+                try reopened.save([score(2)], for: player, ticket: ticket, mode: .full, time: 7,
+                                  observations: [observation(99)], songs: [:])
+            }
+            XCTAssertEqual(try reopened.load(player), [score(2)])
+            XCTAssertEqual(try database(directory).rows("SELECT COUNT(*),SUM(baseline) FROM batches"), [["2", "1"]])
+        }
+    }
+
     func testCutoverRecoveryNeverFallsBackToStaleJSON() throws {
         try withDirectory { directory in
             let store = RecordRepository(directoryURL: directory)
@@ -215,6 +323,96 @@ final class SyncSafetyTests: XCTestCase {
             XCTAssertThrowsError(try save(store, [score(3)], full: true))
             XCTAssertThrowsError(try store.load(PlayerIdentity(id: id)))
             XCTAssertTrue(FileManager.default.fileExists(atPath: old.path))
+        }
+    }
+
+    func testCutoverRechecksHistoryAndScoresBeforeRetryingCleanup() throws {
+        try withDirectory { directory in
+            let files = FileManager.default
+            let player = PlayerIdentity(id: id)
+            let old = directory.appendingPathComponent("records_identity_\(id).json")
+            let history = directory.appendingPathComponent("history_identity_\(id).jsonl")
+            let scores = try JSONEncoder().encode([score()])
+            let entry = SyncHistoryEntry(identityId: id, timestampEpochMs: 12, syncMode: .full, cnRating: 9,
+                                         b35Rating: 9, b15Rating: 0, recordCount: 1, playedSongsCount: 1, isBadgeBaseline: true)
+            let line = try JSONEncoder().encode(entry)
+            let ready = directory.appendingPathComponent("ScoreArchives/\(id).ready")
+            func reopen() -> RecordRepository { RecordRepository(directoryURL: directory) }
+            try scores.write(to: old)
+            try line.write(to: history)
+            XCTAssertEqual(try reopen().loadHistory(for: player), [entry])
+            let token = try Data(contentsOf: ready)
+            // After rename, before the marker. SQLite quick_check alone cannot detect a lost baseline.
+            try scores.write(to: old)
+            try line.write(to: history)
+            try database(directory).run("UPDATE archive SET cleanup_pending=1")
+            try files.removeItem(at: ready)
+            try database(directory).run("UPDATE batches SET baseline=0")
+            XCTAssertThrowsError(try reopen().load(player))
+            XCTAssertFalse(files.fileExists(atPath: ready.path))
+            try database(directory).run("UPDATE batches SET baseline=1")
+            try Data("wrong generation".utf8).write(to: ready)
+            XCTAssertThrowsError(try reopen().load(player))
+            // After the marker, before retirement. A mismatched count cannot retire either file.
+            try token.write(to: ready)
+            try database(directory).run("UPDATE archive SET current_count=0")
+            XCTAssertThrowsError(try reopen().loadHistory(for: player))
+            XCTAssertEqual(try Data(contentsOf: old), scores)
+            XCTAssertEqual(try Data(contentsOf: history), line)
+            try database(directory).run("UPDATE archive SET current_count=1")
+            // Cleanup cannot remove a directory or its contents. A later sync remains authoritative.
+            try files.removeItem(at: old)
+            try files.createDirectory(at: old, withIntermediateDirectories: false)
+            let sentinel = old.appendingPathComponent("unrelated")
+            try scores.write(to: sentinel)
+            try save(reopen(), [score(2)])
+            XCTAssertEqual(try Data(contentsOf: sentinel), scores)
+            XCTAssertEqual(try database(directory).scalar("SELECT cleanup_pending FROM archive"), "1")
+            try files.removeItem(at: old)
+            XCTAssertEqual(try reopen().load(player), [score(2)])
+            XCTAssertEqual(try reopen().loadHistory(for: player), [entry])
+            XCTAssertEqual(try Data(contentsOf: ready), token)
+            XCTAssertFalse(files.fileExists(atPath: history.path))
+            XCTAssertEqual(try database(directory).scalar("SELECT cleanup_pending FROM archive"), "0")
+        }
+    }
+
+    func testDeletionFailureIsIsolatedAndOnlyValidMarkersCanResume() throws {
+        try withDirectory { directory in
+            let files = FileManager.default
+            let root = directory.appendingPathComponent("ScoreArchives")
+            let other = UUID().uuidString.lowercased()
+            let store = RecordRepository(directoryURL: directory)
+            try save(store, [score()])
+            try save(store, [score(2)], owner: other)
+            try store.planDeletion(id)
+            try store.planDeletion(other)
+            var attempted = Set<String>()
+            XCTAssertThrowsError(try store.recoverDeletions(identities: []) { attempted.insert($0); return false })
+            XCTAssertEqual(attempted, Set([id, other]))
+            let marker = root.appendingPathComponent(id + ".delete")
+            try Data(other.utf8).write(to: marker)
+            let survivor = PlayerIdentity(id: other.uppercased())
+            let reopened = RecordRepository(directoryURL: directory)
+            XCTAssertThrowsError(try reopened.recoverDeletions(identities: [survivor]) { _ in XCTFail("Unexpected deletion"); return true })
+            XCTAssertThrowsError(try reopened.load(PlayerIdentity(id: id)))
+            XCTAssertEqual(try reopened.load(survivor), [score(2)])
+            XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent(id + ".sqlite").path))
+            try Data(id.utf8).write(to: marker)
+            let blocked = directory.appendingPathComponent("records_identity_\(id).json")
+            try files.createDirectory(at: blocked, withIntermediateDirectories: false)
+            XCTAssertThrowsError(try reopened.recoverDeletions(identities: [survivor]) { $0 == self.id })
+            XCTAssertTrue(files.fileExists(atPath: marker.path))
+            try files.removeItem(at: blocked)
+            try reopened.recoverDeletions(identities: [survivor]) { $0 == self.id }
+            XCTAssertFalse(try files.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(id + ".") })
+            let reset = root.appendingPathComponent("reset")
+            try Data().write(to: reset)
+            XCTAssertThrowsError(try reopened.recoverDeletions(identities: []) { _ in true })
+            XCTAssertTrue(files.fileExists(atPath: root.appendingPathComponent(other + ".sqlite").path))
+            XCTAssertThrowsError(try reopened.reset { false })
+            try reopened.recoverDeletions(identities: [survivor]) { _ in false }
+            XCTAssertEqual(try reopened.load(survivor), [score(2)])
         }
     }
 
@@ -395,6 +593,83 @@ final class SyncSafetyTests: XCTestCase {
         XCTAssertNil(try AccountCredentialStore.decodeSecret(SelfHostedSecret.self, from: .notFound).value())
         XCTAssertThrowsError(try AccountCredentialStore.decodeSecret(SelfHostedSecret.self, from: .failed).value())
         XCTAssertThrowsError(try AccountCredentialStore.decodeSecret(SelfHostedSecret.self, from: .found(Data())).value())
+    }
+
+    func testV1CleanupRequiresAllCommittedOwnersAndReadableSecrets() throws {
+        typealias Store = AccountCredentialStore
+        let old = Store.LegacyV1(accounts: [SavedAccount(username: "A", password: "one")],
+                                 username: "B", password: "two", cookie: "session")
+        func account(_ name: String) -> PlayerIdentity {
+            PlayerIdentity(divingFish: DivingFishBinding(authMethod: .divingFishPassword, accountKey: name,
+                                                          username: name, nickname: "", boundAtEpochMs: 1))
+        }
+        let a = account("A"), b = account("B")
+        func snapshot(_ players: [PlayerIdentity], failed: Bool = false) -> Store.LoadedIdentities {
+            .init(identities: players, activeIdentityId: b.id, loadFailed: failed)
+        }
+        let committed = snapshot([a, b])
+        var slots = [a.id: DivingFishSecret(username: "A", password: "one", accountKey: "A"),
+                     b.id: DivingFishSecret(username: "B", password: "two", cookie: "session", accountKey: "B")]
+        XCTAssertTrue(try old.canRetire(committed) { slots[$0] })
+        func extra(_ name: String, _ password: String) -> Store.LegacyV1 {
+            Store.LegacyV1(accounts: old.accounts + [SavedAccount(username: name, password: password)],
+                           username: old.username, password: old.password, cookie: old.cookie)
+        }
+        XCTAssertTrue(try extra("A", "one").canRetire(committed) { slots[$0] })
+        XCTAssertFalse(try extra("A", "different").canRetire(committed) { slots[$0] })
+        XCTAssertFalse(try extra("B", "different").canRetire(committed) { slots[$0] })
+        let conflict = Store.LegacyV1(accounts: [SavedAccount(username: "B", password: "two")],
+                                      username: "B", password: "different", cookie: "session")
+        XCTAssertFalse(try conflict.canRetire(committed) { slots[$0] })
+        XCTAssertFalse(try old.canRetire(snapshot([a])) { slots[$0] })
+        XCTAssertFalse(try old.canRetire(snapshot([a, b, account("A")])) { slots[$0] })
+        XCTAssertFalse(try old.canRetire(snapshot([a, b], failed: true)) { _ in XCTFail("Partial metadata"); return nil })
+        XCTAssertThrowsError(try old.canRetire(committed) { _ in throw Store.StorageError.read })
+        slots[b.id]?.accountKey = "A"
+        XCTAssertFalse(try old.canRetire(committed) { slots[$0] })
+        slots[b.id] = DivingFishSecret(username: "B", password: "two", accountKey: "B")
+        XCTAssertFalse(try old.canRetire(committed) { slots[$0] })
+        slots[b.id] = nil
+        XCTAssertFalse(try old.canRetire(committed) { slots[$0] })
+    }
+
+    func testInterruptedUnbindOnlyRetiresItsOwnCommittedSlot() throws {
+        typealias Store = AccountCredentialStore
+        let binding = DivingFishBinding(authMethod: .divingFishPassword, accountKey: "A", username: "A",
+                                        nickname: "", boundAtEpochMs: 1)
+        let bound = PlayerIdentity(id: id, divingFish: binding)
+        var unbound = bound
+        unbound.divingFish = nil
+        try unbound.recordBindingChange(.divingFish, from: bound)
+        let data = try JSONEncoder().encode([unbound, PlayerIdentity(divingFish: binding)])
+        let snapshot = Store.identitySnapshot(from: data, activeID: id)
+        var deleted = 0
+        func remove(_ owner: String, _ channel: SyncChannelKind) -> Bool {
+            XCTAssertEqual(owner, id)
+            XCTAssertEqual(channel, .divingFish)
+            deleted += 1
+            return true
+        }
+        let slot = DivingFishSecret(username: "A", accountKey: "A")
+        let partial = Store.LoadedIdentities(identities: [unbound], activeIdentityId: id, loadFailed: true)
+        XCTAssertThrowsError(try Store.recoverUnbindings(partial, read: { _, _ in slot }, remove: remove))
+        var damaged = unbound
+        damaged.archiveLinks["divingFish"] = ArchiveLink(id: id, version: 2, accountProof: "torn", friendProof: nil)
+        let invalid = Store.LoadedIdentities(identities: [damaged], activeIdentityId: id, loadFailed: false)
+        try Store.recoverUnbindings(invalid, read: { _, _ in DivingFishSecret() }, remove: remove)
+        XCTAssertThrowsError(try Store.recoverUnbindings(snapshot, read: { _, _ in throw Store.StorageError.read }, remove: remove))
+        try Store.recoverUnbindings(snapshot, read: { _, _ in DivingFishSecret(accountKey: "B") }, remove: remove)
+        try Store.recoverUnbindings(snapshot, read: { _, _ in DivingFishSecret(username: "B") }, remove: remove)
+        XCTAssertThrowsError(try Store.recoverUnbindings(snapshot, read: { _, _ in slot }, remove: { _, _ in false }))
+        XCTAssertEqual(deleted, 0)
+        try Store.recoverUnbindings(snapshot, read: { _, _ in slot }, remove: remove)
+        try Store.recoverUnbindings(snapshot, read: { _, _ in nil }, remove: remove)
+        var rebound = unbound
+        rebound.divingFish = binding
+        try rebound.recordBindingChange(.divingFish, from: unbound)
+        let current = Store.LoadedIdentities(identities: [rebound], activeIdentityId: id, loadFailed: false)
+        try Store.recoverUnbindings(current, read: { _, _ in XCTFail("Still bound"); return slot }, remove: remove)
+        XCTAssertEqual(deleted, 1)
     }
 
     func testCredentialCommitOrdersWritesAndRollsBackMetadataFailure() throws {

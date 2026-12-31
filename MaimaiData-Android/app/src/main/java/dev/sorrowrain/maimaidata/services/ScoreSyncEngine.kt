@@ -231,7 +231,7 @@ object ScoreSyncEngine {
             val cloud = cloudByKey[recordMergeKey(local)]
             if (cloud != null && !isStrictlyBetter(local, cloud)) continue
 
-            val title = resolveDivingFishTitle(local, cloud, songsById, musicTitlesById)
+            val title = resolveDivingFishTitle(local, cloud, cnSongsById[local.songId], songsById, musicTitlesById)
             if (title.isEmpty()) continue
 
             val mergedAchi = maxOf(local.achievements, cloud?.achievements ?: 0.0)
@@ -280,7 +280,7 @@ object ScoreSyncEngine {
             if (local.isUtage || local.levelIndex !in 0..4) continue
             if (!isEligibleForCNProberUpload(local, cnSongsById)) continue
             val cloud = cloudByKey[recordMergeKey(local)] ?: return true
-            if (isStrictlyBetter(local, cloud) && cloud.title.trim().isEmpty()) {
+            if (isStrictlyBetter(local, cloud) && divingFishTitle(cloud.title, cnSongsById[local.songId]) == null) {
                 return true
             }
         }
@@ -545,7 +545,7 @@ object ScoreSyncEngine {
         return if (achievements >= 101.0) maxFC(lower, "app") else lower
     }
 
-    private fun mergePairBest(existing: ProberRecord, incoming: ProberRecord): ProberRecord {
+    internal fun mergePairBest(existing: ProberRecord, incoming: ProberRecord): ProberRecord {
         val bestAchi = maxOf(existing.achievements, incoming.achievements)
         val bestDx = maxOf(existing.dxScore, incoming.dxScore)
         val bestFC = normalizedBadgeWithAchievementFloor(
@@ -584,19 +584,23 @@ object ScoreSyncEngine {
     private fun withLocallyDerivedRate(record: ProberRecord): ProberRecord =
         record.copy(rate = LXNSCatalogConverter.fallbackRateString(record.achievements))
 
+    // U+3000 is an actual title. A blank field for another song must never match it.
+    private fun divingFishTitle(raw: String?, cnSong: SongData?): String? {
+        if (raw == "\u3000" && cnSong?.title == raw) return raw
+        return raw?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
     private fun resolveDivingFishTitle(
         local: ProberRecord,
         cloud: ProberRecord?,
+        cnSong: SongData?,
         songsById: Map<Int, SongData>,
         musicTitlesById: Map<Int, String>
-    ): String {
-        cloud?.title?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        musicTitlesById[local.songId]?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        songsById[local.songId]?.title?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
-        val localTitle = local.title.trim()
-        if (localTitle.isNotEmpty() && !localTitle.startsWith("Song #")) return localTitle
-        return ""
-    }
+    ): String = divingFishTitle(cloud?.title, cnSong)
+        ?: divingFishTitle(musicTitlesById[local.songId], cnSong)
+        ?: divingFishTitle(songsById[local.songId]?.title, cnSong)
+        ?: divingFishTitle(local.title, cnSong)?.takeUnless { it.startsWith("Song #") }
+        ?: ""
 
     private fun sortedDeterministically(records: List<ProberRecord>): List<ProberRecord> =
         records.sortedWith(compareBy<ProberRecord>({ it.songId }, { it.levelIndex }, { it.type }))

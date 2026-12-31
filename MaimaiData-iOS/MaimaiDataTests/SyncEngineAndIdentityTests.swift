@@ -640,6 +640,76 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(snapshot.b15Rating, bundle.cnRatingSnapshot.expected.b15Rating + 1)
     }
 
+    func testDivingFishKeepsCatalogConfirmedIdeographicSpace() throws {
+        let space = "\u{3000}"
+        let normal = try XCTUnwrap(loadVectors().songs.first { $0.numericId == 10008 })
+        let song = SongData(basicInfo: normal.basicInfo, charts: normal.charts, ds: normal.ds, oldDs: nil,
+                            id: "11422", level: normal.level, title: space, type: "DX")
+        let songs = [11422: song, 10008: normal]
+        func score(_ id: Int, _ achievement: Double, _ title: String) -> ProberRecord {
+            ProberRecord(achievements: achievement, ds: 13, levelIndex: 3, songId: id, title: title, type: "DX")
+        }
+        let local = [score(11422, 99, "Fallback")]
+        let cloud = [score(11422, 98, space)]
+        XCTAssertFalse(ScoreSyncEngine.needsDivingFishTitleMap(localRecords: local, cloudRecords: cloud, cnSongsById: songs))
+        for remote in [[], cloud] {
+            let uploads = ScoreSyncEngine.buildDivingFishWriteback(localRecords: local, cloudRecords: remote,
+                songsById: [:], cnSongsById: songs, musicTitlesById: [11422: space]).uploads
+            XCTAssertEqual(uploads.map(\.title), [space])
+        }
+        let other = [score(10008, 99, "Fallback")]
+        let blank = [score(10008, 98, space)]
+        XCTAssertTrue(ScoreSyncEngine.needsDivingFishTitleMap(localRecords: other, cloudRecords: blank, cnSongsById: songs))
+        XCTAssertEqual(ScoreSyncEngine.buildDivingFishWriteback(localRecords: other, cloudRecords: blank,
+            songsById: songs, cnSongsById: songs, musicTitlesById: [10008: "  \n"]).uploads.map(\.title), [normal.title])
+    }
+
+    func testMergedStandardAndDXWritebackAfterArchiveReopen() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let songs = Dictionary(uniqueKeysWithValues: try loadVectors().songs.map { ($0.numericId, $0) })
+        let player = PlayerIdentity()
+        let dfBody = """
+        {"records":[
+          {"song_id":8,"type":"SD","level_index":3,"title":"Track","achievements":99.4321,"dxScore":1250,"fc":"fcp","fs":"fsd"},
+          {"song_id":10008,"type":"DX","level_index":3,"title":"Track","achievements":100.1234,"dx_score":2345,"fc":"fc","fs":"fsdp"}
+        ]}
+        """
+        let lxBody = """
+        {"success":true,"code":200,"data":[
+          {"id":8,"type":"dx","level_index":3,"achievements":100.1234,"dx_score":0,"fc":"ap","fs":null},
+          {"id":8,"type":"standard","level_index":3,"achievements":99.4322,"dx_score":1250,"fc":"fcp","fs":"fsd"}
+        ]}
+        """
+        let df = try MaimaiAPI.decodeDivingFishRecords(status: 200, data: Data(dfBody.utf8))
+        let lx = try MaimaiAPI.decodeLXNSData([LXNSScore].self, status: 200, data: Data(lxBody.utf8))
+        let lxRecords = LXNSCatalogConverter.convertScores(lx, songsById: songs)
+        let merged = ScoreSyncEngine.mergeQuickSync(existing: ScoreSyncEngine.applyFullSync(incoming: df.records), incoming: lxRecords)
+        try RecordRepository(directoryURL: directory).save(merged, for: player, ticket: SyncGenerations().capture(player.id),
+            mode: .lxns, time: 500, observations: [SourceSample.lxns(nil, lx).observation(for: player),
+                                                 SourceSample.divingFish(df).observation(for: player)], songs: songs)
+
+        // Only the SD achievement improved by 0.0001. DX combines LXNS FC with Diving-Fish FS and DX score.
+        let saved = try RecordRepository(directoryURL: directory).load(player)
+        XCTAssertEqual(saved.map(\.songId), [8, 10008])
+        let dfUploads = ScoreSyncEngine.buildDivingFishWriteback(localRecords: saved, cloudRecords: df.records,
+                                                                songsById: songs, cnSongsById: songs).uploads
+        let lxUploads = ScoreSyncEngine.buildLXNSWriteback(localRecords: saved, cloudRecords: lxRecords, cnSongsById: songs).uploads
+        let expectedDF = """
+        [{"title":"Track","type":"SD","level_index":3,"achievements":99.4322,"dxScore":1250,"fc":"fcp","fs":"fsd"},
+         {"title":"Track","type":"DX","level_index":3,"achievements":100.1234,"dxScore":2345,"fc":"ap","fs":"fsdp"}]
+        """
+        let expectedLX = """
+        {"scores":[{"id":8,"type":"dx","level_index":3,"achievements":100.1234,"dx_score":2345,"fc":"ap","fs":"fsdp"}]}
+        """
+        let lxRequest = LXNSUploadScoresRequest(scores: lxUploads)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(dfUploads)) as? NSArray,
+                       try JSONSerialization.jsonObject(with: Data(expectedDF.utf8)) as? NSArray)
+        XCTAssertEqual(try JSONSerialization.jsonObject(with: JSONEncoder().encode(lxRequest)) as? NSDictionary,
+                       try JSONSerialization.jsonObject(with: Data(expectedLX.utf8)) as? NSDictionary)
+    }
+
     func testMechanicalLegacyProfileUpgradeAndHistoryStore() throws {
         let id1 = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
         let id2 = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
@@ -1384,4 +1454,82 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         XCTAssertEqual(CoverImageCache.playerIconURL(for: 42)?.absoluteString, "https://assets2.lxns.net/maimai/icon/42.png")
     }
 
+}
+
+extension SyncEngineAndIdentityTests {
+    func testLXNSReauthorizationChecksPlayerEvenAfterUnbinding() throws {
+        let binding = LXNSBinding(authMethod: .lxnsOAuth, accountKey: "oidc_synthetic", displayName: "A",
+                                  friendCode: 101, hasWriteScope: true, boundAtEpochMs: 1)
+        var first = PlayerIdentity(lxns: binding)
+        try first.recordBindingChange(.lxns, from: nil)
+        var removed = first
+        removed.lxns = nil
+        try removed.recordBindingChange(.lxns, from: first)
+        let restored = try JSONDecoder().decode(PlayerIdentity.self, from: JSONEncoder().encode(removed))
+        // Older OAuth reauthorization could clear the live code while retaining the proof.
+        var cleared = first
+        cleared.lxns?.friendCode = nil
+        let invalidCodes: [Int64?] = [nil, 0, -1, 202]
+        for code in invalidCodes {
+            for old in [first, restored, cleared] {
+                var candidate = old
+                candidate.lxns = binding
+                candidate.lxns?.friendCode = code
+                XCTAssertThrowsError(try candidate.recordBindingChange(.lxns, from: old))
+            }
+            XCTAssertThrowsError(try cleared.confirmingLXNSPlayer(code))
+            XCTAssertThrowsError(try cleared.confirmingLXNSPlayer(code, forUpload: true))
+        }
+        var stale = first
+        stale.lxns?.friendCode = 202
+        XCTAssertThrowsError(try stale.confirmingLXNSPlayer(202))
+        var rebound = restored
+        rebound.lxns = binding
+        rebound.lxns?.authMethod = .lxnsPersonalToken
+        rebound.lxns?.accountKey = "fc_101"
+        try rebound.recordBindingChange(.lxns, from: restored)
+        XCTAssertEqual(first.archiveLink(for: .lxns).id, rebound.archiveLink(for: .lxns).id)
+        XCTAssertEqual(rebound.archiveLink(for: .lxns).version, 3)
+        XCTAssertEqual(try rebound.confirmingLXNSPlayer(101, forUpload: true), rebound)
+    }
+
+    func testLXNSFirstConfirmedPlayerPinsWithoutChangingScopeOrGeneration() throws {
+        let binding = LXNSBinding(authMethod: .lxnsOAuth, accountKey: "oidc_synthetic", displayName: "A",
+                                  friendCode: nil, hasWriteScope: false, boundAtEpochMs: 1)
+        let legacy = PlayerIdentity(lxns: binding)
+        var fresh = legacy
+        try fresh.recordBindingChange(.lxns, from: nil)
+        for original in [legacy, fresh] {
+            XCTAssertEqual(try original.confirmingLXNSPlayer(nil), original)
+            XCTAssertThrowsError(try original.confirmingLXNSPlayer(0, forUpload: true))
+            let confirmed = try original.confirmingLXNSPlayer(101)
+            var expected = binding
+            expected.friendCode = 101
+            XCTAssertEqual(confirmed.lxns, expected)
+            XCTAssertEqual(confirmed.archiveLink(for: .lxns).version, original.archiveLink(for: .lxns).version)
+            XCTAssertEqual(confirmed.archiveLink(for: .lxns).id, original.archiveLink(for: .lxns).id)
+            XCTAssertNotNil(confirmed.archiveLink(for: .lxns).friendProof)
+            XCTAssertEqual(try confirmed.confirmingLXNSPlayer(101), confirmed)
+            XCTAssertThrowsError(try confirmed.confirmingLXNSPlayer(202, forUpload: true))
+        }
+        var keyOnly = legacy
+        keyOnly.lxns?.accountKey = "fc_101"
+        keyOnly.lxns?.authMethod = .lxnsPersonalToken
+        XCTAssertThrowsError(try keyOnly.confirmingLXNSPlayer(nil))
+        XCTAssertThrowsError(try keyOnly.confirmingLXNSPlayer(202))
+        XCTAssertEqual(try keyOnly.confirmingLXNSPlayer(101).lxns?.friendCode, 101)
+    }
+
+    func testLXNSNonPositiveFriendCodesNeverMatchDifferentPersonalTokens() {
+        let first = LXNSBinding.personalTokenAccountKey(token: "synthetic-a", friendCode: nil)
+        XCTAssertTrue(first.hasPrefix("lxns_pt_"))
+        XCTAssertEqual(first, LXNSBinding.personalTokenAccountKey(token: "synthetic-a", friendCode: 0))
+        XCTAssertEqual(first, LXNSBinding.personalTokenAccountKey(token: "synthetic-a", friendCode: -1))
+        XCTAssertNotEqual(first, LXNSBinding.personalTokenAccountKey(token: "synthetic-b", friendCode: 0))
+        XCTAssertEqual("fc_101", LXNSBinding.personalTokenAccountKey(token: "synthetic-b", friendCode: 101))
+        let invalid = LXNSBinding(authMethod: .lxnsPersonalToken, accountKey: "fc_0", displayName: "A",
+                                  friendCode: 0, hasWriteScope: true, boundAtEpochMs: 1)
+        var candidate = PlayerIdentity(lxns: invalid)
+        XCTAssertThrowsError(try candidate.recordBindingChange(.lxns, from: nil))
+    }
 }

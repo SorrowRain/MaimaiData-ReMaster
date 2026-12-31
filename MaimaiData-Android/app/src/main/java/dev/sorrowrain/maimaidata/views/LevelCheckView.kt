@@ -10,7 +10,6 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.SearchOff
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -20,6 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +35,7 @@ import dev.sorrowrain.maimaidata.components.AppSlider
 import dev.sorrowrain.maimaidata.components.AppTopBar
 import dev.sorrowrain.maimaidata.components.CheckDisplayMode
 import dev.sorrowrain.maimaidata.components.ChecklistSongTile
+import dev.sorrowrain.maimaidata.components.ChecklistEmptyCatalog
 import dev.sorrowrain.maimaidata.components.ChecklistList
 import dev.sorrowrain.maimaidata.components.checklistSongGrid
 import dev.sorrowrain.maimaidata.components.ChecklistStatsHeader
@@ -48,6 +49,7 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 @Composable
 fun LevelCheckScreen(
@@ -55,6 +57,7 @@ fun LevelCheckScreen(
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
 ) {
     val store = LocalDataStore.current
+    val catalogScope = rememberCoroutineScope()
     val effectiveDisplayMode = if (store.checklistDisplayMode == CheckDisplayMode.CLEAR) {
         CheckDisplayMode.SSS
     } else {
@@ -124,7 +127,7 @@ fun LevelCheckScreen(
 
                 // 3. Syncing / Empty / Flattened Lazy Chart Rows
                 when {
-                    store.isSyncingSongs && store.songs.isEmpty() -> {
+                    store.songs.isEmpty() && (store.isLoadingLocalData || store.isSyncingSongs) -> {
                         item(key = "level_syncing_state") {
                             AppLoadingState(message = "正在同步${store.serverRegion.shortName}曲库…")
                         }
@@ -132,11 +135,9 @@ fun LevelCheckScreen(
 
                     store.songs.isEmpty() -> {
                         item(key = "level_empty_catalog") {
-                            AppEmptyState(
-                                icon = Icons.Rounded.Sync,
-                                title = "暂无${store.serverRegion.shortName}曲库数据",
-                                description = "请前往「设置与数据 → 数据与缓存」点击检查更新"
-                            )
+                            ChecklistEmptyCatalog(region = store.serverRegion.shortName) {
+                                catalogScope.launch { store.refreshCatalog(force = true) }
+                            }
                         }
                     }
 

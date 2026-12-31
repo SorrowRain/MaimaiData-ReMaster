@@ -138,8 +138,14 @@ private val SongFilterCriteriaSaver = listSaver<SongFilterCriteria, Any>(
     }
 )
 
+// Retain just the last filtered list across tab switches, never the full catalog in saved state.
+internal class SongListSession {
+    var displayed by mutableStateOf<SongFilter.Snapshot?>(null)
+}
+
 @Composable
-fun SongListScreen(
+internal fun SongListScreen(
+    session: SongListSession,
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
 ) {
     val store = LocalDataStore.current
@@ -155,13 +161,16 @@ fun SongListScreen(
     var isSearchFocused by remember { mutableStateOf(false) }
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
 
-    val query = store.songFilterQuery(criteria)
     val songs = store.songs
-    var displayed by remember { mutableStateOf<SongFilter.Snapshot?>(null) }
+    // After process recreation the saved scroll index belongs to the loaded catalog.
+    // Measuring an initial empty result would clamp it to the loading row.
+    val waitingForCatalog = songs.isEmpty() && store.isLoadingLocalData
+    val query = if (waitingForCatalog) null else store.songFilterQuery(criteria)
+    val displayed = session.displayed
     LaunchedEffect(query) {
         if (query == null || query == displayed?.query) return@LaunchedEffect
         val matches = query.results(songs)
-        if (query == store.songFilterQuery(criteria)) displayed = SongFilter.Snapshot(query, matches)
+        if (query == store.songFilterQuery(criteria)) session.displayed = SongFilter.Snapshot(query, matches)
     }
 
     LaunchedEffect(criteria.keyword) {
@@ -262,6 +271,7 @@ fun SongListScreen(
                 Box(modifier = Modifier.fillMaxSize()) {
                     AnimatedContent(
                         targetState = displayed,
+                        modifier = Modifier.fillMaxSize(),
                         contentKey = { it?.query?.criteria?.onlyFavorites ?: criteria.onlyFavorites },
                         transitionSpec = {
                             val enter = fadeIn(tween(180)) +
@@ -277,7 +287,6 @@ fun SongListScreen(
                             isSearchFocused = isSearchFocused,
                             onUpdate = { criteria = it },
                             onRetry = { kind ->
-                                store.syncNotice = null
                                 scope.launch {
                                     when (kind) {
                                         DataSyncNotice.Kind.SONGS -> store.refreshCatalog(force = true)
@@ -380,7 +389,7 @@ private fun SongListResults(
 
     // Do not measure an empty LazyColumn while restoring a position after a detail push.
     val displayedSongs = snapshot?.songs ?: run {
-        AppLoadingState(message = "正在筛选曲目…")
+        AppLoadingState(message = if (store.isLoadingLocalData && store.songs.isEmpty()) "正在读取曲库…" else "正在筛选曲目…")
         return
     }
     val currentCount = snapshot.currentCount(query)
@@ -400,7 +409,8 @@ private fun SongListResults(
         item(key = "catalog_notices") {
             val announcement = store.globalAnnouncement
             val notice = store.syncNotice
-            val syncing = store.isLoadingLocalData || store.isSyncingSongs
+            val retryingStats = notice?.kind == DataSyncNotice.Kind.STATS && store.isSyncingStats
+            val syncing = store.isLoadingLocalData || store.isSyncingSongs || retryingStats
             val hasBanner = announcement != null || syncing || notice != null
             Column(
                 modifier = Modifier.fillMaxWidth().padding(top = if (hasBanner) AppTheme.itemSpacing else 0.dp),
@@ -411,7 +421,11 @@ private fun SongListResults(
                 }
                 if (syncing) {
                     SyncStatusBanner(
-                        message = if (store.isLoadingLocalData) "正在读取本地曲库…" else "正在同步曲库与规则…",
+                        message = when {
+                            store.isLoadingLocalData -> "正在读取本地曲库…"
+                            store.isSyncingSongs -> "正在同步曲库与规则…"
+                            else -> "正在同步拟合定数…"
+                        },
                         isLoading = true
                     )
                 } else if (notice != null) {

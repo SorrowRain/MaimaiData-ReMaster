@@ -549,45 +549,12 @@ object LXNSCatalogConverter {
                 apBonusEnabled = MaimaiConstants.ServerRegion.CN.usesAPBonus
             )
 
-            val key = "${songId}_$canonicalLevelIndex"
+            val key = ScoreSyncEngine.recordMergeKey(record)
             val existing = bestByKey[key]
-            if (existing != null && !shouldReplaceScore(existing = existing, candidate = record)) {
-                continue
-            }
-            bestByKey[key] = record
+            bestByKey[key] = if (existing == null) record else ScoreSyncEngine.mergePairBest(existing, record)
         }
 
         return bestByKey.values.toList()
-    }
-
-    private fun shouldReplaceScore(existing: ProberRecord, candidate: ProberRecord): Boolean {
-        if (candidate.achievements != existing.achievements) {
-            return candidate.achievements > existing.achievements
-        }
-        val fcC = badgeRankFC(candidate.fc)
-        val fcE = badgeRankFC(existing.fc)
-        if (fcC != fcE) return fcC > fcE
-        val fsC = badgeRankFS(candidate.fs)
-        val fsE = badgeRankFS(existing.fs)
-        if (fsC != fsE) return fsC > fsE
-        return candidate.dxScore > existing.dxScore
-    }
-
-    private fun badgeRankFC(value: String): Int = when (value.lowercase(Locale.ROOT)) {
-        "fc" -> 1
-        "fcp" -> 2
-        "ap" -> 3
-        "app" -> 4
-        else -> 0
-    }
-
-    private fun badgeRankFS(value: String): Int = when (value.lowercase(Locale.ROOT)) {
-        "sync" -> 1
-        "fs" -> 2
-        "fsp" -> 3
-        "fsd" -> 4
-        "fsdp" -> 5
-        else -> 0
     }
 
     // 4. Multi-Region Unified Plate Scopes (CN / INTL / JP)

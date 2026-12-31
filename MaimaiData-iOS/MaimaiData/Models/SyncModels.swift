@@ -292,6 +292,17 @@ struct SelfHostedBinding: Codable, Equatable, Hashable {
 }
 
 struct LXNSBinding: Codable, Equatable, Hashable {
+    static func personalTokenAccountKey(token: String, friendCode: Int64?) -> String {
+        if let friendCode, friendCode > 0 { return "fc_\(friendCode)" }
+        return "lxns_pt_\(token.sha256Hex.prefix(16))"
+    }
+
+    // Some legacy bindings carry the friend code only in the account key.
+    var accountFriendCode: Int64? {
+        guard accountKey.hasPrefix("fc_"), let code = Int64(accountKey.dropFirst(3)), code > 0 else { return nil }
+        return code
+    }
+
     var authMethod: ScoreAuthMethod
     var accountKey: String
     var displayName: String
@@ -1058,22 +1069,57 @@ extension PlayerIdentity {
         return ArchiveLink(id: id, version: 0, accountProof: nil, friendProof: nil)
     }
 
+    private func friendProof(_ code: Int64?) -> String? {
+        archiveProof(.lxns, code.flatMap { $0 > 0 ? "fc_\($0)" : nil })
+    }
+
+    // An OAuth subject identifies the login, not necessarily the same game player.
+    private func verifiedLXNSFriendCode(_ reported: Int64?, forUpload: Bool = false) throws -> Int64? {
+        let actual = reported.flatMap { $0 > 0 ? $0 : nil }
+        let saved = archiveLink(for: .lxns).friendProof
+        let known = [lxns?.friendCode, lxns?.accountFriendCode].compactMap { $0 }.filter { $0 > 0 }
+        if actual == nil && (forUpload || saved != nil || !known.isEmpty) {
+            throw MaimaiAPIError.invalidPayload("落雪未返回有效好友码，无法确认玩家身份，请稍后重试")
+        }
+        if known.contains(where: { $0 != actual }) || (saved != nil && saved != friendProof(actual)) {
+            throw MaimaiAPIError.invalidPayload("落雪玩家与档案不一致，请通过「添加档案」绑定新玩家")
+        }
+        return actual
+    }
+
+    // Pin the first confirmed player before merging or uploading, without changing the binding generation.
+    func confirmingLXNSPlayer(_ reported: Int64?, forUpload: Bool = false) throws -> PlayerIdentity {
+        guard let lxns else { throw MaimaiAPIError.unauthorized("当前档案未绑定落雪咖啡屋") }
+        guard let actual = try verifiedLXNSFriendCode(reported, forUpload: forUpload) else { return self }
+        let link = archiveLink(for: .lxns)
+        if lxns.friendCode == actual && link.friendProof != nil { return self }
+        var updated = self
+        updated.lxns?.friendCode = actual
+        updated.archiveLinks[SyncChannelKind.lxns.rawValue] = ArchiveLink(
+            id: link.id, version: link.version, accountProof: link.accountProof, friendProof: friendProof(actual))
+        return updated
+    }
+
     mutating func recordBindingChange(_ channel: SyncChannelKind, from previous: PlayerIdentity?) throws {
         let existing = previous?.archiveLink(for: channel)
         let oldKey = previous?.bindingKey(for: channel)
         let previousProof = archiveProof(channel, oldKey) ?? existing?.accountProof
-        let oldFriend = channel == .lxns ? previous?.lxns?.friendCode : nil
-        let newFriend = channel == .lxns ? lxns?.friendCode : nil
-        let previousFriend = archiveProof(channel, oldFriend.flatMap { $0 > 0 ? "fc_\($0)" : nil }) ?? existing?.friendProof
-        let nextFriend = archiveProof(channel, newFriend.flatMap { $0 > 0 ? "fc_\($0)" : nil })
-        let nextProof = archiveProof(channel, bindingKey(for: channel))
-        if nextProof != nil, previousProof != nil {
-            let sameAccount = nextProof == previousProof
-            let sameFriend = previousFriend != nil && previousFriend == nextFriend
-            guard (sameAccount || sameFriend),
-                  nextFriend == nil || previousFriend == nil || sameFriend else {
-                throw MaimaiAPIError.unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
+        let oldBinding = channel == .lxns ? previous?.lxns : nil
+        let newBinding = channel == .lxns ? lxns : nil
+        let oldCode = oldBinding?.friendCode.flatMap { $0 > 0 ? $0 : nil } ?? oldBinding?.accountFriendCode
+        let previousFriend = existing?.friendProof ?? friendProof(oldCode)
+        let nextFriend = friendProof(newBinding?.friendCode)
+        if let newBinding {
+            _ = try previous?.verifiedLXNSFriendCode(newBinding.friendCode)
+            if newBinding.accountKey.hasPrefix("fc_"),
+               newBinding.accountFriendCode == nil || newBinding.accountFriendCode != newBinding.friendCode {
+                throw MaimaiAPIError.invalidPayload("落雪好友码与账号不匹配，请重新绑定")
             }
+        }
+        let nextProof = archiveProof(channel, bindingKey(for: channel))
+        if nextProof != nil, previousProof != nil, nextProof != previousProof,
+           previousFriend == nil || previousFriend != nextFriend {
+            throw MaimaiAPIError.unauthorized("此档案已有其他账号的成绩，请通过「添加档案」绑定新账号")
         }
         guard (0..<Int64.max).contains(existing?.version ?? 0) else {
             throw MaimaiAPIError.unauthorized("档案绑定版本异常，已保留原数据")

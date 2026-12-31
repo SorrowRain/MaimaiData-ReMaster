@@ -75,20 +75,82 @@ class SyncSafetyTests {
         val quarantine = File(file.path + ".corrupt.1")
         val history = File(directory, "history_identity_$id.jsonl")
         val foreign = SyncHistoryEntry(java.util.UUID.randomUUID().toString(), 1, SyncMode.FULL, 1, 1, 0, 1, 1, true)
+        val local = foreign.copy(identityId = id, cnRating = 2, b35Rating = 2)
+        val lines = MaimaiAPI.json.encodeToString(local) + "\n" + MaimaiAPI.json.encodeToString(foreign)
         val primary = "[" + MaimaiAPI.json.encodeToString(score()) + ",{},null]"
         val spare = MaimaiAPI.json.encodeToString(listOf(score(2)))
         file.writeText(primary)
         backup.writeText(spare)
         quarantine.writeText("[broken")
-        history.writeText(MaimaiAPI.json.encodeToString(foreign))
+        history.writeText(lines)
         assertThrows(RecordRepository.Failure.ForeignHistory::class.java) { store.load(PlayerIdentity(id = id)) }
+        assertEquals(lines, history.readText())
+        val root = File(directory, "ScoreArchives")
+        assertFalse(File(root, "$id.sqlite").exists())
+        assertFalse(File(root, "$id.ready").exists())
+        val staging = File(root, "$id.import")
+        TestArchiveDatabase(staging, false).use {
+            assertEquals("0", it.scalar("SELECT COUNT(*) FROM sqlite_master WHERE name='batches'"))
+        }
         assertEquals(primary, file.readText())
         assertEquals(spare, backup.readText())
         assertTrue(quarantine.exists())
-        assertTrue(history.delete())
-        assertEquals(listOf(1, 2), store.load(PlayerIdentity(id = id)).map { it.songId })
+        history.writeText(MaimaiAPI.json.encodeToString(local))
+        staging.writeText("torn")
+        File(root, "$id.import-journal").writeText("torn")
+        val reopened = RecordRepository(directory, ::TestArchiveDatabase)
+        assertEquals(listOf(1, 2), reopened.load(PlayerIdentity(id = id)).map { it.songId })
+        assertEquals(listOf(local), reopened.loadHistory(PlayerIdentity(id = id)))
         assertTrue(listOf(file, backup, quarantine).none { it.exists() })
         database(directory).use { assertEquals("0", it.scalar("SELECT COUNT(*) FROM observations")) }
+    }
+
+    @Test
+    fun testEmptyPrimaryRetainsBackupOnlyAsVariant() = withDirectory { directory ->
+        val player = PlayerIdentity(id = id)
+        val primary = File(directory, "records_identity_$id.json")
+        val backup = File(primary.path + ".bak")
+        primary.writeText("[]")
+        backup.writeText(MaimaiAPI.json.encodeToString(listOf(score(2))))
+        File(primary.path + ".corrupt.1").writeText("[broken")
+        repeat(2) {
+            assertTrue(RecordRepository(directory, ::TestArchiveDatabase).load(player).isEmpty())
+        }
+        database(directory).use { db ->
+            val variant = checkNotNull(db.scalar("SELECT payload FROM legacy_variants WHERE name=?", backup.name))
+            assertEquals(score(2), MaimaiAPI.json.decodeFromString<ProberRecord>(variant))
+            assertEquals("0", db.scalar("SELECT COUNT(*) FROM display_scores"))
+        }
+        assertFalse(backup.exists())
+    }
+
+    @Test
+    fun testLegacyPrimaryWinsWithoutFollowingAnotherOwnersFile() = withDirectory { directory ->
+        val store = RecordRepository(directory, ::TestArchiveDatabase)
+        val other = PlayerIdentity()
+        val otherFile = File(directory, "records_identity_${other.id}.json")
+        val old = File(directory, "records_identity_$id.json")
+        val backup = File(old.path + ".bak")
+        val pending = File(old.path + ".${java.util.UUID.randomUUID()}.tmp")
+        val foreign = MaimaiAPI.json.encodeToString(listOf(score(3)))
+        otherFile.writeText(foreign)
+        Files.createSymbolicLink(old.toPath(), otherFile.toPath())
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { store.load(PlayerIdentity(id = id)) }
+        assertEquals(foreign, otherFile.readText())
+        assertTrue(old.delete())
+        // 1.2.5 wrote camel-case dxScore. An uncommitted Android temporary file is not a backup.
+        old.writeText("""[{"song_id":1,"level_index":3,"achievements":99.25,"dxScore":1777,"title":"Track","type":"SD"}]""")
+        backup.writeText(MaimaiAPI.json.encodeToString(listOf(score(2))))
+        pending.writeText(foreign)
+        val records = store.load(PlayerIdentity(id = id))
+        assertEquals(listOf(1), records.map { it.songId })
+        assertEquals(1777, records.single().dxScore)
+        database(directory).use { db ->
+            assertEquals("1", db.scalar("SELECT COUNT(*) FROM legacy_variants WHERE name=?", backup.name))
+            assertEquals("2", db.scalar("SELECT COUNT(*) FROM legacy_files"))
+        }
+        assertTrue(listOf(old, backup, pending).none { it.exists() })
+        assertEquals(listOf(3), store.load(other).map { it.songId })
     }
 
     @Test
@@ -127,11 +189,24 @@ class SyncSafetyTests {
         val store = RecordRepository(directory, ::TestArchiveDatabase)
         val file = File(directory, "records_profile_$id.json")
         file.writeText("[{},null]")
+        File(file.path + ".bak").writeText("[]")
         repeat(2) {
             assertThrows(RecordRepository.Failure.Corrupt::class.java) { store.load(PlayerIdentity(id = id)) }
             assertThrows(RecordRepository.Failure.Corrupt::class.java) { save(store, listOf(score())) }
         }
         assertThrows(RecordRepository.Failure.Corrupt::class.java) { save(store, emptyList(), full = true) }
+        // The replacement failed after the first display score and source rows were written.
+        assertThrows(RecordRepository.Failure.InvalidBatch::class.java) { save(store, listOf(score(), score()), full = true) }
+        assertEquals("[{},null]", file.readText())
+        database(directory).use { db ->
+            assertEquals(listOf(listOf("-1", "1")), db.rows("SELECT current_count,cleanup_pending FROM archive"))
+            for (table in listOf("display_scores", "observations", "chart_versions", "profile_fields", "batches")) {
+                assertEquals("0", db.scalar("SELECT COUNT(*) FROM $table"))
+            }
+        }
+        assertThrows(RecordRepository.Failure.Corrupt::class.java) {
+            save(RecordRepository(directory, ::TestArchiveDatabase), listOf(score(2)))
+        }
         save(store, listOf(score()), full = true)
         assertEquals("fsd", store.load(PlayerIdentity(id = id)).first().fs)
         assertFalse(file.exists())
@@ -198,6 +273,38 @@ class SyncSafetyTests {
     }
 
     @Test
+    fun testSQLiteFullRollsBackBatchAndRetryCommitsOnce() = withDirectory { directory ->
+        val player = PlayerIdentity(id = id)
+        val ticket = SyncGenerations().capture(id)
+        save(RecordRepository(directory, ::TestArchiveDatabase), listOf(score()))
+        database(directory).use { db ->
+            val pages = checkNotNull(db.scalar("PRAGMA page_count"))
+            assertEquals(pages, db.scalar("PRAGMA max_page_count=$pages"))
+            // Restrict only this connection. The next growth forces SQLITE_FULL.
+            val error = assertThrows(java.sql.SQLException::class.java) {
+                db.transaction(id, ticket) {
+                    val seq = SyncHistoryStore.insert(db, ticket.batchId, SyncMode.FULL, 7, listOf(score(2)))
+                    db.run("UPDATE display_scores SET end_seq=?", seq)
+                    RecordRepository.insertScore(score(2), seq, db)
+                    db.run("UPDATE chart_versions SET play_count=99")
+                    db.run("UPDATE display_scores SET title=zeroblob(1048576) WHERE end_seq IS NULL")
+                }
+            }
+            assertEquals(13, error.errorCode)
+            assertEquals("1", db.scalar("SELECT COUNT(*) FROM batches"))
+            assertEquals("12", db.scalar("SELECT play_count FROM chart_versions"))
+            assertEquals("1", db.scalar("SELECT COUNT(*) FROM display_scores"))
+        }
+        val reopened = RecordRepository(directory, ::TestArchiveDatabase)
+        assertEquals(listOf(score()), reopened.load(player))
+        repeat(2) {
+            reopened.save(listOf(score(2)), player, ticket, SyncMode.FULL, 7, listOf(observation(99)), emptyMap())
+        }
+        assertEquals(listOf(score(2)), reopened.load(player))
+        database(directory).use { assertEquals(listOf(listOf("2", "1")), it.rows("SELECT COUNT(*),SUM(baseline) FROM batches")) }
+    }
+
+    @Test
     fun testCutoverRecoveryNeverFallsBackToStaleJSON() = withDirectory { directory ->
         val store = RecordRepository(directory, ::TestArchiveDatabase)
         save(store, listOf(score()))
@@ -217,6 +324,96 @@ class SyncSafetyTests {
         assertThrows(RecordRepository.Failure.Unreadable::class.java) { save(store, listOf(score(3)), full = true) }
         assertThrows(RecordRepository.Failure.Unreadable::class.java) { store.load(PlayerIdentity(id = id)) }
         assertTrue(old.exists())
+    }
+
+    @Test
+    fun testCutoverRechecksHistoryAndScoresBeforeRetryingCleanup() = withDirectory { directory ->
+        val player = PlayerIdentity(id = id)
+        val old = File(directory, "records_identity_$id.json")
+        val history = File(directory, "history_identity_$id.jsonl")
+        val scores = MaimaiAPI.json.encodeToString(listOf(score()))
+        val entry = SyncHistoryEntry(id, 12, SyncMode.FULL, 9, 9, 0, 1, 1, true)
+        val line = MaimaiAPI.json.encodeToString(entry)
+        val ready = File(directory, "ScoreArchives/$id.ready")
+        fun reopen() = RecordRepository(directory, ::TestArchiveDatabase)
+        old.writeText(scores)
+        history.writeText(line)
+        assertEquals(listOf(entry), reopen().loadHistory(player))
+        val token = ready.readText()
+        // After rename, before the marker. SQLite quick_check alone cannot detect a lost baseline.
+        old.writeText(scores)
+        history.writeText(line)
+        database(directory).use { it.run("UPDATE archive SET cleanup_pending=1") }
+        assertTrue(ready.delete())
+        database(directory).use { it.run("UPDATE batches SET baseline=0") }
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopen().load(player) }
+        assertFalse(ready.exists())
+        database(directory).use { it.run("UPDATE batches SET baseline=1") }
+        ready.writeText("wrong generation")
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopen().load(player) }
+        // After the marker, before retirement. A mismatched count cannot retire either file.
+        ready.writeText(token)
+        database(directory).use { it.run("UPDATE archive SET current_count=0") }
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopen().loadHistory(player) }
+        assertEquals(scores, old.readText())
+        assertEquals(line, history.readText())
+        database(directory).use { it.run("UPDATE archive SET current_count=1") }
+        // Cleanup cannot remove a directory or its contents. A later sync remains authoritative.
+        assertTrue(old.delete())
+        assertTrue(old.mkdir())
+        val sentinel = File(old, "unrelated")
+        sentinel.writeText(scores)
+        save(reopen(), listOf(score(2)))
+        assertEquals(scores, sentinel.readText())
+        database(directory).use { assertEquals("1", it.scalar("SELECT cleanup_pending FROM archive")) }
+        assertTrue(old.deleteRecursively())
+        assertEquals(listOf(score(2)), reopen().load(player))
+        assertEquals(listOf(entry), reopen().loadHistory(player))
+        assertEquals(token, ready.readText())
+        assertFalse(history.exists())
+        database(directory).use { assertEquals("0", it.scalar("SELECT cleanup_pending FROM archive")) }
+    }
+
+    @Test
+    fun testDeletionFailureIsIsolatedAndOnlyValidMarkersCanResume() = withDirectory { directory ->
+        val root = File(directory, "ScoreArchives")
+        val other = java.util.UUID.randomUUID().toString()
+        val store = RecordRepository(directory, ::TestArchiveDatabase)
+        save(store, listOf(score()))
+        save(store, listOf(score(2)), other)
+        store.planDeletion(id)
+        store.planDeletion(other)
+        val attempted = mutableSetOf<String>()
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) {
+            store.recoverDeletions(emptyList()) { attempted.add(it); false }
+        }
+        assertEquals(setOf(id, other), attempted)
+        val marker = File(root, "$id.delete")
+        marker.writeText(other)
+        val survivor = PlayerIdentity(id = other.uppercase())
+        val reopened = RecordRepository(directory, ::TestArchiveDatabase)
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) {
+            reopened.recoverDeletions(listOf(survivor)) { fail("Unexpected deletion"); true }
+        }
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopened.load(PlayerIdentity(id = id)) }
+        assertEquals(listOf(score(2)), reopened.load(survivor))
+        assertTrue(File(root, "$id.sqlite").exists())
+        marker.writeText(id)
+        val blocked = File(directory, "records_identity_$id.json")
+        assertTrue(blocked.mkdir())
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) {
+            reopened.recoverDeletions(listOf(survivor)) { it == id }
+        }
+        assertTrue(marker.exists())
+        assertTrue(blocked.delete())
+        reopened.recoverDeletions(listOf(survivor)) { it == id }
+        assertFalse(root.list().orEmpty().any { it.startsWith("$id.") })
+        File(root, "reset").writeText("")
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopened.recoverDeletions(emptyList()) { true } }
+        assertTrue(File(root, "$other.sqlite").exists())
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { reopened.reset { false } }
+        reopened.recoverDeletions(listOf(survivor)) { false }
+        assertEquals(listOf(score(2)), reopened.load(survivor))
     }
 
     @Test
@@ -368,6 +565,79 @@ class SyncSafetyTests {
                 AccountCredentialStore.decodeSecret(channel, failed).valueOrNull()
             }
         }
+    }
+
+    @Test
+    fun testV1CleanupRequiresAllCommittedOwnersAndReadableSecrets() {
+        val old = AccountCredentialStore.LegacyV1(listOf(SavedAccount("A", "one")), "B", "two", "session")
+        fun account(name: String) = PlayerIdentity(divingFish =
+            DivingFishBinding(ScoreAuthMethod.DIVING_FISH_PASSWORD, name, name, "", 1))
+        val a = account("A")
+        val b = account("B")
+        fun snapshot(players: List<PlayerIdentity>, failed: Boolean = false) =
+            AccountCredentialStore.LoadedIdentities(players, b.id, failed)
+        val committed = snapshot(listOf(a, b))
+        val slots = mutableMapOf(a.id to DivingFishSecret("A", "one", accountKey = "A"),
+            b.id to DivingFishSecret("B", "two", "session", accountKey = "B"))
+        assertTrue(old.canRetire(committed) { slots[it] })
+        fun extra(name: String, password: String) = AccountCredentialStore.LegacyV1(
+            old.accounts + SavedAccount(name, password), old.username, old.password, old.cookie)
+        assertTrue(extra("A", "one").canRetire(committed) { slots[it] })
+        assertFalse(extra("A", "different").canRetire(committed) { slots[it] })
+        assertFalse(extra("B", "different").canRetire(committed) { slots[it] })
+        val conflict = AccountCredentialStore.LegacyV1(listOf(SavedAccount("B", "two")), "B", "different", "session")
+        assertFalse(conflict.canRetire(committed) { slots[it] })
+        assertFalse(old.canRetire(snapshot(listOf(a))) { slots[it] })
+        assertFalse(old.canRetire(snapshot(listOf(a, b, account("A")))) { slots[it] })
+        assertFalse(old.canRetire(snapshot(listOf(a, b), failed = true)) { error("Partial metadata") })
+        assertThrows(AccountCredentialStore.StorageError.ReadFailed::class.java) {
+            old.canRetire(committed) { throw AccountCredentialStore.StorageError.ReadFailed() }
+        }
+        slots[b.id] = slots.getValue(b.id).copy(accountKey = "A")
+        assertFalse(old.canRetire(committed) { slots[it] })
+        slots[b.id] = DivingFishSecret("B", "two", accountKey = "B")
+        assertFalse(old.canRetire(committed) { slots[it] })
+        slots.remove(b.id)
+        assertFalse(old.canRetire(committed) { slots[it] })
+    }
+
+    @Test
+    fun testInterruptedUnbindOnlyRetiresItsOwnCommittedSlot() {
+        val binding = DivingFishBinding(ScoreAuthMethod.DIVING_FISH_PASSWORD, "A", "A", "", 1)
+        val bound = PlayerIdentity(id = id, divingFish = binding)
+        val unbound = bound.copy(divingFish = null).recordBindingChange(SyncChannelKind.DIVING_FISH, bound)
+        val data = MaimaiAPI.json.encodeToString(listOf(unbound, PlayerIdentity(divingFish = binding)))
+        val snapshot = AccountCredentialStore.identitySnapshot(data, id)
+        var deleted = 0
+        fun remove(owner: String, channel: SyncChannelKind): Boolean {
+            assertEquals(id, owner)
+            assertEquals(SyncChannelKind.DIVING_FISH, channel)
+            deleted++
+            return true
+        }
+        val slot = DivingFishSecret("A", accountKey = "A")
+        val partial = snapshot.copy(loadFailed = true)
+        assertThrows(AccountCredentialStore.StorageError.ReadFailed::class.java) {
+            AccountCredentialStore.recoverUnbindings(partial, { _, _ -> slot }, ::remove)
+        }
+        val damaged = unbound.copy(archiveLinks = mapOf("divingFish" to ArchiveLink(id, 2, "torn", null)))
+        val invalid = snapshot.copy(identities = listOf(damaged))
+        AccountCredentialStore.recoverUnbindings(invalid, { _, _ -> DivingFishSecret() }, ::remove)
+        assertThrows(AccountCredentialStore.StorageError.ReadFailed::class.java) {
+            AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> throw AccountCredentialStore.StorageError.ReadFailed() }, ::remove)
+        }
+        AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> DivingFishSecret(accountKey = "B") }, ::remove)
+        AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> DivingFishSecret(username = "B") }, ::remove)
+        assertThrows(AccountCredentialStore.StorageError.WriteFailed::class.java) {
+            AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> slot }, { _, _ -> false })
+        }
+        assertEquals(0, deleted)
+        AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> slot }, ::remove)
+        AccountCredentialStore.recoverUnbindings(snapshot, { _, _ -> null }, ::remove)
+        val rebound = unbound.copy(divingFish = binding).recordBindingChange(SyncChannelKind.DIVING_FISH, unbound)
+        val current = AccountCredentialStore.LoadedIdentities(listOf(rebound), id, false)
+        AccountCredentialStore.recoverUnbindings(current, { _, _ -> error("Still bound") }, ::remove)
+        assertEquals(1, deleted)
     }
 
     @Test

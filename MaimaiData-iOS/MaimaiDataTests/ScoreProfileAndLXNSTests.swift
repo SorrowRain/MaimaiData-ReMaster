@@ -117,6 +117,70 @@ final class ScoreProfileAndLXNSTests: XCTestCase {
         XCTAssertEqual(utageRec.rate, "ss")
     }
 
+    func testLXNSNormalizedDuplicatesKeepBestFieldsAndWritebackBadges() throws {
+        let song = SongData(
+            basicInfo: .init(artist: "A", bpm: 150, from: "maimai", genre: "舞萌",
+                             isNew: false, title: "Track", version: "21000"),
+            charts: [.init(charter: "-", notes: [100, 20, 10, 5, 5])],
+            ds: [13.7], oldDs: nil, id: "10008", level: ["13+"], title: "Track", type: "DX", alias: nil
+        )
+        let lookup = [10008: song]
+        func row(_ id: Int, _ achievement: Double, _ dx: Int, _ fc: String, _ fs: String) -> LXNSScore {
+            LXNSScore(id: id, songName: nil, level: nil, levelIndex: 0, achievements: achievement,
+                      fc: fc, fs: fs, dxScore: dx, dxRating: 999, rate: "d", type: "dx")
+        }
+        let rows = [row(8, 100.5, 1200, "fc", "fs"), row(10008, 100.1, 1300, "AP", "sync"),
+                    row(8, 99.8, 1500, "fcp", "FSDP")]
+        for input in [rows, Array(rows.reversed())] {
+            let cloud = LXNSCatalogConverter.convertScores(input, songsById: lookup)
+            XCTAssertEqual(cloud.count, 1)
+            let record = try XCTUnwrap(cloud.first)
+            XCTAssertEqual(record.songId, 10008)
+            XCTAssertEqual(record.achievements, 100.5)
+            XCTAssertEqual(record.dxScore, 1500)
+            XCTAssertEqual(record.fc, "ap")
+            XCTAssertEqual(record.fs, "fsdp")
+            XCTAssertEqual(record.rate, "sssp")
+            XCTAssertEqual(record.ra, RatingCalculator.singleSongRating(ds: 13.7, achievement: 100.5, isAP: true, apBonusEnabled: true))
+            XCTAssertEqual(record.computedRating, record.ra)
+            let local = LXNSCatalogConverter.convertScores([row(8, 100.6, 1000, "fc", "")], songsById: lookup)
+            let result = ScoreSyncEngine.buildLXNSWriteback(localRecords: local, cloudRecords: cloud, cnSongsById: lookup)
+            let upload = try XCTUnwrap(result.uploads.first)
+            XCTAssertEqual(upload.achievements, 100.6)
+            XCTAssertEqual(upload.dxScore, 1500)
+            XCTAssertEqual(upload.fc, "ap")
+            XCTAssertEqual(upload.fs, "fsdp")
+        }
+    }
+
+    func testZetarakuValidatesConvertedSongsIndependentlyPerRegion() {
+        func sheet(_ type: String, jp: Bool = true, intl: Bool = true) -> ZetarakuSheet {
+            ZetarakuSheet(type: type, difficulty: "basic", level: "4", levelValue: 4, internalLevelValue: 4,
+                          noteDesigner: nil, noteCounts: nil, regions: .init(jp: jp, intl: intl, usa: nil, cn: nil),
+                          regionOverrides: nil, version: nil)
+        }
+        func catalog(_ sheets: [ZetarakuSheet], count: Int = 50) -> ZetarakuCatalog {
+            ZetarakuCatalog(songs: (0..<count).map { index in
+                ZetarakuSong(songId: String(index), category: "maimai", title: "Track \(index)", artist: "A",
+                             bpm: 150, imageName: "", version: "maimai", releaseDate: nil, comment: nil, sheets: sheets)
+            })
+        }
+        let prior = catalog([sheet("std"), sheet("dx")])
+        XCTAssertEqual(ZetarakuCatalogConverter.convertedSongCount(prior, in: .jp), 100)
+        XCTAssertTrue(CatalogPolicy.acceptsZetaraku(prior, replacing: nil))
+        XCTAssertFalse(CatalogPolicy.acceptsZetaraku(catalog([]), replacing: nil))
+        XCTAssertFalse(CatalogPolicy.acceptsZetaraku(catalog([]), replacing: prior))
+        XCTAssertFalse(CatalogPolicy.acceptsZetaraku(catalog([sheet("unknown")]), replacing: prior))
+        for jp in [true, false] {
+            let oneRegion = catalog([sheet("dx", jp: jp, intl: !jp)])
+            XCTAssertFalse(CatalogPolicy.acceptsZetaraku(oneRegion, replacing: nil))
+            XCTAssertFalse(CatalogPolicy.acceptsZetaraku(oneRegion, replacing: prior))
+        }
+        let split = [sheet("std"), sheet("dx", intl: false)]
+        XCTAssertFalse(CatalogPolicy.acceptsZetaraku(catalog(split, count: 49), replacing: prior))
+        XCTAssertTrue(CatalogPolicy.acceptsZetaraku(catalog(split), replacing: prior))
+    }
+
     func testLXNSCatalogBuddyUtageAndMajorVersionOldDsPromotion() throws {
         let songJSON = """
         {

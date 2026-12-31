@@ -21,13 +21,24 @@ import dev.sorrowrain.maimaidata.models.ScoreAuthMethod
 import dev.sorrowrain.maimaidata.models.ScoreProvider
 import dev.sorrowrain.maimaidata.models.SongData
 import dev.sorrowrain.maimaidata.services.AccountCredentialStore
+import dev.sorrowrain.maimaidata.services.CatalogPolicy
 import dev.sorrowrain.maimaidata.services.DataStore
 import dev.sorrowrain.maimaidata.services.LXNSCatalogConverter
 import dev.sorrowrain.maimaidata.services.MaimaiAPI
 import dev.sorrowrain.maimaidata.services.MaimaiAPIException
 import dev.sorrowrain.maimaidata.services.PKCEHelper
+import dev.sorrowrain.maimaidata.services.ScoreSyncEngine
+import dev.sorrowrain.maimaidata.services.ZetarakuCatalog
+import dev.sorrowrain.maimaidata.services.ZetarakuCatalogConverter
+import dev.sorrowrain.maimaidata.services.ZetarakuRegions
+import dev.sorrowrain.maimaidata.services.ZetarakuSheet
+import dev.sorrowrain.maimaidata.services.ZetarakuSong
 import dev.sorrowrain.maimaidata.services.ZetarakuVersionEntry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -164,6 +175,92 @@ class ScoreProfileAndLXNSTests {
         assertEquals(0, utageRec.computedRating)
         assertEquals("[協]Love You", utageRec.title)
         assertEquals("ss", utageRec.rate)
+    }
+
+    @Test
+    fun testLXNSNormalizedDuplicatesKeepBestFieldsAndWritebackBadges() {
+        val song = SongData(
+            basicInfo = SongData.BasicInfo(artist = "A", bpm = 150, from = "maimai", genre = "舞萌",
+                isNew = false, title = "Track", version = "21000"),
+            charts = listOf(SongData.RawChart(charter = "-", notes = listOf(100, 20, 10, 5, 5))),
+            ds = listOf(13.7), oldDs = null, id = "10008", level = listOf("13+"), title = "Track", type = "DX", alias = null
+        )
+        val lookup = mapOf(10008 to song)
+        fun row(id: Int, achievement: Double, dx: Int, fc: String, fs: String) =
+            LXNSScore(id = id, levelIndex = 0, achievements = achievement, fc = fc, fs = fs,
+                dxScore = dx, dxRating = 999.0, rate = "d", type = "dx")
+        val rows = listOf(row(8, 100.5, 1200, "fc", "fs"), row(10008, 100.1, 1300, "AP", "sync"),
+            row(8, 99.8, 1500, "fcp", "FSDP"))
+        for (input in listOf(rows, rows.reversed())) {
+            val cloud = LXNSCatalogConverter.convertScores(input, lookup)
+            val record = cloud.single()
+            assertEquals(10008, record.songId)
+            assertEquals(100.5, record.achievements, 0.0)
+            assertEquals(1500, record.dxScore)
+            assertEquals("ap", record.fc)
+            assertEquals("fsdp", record.fs)
+            assertEquals("sssp", record.rate)
+            assertEquals(RatingCalculator.singleSongRating(ds = 13.7, achievement = 100.5, isAP = true, apBonusEnabled = true), record.ra)
+            assertEquals(record.computedRating, record.ra)
+            val local = LXNSCatalogConverter.convertScores(listOf(row(8, 100.6, 1000, "fc", "")), lookup)
+            val upload = ScoreSyncEngine.buildLXNSWriteback(local, cloud, lookup).uploads.single()
+            assertEquals(100.6, upload.achievements, 0.0)
+            assertEquals(1500, upload.dxScore)
+            assertEquals("ap", upload.fc)
+            assertEquals("fsdp", upload.fs)
+        }
+    }
+
+    @Test
+    fun testZetarakuValidatesConvertedSongsIndependentlyPerRegion() {
+        fun sheet(type: String, jp: Boolean = true, intl: Boolean = true) =
+            ZetarakuSheet(type = type, difficulty = "basic", level = "4", levelValue = 4.0,
+                internalLevelValue = 4.0, regions = ZetarakuRegions(jp = jp, intl = intl))
+        fun catalog(sheets: List<ZetarakuSheet>, count: Int = 50) =
+            ZetarakuCatalog(songs = List(count) { index ->
+                ZetarakuSong(songId = index.toString(), category = "maimai", title = "Track $index",
+                    artist = "A", bpm = 150.0, version = "maimai", sheets = sheets)
+            })
+        val prior = catalog(listOf(sheet("std"), sheet("dx")))
+        assertEquals(100, ZetarakuCatalogConverter.convertedSongCount(prior, MaimaiConstants.ServerRegion.JP))
+        assertTrue(CatalogPolicy.acceptsZetaraku(prior, null))
+        assertFalse(CatalogPolicy.acceptsZetaraku(catalog(emptyList()), null))
+        assertFalse(CatalogPolicy.acceptsZetaraku(catalog(emptyList()), prior))
+        assertFalse(CatalogPolicy.acceptsZetaraku(catalog(listOf(sheet("unknown"))), prior))
+        for (jp in listOf(true, false)) {
+            val oneRegion = catalog(listOf(sheet("dx", jp = jp, intl = !jp)))
+            assertFalse(CatalogPolicy.acceptsZetaraku(oneRegion, null))
+            assertFalse(CatalogPolicy.acceptsZetaraku(oneRegion, prior))
+        }
+        val split = listOf(sheet("std"), sheet("dx", intl = false))
+        assertFalse(CatalogPolicy.acceptsZetaraku(catalog(split, count = 49), prior))
+        assertTrue(CatalogPolicy.acceptsZetaraku(catalog(split), prior))
+    }
+
+    @Test
+    fun testCatalogRefreshPublishesAfterPageCancellationAndAllowsRetry() = runTest {
+        supervisorScope {
+            val store = this
+            val written = CompletableDeferred<Unit>()
+            val publish = CompletableDeferred<Unit>()
+            val published = CompletableDeferred<Unit>()
+            val page = launch {
+                CatalogPolicy.runRefresh(store) {
+                    written.complete(Unit)
+                    publish.await()
+                    published.complete(Unit)
+                }
+            }
+            written.await()
+            page.cancelAndJoin()
+            publish.complete(Unit)
+            published.await()
+            val failure = runCatching { CatalogPolicy.runRefresh(store) { error("failed") } }
+            assertTrue(failure.isFailure)
+            var retried = false
+            CatalogPolicy.runRefresh(store) { retried = true }
+            assertTrue(retried)
+        }
     }
 
     @Test

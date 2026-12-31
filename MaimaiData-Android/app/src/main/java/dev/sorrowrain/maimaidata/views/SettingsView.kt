@@ -82,7 +82,6 @@ import dev.sorrowrain.maimaidata.components.AppInsetRowLayout
 import dev.sorrowrain.maimaidata.components.AppInsetStyle
 import dev.sorrowrain.maimaidata.components.AppInsetToggleRow
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
-import dev.sorrowrain.maimaidata.components.AppGroupedSection
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
 import dev.sorrowrain.maimaidata.components.AppTabRootBackground
@@ -222,13 +221,13 @@ fun CatalogDataSettingsScreen(onBack: () -> Unit, actionScope: CoroutineScope) {
                             AppInsetDivider()
                             AppInsetRow(title = "曲库数据", subtitle = store.lastCatalogSyncText ?: "包含曲目、定数与别名", trailing = {
                                 AppInlineButton(title = "更新", isLoading = store.isSyncingSongs, onClick = {
-                                    actionScope.launch { store.syncAllCatalogsAndRules(force = true) }
+                                    actionScope.launch { store.syncAllCatalogsAndRules(force = true, notifySettings = true) }
                                 })
                             })
                             AppInsetDivider()
                             AppInsetRow(title = "水鱼拟合定数", subtitle = "用于详情页与难度参考", trailing = {
                                 AppInlineButton(title = "刷新", isLoading = store.isSyncingStats, onClick = {
-                                    actionScope.launch { store.refreshChartStatsIfStale(force = true) }
+                                    actionScope.launch { store.refreshChartStatsIfStale(force = true, notifySettings = true) }
                                 })
                             })
                         }
@@ -463,6 +462,7 @@ fun AboutScreen(
                         .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
                     verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
                 ) {
+                    val release = store.knownAppUpdate
                     AppCard(
                         padding = AppTheme.cardPadding
                     ) {
@@ -475,7 +475,7 @@ fun AboutScreen(
                         ) {
                             Image(
                                 painter = painterResource(R.drawable.ic_launcher_foreground_art),
-                                contentDescription = "Re:MaiData",
+                                contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(72.dp)
@@ -487,66 +487,82 @@ fun AboutScreen(
                                     )
                             )
 
-                            Text(
-                                text = "Re:MaiData",
-                                style = AppTheme.AppTypography.heroTitle,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                            ) {
+                                Text(
+                                    text = "Re:MaiData",
+                                    style = AppTheme.AppTypography.heroTitle,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
 
-                            AppCapsuleLabel(
-                                text = versionText,
-                                style = CapsuleStyle.Count
-                            )
-
-                            Text(
-                                text = "舞萌 DX 多区服曲库检索与成绩查询工具",
-                                style = AppTheme.AppTypography.caption,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-                    }
-
-                    AppGroupedSection(title = "版本") {
-                        AppInsetGroup {
-                            val release = store.knownAppUpdate
-                            AppInsetRow(title = "应用更新",
-                                subtitle = release?.let { "发现新版本 ${it.displayVersion}" } ?: "当前版本 $versionText",
-                                trailing = {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+                                ) {
+                                    Text(
+                                        text = release?.let { "当前 $versionText · 发现新版本 ${it.displayVersion}" } ?: versionText,
+                                        style = AppTheme.AppTypography.captionMono,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
                                     if (release != null) {
-                                        AppInlineButton(title = "查看", onClick = { store.availableAppUpdate = release })
+                                        AppInlineButton(
+                                            title = "查看更新",
+                                            isSolidActive = true,
+                                            onClick = { store.availableAppUpdate = release }
+                                        )
                                     } else {
-                                        AppInlineButton(title = "检查", isLoading = store.isCheckingAppUpdate, onClick = {
-                                            actionScope.launch { store.checkAppUpdateIfNeeded(manual = true) }
-                                        })
+                                        AppInlineButton(
+                                            title = if (store.isCheckingAppUpdate) "检查中…" else "检查更新",
+                                            isLoading = store.isCheckingAppUpdate,
+                                            onClick = {
+                                                actionScope.launch { store.checkAppUpdateIfNeeded(manual = true) }
+                                            }
+                                        )
                                     }
-                                })
-                            AppInsetDivider()
-                            AppExternalLinkRow(title = "版本发布与下载", subtitle = "GitHub Releases", monospacedSubtitle = true,
-                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/releases") })
+                                }
+                            }
                         }
                     }
 
                     AppCard {
                         AppInsetGroup {
-                            AppInsetRow(title = "隐私与统计", subtitle = "了解数据用途与匿名统计", showsChevron = true,
-                                onClick = onNavigatePrivacyPolicy, trailing = { SettingsRowValue(if (store.enableAnonymousTelemetry) "已开启" else "已关闭") })
+                            AppInsetRow(
+                                title = "隐私与统计",
+                                showsChevron = true,
+                                onClick = onNavigatePrivacyPolicy,
+                                trailing = { SettingsRowValue(if (store.enableAnonymousTelemetry) "统计已开启" else "统计已关闭") }
+                            )
+                            AppInsetDivider()
+                            AppInsetRow(title = "致谢与参考", showsChevron = true, onClick = onNavigateAcknowledgments)
                         }
                     }
 
-                    AppGroupedSection(title = "开源与致谢") {
+                    AppCard {
                         AppInsetGroup {
-                            AppExternalLinkRow(title = "GitHub 开源仓库", subtitle = "github.com/SorrowRain/MaimaiData-ReMaster",
-                                monospacedSubtitle = true, onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster") })
+                            AppExternalLinkRow(
+                                title = "版本发布与下载",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/releases") }
+                            )
                             AppInsetDivider()
-                            AppExternalLinkRow(title = "开源协议", value = "Apache-2.0",
-                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/blob/main/LICENSE") })
+                            AppExternalLinkRow(
+                                title = "GitHub 开源仓库",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster") }
+                            )
                             AppInsetDivider()
-                            AppExternalLinkRow(title = "开发者", value = "SorrowRain",
-                                onClick = { openExternalUrl("https://github.com/SorrowRain") })
+                            AppExternalLinkRow(
+                                title = "开源协议",
+                                value = "Apache-2.0",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain/MaimaiData-ReMaster/blob/main/LICENSE") }
+                            )
                             AppInsetDivider()
-                            AppInsetRow(title = "致谢与参考", showsChevron = true, onClick = onNavigateAcknowledgments)
+                            AppExternalLinkRow(
+                                title = "开发者",
+                                value = "SorrowRain",
+                                onClick = { openExternalUrl("https://github.com/SorrowRain") }
+                            )
                         }
                     }
                 }

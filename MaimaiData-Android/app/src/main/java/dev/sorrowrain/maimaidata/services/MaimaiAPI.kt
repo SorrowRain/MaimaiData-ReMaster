@@ -10,7 +10,6 @@ import dev.sorrowrain.maimaidata.models.LXNSOAuthErrorResponse
 import dev.sorrowrain.maimaidata.models.LXNSOAuthTokenResponse
 import dev.sorrowrain.maimaidata.models.LXNSPlateListResponse
 import dev.sorrowrain.maimaidata.models.LXNSPlayer
-import dev.sorrowrain.maimaidata.models.LXNSPlayerProfilePayload
 import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSSongListResponse
 import dev.sorrowrain.maimaidata.models.LXNSUploadScoreDTO
@@ -402,12 +401,12 @@ object MaimaiAPI {
     suspend fun fetchLXNSPersonalTokenPlayerAndScores(personalToken: String): LXNSPlayerAndScores =
         fetchLXNSPlayerAndScores(headerField = "X-User-Token", headerValue = personalToken.trim())
 
+    suspend fun fetchLXNSOAuthPlayer(accessToken: String): LXNSPlayer =
+        fetchLXNSPlayer(headerField = "Authorization", headerValue = "Bearer $accessToken")
+
     // Internal Networking Helpers
 
-    private suspend fun fetchLXNSPlayerAndScores(
-        headerField: String,
-        headerValue: String
-    ): LXNSPlayerAndScores {
+    private suspend fun fetchLXNSPlayer(headerField: String, headerValue: String): LXNSPlayer {
         val playerReq = Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/user/maimai/player")
             .header(headerField, headerValue)
@@ -416,7 +415,14 @@ object MaimaiAPI {
             .build()
 
         val (playerCode, playerBytes) = executeAndRead(playerReq, validate2xx = false)
-        val player = withContext(Dispatchers.Default) { decodeLXNSData<LXNSPlayer>(playerCode, playerBytes) }
+        return withContext(Dispatchers.Default) { decodeLXNSData<LXNSPlayer>(playerCode, playerBytes) }
+    }
+
+    private suspend fun fetchLXNSPlayerAndScores(
+        headerField: String,
+        headerValue: String
+    ): LXNSPlayerAndScores {
+        val player = fetchLXNSPlayer(headerField, headerValue)
 
         val scoresReq = Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/user/maimai/player/scores")
@@ -702,21 +708,28 @@ object MaimaiAPI {
         uploadLXNSScores(scores = scores, headerField = "X-User-Token", headerValue = personalToken.trim())
     }
 
-    private suspend fun uploadLXNSScores(
+    internal fun lxnsScoreUploadRequest(
         scores: List<LXNSUploadScoreDTO>,
         headerField: String,
         headerValue: String
-    ) {
-        if (scores.isEmpty()) return
+    ): Request? {
+        if (scores.isEmpty()) return null
         val body = json.encodeToString(LXNSUploadScoresRequest(scores = scores))
-        val request = Request.Builder()
+        return Request.Builder()
             .url("${LXNSConfiguration.API_BASE}/user/maimai/player/scores")
             .header("Content-Type", "application/json")
             .header(headerField, headerValue)
             .header("User-Agent", APP_USER_AGENT)
             .post(body.singleUseBody())
             .build()
+    }
 
+    private suspend fun uploadLXNSScores(
+        scores: List<LXNSUploadScoreDTO>,
+        headerField: String,
+        headerValue: String
+    ) {
+        val request = lxnsScoreUploadRequest(scores, headerField, headerValue) ?: return
         val (code, bytes) = executeAndRead(request, validate2xx = false)
         if (code == 401) {
             throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "落雪凭据已过期，请重新授权")
@@ -725,86 +738,6 @@ object MaimaiAPI {
             throw MaimaiAPIException.HttpError(
                 403,
                 extractErrorMessage(bytes) ?: "落雪账号缺少成绩写入权限，请重新授权"
-            )
-        }
-        if (code !in 200..299) {
-            throw MaimaiAPIException.HttpError(code, extractErrorMessage(bytes))
-        }
-        validateUploadBody(bytes)
-    }
-
-    // 6b. LXNS Player Profile Upload (best-effort)
-
-    /**
-     * Builds the `POST /user/maimai/player` payload, keeping only fields
-     * that carry real data: a trimmed non-empty `name` and positive-integer
-     * `rating` / ranks / `star` / collection ids. Zero or blank values are
-     * omitted entirely so uploading a profile can never clear cloud data
-     * the local archive simply does not know about.
-     */
-    fun makeLXNSPlayerProfilePayload(
-        name: String?,
-        rating: Int?,
-        courseRank: Int?,
-        classRank: Int?,
-        star: Int?,
-        iconId: Int?,
-        nameplateId: Int?,
-        frameId: Int?,
-        trophyId: Int?
-    ): LXNSPlayerProfilePayload {
-        fun positive(value: Int?): Int? = value?.takeIf { it > 0 }
-        fun ref(value: Int?): dev.sorrowrain.maimaidata.models.LXNSCollectionRef? =
-            positive(value)?.let { dev.sorrowrain.maimaidata.models.LXNSCollectionRef(it) }
-        val trimmedName = name?.trim()
-        return LXNSPlayerProfilePayload(
-            name = if (!trimmedName.isNullOrEmpty()) trimmedName else null,
-            rating = positive(rating),
-            courseRank = positive(courseRank),
-            classRank = positive(classRank),
-            star = positive(star),
-            icon = ref(iconId),
-            namePlate = ref(nameplateId),
-            frame = ref(frameId),
-            trophy = ref(trophyId)
-        )
-    }
-
-    suspend fun uploadLXNSPlayerProfileByBearer(payload: LXNSPlayerProfilePayload, bearerToken: String) {
-        uploadLXNSPlayerProfile(payload, headerField = "Authorization", headerValue = "Bearer $bearerToken")
-    }
-
-    suspend fun uploadLXNSPlayerProfileByPersonalToken(payload: LXNSPlayerProfilePayload, personalToken: String) {
-        uploadLXNSPlayerProfile(
-            payload,
-            headerField = "X-User-Token",
-            headerValue = personalToken.trim()
-        )
-    }
-
-    private suspend fun uploadLXNSPlayerProfile(
-        payload: LXNSPlayerProfilePayload,
-        headerField: String,
-        headerValue: String
-    ) {
-        if (payload.isEmpty) return
-        val body = json.encodeToString(payload)
-        val request = Request.Builder()
-            .url("${LXNSConfiguration.API_BASE}/user/maimai/player")
-            .header("Content-Type", "application/json")
-            .header(headerField, headerValue)
-            .header("User-Agent", APP_USER_AGENT)
-            .post(body.singleUseBody())
-            .build()
-
-        val (code, bytes) = executeAndRead(request, validate2xx = false)
-        if (code == 401) {
-            throw MaimaiAPIException.Unauthorized(extractErrorMessage(bytes) ?: "落雪凭据已过期，请重新授权")
-        }
-        if (code == 403) {
-            throw MaimaiAPIException.HttpError(
-                403,
-                extractErrorMessage(bytes) ?: "落雪账号缺少玩家资料写入权限，请重新授权"
             )
         }
         if (code !in 200..299) {

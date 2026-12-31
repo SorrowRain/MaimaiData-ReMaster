@@ -253,15 +253,12 @@ struct VersionCheckView: View {
                     }
                 }
 
-                if store.isSyncingSongs && store.songs.isEmpty {
+                if store.songs.isEmpty && (store.isLoadingLocalData || store.isSyncingSongs) {
                     AppLoadingState(message: "正在同步\(store.serverRegion.shortName)曲库…")
                 } else if store.songs.isEmpty {
-                    ContentUnavailableView(
-                        "暂无\(store.serverRegion.shortName)曲库数据",
-                        systemImage: "arrow.triangle.2.circlepath",
-                        description: Text("请前往「设置与数据 → 数据与缓存」点击检查更新")
-                    )
-                    .padding(.top, AppTheme.Space.xl)
+                    ChecklistEmptyCatalog(region: store.serverRegion.shortName) {
+                        Task { await store.refreshCatalog(force: true) }
+                    }
                 } else if cache == nil {
                     AppLoadingState(message: "正在整理谱面…")
                 } else if visibleGroups.isEmpty {

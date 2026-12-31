@@ -3,8 +3,8 @@ import XCTest
 @testable import MaimaiData
 
 /// Regression tests for the CiRCLE B50 follow-up: CN full-profile
-/// (`GetUserDataApi`) decoding/merging and degradation, LXNS player-profile
-/// upload payload hygiene, persistent decoration/trophy caches, and the
+/// (`GetUserDataApi`) decoding/merging and degradation, score-only LXNS
+/// uploads, persistent decoration/trophy caches, and the
 /// WebP/system-font B50 bundle. No network access is involved.
 final class CircleB50SyncCacheTests: XCTestCase {
 
@@ -205,32 +205,22 @@ final class CircleB50SyncCacheTests: XCTestCase {
         XCTAssertEqual(identity.selfHosted?.trophyName, "Five")
     }
 
-    // MARK: - LXNS player-profile upload payload
-
-    func testLXNSPlayerProfilePayloadOmitsZeroAndBlankFields() throws {
-        let payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
-            name: "  Tester  ", rating: 16000, courseRank: 7, classRank: 9, star: 42,
-            iconId: 101, nameplateId: 202, frameId: 303, trophyId: 404)
-        let data = try JSONEncoder().encode(payload)
-        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        XCTAssertEqual(object["name"] as? String, "Tester")
-        XCTAssertEqual(object["rating"] as? Int, 16000)
-        XCTAssertEqual(object["course_rank"] as? Int, 7)
-        XCTAssertEqual(object["class_rank"] as? Int, 9)
-        XCTAssertEqual(object["star"] as? Int, 42)
-        XCTAssertEqual((object["icon"] as? [String: Any])?["id"] as? Int, 101)
-        XCTAssertEqual((object["name_plate"] as? [String: Any])?["id"] as? Int, 202)
-        XCTAssertEqual((object["frame"] as? [String: Any])?["id"] as? Int, 303)
-        XCTAssertEqual((object["trophy"] as? [String: Any])?["id"] as? Int, 404)
-
-        // Zero/blank inputs produce an empty payload (upload becomes a no-op),
-        // never a request that would clear cloud fields.
-        let empty = MaimaiAPI.makeLXNSPlayerProfilePayload(
-            name: "   ", rating: 0, courseRank: 0, classRank: nil, star: 0,
-            iconId: 0, nameplateId: -1, frameId: nil, trophyId: 0)
-        XCTAssertTrue(empty.isEmpty)
-        let emptyObject = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(empty)) as? [String: Any])
-        XCTAssertTrue(emptyObject.isEmpty)
+    func testLXNSWritebackSendsOnlyChangedScores() throws {
+        let score = LXNSUploadScoreDTO(id: 8, levelIndex: 3, achievements: 100.5, fc: "ap", fs: "fs", dxScore: 1000, type: "dx")
+        for header in ["Authorization", "X-User-Token"] {
+            XCTAssertNil(try MaimaiAPI.lxnsScoreUploadRequest([], headerField: header, headerValue: "synthetic"))
+            let request = try XCTUnwrap(MaimaiAPI.lxnsScoreUploadRequest([score], headerField: header, headerValue: "synthetic"))
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.url?.path, "/api/v0/user/maimai/player/scores")
+            XCTAssertEqual(request.value(forHTTPHeaderField: header), "synthetic")
+            let body = try XCTUnwrap(request.httpBody)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            XCTAssertEqual(Set(payload.keys), ["scores"])
+            let rows = try XCTUnwrap(payload["scores"] as? [[String: Any]])
+            XCTAssertEqual(rows.count, 1)
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(Set(row.keys), ["id", "level_index", "achievements", "fc", "fs", "dx_score", "type"])
+        }
     }
 
     // MARK: - CoverImageCache decoration keys/URLs

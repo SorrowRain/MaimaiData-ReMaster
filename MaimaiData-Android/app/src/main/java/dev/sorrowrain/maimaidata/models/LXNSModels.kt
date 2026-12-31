@@ -110,27 +110,6 @@ data class LXNSPlayer(
         }
 }
 
-/**
- * `POST /api/v0/user/maimai/player` body. Every field is optional and
- * omitted when `null`, so a partial local profile never clears cloud fields.
- */
-@Serializable
-data class LXNSPlayerProfilePayload(
-    val name: String? = null,
-    val rating: Int? = null,
-    @SerialName("course_rank") val courseRank: Int? = null,
-    @SerialName("class_rank") val classRank: Int? = null,
-    val star: Int? = null,
-    val icon: LXNSCollectionRef? = null,
-    @SerialName("name_plate") val namePlate: LXNSCollectionRef? = null,
-    val frame: LXNSCollectionRef? = null,
-    val trophy: LXNSCollectionRef? = null
-) {
-    val isEmpty: Boolean
-        get() = name == null && rating == null && courseRank == null && classRank == null &&
-            star == null && icon == null && namePlate == null && frame == null && trophy == null
-}
-
 @Serializable
 data class LXNSScore(
     val id: Int,

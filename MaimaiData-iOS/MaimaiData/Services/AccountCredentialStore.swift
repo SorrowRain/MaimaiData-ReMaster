@@ -114,6 +114,50 @@ enum AccountCredentialStore {
         SyncChannelKind.allCases.map { deleteSecret($0, for: identityId) }.allSatisfy { $0 }
     }
 
+    private static func channelSecret(_ id: String, _ channel: SyncChannelKind) throws -> (any ChannelSecret)? {
+        switch channel {
+        case .selfHosted: return try loadSecret(SelfHostedSecret.self, for: id).value()
+        case .lxns: return try loadSecret(LXNSSecret.self, for: id).value()
+        case .divingFish: return try loadSecret(DivingFishSecret.self, for: id).value()
+        }
+    }
+
+    private static func ownerKey(_ secret: any ChannelSecret) -> String? {
+        if let key = secret.accountKey { return key }
+        // Older password slots predate accountKey but still carry the username.
+        guard let df = secret as? DivingFishSecret, df.importToken.isEmpty, !df.username.isEmpty else { return nil }
+        return df.username
+    }
+
+    static func checkUnbind(_ identity: PlayerIdentity, channel: SyncChannelKind) throws {
+        guard let bound = identity.bindingKey(for: channel), !bound.isEmpty else { throw StorageError.accountMismatch }
+        if let secret = try channelSecret(identity.id, channel), let key = ownerKey(secret), key != bound {
+            throw StorageError.accountMismatch
+        }
+    }
+
+    /// The committed unbind retains its previous account proof. Never sweep absent
+    /// bindings in general: a newly written slot may precede its binding metadata.
+    static func recoverUnbindings(_ snapshot: LoadedIdentities,
+                                  read: (String, SyncChannelKind) throws -> (any ChannelSecret)?,
+                                  remove: (String, SyncChannelKind) -> Bool) throws {
+        guard !snapshot.loadFailed else { throw StorageError.read }
+        var pendingError: Error?
+        for identity in snapshot.identities {
+            for channel in SyncChannelKind.allCases where identity.bindingKey(for: channel) == nil {
+                let link = identity.archiveLink(for: channel)
+                guard link.version > 0, UUID(uuidString: link.id) != nil, let proof = link.accountProof,
+                      proof.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil else { continue }
+                do {
+                    guard let secret = try read(identity.id, channel) else { continue }
+                    if let key = ownerKey(secret), "\(identity.id)|\(channel.rawValue)|\(key)".sha256Hex != proof { continue }
+                    guard remove(identity.id, channel) else { throw StorageError.write }
+                } catch { pendingError = error }
+            }
+        }
+        if let pendingError { throw pendingError }
+    }
+
     // Retain the exact prior payload (including fields unknown to this build) for rollback.
     static func replaceSlot(previous: Read<Data>, replacement: Data, write: (Data?) -> Bool,
                             saveMetadata: () -> Bool) throws {
@@ -188,6 +232,77 @@ enum AccountCredentialStore {
         return profiles
     }
 
+    struct LegacyV1 {
+        let accounts: [SavedAccount]
+        let username, password, cookie: String
+
+        /// A v3 list alone is not proof of a successful import. Every old login
+        /// must have one matching binding and a readable copy of its credentials.
+        func canRetire(_ snapshot: LoadedIdentities, read: (String) throws -> DivingFishSecret?) throws -> Bool {
+            guard !snapshot.loadFailed, !accounts.contains(where: { $0.username.isEmpty }),
+                  !username.isEmpty || (password.isEmpty && cookie.isEmpty) else { return false }
+            var names = Set(accounts.map(\.username))
+            if !username.isEmpty { names.insert(username) }
+            for name in names {
+                let owners = snapshot.identities.filter { $0.divingFish?.username == name }
+                guard owners.count == 1, let binding = owners[0].divingFish, binding.accountKey == name,
+                      binding.authMethod == .divingFishPassword, let stored = try read(owners[0].id),
+                      stored.username == name, stored.accountKey == nil || stored.accountKey == name else { return false }
+                // Migration takes the first entry. A later, different password
+                // or a separate current login must not be discarded as a duplicate.
+                if accounts.contains(where: { $0.username == name && !$0.password.isEmpty && $0.password != stored.password }) {
+                    return false
+                }
+                if name == username {
+                    if !password.isEmpty && stored.password != password { return false }
+                    if !cookie.isEmpty && stored.cookie != cookie { return false }
+                }
+            }
+            return !names.isEmpty
+        }
+    }
+
+    private static func legacyV1(_ defaults: UserDefaults) throws -> LegacyV1 {
+        func legacyString(_ key: String) throws -> String {
+            guard let bytes = try loadDataResult(key).value() else { return defaults.string(forKey: key) ?? "" }
+            guard let string = String(data: bytes, encoding: .utf8) else { throw StorageError.read }
+            return string
+        }
+        let data = try loadDataResult(legacyAccountsKey).value() ?? defaults.data(forKey: PreferenceKeys.savedAccounts)
+        let accounts = try data.map { try JSONDecoder().decode([SavedAccount].self, from: $0) } ?? []
+        return try LegacyV1(accounts: accounts, username: defaults.string(forKey: PreferenceKeys.username) ?? "",
+                            password: legacyString(PreferenceKeys.password), cookie: legacyString(PreferenceKeys.cookie))
+    }
+
+    private static func retireLegacyV1(_ old: LegacyV1, snapshot: LoadedIdentities, defaults: UserDefaults) -> LoadedIdentities {
+        // A Keychain value may have shadowed an older defaults copy. Verify both before deleting either.
+        var accounts = old.accounts
+        if let data = defaults.object(forKey: PreferenceKeys.savedAccounts) {
+            guard let data = data as? Data, let rows = try? JSONDecoder().decode([SavedAccount].self, from: data) else { return snapshot }
+            if rows != accounts { accounts += rows }
+        }
+        for (key, value) in [(PreferenceKeys.password, old.password), (PreferenceKeys.cookie, old.cookie)] {
+            if let raw = defaults.object(forKey: key) {
+                guard let copy = raw as? String, copy.isEmpty || copy == value else { return snapshot }
+            }
+        }
+        let all = LegacyV1(accounts: accounts, username: old.username, password: old.password, cookie: old.cookie)
+        do {
+            guard try all.canRetire(snapshot, read: { try loadSecret(DivingFishSecret.self, for: $0).value() }) else { return snapshot }
+        } catch {
+            // A currently bound v3 slot itself could not be read. Keep its write guard.
+            return LoadedIdentities(identities: snapshot.identities, activeIdentityId: snapshot.activeIdentityId, loadFailed: true)
+        }
+        // Keep the username until all credential-bearing keys have been removed.
+        guard delete(PreferenceKeys.password), delete(PreferenceKeys.cookie), delete(legacyAccountsKey) else {
+            SyncDiagnostics.shared.record(operation: "credentials", message: "旧凭据清理未完成，下次加载时重试")
+            return snapshot
+        }
+        [PreferenceKeys.password, PreferenceKeys.cookie, PreferenceKeys.savedAccounts,
+         PreferenceKeys.dfNickname, PreferenceKeys.username].forEach { defaults.removeObject(forKey: $0) }
+        return snapshot
+    }
+
     static func loadOrMigrateIdentities(
         defaults: UserDefaults = .standard,
         appSupportDir: URL
@@ -197,7 +312,17 @@ enum AccountCredentialStore {
         switch loadDataResult(identitiesV3Key) {
         case .found(let existingData):
             let snapshot = identitySnapshot(from: existingData, activeID: storedActiveId)
-            if !snapshot.loadFailed, snapshot.activeIdentityId != storedActiveId {
+            guard !snapshot.loadFailed else { return snapshot }
+            if let old = try? legacyV1(defaults) {
+                let verified = retireLegacyV1(old, snapshot: snapshot, defaults: defaults)
+                if verified.loadFailed { return verified }
+            }
+            do {
+                try recoverUnbindings(snapshot, read: channelSecret) { id, channel in deleteSecret(channel, for: id) }
+            } catch {
+                SyncDiagnostics.shared.record(operation: "credentials", message: "已解绑渠道凭据清理未完成，下次加载时重试")
+            }
+            if snapshot.activeIdentityId != storedActiveId {
                 defaults.set(snapshot.activeIdentityId, forKey: PreferenceKeys.activeIdentityId)
             }
             return snapshot
@@ -278,31 +403,15 @@ enum AccountCredentialStore {
         }
 
         // One-time migration from v1 single-provider Diving-Fish UserDefaults/Keychain
-        let legacyAccounts: [SavedAccount]
-        let legacyPassword: String
-        let legacyCookie: String
-        do {
-            let data = try loadDataResult(legacyAccountsKey).value() ?? defaults.data(forKey: PreferenceKeys.savedAccounts)
-            legacyAccounts = try data.map { try JSONDecoder().decode([SavedAccount].self, from: $0) } ?? []
-            func legacyString(_ key: String) throws -> String {
-                guard let bytes = try loadDataResult(key).value() else { return defaults.string(forKey: key) ?? "" }
-                guard let string = String(data: bytes, encoding: .utf8) else { throw StorageError.read }
-                return string
-            }
-            legacyPassword = try legacyString(PreferenceKeys.password)
-            legacyCookie = try legacyString(PreferenceKeys.cookie)
-        } catch {
+        guard let old = try? legacyV1(defaults) else {
             return LoadedIdentities(identities: [], activeIdentityId: nil, loadFailed: true)
         }
-        let legacyUsername = defaults.string(forKey: PreferenceKeys.username) ?? ""
-        let legacyNickname = defaults.string(forKey: PreferenceKeys.dfNickname) ?? ""
-
         let migrated = buildMigratedProfiles(
-            legacyAccounts: legacyAccounts,
-            currentUsername: legacyUsername,
-            currentPassword: legacyPassword,
-            currentCookie: legacyCookie,
-            currentNickname: legacyNickname
+            legacyAccounts: old.accounts,
+            currentUsername: old.username,
+            currentPassword: old.password,
+            currentCookie: old.cookie,
+            currentNickname: defaults.string(forKey: PreferenceKeys.dfNickname) ?? ""
         )
         var secretsById: [UUID: ScoreProfileSecret] = [:]
         for item in migrated.entries {
@@ -336,16 +445,8 @@ enum AccountCredentialStore {
         let activeId = migrated.activeProfileId?.uuidString.lowercased()
         defaults.set(activeId, forKey: PreferenceKeys.activeIdentityId)
 
-        defaults.removeObject(forKey: PreferenceKeys.savedAccounts)
-        defaults.removeObject(forKey: PreferenceKeys.username)
-        defaults.removeObject(forKey: PreferenceKeys.password)
-        defaults.removeObject(forKey: PreferenceKeys.cookie)
-        defaults.removeObject(forKey: PreferenceKeys.dfNickname)
-        delete(legacyAccountsKey)
-        delete(PreferenceKeys.password)
-        delete(PreferenceKeys.cookie)
-
-        return LoadedIdentities(identities: identities, activeIdentityId: activeId, loadFailed: false)
+        let snapshot = LoadedIdentities(identities: identities, activeIdentityId: activeId, loadFailed: false)
+        return retireLegacyV1(old, snapshot: snapshot, defaults: defaults)
     }
 
     @discardableResult

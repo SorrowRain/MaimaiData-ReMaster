@@ -155,8 +155,7 @@ struct DifficultyBadgeAppearance {
         } else {
             fill = isSelected ? difficulty.color : difficulty.color.opacity(isDark ? 0.22 : 0.18)
             if isSelected {
-                // Black clears normal-text contrast on the locked Master purple.
-                foreground = difficulty == .master ? .black : difficulty.readableForeground
+                foreground = difficulty.readableForeground
             } else if isDark {
                 foreground = difficulty == .unknown ? .primary : difficulty.boardMainColor
             } else {

@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.ContextCompat
 import dev.sorrowrain.maimaidata.R
 import dev.sorrowrain.maimaidata.models.DifficultyType
@@ -1107,14 +1108,7 @@ object SongCardRenderer {
             else -> 0xFF94A3B8.toInt()
         }
         return if (isSelected) {
-            val fg = when (difficulty) {
-                DifficultyType.BASIC -> 0xFF183C12.toInt()
-                DifficultyType.ADVANCED -> 0xFF4B3700.toInt()
-                DifficultyType.EXPERT -> 0xFF681B28.toInt()
-                DifficultyType.MASTER -> Color.BLACK
-                else -> Color.WHITE
-            }
-            Triple(base, fg, null)
+            Triple(base, difficulty.readableForeground.toArgb(), null)
         } else {
             val fg = when (difficulty) {
                 DifficultyType.BASIC -> 0xFF025235.toInt()

@@ -15,7 +15,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.SearchOff
-import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -25,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -38,10 +38,12 @@ import dev.sorrowrain.maimaidata.components.AppDeferredScrollScaffold
 import dev.sorrowrain.maimaidata.components.AppDropdownMenu
 import dev.sorrowrain.maimaidata.components.AppCard
 import dev.sorrowrain.maimaidata.components.AppEmptyState
+import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
 import dev.sorrowrain.maimaidata.components.shouldStackHeader
 import dev.sorrowrain.maimaidata.components.CheckDisplayMode
+import dev.sorrowrain.maimaidata.components.ChecklistEmptyCatalog
 import dev.sorrowrain.maimaidata.components.ChecklistList
 import dev.sorrowrain.maimaidata.components.checklistSongGrid
 import dev.sorrowrain.maimaidata.components.ChecklistSongTile
@@ -57,6 +59,7 @@ import dev.sorrowrain.maimaidata.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 
 private data class PlateLevelGroup(
     val level: String,
@@ -74,6 +77,7 @@ fun VersionCheckScreen(
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
 ) {
     val store = LocalDataStore.current
+    val catalogScope = rememberCoroutineScope()
     var showPlateMenu by remember { mutableStateOf(false) }
     var showDifficultyMenu by remember { mutableStateOf(false) }
 
@@ -161,6 +165,7 @@ fun VersionCheckScreen(
     val diffIdx = effectiveDifficulty.rawValue
     val diffTint = effectiveDifficulty.color
     val syncingEmptyCatalog = songs.isEmpty() && store.isSyncingSongs
+    val loadingMessage = if (syncingEmptyCatalog) "正在同步${region.shortName}曲库…" else "正在整理谱面…"
 
     AppPageBackground {
         AppDeferredScrollScaffold(
@@ -168,10 +173,10 @@ fun VersionCheckScreen(
             onBack = onBack,
             scrollState = listState,
             data = scopeCache.takeUnless { store.isLoadingLocalData || syncingEmptyCatalog },
-            loadingMessage = if (syncingEmptyCatalog) "正在同步${region.shortName}曲库…" else "正在整理谱面…"
+            loadingMessage = loadingMessage
         ) { innerPadding, state, cache ->
-            val activeSongs = cache.songsByDifficulty.getValue(effectiveDifficulty)
-            val activeGroups = cache.groupedByDifficulty.getValue(effectiveDifficulty)
+            val activeSongs = cache?.songsByDifficulty?.getValue(effectiveDifficulty).orEmpty()
+            val activeGroups = cache?.groupedByDifficulty?.getValue(effectiveDifficulty).orEmpty()
 
             val activeStats = remember(activeSongs, store.records, diffIdx) {
                 val matched = activeSongs.mapNotNull { store.record(it.numericId, diffIdx) }
@@ -194,7 +199,7 @@ fun VersionCheckScreen(
                 }
             }
 
-            val countSummary = "共 ${activeSongs.size} 首"
+            val countSummary = if (cache == null) loadingMessage else "共 ${activeSongs.size} 首"
             val footnoteText = if (!activeScope.hasJiangBadge && activeScope.goal == PlateCheckScope.Goal.STANDARD) {
                 "真代无「将」牌，SSS 仅作统计"
             } else {
@@ -417,15 +422,17 @@ fun VersionCheckScreen(
                     )
                 }
 
-                // 3. Empty / Level-Grouped Song Grids
+                // 3. Loading / Empty / Level-Grouped Song Grids
                 when {
+                    cache == null -> {
+                        item(key = "plate_loading") { AppLoadingState(message = loadingMessage) }
+                    }
+
                     songs.isEmpty() -> {
                         item(key = "plate_empty_catalog") {
-                            AppEmptyState(
-                                icon = Icons.Rounded.Sync,
-                                title = "暂无${store.serverRegion.shortName}曲库数据",
-                                description = "请前往「设置与数据 → 数据与缓存」点击检查更新"
-                            )
+                            ChecklistEmptyCatalog(region = store.serverRegion.shortName) {
+                                catalogScope.launch { store.refreshCatalog(force = true) }
+                            }
                         }
                     }
 

@@ -1,6 +1,7 @@
 package dev.sorrowrain.maimaidata
 
 import dev.sorrowrain.maimaidata.models.LXNSBinding
+import dev.sorrowrain.maimaidata.models.LXNSUploadScoreDTO
 import dev.sorrowrain.maimaidata.models.PlayerDecoration
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.ScoreAuthMethod
@@ -10,11 +11,9 @@ import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
 import dev.sorrowrain.maimaidata.services.CoverImageManager
 import dev.sorrowrain.maimaidata.services.MaimaiAPI
 import dev.sorrowrain.maimaidata.services.TrophyMetadataCache
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import okio.Buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -25,8 +24,8 @@ import java.nio.file.Files
 
 /**
  * Regression tests for the CiRCLE B50 follow-up: CN full-profile
- * (`GetUserDataApi`) decoding/merging and degradation, LXNS player-profile
- * upload payload hygiene, persistent decoration/trophy caches. No network.
+ * (`GetUserDataApi`) decoding/merging and degradation, score-only LXNS
+ * uploads, persistent decoration/trophy caches. No network.
  */
 class CircleB50SyncCacheTests {
 
@@ -244,38 +243,24 @@ class CircleB50SyncCacheTests {
         assertEquals("Five", afterSix.selfHosted?.trophyName)
     }
 
-    // MARK: - LXNS player-profile upload payload
-
     @Test
-    fun testLXNSPlayerProfilePayloadOmitsZeroAndBlankFields() {
-        val payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
-            name = "  Tester  ", rating = 16000, courseRank = 7, classRank = 9, star = 42,
-            iconId = 101, nameplateId = 202, frameId = 303, trophyId = 404
-        )
-        val objectJson = MaimaiAPI.json.parseToJsonElement(
-            MaimaiAPI.json.encodeToString(payload)
-        ).jsonObject
-        assertEquals("Tester", objectJson["name"]?.jsonPrimitive?.content)
-        assertEquals(16000, objectJson["rating"]?.jsonPrimitive?.int)
-        assertEquals(7, objectJson["course_rank"]?.jsonPrimitive?.int)
-        assertEquals(9, objectJson["class_rank"]?.jsonPrimitive?.int)
-        assertEquals(42, objectJson["star"]?.jsonPrimitive?.int)
-        assertEquals(101, (objectJson["icon"] as JsonObject)["id"]?.jsonPrimitive?.int)
-        assertEquals(202, (objectJson["name_plate"] as JsonObject)["id"]?.jsonPrimitive?.int)
-        assertEquals(303, (objectJson["frame"] as JsonObject)["id"]?.jsonPrimitive?.int)
-        assertEquals(404, (objectJson["trophy"] as JsonObject)["id"]?.jsonPrimitive?.int)
-
-        // Zero/blank inputs produce an empty payload (upload becomes a no-op),
-        // never a request that would clear cloud fields.
-        val empty = MaimaiAPI.makeLXNSPlayerProfilePayload(
-            name = "   ", rating = 0, courseRank = 0, classRank = null, star = 0,
-            iconId = 0, nameplateId = -1, frameId = null, trophyId = 0
-        )
-        assertTrue(empty.isEmpty)
-        val emptyObject = MaimaiAPI.json.parseToJsonElement(
-            MaimaiAPI.json.encodeToString(empty)
-        ).jsonObject
-        assertTrue(emptyObject.isEmpty())
+    fun testLXNSWritebackSendsOnlyChangedScores() {
+        val score = LXNSUploadScoreDTO(8, 3, 100.5, "ap", "fs", 1000, "dx")
+        for (header in listOf("Authorization", "X-User-Token")) {
+            assertNull(MaimaiAPI.lxnsScoreUploadRequest(emptyList(), header, "synthetic"))
+            val request = requireNotNull(MaimaiAPI.lxnsScoreUploadRequest(listOf(score), header, "synthetic"))
+            assertEquals("POST", request.method)
+            assertEquals("/api/v0/user/maimai/player/scores", request.url.encodedPath)
+            assertEquals("synthetic", request.header(header))
+            val body = requireNotNull(request.body)
+            assertTrue(body.isOneShot())
+            val buffer = Buffer()
+            body.writeTo(buffer)
+            val payload = MaimaiAPI.json.parseToJsonElement(buffer.readUtf8()).jsonObject
+            assertEquals(setOf("scores"), payload.keys)
+            val row = payload.getValue("scores").jsonArray.single().jsonObject
+            assertEquals(setOf("id", "level_index", "achievements", "fc", "fs", "dx_score", "type"), row.keys)
+        }
     }
 
     // MARK: - CoverImageManager decoration keys/URLs

@@ -200,13 +200,13 @@ private struct CatalogDataSettingsView: View {
                             AppInsetDivider()
                             AppInsetRow(title: "曲库数据", subtitle: store.lastCatalogSyncText ?? "包含曲目、定数与别名") {
                                 AppInlineButton(title: "更新", isLoading: store.isSyncingSongs) {
-                                    Task { await store.syncAllCatalogsAndRules(force: true) }
+                                    Task { await store.syncAllCatalogsAndRules(force: true, notifySettings: true) }
                                 }
                             }
                             AppInsetDivider()
                             AppInsetRow(title: "水鱼拟合定数", subtitle: "用于详情页与难度参考") {
                                 AppInlineButton(title: "刷新", isLoading: store.isSyncingStats) {
-                                    Task { await store.refreshChartStatsIfStale(force: true) }
+                                    Task { await store.refreshChartStatsIfStale(force: true, notifySettings: true) }
                                 }
                             }
                         }
@@ -346,69 +346,50 @@ private struct AboutView: View {
                             .overlay(
                                 iconShape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                             )
+                            .accessibilityHidden(true)
 
-                        Text("Re:MaiData")
-                            .font(AppTheme.Typography.heroTitle)
-                            .foregroundStyle(.primary)
+                        VStack(spacing: AppTheme.Space.xs) {
+                            Text("Re:MaiData")
+                                .font(AppTheme.Typography.heroTitle)
+                                .foregroundStyle(.primary)
 
-                        AppCapsuleLabel(text: versionText, style: .count)
-
-                        Text("舞萌 DX 多区服曲库检索与成绩查询工具")
-                            .font(AppTheme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                            .padding(.top, 2)
+                            versionUpdateSection(release: release)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, AppTheme.Space.xs)
                 }
 
-                AppGroupedSection(title: "版本") {
+                AppCard {
                     AppInsetGroup {
                         VStack(spacing: 0) {
-                            AppInsetRow(title: "应用更新", subtitle: release.map { "发现新版本 \($0.displayVersion)" } ?? "当前版本 \(versionText)") {
-                                if let release {
-                                    AppInlineButton(title: "查看") { store.availableAppUpdate = release }
-                                } else {
-                                    AppInlineButton(title: "检查", isLoading: store.isCheckingAppUpdate) {
-                                        Task { await store.checkAppUpdateIfNeeded(manual: true) }
-                                    }
+                            NavigationLink(value: SettingsRoute.privacyPolicy) {
+                                AppInsetRow(title: "隐私与统计", showsChevron: true) {
+                                    SettingsRowValue(value: store.enableAnonymousTelemetry ? "统计已开启" : "统计已关闭")
                                 }
                             }
-                            if IOSInstallChannel.current != .appStore {
-                                AppInsetDivider()
-                                AppExternalLinkRow(title: "版本发布与下载", subtitle: "GitHub Releases",
-                                                   monospacedSubtitle: true, url: Self.releasesURL)
+                            .buttonStyle(.plain)
+                            AppInsetDivider()
+                            NavigationLink(value: SettingsRoute.acknowledgments) {
+                                AppInsetRow(title: "致谢与参考", showsChevron: true)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
                 }
 
                 AppCard {
                     AppInsetGroup {
-                        NavigationLink(value: SettingsRoute.privacyPolicy) {
-                            AppInsetRow(title: "隐私与统计", subtitle: "了解数据用途与匿名统计", showsChevron: true) {
-                                SettingsRowValue(value: store.enableAnonymousTelemetry ? "已开启" : "已关闭")
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                AppGroupedSection(title: "开源与致谢") {
-                    AppInsetGroup {
                         VStack(spacing: 0) {
-                            AppExternalLinkRow(title: "GitHub 开源仓库", subtitle: "github.com/SorrowRain/MaimaiData-ReMaster",
-                                               monospacedSubtitle: true, url: Self.repoURL)
+                            if IOSInstallChannel.current != .appStore {
+                                AppExternalLinkRow(title: "版本发布与下载", url: Self.releasesURL)
+                                AppInsetDivider()
+                            }
+                            AppExternalLinkRow(title: "GitHub 开源仓库", url: Self.repoURL)
                             AppInsetDivider()
                             AppExternalLinkRow(title: "开源协议", value: "Apache-2.0", url: Self.licenseURL)
                             AppInsetDivider()
                             AppExternalLinkRow(title: "开发者", value: "SorrowRain", url: Self.authorURL)
-                            AppInsetDivider()
-                            NavigationLink(value: SettingsRoute.acknowledgments) {
-                                AppInsetRow(title: "致谢与参考", showsChevron: true)
-                            }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
@@ -420,6 +401,42 @@ private struct AboutView: View {
         .navigationTitle("关于与隐私")
         .navigationBarTitleDisplayMode(.inline)
         .modifier(SettingsNoticesModifier(toast: toast, isActive: path.count == 1))
+    }
+
+    @ViewBuilder
+    private func versionUpdateSection(release: AppReleaseInfo?) -> some View {
+        if IOSInstallChannel.current == .appStore {
+            VStack(spacing: AppTheme.Space.xs) {
+                Text(versionText)
+                    .font(AppTheme.Typography.captionMono)
+                    .foregroundStyle(.secondary)
+                Text("请前往 App Store 检查更新")
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            VStack(spacing: AppTheme.Space.s) {
+                Text(release.map { "当前 \(versionText) · 发现新版本 \($0.displayVersion)" } ?? versionText)
+                    .font(AppTheme.Typography.captionMono)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let release {
+                    AppInlineButton(title: "查看更新", isSolidActive: true) {
+                        store.availableAppUpdate = release
+                    }
+                } else {
+                    AppInlineButton(
+                        title: store.isCheckingAppUpdate ? "检查中…" : "检查更新",
+                        isLoading: store.isCheckingAppUpdate
+                    ) {
+                        Task { await store.checkAppUpdateIfNeeded(manual: true) }
+                    }
+                }
+            }
+        }
     }
 }
 

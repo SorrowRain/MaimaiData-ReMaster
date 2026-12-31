@@ -29,8 +29,14 @@ internal interface ArchiveDatabase : Closeable {
                 commit()
             }
             if (ticket == null) finish() else ticket.commit(owner) { finish() }
-        } finally {
-            if (!ended) rollback()
+        } catch (error: Throwable) {
+            // SQLITE_FULL can roll back the transaction itself. A redundant rollback
+            // must not replace the original failure with "no transaction is active".
+            if (!ended) {
+                try { rollback() }
+                catch (rollbackError: Throwable) { error.addSuppressed(rollbackError) }
+            }
+            throw error
         }
     }
 }

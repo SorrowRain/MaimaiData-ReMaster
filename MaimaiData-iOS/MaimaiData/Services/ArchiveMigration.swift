@@ -15,6 +15,9 @@ final class ArchiveMigration {
     private func ensureDirectory() throws {
         var url = root
         try files.createDirectory(at: url, withIntermediateDirectories: true)
+        guard try files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
+            throw Failure.unreadable
+        }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try url.setResourceValues(values)
@@ -39,8 +42,16 @@ final class ArchiveMigration {
         try file.synchronize()
     }
 
+    // Never follow another owner's file via a symlink or recursively remove a directory.
+    private func regularFile(_ url: URL) throws -> URL {
+        guard try files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+            throw Failure.unreadable
+        }
+        return url
+    }
+
     private func remove(_ url: URL) throws {
-        do { try files.removeItem(at: url) }
+        do { try files.removeItem(at: regularFile(url)) }
         catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile { return }
     }
 
@@ -53,7 +64,7 @@ final class ArchiveMigration {
             let source = directory.appendingPathComponent(name)
             let copy = directory.appendingPathComponent("records_identity_\(owner).json")
             guard files.fileExists(atPath: source.path), files.fileExists(atPath: copy.path),
-                  files.contentsEqual(atPath: source.path, andPath: copy.path) else { return }
+                  try files.contentsEqual(atPath: regularFile(source).path, andPath: regularFile(copy).path) else { return }
         }
         guard try contents(directory).contains(where: {
             $0.lastPathComponent == name || $0.lastPathComponent.hasPrefix(name + ".")
@@ -66,7 +77,7 @@ final class ArchiveMigration {
         var bases = ["records_identity_\(owner).json", "records_profile_\(owner).json"]
         let link = path(owner + ".v1")
         if files.fileExists(atPath: link.path) {
-            let name = try String(contentsOf: link, encoding: .utf8)
+            let name = try String(contentsOf: regularFile(link), encoding: .utf8)
             guard name.range(of: #"^records_[a-f0-9]{64}\.json$"#, options: .regularExpression) != nil else {
                 throw Failure.unreadable
             }
@@ -99,41 +110,53 @@ final class ArchiveMigration {
             try files.moveItem(at: staging, to: target)
         }
 
-        let db = try ArchiveDatabase(target, create: false)
+        let db = try ArchiveDatabase(regularFile(target), create: false)
         guard try db.scalar("PRAGMA user_version") == "1" else { throw Failure.unreadable }
         let rows = try db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive")
         guard rows.count == 1, rows[0][0] == owner, let generation = rows[0][1],
-              UUID(uuidString: generation) != nil, let count = Int(rows[0][2] ?? "") else { throw Failure.unreadable }
+              try checked(generation) == generation, let count = Int(rows[0][2] ?? ""),
+              rows[0][3] == "0" || rows[0][3] == "1" else { throw Failure.unreadable }
+        let pending = rows[0][3] == "1"
         let token = owner + ":" + generation
-        if names.contains(ready), try String(contentsOf: path(ready), encoding: .utf8) != token {
+        if names.contains(ready), try String(contentsOf: regularFile(path(ready)), encoding: .utf8) != token {
             throw Failure.unreadable
         }
-        if !checkedGenerations.contains(token) || !names.contains(ready) {
+        if !checkedGenerations.contains(token) || !names.contains(ready) || pending {
             guard try db.scalar("PRAGMA quick_check(1)") == "ok" else { throw Failure.unreadable }
             checkedGenerations.insert(token)
         }
-        if !names.contains(ready) {
+        // A crash can leave a durable marker but an unfinished cleanup. Verify the
+        // published data again before removing the last recoverable legacy file.
+        if !names.contains(ready) || pending {
+            try verifyHistory(db)
             if count >= 0 { _ = try RecordRepository.readScores(db) }
-            try marker(ready, token)
         }
         if count < 0 {
-            guard recover && count == -1 else { throw Failure.corrupt }
-        } else if rows[0][3] == "1" {
-            cleanup(db, owner: owner)
+            guard count == -1, pending, try db.scalar("SELECT 1 FROM display_scores LIMIT 1") == nil,
+                  try db.scalar("SELECT 1 FROM legacy_files WHERE name NOT GLOB 'history_identity_*' AND damaged>0 LIMIT 1") == "1"
+            else { throw Failure.unreadable }
+            guard recover else { throw Failure.corrupt }
         }
+        if !names.contains(ready) { try marker(ready, token) }
+        if count >= 0 && pending { cleanup(db, owner: owner) }
         return db
+    }
+
+    private func verifyHistory(_ db: ArchiveDatabase) throws {
+        // Cleanup retries may follow newer syncs. Count only imported summaries.
+        let totals = try db.rows("SELECT COUNT(*),COALESCE(SUM(baseline),0) FROM batches WHERE catalog='legacy' AND cn IS NOT NULL AND b35 IS NOT NULL AND b15 IS NOT NULL")
+        guard try db.rows("SELECT COALESCE(SUM(valid),0),COALESCE(SUM(baselines),0) FROM legacy_files WHERE name GLOB 'history_identity_*'") == totals else {
+            throw Failure.unreadable
+        }
     }
 
     private func migrate(owner: String, db: ArchiveDatabase, scores: [URL], history: [URL], recover: Bool) throws {
         try db.transaction(owner: owner) { db in
             for sql in ArchiveSQL.schema { try db.run(sql) }
             for file in history where file.pathExtension != "tmp" {
-                try SyncHistoryStore.importLegacy(file, db: db, owner: owner)
+                try SyncHistoryStore.importLegacy(regularFile(file), db: db, owner: owner)
             }
-            let totals = try db.rows("SELECT COUNT(*),COALESCE(SUM(baseline),0) FROM batches")
-            guard try db.rows("SELECT COALESCE(SUM(valid),0),COALESCE(SUM(baselines),0) FROM legacy_files") == totals else {
-                throw Failure.unreadable
-            }
+            try verifyHistory(db)
             let records = try importScores(scores, db: db, owner: owner)
             if records == nil && !recover { throw Failure.corrupt }
             try db.run("INSERT INTO archive VALUES(?,?,?,?)", [owner, UUID().uuidString.lowercased(),
@@ -159,7 +182,7 @@ final class ArchiveMigration {
         var selected: [String: ProberRecord] = [:]
         var complete = false, damaged = false
         for file in scores where file.pathExtension != "tmp" {
-            let raw = try Data(contentsOf: file)
+            let raw = try Data(contentsOf: regularFile(file))
             let rows = try? JSONDecoder().decode([LegacyRow].self, from: raw)
             let valid = rows?.compactMap(\.value) ?? []
             let bad = rows.map { $0.count - valid.count } ?? 1
@@ -173,9 +196,11 @@ final class ArchiveMigration {
             for (position, record) in valid.enumerated() where selected[record.id] != record {
                 try db.run("INSERT INTO legacy_variants VALUES(?,?,?)", [name, position, try RecordRepository.encoded(record)])
             }
-            if !valid.isEmpty && bad == 0 { complete = true }
+            // A committed [] is an authoritative empty snapshot. An empty spare
+            // after a damaged primary cannot establish that the player had no scores.
+            if bad == 0 && (!valid.isEmpty || (!damaged && file.pathExtension == "json")) { complete = true }
         }
-        if selected.isEmpty && damaged { return nil }
+        if selected.isEmpty && damaged && !complete { return nil }
         return ScoreSyncEngine.normalizeCachedRecords(Array(selected.values))
     }
 
@@ -207,19 +232,28 @@ final class ArchiveMigration {
         try remove(path(owner + ".delete"))
     }
 
-    func recoverDeletions(activeIds: Set<String>, deleteSecrets: (String) -> Bool) throws {
+    func recoverDeletions(activeIds: Set<String>, deleteSecrets: (String) -> Bool) throws -> Bool {
         try ensureDirectory()
         if files.fileExists(atPath: path("reset").path) {
+            guard try Data(contentsOf: regularFile(path("reset"))) == Data("1".utf8) else { throw Failure.unreadable }
             if activeIds.isEmpty { try clearFiles() }
             else { try remove(path("reset")) }
         }
+        var complete = true
         for url in try contents(root) where url.pathExtension == "delete" {
-            let owner = try checked(url.deletingPathExtension().lastPathComponent)
-            // A crash before credential metadata was committed leaves the old account intact.
-            if activeIds.contains(owner) { try remove(url) }
-            else if deleteSecrets(owner) { try delete(owner) }
-            else { throw Failure.unreadable }
+            do {
+                let owner = try checked(url.deletingPathExtension().lastPathComponent)
+                // A crash before credential metadata was committed leaves the old account intact.
+                if activeIds.contains(owner) { try remove(url); continue }
+                guard url.lastPathComponent == owner + ".delete", try Data(contentsOf: regularFile(url)) == Data(owner.utf8),
+                      deleteSecrets(owner) else { throw Failure.unreadable }
+                try delete(owner)
+            } catch {
+                // Leave this marker for retry without blocking other owners.
+                complete = false
+            }
         }
+        return complete
     }
 
     func reset(clearCredentials: () -> Bool) throws {

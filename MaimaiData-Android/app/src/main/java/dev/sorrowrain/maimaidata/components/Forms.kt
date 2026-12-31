@@ -68,6 +68,21 @@ import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+enum class AppFieldHintStyle { Standard, Guidance }
+
+@Composable
+private fun FieldPlaceholder(text: String, style: AppFieldHintStyle) {
+    Text(
+        text = text,
+        style = when (style) {
+            AppFieldHintStyle.Standard -> AppTheme.AppTypography.body
+            AppFieldHintStyle.Guidance -> AppTheme.AppTypography.bodySecondary
+        },
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
+}
+
 /**
  * Clean Material 3 outlined text input field styled with [AppTheme] tokens (`Radius.input = 12.dp`).
  */
@@ -82,7 +97,8 @@ fun AppTextField(
     keyboardActions: KeyboardActions = KeyboardActions.Default,
     singleLine: Boolean = true,
     monospaced: Boolean = false,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    hintStyle: AppFieldHintStyle = AppFieldHintStyle.Standard
 ) {
     val textStyle = if (monospaced) {
         AppTheme.AppTypography.input.copy(fontFamily = FontFamily.Monospace)
@@ -101,14 +117,7 @@ fun AppTextField(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = AppTheme.rowMinHeight),
             textStyle = textStyle,
-            placeholder = {
-                Text(
-                    text = placeholder,
-                    style = AppTheme.AppTypography.body,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
+            placeholder = { FieldPlaceholder(placeholder, hintStyle) },
             singleLine = singleLine,
             keyboardOptions = keyboardOptions,
             keyboardActions = keyboardActions,
@@ -185,7 +194,8 @@ fun AppSecureField(
     placeholder: String,
     modifier: Modifier = Modifier,
     label: String? = null,
-    keyboardActions: KeyboardActions = KeyboardActions.Default
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    hintStyle: AppFieldHintStyle = AppFieldHintStyle.Standard
 ) {
     var passwordVisible by rememberSaveable { mutableStateOf(false) }
     val shape = RoundedCornerShape(AppTheme.Radius.input)
@@ -199,14 +209,7 @@ fun AppSecureField(
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = AppTheme.rowMinHeight),
             textStyle = AppTheme.AppTypography.input,
-            placeholder = {
-                Text(
-                    text = placeholder,
-                    style = AppTheme.AppTypography.body,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            },
+            placeholder = { FieldPlaceholder(placeholder, hintStyle) },
             trailingIcon = {
                 IconButton(onClick = { passwordVisible = !passwordVisible }) {
                     Icon(

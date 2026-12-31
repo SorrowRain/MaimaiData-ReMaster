@@ -18,6 +18,15 @@ enum CatalogPolicy {
         count > 0 && (previous < 100 || count >= (previous + 1) / 2)
     }
 
+    // One file serves both regions. A healthy projection in one must not hide loss in the other.
+    static func acceptsZetaraku(_ next: ZetarakuCatalog, replacing previous: ZetarakuCatalog?) -> Bool {
+        [MaimaiConstants.ServerRegion.jp, .intl].allSatisfy { region in
+            let count = ZetarakuCatalogConverter.convertedSongCount(next, in: region)
+            let prior = previous.map { ZetarakuCatalogConverter.convertedSongCount($0, in: region) } ?? 0
+            return accepts(count, replacing: prior)
+        }
+    }
+
     static func needsRefresh(_ last: Date?, now: Date, interval: TimeInterval) -> Bool {
         guard let last else { return true }
         return !(0..<interval).contains(now.timeIntervalSince(last))

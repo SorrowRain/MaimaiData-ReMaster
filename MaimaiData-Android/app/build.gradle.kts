@@ -44,8 +44,8 @@ android {
         applicationId = "dev.sorrowrain.maimaidata"
         minSdk = 26
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.2.5"
+        versionCode = 14
+        versionName = "1.3.0"
 
         buildConfigField("String", "EDGE_SERVICE_BASE_URL", "\"${escapeBuildConfigLiteral(edgeServiceBaseUrl)}\"")
         buildConfigField("String", "EDGE_PUBLIC_KEY_K1", "\"${escapeBuildConfigLiteral(edgePublicKeyK1)}\"")

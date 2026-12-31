@@ -1,5 +1,17 @@
 import SwiftUI
 
+/// A sheet's presentation background sits behind the navigation stack. Each
+/// destination also needs an opaque surface while UIKit slides it in or out.
+struct AppSheetScrollView<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ScrollView { content() }
+            .scrollDismissesKeyboard(.interactively)
+            .background(AppTheme.Palette.sheetBackground, ignoresSafeAreaEdges: .all)
+    }
+}
+
 struct FlowLayout: Layout {
     var spacing: CGFloat = AppTheme.Space.s
     var lineSpacing: CGFloat = AppTheme.Space.s

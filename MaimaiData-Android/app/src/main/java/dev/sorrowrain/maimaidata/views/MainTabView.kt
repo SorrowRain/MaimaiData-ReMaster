@@ -1,6 +1,8 @@
 package dev.sorrowrain.maimaidata.views
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,7 +13,6 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -55,12 +56,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
@@ -89,6 +94,9 @@ data object RouteRatingTools
 
 @Serializable
 data object RouteSettings
+
+@Serializable
+private data object NoSongDetail
 
 @Serializable
 data class RouteSongDetail(
@@ -175,24 +183,8 @@ private fun AppBottomTabBar(
             ) {
                 tabs.forEach { tab ->
                     val isSelected = tab.matches(currentDestination)
-                    val indicatorColor by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            Color.Transparent
-                        },
-                        animationSpec = tween(180),
-                        label = "tab_indicator_${tab.title}"
-                    )
-                    val contentColor by animateColorAsState(
-                        targetValue = if (isSelected) {
-                            AppTheme.accentText
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        animationSpec = tween(180),
-                        label = "tab_content_${tab.title}"
-                    )
+                    val indicatorColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                    val contentColor = if (isSelected) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -203,9 +195,8 @@ private fun AppBottomTabBar(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                                 onClick = {
-                                    // Always notify: re-tapping the current tab pops
-                                    // back to that tab's root destination.
-                                    onSelect(tab.route)
+                                    // Secondary pages have no tab bar. Reselecting a visible root is a no-op.
+                                    if (!isSelected) onSelect(tab.route)
                                 }
                             ),
                         contentAlignment = Alignment.Center
@@ -244,44 +235,69 @@ private fun AppBottomTabBar(
     }
 }
 
+private val rootTabs = listOf(
+    RootTabSpec(
+        route = RouteSongList,
+        title = "曲库",
+        icon = Icons.Rounded.LibraryMusic,
+        matches = { it?.hasRoute<RouteSongList>() == true }
+    ),
+    RootTabSpec(
+        route = RouteRatingTools,
+        title = "Rating 与查分",
+        icon = Icons.Rounded.Leaderboard,
+        matches = { it?.hasRoute<RouteRatingTools>() == true }
+    ),
+    RootTabSpec(
+        route = RouteSettings,
+        title = "设置与数据",
+        icon = Icons.Rounded.Settings,
+        matches = { it?.hasRoute<RouteSettings>() == true }
+    )
+)
+
+// Keep each root's bar and insets attached to its own page. During a push or pop
+// both destinations are on screen, and neither should resize the other.
+private inline fun <reified T : Any> NavGraphBuilder.rootTab(
+    controller: NavHostController,
+    crossinline content: @Composable (NavBackStackEntry) -> Unit
+) {
+    composable<T> { entry ->
+        Scaffold(
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            bottomBar = {
+                AppBottomTabBar(rootTabs, entry.destination) { route ->
+                    if (controller.currentBackStackEntry == entry) {
+                        controller.navigate(route) {
+                            popUpTo(controller.graph.findStartDestination().id) { saveState = true }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                }
+            }
+        ) { insets ->
+            Box(Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets)) {
+                content(entry)
+            }
+        }
+    }
+}
+
 @Composable
 fun MainTabView() {
     val store = LocalDataStore.current
     val context = LocalContext.current
     val navController = rememberNavController()
-    val navBackStackEntry by navController.currentBackStackEntryAsState()
-    val currentDestination = navBackStackEntry?.destination
-
-    val rootTabs = listOf(
-        RootTabSpec(
-            route = RouteSongList,
-            title = "曲库",
-            icon = Icons.Rounded.LibraryMusic,
-            matches = { it?.hasRoute<RouteSongList>() == true }
-        ),
-        RootTabSpec(
-            route = RouteRatingTools,
-            title = "Rating 与查分",
-            icon = Icons.Rounded.Leaderboard,
-            matches = { it?.hasRoute<RouteRatingTools>() == true }
-        ),
-        RootTabSpec(
-            route = RouteSettings,
-            title = "设置与数据",
-            icon = Icons.Rounded.Settings,
-            matches = { it?.hasRoute<RouteSettings>() == true }
-        )
-    )
-
-    val isOnRootTab = currentDestination.isRootTabDestination()
-
-    val navigateToSong: (String, Int?) -> Unit = { songId, initialDifficultyIndex ->
-        navController.navigate(
-            RouteSongDetail(
-                songId = songId,
-                initialDifficultyIndex = initialDifficultyIndex ?: -1
-            )
-        )
+    val detailController = rememberNavController()
+    val detailEntry by detailController.currentBackStackEntryAsState()
+    val showingSong = detailEntry?.destination?.hasRoute<RouteSongDetail>() == true
+    val navigateToSong: (String, Int?) -> Unit = remember(detailController) {
+        { songId, initialDifficultyIndex ->
+            if (detailController.currentDestination?.hasRoute<NoSongDetail>() == true) {
+                detailController.navigate(RouteSongDetail(songId, initialDifficultyIndex ?: -1))
+            }
+        }
     }
 
     val navigateBack: () -> Unit = {
@@ -293,71 +309,41 @@ fun MainTabView() {
 
     // Shared bucket/target session for 推分规划 (Level 1) + 系统推荐 (Level 2).
     val scoreRecommendSession = rememberScoreRecommendSessionState()
+    val songListSession = remember(store.serverRegion) { SongListSession() }
 
-    Scaffold(
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            if (isOnRootTab) {
-                AppBottomTabBar(
-                    tabs = rootTabs,
-                    currentDestination = currentDestination,
-                    onSelect = { route ->
-                        val isReselectingCurrentTab = rootTabs.any { spec ->
-                            spec.route == route && spec.matches(currentDestination)
-                        }
-                        navController.navigate(route) {
-                            if (isReselectingCurrentTab) {
-                                popUpTo(route) { inclusive = false }
-                            } else {
-                                popUpTo(navController.graph.findStartDestination().id) {
-                                    saveState = true
-                                }
-                            }
-                            launchSingleTop = true
-                            restoreState = true
-                        }
-                    }
-                )
-            }
-        }
-    ) { innerPadding ->
-        val bottomPadding = innerPadding.calculateBottomPadding()
-
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         NavHost(
             navController = navController,
             startDestination = RouteSongList,
             enterTransition = {
-                if (initialState.destination.isRootTabDestination() &&
-                    targetState.destination.isRootTabDestination()
-                ) {
-                    fadeIn(animationSpec = tween(160))
-                } else {
-                    slideInHorizontally(animationSpec = tween(240)) { it / 8 } +
-                        fadeIn(animationSpec = tween(200))
-                }
+                if (isTabSwitch()) EnterTransition.None
+                else slideInHorizontally(animationSpec = tween(240)) { it / 8 } +
+                    fadeIn(animationSpec = tween(200))
             },
-            exitTransition = { fadeOut(animationSpec = tween(160)) },
+            exitTransition = {
+                if (isTabSwitch()) ExitTransition.None else fadeOut(animationSpec = tween(160))
+            },
             popEnterTransition = {
-                fadeIn(animationSpec = tween(180))
+                if (isTabSwitch()) EnterTransition.None else fadeIn(animationSpec = tween(180))
             },
             popExitTransition = {
-                slideOutHorizontally(animationSpec = tween(220)) { it / 8 } +
+                if (isTabSwitch()) ExitTransition.None
+                else slideOutHorizontally(animationSpec = tween(220)) { it / 8 } +
                     fadeOut(animationSpec = tween(160))
             },
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(bottom = bottomPadding)
-                .consumeWindowInsets(PaddingValues(bottom = bottomPadding))
+            modifier = Modifier.fillMaxSize()
+                .then(if (showingSong) Modifier.clearAndSetSemantics { } else Modifier)
         ) {
-            composable<RouteSongList> {
-                SongListScreen(onOpenSong = navigateToSong)
+            rootTab<RouteSongList>(navController) {
+                SongListScreen(session = songListSession, onOpenSong = navigateToSong)
             }
 
-            composable<RouteRatingTools> { entry ->
+            rootTab<RouteRatingTools>(navController) { entry ->
                 RatingToolsScreen(
                     isCurrentDestination = {
-                        navController.currentBackStackEntry == entry && entry.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        detailController.currentDestination?.hasRoute<NoSongDetail>() == true &&
+                            navController.currentBackStackEntry == entry &&
+                            entry.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
                     },
                     onNavigateVersionCheck = { navController.navigate(RouteVersionCheck) },
                     onNavigateLevelCheck = { navController.navigate(RouteLevelCheck) },
@@ -370,21 +356,12 @@ fun MainTabView() {
                 )
             }
 
-            composable<RouteSettings> {
+            rootTab<RouteSettings>(navController) {
                 SettingsScreen(
                     onNavigateAccounts = { navController.navigate(RouteAccounts) },
                     onNavigateCatalogData = { navController.navigate(RouteCatalogDataSettings) },
                     onNavigateHelp = { navController.navigate(RouteHelpFeedback) },
                     onNavigateAbout = { navController.navigate(RouteAbout) }
-                )
-            }
-
-            composable<RouteSongDetail> { backStackEntry ->
-                val route = backStackEntry.toRoute<RouteSongDetail>()
-                SongDetailScreen(
-                    songId = route.songId,
-                    initialDifficultyIndex = route.initialDifficultyIndex.takeIf { it >= 0 },
-                    onBack = navigateBack
                 )
             }
 
@@ -468,6 +445,31 @@ fun MainTabView() {
 
             composable<RoutePrivacyPolicy> {
                 PrivacyPolicyScreen(onBack = navigateBack)
+            }
+        }
+
+        // A full-screen detail covers the existing list. Keep its scroll position, rows
+        // and cover painters alive, and let Navigation handle system and predictive back.
+        NavHost(
+            navController = detailController,
+            startDestination = NoSongDetail,
+            modifier = Modifier.fillMaxSize(),
+            enterTransition = { slideInHorizontally(tween(220)) { it / 8 } + fadeIn(tween(180)) },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { slideOutHorizontally(tween(200)) { it / 8 } + fadeOut(tween(160)) }
+        ) {
+            composable<NoSongDetail> { }
+            composable<RouteSongDetail> { entry ->
+                val route = entry.toRoute<RouteSongDetail>()
+                // Hit-test the whole page, including gaps between cards.
+                Box(Modifier.fillMaxSize().pointerInput(Unit) { }) {
+                    SongDetailScreen(
+                        songId = route.songId,
+                        initialDifficultyIndex = route.initialDifficultyIndex.takeIf { it >= 0 },
+                        onBack = { detailController.popBackIfResumed() }
+                    )
+                }
             }
         }
     }
@@ -660,12 +662,9 @@ private fun AppUpdateSheet(
     }
 }
 
-private fun NavDestination?.isRootTabDestination(): Boolean {
-    if (this == null) return false
-    return hasRoute<RouteSongList>() ||
-        hasRoute<RouteRatingTools>() ||
-        hasRoute<RouteSettings>()
-}
+// Switching to the start destination can be delivered as a pop by Navigation.
+private fun AnimatedContentTransitionScope<NavBackStackEntry>.isTabSwitch() =
+    rootTabs.any { it.matches(initialState.destination) } && rootTabs.any { it.matches(targetState.destination) }
 
 private fun NavHostController.popBackIfResumed() {
     val currentEntry = currentBackStackEntry

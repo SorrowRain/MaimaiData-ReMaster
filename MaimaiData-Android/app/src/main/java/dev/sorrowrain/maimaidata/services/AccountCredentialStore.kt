@@ -7,6 +7,7 @@ import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import dev.sorrowrain.maimaidata.models.ChannelSecret
 import dev.sorrowrain.maimaidata.models.SyncChannelKind
+import dev.sorrowrain.maimaidata.models.archiveLink
 import dev.sorrowrain.maimaidata.models.bindingKey
 import dev.sorrowrain.maimaidata.models.DivingFishSecret
 import dev.sorrowrain.maimaidata.models.LXNSSecret
@@ -192,6 +193,48 @@ object AccountCredentialStore {
     fun deleteAllChannelSecrets(context: Context, identityId: String): Boolean =
         SyncChannelKind.entries.map { deleteSecret(context, identityId, it) }.all { it }
 
+    private fun ownerKey(secret: ChannelSecret): String? {
+        // Older password slots predate accountKey but still carry the username.
+        return secret.accountKey ?: (secret as? DivingFishSecret)?.takeIf {
+            it.importToken.isEmpty() && it.username.isNotEmpty()
+        }?.username
+    }
+
+    fun checkUnbind(context: Context, identity: PlayerIdentity, channel: SyncChannelKind) {
+        val bound = identity.bindingKey(channel)
+        if (bound.isNullOrEmpty()) throw StorageError.AccountMismatch()
+        val key = loadSecret(context, identity.id, channel).valueOrNull()?.let(::ownerKey)
+        if (key != null && key != bound) throw StorageError.AccountMismatch()
+    }
+
+    /** The committed unbind retains its previous account proof. Never sweep absent
+     * bindings in general: a newly written slot may precede its binding metadata. */
+    internal fun recoverUnbindings(
+        snapshot: LoadedIdentities, read: (String, SyncChannelKind) -> ChannelSecret?,
+        remove: (String, SyncChannelKind) -> Boolean
+    ) {
+        if (snapshot.loadFailed) throw StorageError.ReadFailed()
+        var pendingError: StorageError? = null
+        for (identity in snapshot.identities) {
+            for (channel in SyncChannelKind.entries) {
+                if (identity.bindingKey(channel) != null) continue
+                val link = identity.archiveLink(channel)
+                if (link.version <= 0 || link.accountProof?.matches(Regex("[0-9a-f]{64}")) != true ||
+                    runCatching { UUID.fromString(link.id).toString() }.getOrNull() != link.id.lowercase(Locale.ROOT)) continue
+                try {
+                    val secret = read(identity.id, channel) ?: continue
+                    val key = ownerKey(secret)
+                    val source = json.encodeToString(channel).trim('"')
+                    if (key != null && "${identity.id}|$source|$key".sha256Hex() != link.accountProof) continue
+                    if (!remove(identity.id, channel)) throw StorageError.WriteFailed()
+                } catch (error: StorageError) {
+                    pendingError = error
+                }
+            }
+        }
+        pendingError?.let { throw it }
+    }
+
     internal fun replaceSlot(
         previous: Read<ByteArray>, replacement: ByteArray, write: (ByteArray?) -> Boolean, saveMetadata: () -> Boolean
     ) {
@@ -291,6 +334,61 @@ object AccountCredentialStore {
         }
     }.getOrNull()
 
+    internal class LegacyV1(
+        val accounts: List<SavedAccount>, val username: String, val password: String, val cookie: String
+    ) {
+        /** A v3 list alone is not proof of a successful import. Every old login
+         * must have one matching binding and a readable copy of its credentials. */
+        fun canRetire(snapshot: LoadedIdentities, read: (String) -> DivingFishSecret?): Boolean {
+            if (snapshot.loadFailed || accounts.any { it.username.isEmpty() } ||
+                (username.isEmpty() && (password.isNotEmpty() || cookie.isNotEmpty()))) return false
+            val names = accounts.mapTo(mutableSetOf()) { it.username }
+            if (username.isNotEmpty()) names.add(username)
+            for (name in names) {
+                val owner = snapshot.identities.singleOrNull { it.divingFish?.username == name } ?: return false
+                val binding = owner.divingFish ?: return false
+                if (binding.accountKey != name || binding.authMethod != ScoreAuthMethod.DIVING_FISH_PASSWORD) return false
+                val stored = read(owner.id) ?: return false
+                if (stored.username != name || (stored.accountKey != null && stored.accountKey != name)) return false
+                // Migration takes the first entry. A later, different password
+                // or a separate current login must not be discarded as a duplicate.
+                if (accounts.any { it.username == name && it.password.isNotEmpty() && it.password != stored.password }) {
+                    return false
+                }
+                if (name == username) {
+                    if (password.isNotEmpty() && stored.password != password) return false
+                    if (cookie.isNotEmpty() && stored.cookie != cookie) return false
+                }
+            }
+            return names.isNotEmpty()
+        }
+    }
+
+    private fun legacyV1(prefs: SharedPreferences): LegacyV1 {
+        val raw = prefs.getString(PreferenceKeys.savedAccounts, null)
+        val accounts = if (raw.isNullOrEmpty()) emptyList() else json.decodeFromString<List<SavedAccount>>(raw)
+        return LegacyV1(accounts, prefs.getString(PreferenceKeys.username, null).orEmpty(),
+            prefs.getString(PreferenceKeys.password, null).orEmpty(), prefs.getString(PreferenceKeys.cookie, null).orEmpty())
+    }
+
+    private fun retireLegacyV1(context: Context, prefs: SharedPreferences, old: LegacyV1, snapshot: LoadedIdentities): LoadedIdentities {
+        val verified = try {
+            old.canRetire(snapshot) { id ->
+                loadSecret(context, id, SyncChannelKind.DIVING_FISH).valueOrNull() as? DivingFishSecret
+            }
+        } catch (_: StorageError.ReadFailed) {
+            // A currently bound v3 slot itself could not be read. Keep its write guard.
+            return snapshot.copy(loadFailed = true)
+        }
+        if (!verified) return snapshot
+        val cleared = runCatching {
+            prefs.edit().remove(PreferenceKeys.savedAccounts).remove(PreferenceKeys.username)
+                .remove(PreferenceKeys.password).remove(PreferenceKeys.cookie).remove(PreferenceKeys.dfNickname).commit()
+        }.getOrDefault(false)
+        if (!cleared) SyncDiagnostics.record(operation = "credentials", message = "旧凭据清理未完成，下次加载时重试")
+        return snapshot
+    }
+
     @Synchronized
     fun loadOrMigrateIdentities(
         context: Context,
@@ -306,7 +404,18 @@ object AccountCredentialStore {
                 val snapshot = runCatching {
                     identitySnapshot(v3Read.value.decodeToString(throwOnInvalidSequence = true), storedActiveId)
                 }.getOrElse { LoadedIdentities(emptyList(), null, true) }
-                if (!snapshot.loadFailed && snapshot.activeIdentityId != storedActiveId) {
+                if (snapshot.loadFailed) return snapshot
+                runCatching { legacyV1(prefs) }.getOrNull()?.let {
+                    val verified = retireLegacyV1(context, prefs, it, snapshot)
+                    if (verified.loadFailed) return verified
+                }
+                try {
+                    recoverUnbindings(snapshot, { id, channel -> loadSecret(context, id, channel).valueOrNull() },
+                        { id, channel -> deleteSecret(context, id, channel) })
+                } catch (_: StorageError) {
+                    SyncDiagnostics.record(operation = "credentials", message = "已解绑渠道凭据清理未完成，下次加载时重试")
+                }
+                if (snapshot.activeIdentityId != storedActiveId) {
                     prefs.edit().putString(PreferenceKeys.activeIdentityId, snapshot.activeIdentityId).apply()
                 }
                 return snapshot
@@ -389,24 +498,13 @@ object AccountCredentialStore {
         }
 
         // One-time migration from legacy v1 preferences
-        val legacyAccountsJson = prefs.getString(PreferenceKeys.savedAccounts, null)
-        val legacyAccounts = if (!legacyAccountsJson.isNullOrEmpty()) {
-            runCatching { json.decodeFromString<List<SavedAccount>>(legacyAccountsJson) }
-                .getOrElse { return LoadedIdentities(emptyList(), null, true) }
-        } else {
-            emptyList()
-        }
-        val legacyUsername = prefs.getString(PreferenceKeys.username, null).orEmpty()
-        val legacyPassword = prefs.getString(PreferenceKeys.password, null).orEmpty()
-        val legacyCookie = prefs.getString(PreferenceKeys.cookie, null).orEmpty()
-        val legacyNickname = prefs.getString(PreferenceKeys.dfNickname, null).orEmpty()
-
+        val old = runCatching { legacyV1(prefs) }.getOrElse { return LoadedIdentities(emptyList(), null, true) }
         val migrated = buildMigratedProfiles(
-            legacyAccounts = legacyAccounts,
-            currentUsername = legacyUsername,
-            currentPassword = legacyPassword,
-            currentCookie = legacyCookie,
-            currentNickname = legacyNickname
+            legacyAccounts = old.accounts,
+            currentUsername = old.username,
+            currentPassword = old.password,
+            currentCookie = old.cookie,
+            currentNickname = prefs.getString(PreferenceKeys.dfNickname, null).orEmpty()
         )
         val secretsById = HashMap<String, ScoreProfileSecret>(migrated.entries.size)
         for (item in migrated.entries) {
@@ -437,20 +535,9 @@ object AccountCredentialStore {
             return LoadedIdentities(identities = emptyList(), activeIdentityId = null, loadFailed = true)
         }
         val activeId = migrated.activeProfileId?.lowercase(Locale.ROOT)
-        prefs.edit()
-            .putString(PreferenceKeys.activeIdentityId, activeId)
-            .remove(PreferenceKeys.savedAccounts)
-            .remove(PreferenceKeys.username)
-            .remove(PreferenceKeys.password)
-            .remove(PreferenceKeys.cookie)
-            .remove(PreferenceKeys.dfNickname)
-            .apply()
-
-        return LoadedIdentities(
-            identities = identities,
-            activeIdentityId = activeId,
-            loadFailed = false
-        )
+        if (activeId != storedActiveId) prefs.edit().putString(PreferenceKeys.activeIdentityId, activeId).apply()
+        val snapshot = LoadedIdentities(identities, activeId, false)
+        return retireLegacyV1(context, prefs, old, snapshot)
     }
 
     fun deleteLegacyProfileSecret(context: Context, profileId: String): Boolean =

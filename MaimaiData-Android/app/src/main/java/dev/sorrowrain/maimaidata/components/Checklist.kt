@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.FilterList
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -55,6 +56,16 @@ import dev.sorrowrain.maimaidata.services.CoverImageView
 import dev.sorrowrain.maimaidata.theme.AppDenseFontScale
 import dev.sorrowrain.maimaidata.theme.AppTheme
 import dev.sorrowrain.maimaidata.theme.LocalIsDarkTheme
+
+@Composable
+internal fun ChecklistEmptyCatalog(region: String, onRetry: () -> Unit) {
+    AppEmptyState(
+        icon = Icons.Rounded.Sync,
+        title = "暂无${region}曲库数据",
+        description = "也可前往「设置与数据 → 曲库与数据」更新。",
+        action = { AppPrimaryButton(title = "重新加载曲库", onClick = onRetry) }
+    )
+}
 
 enum class CheckDisplayMode(val title: String) {
     SSS("SSS"),

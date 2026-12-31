@@ -50,6 +50,17 @@ private struct AppInputFieldBox<Content: View>: View {
     }
 }
 
+enum AppFieldHintStyle {
+    case standard, guidance
+
+    func prompt(_ placeholder: String) -> Text? {
+        switch self {
+        case .standard: return nil
+        case .guidance: return Text(placeholder).font(AppTheme.Typography.bodySecondary)
+        }
+    }
+}
+
 /// Standard single-line text input box.
 /// Use this instead of raw `TextField` in forms/tools so edge taps and focus borders behave consistently.
 struct AppTextField: View {
@@ -57,13 +68,14 @@ struct AppTextField: View {
     let placeholder: String
     @Binding var text: String
     var keyboardType: UIKeyboardType = .default
+    var hintStyle: AppFieldHintStyle = .standard
 
     @FocusState private var isFocused: Bool
 
     var body: some View {
         AppInputFieldBox(title: title, isFocused: isFocused, onTap: { isFocused = true }) {
             HStack(spacing: 0) {
-                TextField(placeholder, text: $text)
+                TextField(placeholder, text: $text, prompt: hintStyle.prompt(placeholder))
                     .keyboardType(keyboardType)
                     .font(AppTheme.Typography.input)
                     .focused($isFocused)
@@ -97,6 +109,7 @@ struct AppSecureField: View {
     var title: String? = nil
     let placeholder: String
     @Binding var text: String
+    var hintStyle: AppFieldHintStyle = .standard
 
     @State private var showPassword = false
     @FocusState private var isFocused: Bool
@@ -106,13 +119,13 @@ struct AppSecureField: View {
             HStack(spacing: AppTheme.Space.s) {
                 Group {
                     if showPassword {
-                        TextField(placeholder, text: $text)
+                        TextField(placeholder, text: $text, prompt: hintStyle.prompt(placeholder))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .textContentType(.password)
                             .focused($isFocused)
                     } else {
-                        SecureField(placeholder, text: $text)
+                        SecureField(placeholder, text: $text, prompt: hintStyle.prompt(placeholder))
                             .textContentType(.password)
                             .focused($isFocused)
                     }

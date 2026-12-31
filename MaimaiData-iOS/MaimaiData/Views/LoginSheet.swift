@@ -4,7 +4,10 @@ import VisionKit
 import SwiftUI
 import UIKit
 
-private let playerQRCodeGuide = "从微信公众号获取玩家码，有效期 10 分钟。可扫码、从相册识码或长按输入框粘贴二维码文本。请勿在游玩时同步。"
+private enum BindingGuide {
+    static let playerCode = "从微信公众号获取玩家码，有效期 10 分钟。请勿在游玩时同步。"
+    static let syncModes = "首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。更新游玩次数、FC 和 FS 需用新玩家码。"
+}
 
 private enum ChannelSecondaryAuthRoute: Hashable {
     case lxnsPersonalToken
@@ -28,12 +31,9 @@ struct AddIdentitySheet: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            AppSheetScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
-                    AppSectionCard(
-                        title: "选择成绩来源",
-                        subtitle: "已有查分器成绩？选择对应平台，之后可在档案详情中绑定其他账号。"
-                    ) {
+                    AppSectionCard(title: "选择成绩来源") {
                         AppInsetGroup {
                             VStack(spacing: 0) {
                                 ForEach(Array(availableChannels.enumerated()), id: \.element) { idx, channel in
@@ -66,8 +66,6 @@ struct AddIdentitySheet: View {
                 }
             }
             .interactiveDismissDisabled(isSubmitting)
-            .onAppear { store.beginAppUpdatePresentationBlock() }
-            .onDisappear { store.endAppUpdatePresentationBlock() }
             .navigationDestination(for: SyncChannelKind.self) { channel in
                 ChannelBindFormView(
                     channel: channel,
@@ -79,6 +77,8 @@ struct AddIdentitySheet: View {
             }
         }
         .appSheetContainer()
+        .onAppear { store.beginAppUpdatePresentationBlock() }
+        .onDisappear { store.endAppUpdatePresentationBlock() }
     }
 }
 
@@ -109,10 +109,10 @@ struct ChannelBindSheet: View {
                 }
             }
             .interactiveDismissDisabled(isSubmitting)
-            .onAppear { store.beginAppUpdatePresentationBlock() }
-            .onDisappear { store.endAppUpdatePresentationBlock() }
         }
         .appSheetContainer()
+        .onAppear { store.beginAppUpdatePresentationBlock() }
+        .onDisappear { store.endAppUpdatePresentationBlock() }
     }
 }
 
@@ -130,14 +130,14 @@ struct FullSyncSheet: View {
 
     private var cardSubtitle: String {
         if store.identities.count > 1 {
-            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记。\(playerQRCodeGuide)"
+            return "将覆盖 \(identity.primaryDisplayName) 的本地成绩标记。\(BindingGuide.playerCode)"
         }
-        return playerQRCodeGuide
+        return BindingGuide.playerCode
     }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            AppSheetScrollView {
                 VStack(spacing: AppTheme.cardSpacing) {
                     AppSectionCard(
                         title: "玩家二维码",
@@ -166,7 +166,6 @@ struct FullSyncSheet: View {
                 .padding(.vertical, AppTheme.Space.m)
                 .dismissKeyboardOnTap()
             }
-            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("完整同步")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -176,11 +175,11 @@ struct FullSyncSheet: View {
                 }
             }
             .interactiveDismissDisabled(isSubmitting)
-            .onAppear { store.beginAppUpdatePresentationBlock() }
-            .onDisappear { store.endAppUpdatePresentationBlock() }
             .errorAlert("完整同步提示", message: $errorMessage)
         }
         .appSheetContainer()
+        .onAppear { store.beginAppUpdatePresentationBlock() }
+        .onDisappear { store.endAppUpdatePresentationBlock() }
     }
 
     private func runFullSync() async {
@@ -230,7 +229,7 @@ private struct ChannelBindFormView: View {
     @State private var shouldDismissAfterAlert = false
 
     var body: some View {
-        ScrollView {
+        AppSheetScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
                 switch channel {
                 case .selfHosted:
@@ -245,7 +244,6 @@ private struct ChannelBindFormView: View {
             .padding(.vertical, AppTheme.Space.m)
             .dismissKeyboardOnTap()
         }
-        .scrollDismissesKeyboard(.interactively)
         .disabled(store.isLoadingLocalData || isSubmitting)
         .navigationTitle("绑定\(channel.displayName)")
         .navigationBarTitleDisplayMode(.inline)
@@ -275,7 +273,7 @@ private struct ChannelBindFormView: View {
     private var cnDirectSection: some View {
         AppSectionCard(
             title: "玩家二维码",
-            subtitle: playerQRCodeGuide
+            subtitle: BindingGuide.playerCode
         ) {
             VStack(spacing: AppTheme.Space.m) {
                 QRInputRow(input: $qrInput, isSubmitting: isSubmitting) {
@@ -294,7 +292,7 @@ private struct ChannelBindFormView: View {
                     Task { await submitCNDirectBind() }
                 }
 
-                Text("首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。要更新 FC 和 FS 标记，请用新玩家码完整同步。")
+                Text(BindingGuide.syncModes)
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -305,11 +303,11 @@ private struct ChannelBindFormView: View {
 
     private var lxnsSection: some View {
         AppSectionCard(
-            title: "连接落雪咖啡屋",
+            title: "网页授权",
             subtitle: "凭据仅加密保存在本机"
         ) {
             VStack(spacing: AppTheme.Space.m) {
-                Text("将跳转到落雪网页登录，并授权读取和上传成绩。")
+                Text("登录落雪网页，授权读取和上传成绩。")
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -342,7 +340,7 @@ private struct ChannelBindFormView: View {
 
     private var divingFishSection: some View {
         AppSectionCard(
-            title: "连接水鱼查分器",
+            title: "账号登录",
             subtitle: "凭据仅加密保存在本机"
         ) {
             VStack(spacing: AppTheme.Space.m) {
@@ -485,19 +483,20 @@ private struct ChannelSecondaryAuthView: View {
     }
 
     var body: some View {
-        ScrollView {
+        AppSheetScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
                 switch route {
                 case .lxnsPersonalToken:
                     AppSectionCard(
-                        title: "连接落雪咖啡屋",
+                        title: "落雪咖啡屋",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
                         VStack(spacing: AppTheme.Space.m) {
                             AppSecureField(
                                 title: "个人 API 密钥",
-                                placeholder: "粘贴落雪「账号详情」生成的个人 API 密钥",
-                                text: $token
+                                placeholder: "在「账号详情」中生成",
+                                text: $token,
+                                hintStyle: .guidance
                             )
                             .submitLabel(.done)
                             .onSubmit {
@@ -509,8 +508,9 @@ private struct ChannelSecondaryAuthView: View {
 
                             AppTextField(
                                 title: "备注名称（选填）",
-                                placeholder: "未同步过游戏数据时的备用名称",
-                                text: $remarkName
+                                placeholder: "没有游戏昵称时使用",
+                                text: $remarkName,
+                                hintStyle: .guidance
                             )
                             .submitLabel(.done)
 
@@ -528,14 +528,15 @@ private struct ChannelSecondaryAuthView: View {
 
                 case .divingFishImportToken:
                     AppSectionCard(
-                        title: "连接水鱼查分器",
+                        title: "水鱼查分器",
                         subtitle: "凭据仅加密保存在本机"
                     ) {
                         VStack(spacing: AppTheme.Space.m) {
                             AppSecureField(
                                 title: "成绩导入密钥",
-                                placeholder: "粘贴水鱼「编辑个人资料」生成的成绩导入密钥",
-                                text: $token
+                                placeholder: "在「编辑个人资料」中生成",
+                                text: $token,
+                                hintStyle: .guidance
                             )
                             .submitLabel(.done)
                             .onSubmit {
@@ -545,7 +546,7 @@ private struct ChannelSecondaryAuthView: View {
                                 }
                             }
 
-                            Text("成绩导入密钥可同时用于获取和上传成绩。")
+                            Text("此密钥可读取和上传成绩。")
                                 .font(AppTheme.Typography.caption)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -568,7 +569,6 @@ private struct ChannelSecondaryAuthView: View {
             .padding(.vertical, AppTheme.Space.m)
             .dismissKeyboardOnTap()
         }
-        .scrollDismissesKeyboard(.interactively)
         .disabled(store.isLoadingLocalData || isSubmitting)
         .navigationTitle(navTitle)
         .navigationBarTitleDisplayMode(.inline)

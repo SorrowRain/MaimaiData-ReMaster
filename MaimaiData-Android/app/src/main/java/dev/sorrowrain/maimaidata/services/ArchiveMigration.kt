@@ -7,8 +7,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.CancellationException
 
 /** The only legacy reader. The source files stay byte-for-byte untouched until a checked
  * transaction, atomic rename and independent cutover marker are durable, in that order. */
@@ -23,9 +25,22 @@ internal class ArchiveMigration(
     private val root = File(directory, "ScoreArchives")
     private val checkedGenerations = hashSetOf<String>()
     private fun path(name: String) = File(root, name)
-    private fun ensureDirectory() { Files.createDirectories(root.toPath()) }
+    private fun ensureDirectory() {
+        Files.createDirectories(root.toPath())
+        if (!Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) throw Failure.Unreadable()
+    }
     private fun contents(dir: File) = dir.listFiles()?.toList() ?: throw Failure.Unreadable()
-    private fun remove(file: File) { Files.deleteIfExists(file.toPath()) }
+
+    // Never follow another owner's file via a symlink or remove a directory.
+    private fun regularFile(file: File): File {
+        if (!Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)) throw Failure.Unreadable()
+        return file
+    }
+
+    private fun remove(file: File) {
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return
+        Files.deleteIfExists(regularFile(file).toPath())
+    }
     private fun marker(name: String, text: String) = writeBytesAtomically(path(name), text.encodeToByteArray())
 
     private fun checked(id: String): String {
@@ -43,7 +58,7 @@ internal class ArchiveMigration(
             val source = File(directory, name)
             val copy = File(directory, "records_identity_$owner.json")
             if (!source.isFile || !copy.isFile || source.length() != copy.length() ||
-                !source.readBytes().contentEquals(copy.readBytes())) return
+                !regularFile(source).readBytes().contentEquals(regularFile(copy).readBytes())) return
         }
         if (contents(directory).none { it.name == name || it.name.startsWith("$name.") }) return
         ensureDirectory()
@@ -56,7 +71,7 @@ internal class ArchiveMigration(
         val bases = mutableListOf("records_identity_$owner.json", "records_profile_$owner.json")
         val link = path("$owner.v1")
         if (link.exists()) {
-            val name = link.readText()
+            val name = regularFile(link).readText()
             if (!name.matches(Regex("""records_[a-f0-9]{64}\.json"""))) throw Failure.Unreadable()
             bases.add(name)
         }
@@ -84,28 +99,36 @@ internal class ArchiveMigration(
             Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
         }
 
-        val db = connect(target, false)
+        val db = connect(regularFile(target), false)
         try {
             if (db.scalar("PRAGMA user_version") != "1") throw Failure.Unreadable()
             val row = db.rows("SELECT owner,generation,current_count,cleanup_pending FROM archive").single()
             val generation = row[1]!!
             val count = row[2]!!.toInt()
-            if (row[0] != owner || UUID.fromString(generation).toString() != generation) throw Failure.Unreadable()
+            if (row[0] != owner || checked(generation) != generation || (row[3] != "0" && row[3] != "1")) {
+                throw Failure.Unreadable()
+            }
+            val pending = row[3] == "1"
             val token = "$owner:$generation"
-            if (ready in names && path(ready).readText() != token) throw Failure.Unreadable()
-            if (token !in checkedGenerations || ready !in names) {
+            if (ready in names && regularFile(path(ready)).readText() != token) throw Failure.Unreadable()
+            if (token !in checkedGenerations || ready !in names || pending) {
                 if (db.scalar("PRAGMA quick_check(1)") != "ok") throw Failure.Unreadable()
                 checkedGenerations.add(token)
             }
-            if (ready !in names) {
+            // A crash can leave a durable marker but an unfinished cleanup. Verify the
+            // published data again before removing the last recoverable legacy file.
+            if (ready !in names || pending) {
+                verifyHistory(db)
                 if (count >= 0) RecordRepository.readScores(db)
-                marker(ready, token)
             }
             if (count < 0) {
-                if (!recover || count != -1) throw Failure.Corrupt()
-            } else if (row[3] == "1") {
-                cleanup(db, owner)
+                if (count != -1 || !pending || db.scalar("SELECT 1 FROM display_scores LIMIT 1") != null ||
+                    db.scalar("SELECT 1 FROM legacy_files WHERE name NOT GLOB 'history_identity_*' AND damaged>0 LIMIT 1") != "1"
+                ) throw Failure.Unreadable()
+                if (!recover) throw Failure.Corrupt()
             }
+            if (ready !in names) marker(ready, token)
+            if (count >= 0 && pending) cleanup(db, owner)
             return db
         } catch (error: Throwable) {
             db.close()
@@ -113,16 +136,21 @@ internal class ArchiveMigration(
         }
     }
 
+    private fun verifyHistory(db: ArchiveDatabase) {
+        // Cleanup retries may follow newer syncs. Count only imported summaries.
+        val totals = db.rows("SELECT COUNT(*),COALESCE(SUM(baseline),0) FROM batches WHERE catalog='legacy' AND cn IS NOT NULL AND b35 IS NOT NULL AND b15 IS NOT NULL")
+        if (db.rows("SELECT COALESCE(SUM(valid),0),COALESCE(SUM(baselines),0) FROM legacy_files WHERE name GLOB 'history_identity_*'") != totals) {
+            throw Failure.Unreadable()
+        }
+    }
+
     private fun migrate(owner: String, db: ArchiveDatabase, source: Legacy, recover: Boolean) {
         db.transaction(owner) {
             ArchiveSQL.schema.forEach { db.run(it) }
             for (file in source.history) {
-                if (file.extension != "tmp") SyncHistoryStore.importLegacy(file, db, owner)
+                if (file.extension != "tmp") SyncHistoryStore.importLegacy(regularFile(file), db, owner)
             }
-            val totals = db.rows("SELECT COUNT(*),COALESCE(SUM(baseline),0) FROM batches")
-            if (db.rows("SELECT COALESCE(SUM(valid),0),COALESCE(SUM(baselines),0) FROM legacy_files") != totals) {
-                throw Failure.Unreadable()
-            }
+            verifyHistory(db)
             val records = importScores(source.scores, db, owner)
             if (records == null && !recover) throw Failure.Corrupt()
             db.run("INSERT INTO archive VALUES(?,?,?,?)", owner, UUID.randomUUID().toString(), records?.size ?: -1,
@@ -144,7 +172,7 @@ internal class ArchiveMigration(
         var damaged = false
         for (file in scores) {
             if (file.extension == "tmp") continue
-            val raw = Files.readAllBytes(file.toPath())
+            val raw = Files.readAllBytes(regularFile(file).toPath())
             val rows = runCatching {
                 json.parseToJsonElement(raw.decodeToString(throwOnInvalidSequence = true))
             }.getOrNull() as? JsonArray
@@ -161,9 +189,11 @@ internal class ArchiveMigration(
                     db.run("INSERT INTO legacy_variants VALUES(?,?,?)", name, position, json.encodeToString(record))
                 }
             }
-            if (valid.isNotEmpty() && bad == 0) complete = true
+            // A committed [] is an authoritative empty snapshot. An empty spare
+            // after a damaged primary cannot establish that the player had no scores.
+            if (bad == 0 && (valid.isNotEmpty() || (!damaged && file.extension == "json"))) complete = true
         }
-        if (selected.isEmpty() && damaged) return null
+        if (selected.isEmpty() && damaged && !complete) return null
         return ScoreSyncEngine.normalizeCachedRecords(selected.values.toList())
     }
 
@@ -196,18 +226,33 @@ internal class ArchiveMigration(
         remove(path("$owner.delete"))
     }
 
-    fun recoverDeletions(activeIds: Set<String>, deleteSecrets: (String) -> Boolean) {
+    fun recoverDeletions(activeIds: Set<String>, deleteSecrets: (String) -> Boolean): Boolean {
         ensureDirectory()
         if (path("reset").exists()) {
+            if (regularFile(path("reset")).readText() != "1") throw Failure.Unreadable()
             if (activeIds.isEmpty()) clearFiles() else remove(path("reset"))
         }
+        var complete = true
         for (file in contents(root).filter { it.extension == "delete" }) {
-            val owner = checked(file.nameWithoutExtension)
-            // A crash before credential metadata was committed leaves the old account intact.
-            if (owner in activeIds) remove(file)
-            else if (deleteSecrets(owner)) delete(owner)
-            else throw Failure.Unreadable()
+            try {
+                val owner = checked(file.nameWithoutExtension)
+                // A crash before credential metadata was committed leaves the old account intact.
+                if (owner in activeIds) {
+                    remove(file)
+                    continue
+                }
+                if (file.name != "$owner.delete" || regularFile(file).readText() != owner || !deleteSecrets(owner)) {
+                    throw Failure.Unreadable()
+                }
+                delete(owner)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Leave this marker for retry without blocking other owners.
+                complete = false
+            }
         }
+        return complete
     }
 
     fun reset(clearCredentials: () -> Boolean) {

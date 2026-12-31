@@ -375,6 +375,21 @@ enum ZetarakuCatalogConverter {
         }
     }
 
+    // Each available chart type produces exactly one song in both validation and conversion.
+    private static func sheetGroups(_ song: ZetarakuSong, in region: MaimaiConstants.ServerRegion)
+        -> [(String, [ZetarakuSheet])] {
+        let active = song.sheets.filter { isSheetAvailable($0, in: region) }
+        guard !active.isEmpty else { return [] }
+        return ["std", "dx", "utage"].compactMap { type in
+            let group = active.filter { $0.type == type }
+            return group.isEmpty ? nil : (type, group)
+        }
+    }
+
+    static func convertedSongCount(_ catalog: ZetarakuCatalog, in region: MaimaiConstants.ServerRegion) -> Int {
+        catalog.songs.reduce(0) { $0 + sheetGroups($1, in: region).count }
+    }
+
     static func convertWithMigrations(
         _ catalog: ZetarakuCatalog,
         region: MaimaiConstants.ServerRegion,
@@ -497,15 +512,12 @@ enum ZetarakuCatalogConverter {
         output.reserveCapacity(catalog.songs.count + 256)
 
         for (catalogIdx, zSong) in catalog.songs.enumerated() {
-            let activeSheets = zSong.sheets.filter { isSheetAvailable($0, in: region) }
-            guard !activeSheets.isEmpty else { continue }
+            let groups = sheetGroups(zSong, in: region)
+            guard !groups.isEmpty else { continue }
 
             let mappedGenre = mapCategoryToCNGenre(zSong.category)
 
-            for sheetType in ["std", "dx", "utage"] {
-                let rawGroup = activeSheets.filter { $0.type == sheetType }
-                guard !rawGroup.isEmpty else { continue }
-
+            for (sheetType, rawGroup) in groups {
                 if sheetType == "utage" {
                     let matchedCN = cnUtageByTitle[zSong.title]
                     let fromVersion = effectiveVersion(of: rawGroup[0], songVersion: zSong.version, region: region)

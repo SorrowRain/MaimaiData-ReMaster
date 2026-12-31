@@ -370,26 +370,32 @@ enum MaimaiAPI {
         )
     }
 
+    static func fetchLXNSPlayer(bearerToken: String) async throws -> LXNSPlayer {
+        try await fetchLXNSPlayer(headerField: "Authorization", headerValue: "Bearer \(bearerToken)")
+    }
+
     // MARK: - Internal Networking Helpers
+
+    private static func fetchLXNSPlayer(headerField: String, headerValue: String) async throws -> LXNSPlayer {
+        guard let playerURL = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player") else {
+            throw MaimaiAPIError.invalidURL
+        }
+        var playerReq = URLRequest(url: playerURL)
+        playerReq.setValue(headerValue, forHTTPHeaderField: headerField)
+        playerReq.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
+        let (playerData, playerResp) = try await session.data(for: playerReq)
+        return try decodeLXNSData(LXNSPlayer.self, status: (playerResp as? HTTPURLResponse)?.statusCode ?? -1,
+                                  data: playerData)
+    }
 
     private static func fetchLXNSPlayerAndScores(
         headerField: String,
         headerValue: String
     ) async throws -> (player: LXNSPlayer?, scores: [LXNSScore]) {
-        guard let playerURL = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player"),
-              let scoresURL = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player/scores") else {
+        let player = try await fetchLXNSPlayer(headerField: headerField, headerValue: headerValue)
+        guard let scoresURL = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player/scores") else {
             throw MaimaiAPIError.invalidURL
         }
-
-        // 1. Fetch player profile
-        var playerReq = URLRequest(url: playerURL)
-        playerReq.setValue(headerValue, forHTTPHeaderField: headerField)
-        playerReq.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
-        let (playerData, playerResp) = try await session.data(for: playerReq)
-        let player = try decodeLXNSData(LXNSPlayer.self, status: (playerResp as? HTTPURLResponse)?.statusCode ?? -1,
-                                        data: playerData)
-
-        // 2. Fetch full score array
         var scoresReq = URLRequest(url: scoresURL)
         scoresReq.setValue(headerValue, forHTTPHeaderField: headerField)
         scoresReq.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
@@ -607,12 +613,12 @@ enum MaimaiAPI {
         )
     }
 
-    private static func uploadLXNSScores(
+    static func lxnsScoreUploadRequest(
         _ scores: [LXNSUploadScoreDTO],
         headerField: String,
         headerValue: String
-    ) async throws {
-        guard !scores.isEmpty else { return }
+    ) throws -> URLRequest? {
+        guard !scores.isEmpty else { return nil }
         guard let url = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player/scores") else {
             throw MaimaiAPIError.invalidURL
         }
@@ -622,6 +628,15 @@ enum MaimaiAPI {
         req.setValue(headerValue, forHTTPHeaderField: headerField)
         req.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONEncoder().encode(LXNSUploadScoresRequest(scores: scores))
+        return req
+    }
+
+    private static func uploadLXNSScores(
+        _ scores: [LXNSUploadScoreDTO],
+        headerField: String,
+        headerValue: String
+    ) async throws {
+        guard let req = try lxnsScoreUploadRequest(scores, headerField: headerField, headerValue: headerValue) else { return }
 
         let (data, resp) = try await session.data(for: req)
         guard let httpResp = resp as? HTTPURLResponse else {
@@ -633,84 +648,6 @@ enum MaimaiAPI {
         }
         if httpResp.statusCode == 403 {
             let msg = extractErrorMessage(from: data) ?? "落雪账号缺少成绩写入权限，请重新授权"
-            throw MaimaiAPIError.httpError(403, msg)
-        }
-        try validateHTTP(resp, data: data)
-        try validateUploadBody(data)
-    }
-
-    // MARK: - 6b. LXNS Player Profile Upload (best-effort)
-
-    /// Builds the `POST /user/maimai/player` payload, keeping only fields
-    /// that carry real data: a trimmed non-empty `name` and positive-integer
-    /// `rating` / ranks / `star` / collection ids. Zero or blank values are
-    /// omitted entirely so uploading a profile can never clear cloud data
-    /// the local archive simply does not know about.
-    static func makeLXNSPlayerProfilePayload(
-        name: String?,
-        rating: Int?,
-        courseRank: Int?,
-        classRank: Int?,
-        star: Int?,
-        iconId: Int?,
-        nameplateId: Int?,
-        frameId: Int?,
-        trophyId: Int?
-    ) -> LXNSPlayerProfilePayload {
-        func positive(_ value: Int?) -> Int? { value.flatMap { $0 > 0 ? $0 : nil } }
-        func ref(_ value: Int?) -> LXNSCollectionRef? { positive(value).map(LXNSCollectionRef.init(id:)) }
-        let trimmedName = name?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return LXNSPlayerProfilePayload(
-            name: (trimmedName?.isEmpty == false) ? trimmedName : nil,
-            rating: positive(rating),
-            courseRank: positive(courseRank),
-            classRank: positive(classRank),
-            star: positive(star),
-            icon: ref(iconId),
-            namePlate: ref(nameplateId),
-            frame: ref(frameId),
-            trophy: ref(trophyId)
-        )
-    }
-
-    static func uploadLXNSPlayerProfile(_ payload: LXNSPlayerProfilePayload, bearerToken: String) async throws {
-        try await uploadLXNSPlayerProfile(payload, headerField: "Authorization", headerValue: "Bearer \(bearerToken)")
-    }
-
-    static func uploadLXNSPlayerProfile(_ payload: LXNSPlayerProfilePayload, personalToken: String) async throws {
-        try await uploadLXNSPlayerProfile(
-            payload,
-            headerField: "X-User-Token",
-            headerValue: personalToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        )
-    }
-
-    private static func uploadLXNSPlayerProfile(
-        _ payload: LXNSPlayerProfilePayload,
-        headerField: String,
-        headerValue: String
-    ) async throws {
-        guard !payload.isEmpty else { return }
-        guard let url = URL(string: "\(LXNSConfiguration.apiBase)/user/maimai/player") else {
-            throw MaimaiAPIError.invalidURL
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(headerValue, forHTTPHeaderField: headerField)
-        req.setValue(appUserAgent, forHTTPHeaderField: "User-Agent")
-        req.httpBody = try JSONEncoder().encode(payload)
-
-        let (data, resp) = try await session.data(for: req)
-        guard let httpResp = resp as? HTTPURLResponse else {
-            throw MaimaiAPIError.httpError(-1, "无效响应")
-        }
-        if httpResp.statusCode == 401 {
-            let msg = extractErrorMessage(from: data) ?? "落雪凭据已过期，请重新授权"
-            throw MaimaiAPIError.unauthorized(msg)
-        }
-        if httpResp.statusCode == 403 {
-            let msg = extractErrorMessage(from: data) ?? "落雪账号缺少玩家资料写入权限，请重新授权"
             throw MaimaiAPIError.httpError(403, msg)
         }
         try validateHTTP(resp, data: data)
@@ -890,32 +827,6 @@ enum MaimaiAPI {
         } catch {
             return nil
         }
-    }
-}
-
-/// `POST /api/v0/user/maimai/player` body. Every field is optional and
-/// omitted when `nil`, so a partial local profile never clears cloud fields.
-struct LXNSPlayerProfilePayload: Encodable, Equatable {
-    let name: String?
-    let rating: Int?
-    let courseRank: Int?
-    let classRank: Int?
-    let star: Int?
-    let icon: LXNSCollectionRef?
-    let namePlate: LXNSCollectionRef?
-    let frame: LXNSCollectionRef?
-    let trophy: LXNSCollectionRef?
-
-    enum CodingKeys: String, CodingKey {
-        case name, rating, star, icon, frame, trophy
-        case courseRank = "course_rank"
-        case classRank = "class_rank"
-        case namePlate = "name_plate"
-    }
-
-    var isEmpty: Bool {
-        name == nil && rating == nil && courseRank == nil && classRank == nil
-            && star == nil && icon == nil && namePlate == nil && frame == nil && trophy == nil
     }
 }
 

@@ -249,6 +249,7 @@ enum ScoreSyncEngine {
             let title = resolveDivingFishTitle(
                 local: local,
                 cloud: cloud,
+                cnSong: cnSongsById[local.songId],
                 songsById: songsById,
                 musicTitlesById: musicTitlesById
             )
@@ -305,7 +306,7 @@ enum ScoreSyncEngine {
                 return true
             }
             if isStrictlyBetter(local: local, than: cloud),
-               cloud.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+               divingFishTitle(cloud.title, cnSong: cnSongsById[local.songId]) == nil {
                 return true
             }
         }
@@ -616,7 +617,7 @@ enum ScoreSyncEngine {
         )
     }
 
-    private static func mergePairBest(existing: ProberRecord, incoming: ProberRecord) -> ProberRecord {
+    static func mergePairBest(existing: ProberRecord, incoming: ProberRecord) -> ProberRecord {
         let bestAchievements = max(existing.achievements, incoming.achievements)
         let bestDxScore = max(existing.dxScore, incoming.dxScore)
         let bestFC = normalizedBadgeWithAchievementFloor(
@@ -655,29 +656,30 @@ enum ScoreSyncEngine {
         )
     }
 
+    // U+3000 is an actual title. A blank field for another song must never match it.
+    private static func divingFishTitle(_ raw: String?, cnSong: SongData?) -> String? {
+        guard let raw else { return nil }
+        if raw == "\u{3000}", cnSong?.title == raw { return raw }
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? nil : title
+    }
+
     private static func resolveDivingFishTitle(
         local: ProberRecord,
         cloud: ProberRecord?,
+        cnSong: SongData?,
         songsById: [Int: SongData],
         musicTitlesById: [Int: String]
     ) -> String {
-        if let cloudTitle = cloud?.title.trimmingCharacters(in: .whitespacesAndNewlines),
-           !cloudTitle.isEmpty {
-            return cloudTitle
+        if let title = divingFishTitle(cloud?.title, cnSong: cnSong)
+            ?? divingFishTitle(musicTitlesById[local.songId], cnSong: cnSong)
+            ?? divingFishTitle(songsById[local.songId]?.title, cnSong: cnSong) {
+            return title
         }
-        if let dfTitle = musicTitlesById[local.songId]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !dfTitle.isEmpty {
-            return dfTitle
+        guard let title = divingFishTitle(local.title, cnSong: cnSong), !title.hasPrefix("Song #") else {
+            return ""
         }
-        if let catalogTitle = songsById[local.songId]?.title.trimmingCharacters(in: .whitespacesAndNewlines),
-           !catalogTitle.isEmpty {
-            return catalogTitle
-        }
-        let localTitle = local.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !localTitle.isEmpty && !localTitle.hasPrefix("Song #") {
-            return localTitle
-        }
-        return ""
+        return title
     }
 
     private static func sortedDeterministically(_ records: [ProberRecord]) -> [ProberRecord] {

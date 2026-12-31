@@ -236,11 +236,13 @@ final class RecordRepository: @unchecked Sendable {
 
     func recoverDeletions(identities: [PlayerIdentity], deleteSecrets: (String) -> Bool) throws {
         try serialized {
-            try storage.recoverDeletions(activeIds: Set(identities.map(\.id)), deleteSecrets: deleteSecrets)
+            var complete = try storage.recoverDeletions(activeIds: Set(identities.map(\.id)), deleteSecrets: deleteSecrets)
             let accounts = Dictionary(grouping: identities) { $0.divingFish?.username ?? "" }
             for (name, players) in accounts where !name.isEmpty && players.count == 1 {
-                try storage.linkLegacyAccount(name, to: players[0].id, requireCopy: true)
+                do { try storage.linkLegacyAccount(name, to: players[0].id, requireCopy: true) }
+                catch { complete = false }
             }
+            guard complete else { throw Failure.unreadable }
         }
     }
 

@@ -35,8 +35,8 @@ class LayoutAdaptationTests {
         val state = restored(LazyListState(83, 29), LazyListState.Saver)
         val frames = mutableListOf<String>()
         for (groups in listOf(null, List(120) { it })) {
-            state.withLoadedContent(groups, loading = { frames += "loading" }) { restored, rows ->
-                frames += "row ${rows[restored.firstVisibleItemIndex]} at ${restored.firstVisibleItemScrollOffset}"
+            state.withLoadedContent(groups, mounted = false, loading = { frames += "loading" }) { restored, rows ->
+                frames += "row ${checkNotNull(rows)[restored.firstVisibleItemIndex]} at ${restored.firstVisibleItemScrollOffset}"
             }
         }
         assertEquals(listOf("loading", "row 83 at 29"), frames)
@@ -48,12 +48,27 @@ class LayoutAdaptationTests {
         val frames = mutableListOf<Int>()
         val buckets = mapOf("B35" to listOf(1, 2), "B15" to emptyList())
         for (groups in listOf(null, buckets)) {
-            state.withLoadedContent(groups, loading = { frames += -1 }) { restored, ready ->
-                assertTrue(ready.getValue("B15").isEmpty())
+            state.withLoadedContent(groups, mounted = false, loading = { frames += -1 }) { restored, ready ->
+                assertTrue(checkNotNull(ready).getValue("B15").isEmpty())
                 frames += restored.value
             }
         }
         assertEquals(listOf(-1, 1840), frames)
+    }
+
+    @Test
+    fun testRefreshKeepsControlsMountedAndClearsPreviousResults() {
+        val state = ScrollState(0)
+        val frames = mutableListOf<String>()
+        var mounted = false
+        for (result in listOf(null, "first", null, "second")) {
+            state.withLoadedContent(result, mounted, loading = { frames += "initial" }) { current, rows ->
+                assertTrue(current === state)
+                mounted = true
+                frames += rows ?: "refreshing"
+            }
+        }
+        assertEquals(listOf("initial", "first", "refreshing", "second"), frames)
     }
 
     // MARK: - resolveAdaptiveDensityScale

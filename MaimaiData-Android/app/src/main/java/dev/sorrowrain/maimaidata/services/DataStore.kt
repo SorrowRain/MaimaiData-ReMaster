@@ -22,12 +22,12 @@ import dev.sorrowrain.maimaidata.models.DivingFishBinding
 import dev.sorrowrain.maimaidata.models.DivingFishSecret
 import dev.sorrowrain.maimaidata.models.LXNSBinding
 import dev.sorrowrain.maimaidata.models.LXNSConfiguration
-import dev.sorrowrain.maimaidata.models.LXNSScore
 import dev.sorrowrain.maimaidata.models.LXNSSecret
 import dev.sorrowrain.maimaidata.models.MaimaiConstants
 import dev.sorrowrain.maimaidata.models.PlateCheckScope
 import dev.sorrowrain.maimaidata.models.PlayerDecoration
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
+import dev.sorrowrain.maimaidata.models.confirmingLXNSPlayer
 import dev.sorrowrain.maimaidata.models.recordBindingChange
 import dev.sorrowrain.maimaidata.models.ProberRecord
 import dev.sorrowrain.maimaidata.models.ProberRecordsResponse
@@ -922,14 +922,6 @@ class DataStore(context: Context) {
                 decodePlates(bytes)?.also { plateSeed = bytes }
             }.getOrNull()
 
-            val loadedZetaraku = if (cachedZetarakuFile.exists()) {
-                runCatching {
-                    MaimaiAPI.json.decodeFromString<ZetarakuCatalog>(cachedZetarakuFile.readText(Charsets.UTF_8))
-                }.getOrNull()
-            } else {
-                null
-            }
-
             val loadedIdMap = if (cachedDXDataIdMapFile.exists()) {
                 runCatching {
                     MaimaiAPI.json.decodeFromString<DXDataIdMap>(cachedDXDataIdMapFile.readText(Charsets.UTF_8))
@@ -952,7 +944,7 @@ class DataStore(context: Context) {
                 plateSeed = plateSeed,
                 songs = loadedSongs,
                 plates = loadedPlates,
-                zetaraku = loadedZetaraku?.takeIf { it.songs.isNotEmpty() },
+                zetaraku = loadZetarakuCache(),
                 dxIdMap = loadedIdMap?.takeIf { it.idsByKey.isNotEmpty() },
                 stats = loadedStats?.takeIf { CatalogPolicy.usableStats(it) > 0 },
             )
@@ -1159,15 +1151,14 @@ class DataStore(context: Context) {
         }.await()
     }
 
+    private fun loadZetarakuCache(): ZetarakuCatalog? = runCatching {
+        val text = cachedZetarakuFile.readBytes().decodeToString(throwOnInvalidSequence = true)
+        MaimaiAPI.json.decodeFromString<ZetarakuCatalog>(text).takeIf { CatalogPolicy.acceptsZetaraku(it, null) }
+    }.getOrNull()
+
     private suspend fun loadOrFetchZetaraku(region: MaimaiConstants.ServerRegion, epoch: Int) {
         val (diskCatalog, diskIdMap) = withContext(Dispatchers.IO) {
-            val z = if (cachedZetarakuFile.exists()) {
-                runCatching {
-                    MaimaiAPI.json.decodeFromString<ZetarakuCatalog>(cachedZetarakuFile.readText(Charsets.UTF_8))
-                }.getOrNull()
-            } else {
-                null
-            }
+            val z = loadZetarakuCache()
             val m = if (cachedDXDataIdMapFile.exists()) {
                 runCatching {
                     MaimaiAPI.json.decodeFromString<DXDataIdMap>(cachedDXDataIdMapFile.readText(Charsets.UTF_8))
@@ -1180,7 +1171,7 @@ class DataStore(context: Context) {
         if (diskIdMap != null && diskIdMap.idsByKey.isNotEmpty() && dxDataIdMap == null) {
             dxDataIdMap = diskIdMap
         }
-        if (diskCatalog != null && diskCatalog.songs.isNotEmpty()) {
+        if (diskCatalog != null) {
             if (regionEpoch != epoch) return
             zetarakuCatalog = diskCatalog
             applyZetarakuCatalog(diskCatalog, region = region, epoch = epoch)
@@ -1194,8 +1185,8 @@ class DataStore(context: Context) {
 
     suspend fun refreshCatalog(force: Boolean) = syncAllCatalogsAndRules(force)
 
-    suspend fun syncAllCatalogsAndRules(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
-        if (isSyncingSongs || isLoadingLocalData) return@withContext
+    suspend fun syncAllCatalogsAndRules(force: Boolean = false, notifySettings: Boolean = false) = CatalogPolicy.runRefresh(storeScope) {
+        if (isSyncingSongs || isLoadingLocalData) return@runRefresh
         val now = System.currentTimeMillis()
         val interval = if (force) SyncPolicy.CATALOG_MANUAL_COOLDOWN_MS else SyncPolicy.CATALOG_AUTO_REFRESH_MS
         fun stale(stamp: Long?) = CatalogPolicy.needsRefresh(stamp, now, interval)
@@ -1205,8 +1196,8 @@ class DataStore(context: Context) {
         val needZetaraku = (force || serverRegion != MaimaiConstants.ServerRegion.CN || zetarakuCatalog != null) &&
             stale(lastZetarakuSyncEpochMs)
         if (!needSongs && !needAliases && !needPlates && !needZetaraku) {
-            if (force) catalogSyncToast = "当前已是最新数据"
-            return@withContext
+            if (notifySettings) catalogSyncToast = "当前已是最新数据"
+            return@runRefresh
         }
 
         val start = startDiagnostic("catalog_sync", "开始曲库同步（${if (force) "手动" else "自动"}，区服：${serverRegion.rawValue}）")
@@ -1250,10 +1241,10 @@ class DataStore(context: Context) {
         val regionError = if (isCN) cnErr.takeIf { needSongs && !cnResult.primaryUpdated } else zErr
         if (cnErr == null && zErr == null) {
             finishDiagnostic("catalog_sync", "曲库同步完成（曲目=${songs.size}）", start)
-            if (force) catalogSyncToast = "已更新至最新数据"
+            if (notifySettings) catalogSyncToast = "已更新至最新数据"
         } else if (force || regionError != null) {
-            val error = regionError ?: cnErr ?: zErr ?: return@withContext
-            if (force) catalogSyncMessage = "部分数据同步失败：${error.message ?: "网络请求异常"}"
+            val error = regionError ?: cnErr ?: zErr ?: return@runRefresh
+            if (notifySettings) catalogSyncMessage = "部分数据同步失败：${error.message ?: "网络请求异常"}"
             showCatalogFailure(error, regionFetchFailed = regionError != null)
         }
     }
@@ -1313,25 +1304,28 @@ class DataStore(context: Context) {
                 zTask.await() to idTask.await()
             }
 
-            if (fetchedIdMap != null && CatalogPolicy.accepts(fetchedIdMap.idsByKey.size, dxDataIdMap?.idsByKey?.size ?: 0)) {
-                dxDataIdMap = fetchedIdMap
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val bytes = MaimaiAPI.json.encodeToString(fetchedIdMap).toByteArray(Charsets.UTF_8)
-                        writeBytesAtomically(cachedDXDataIdMapFile, bytes)
-                    }
-                }
-            }
-
             return zResult.fold(
                 onSuccess = { (rawBytes, decoded) ->
-                    if (!CatalogPolicy.accepts(decoded.songs.size, zetarakuCatalog?.songs?.size ?: 0)) {
+                    val previous = zetarakuCatalog
+                    if (!withContext(Dispatchers.Default) { CatalogPolicy.acceptsZetaraku(decoded, previous) }) {
                         return@fold MaimaiAPIException.InvalidPayload("外服曲库为空或异常缩减")
                     }
+                    val idMap = fetchedIdMap?.takeIf {
+                        CatalogPolicy.accepts(it.idsByKey.size, dxDataIdMap?.idsByKey?.size ?: 0)
+                    }
                     val failure = withContext(Dispatchers.IO) {
-                        runCatching { writeBytesAtomically(cachedZetarakuFile, rawBytes) }.exceptionOrNull()
+                        runCatching {
+                            writeBytesAtomically(cachedZetarakuFile, rawBytes)
+                            idMap?.let { map ->
+                                runCatching {
+                                    val bytes = MaimaiAPI.json.encodeToString(map).encodeToByteArray()
+                                    writeBytesAtomically(cachedDXDataIdMapFile, bytes)
+                                }
+                            }
+                        }.exceptionOrNull()
                     }
                     if (failure == null) {
+                        if (idMap != null) dxDataIdMap = idMap
                         zetarakuCatalog = decoded
                         lastZetarakuSyncEpochMs = System.currentTimeMillis()
                     }
@@ -1424,19 +1418,19 @@ class DataStore(context: Context) {
         }
     }
 
-    suspend fun refreshChartStatsIfStale(force: Boolean = false) = withContext(Dispatchers.Main.immediate) {
-        if (isSyncingStats) return@withContext
+    suspend fun refreshChartStatsIfStale(force: Boolean = false, notifySettings: Boolean = false) = CatalogPolicy.runRefresh(storeScope) {
+        if (isSyncingStats) return@runRefresh
         val now = System.currentTimeMillis()
         if (force) {
             val last = lastChartStatsSyncEpochMs
             if (last != null && now - last < SyncPolicy.STATS_MANUAL_COOLDOWN_MS && chartStats.isNotEmpty()) {
-                catalogSyncToast = "当前已是最新数据"
-                return@withContext
+                if (notifySettings) catalogSyncToast = "当前已是最新数据"
+                return@runRefresh
             }
         } else {
             val last = lastChartStatsSyncEpochMs
             if (last != null && now - last < SyncPolicy.STATS_AUTO_REFRESH_MS && chartStats.isNotEmpty()) {
-                return@withContext
+                return@runRefresh
             }
         }
 
@@ -1453,18 +1447,18 @@ class DataStore(context: Context) {
             lastChartStatsSyncEpochMs = System.currentTimeMillis()
             applyChartStats(decoded)
             finishDiagnostic("stats_sync", "拟合定数同步完成（条目=${chartStats.values.sumOf { it.size }}）", start)
-            if (force) {
-                catalogSyncToast = "拟合定数已刷新"
-                syncNotice = null
-            }
+            if (notifySettings) catalogSyncToast = "拟合定数已刷新"
+            if (syncNotice?.kind == DataSyncNotice.Kind.STATS) syncNotice = null
         } catch (err: Throwable) {
             recordDiagnosticFailure(operation = "stats_sync", error = err, start = start, message = "拟合定数同步失败")
             if (err is CancellationException) throw err
-            val detail = err.message ?: "网络请求异常"
-            catalogSyncMessage = if (force) "拟合定数获取失败：$detail" else null
+            if (notifySettings) {
+                val detail = err.message ?: "网络请求异常"
+                catalogSyncMessage = "拟合定数获取失败：$detail"
+            }
             syncNotice = DataSyncNotice(
                 kind = DataSyncNotice.Kind.STATS,
-                message = "拟合定数获取失败，正在使用本地数据。可前往「设置与数据」重试。"
+                message = if (chartStats.isEmpty()) "暂时无法获取拟合定数。" else "拟合定数更新失败，仍显示上次的数据。"
             )
         } finally {
             isSyncingStats = false
@@ -1542,8 +1536,14 @@ class DataStore(context: Context) {
                 val updated = identities.toMutableList()
                 val index = updated.indexOfFirst { it.id == id }
                 if (index < 0) return@withLock
-                val oldToken = oldBackendToken(id, channel)
                 val cur = updated[index]
+                if (channel != null) {
+                    if (cur.bindingKey(channel) == null) return@withLock
+                    protectCredentials {
+                        withContext(Dispatchers.IO) { AccountCredentialStore.checkUnbind(appContext, cur, channel) }
+                    }
+                }
+                val oldToken = oldBackendToken(id, channel)
                 if (channel == null) {
                     updated.removeAt(index)
                 } else {
@@ -1578,7 +1578,8 @@ class DataStore(context: Context) {
                 }
                 revokeBackendToken(oldToken)
                 if (!deleted) {
-                    credentialStoreLoadFailed = true
+                    // A committed channel removal can be retried without locking the remaining bindings.
+                    if (channel == null) credentialStoreLoadFailed = true
                     throw AccountCredentialStore.StorageError.WriteFailed()
                 }
                 SyncDiagnostics.record(operation = "action", message = if (channel == null) "移除成绩档案" else "解绑同步渠道")
@@ -2111,6 +2112,12 @@ class DataStore(context: Context) {
 
             val accountKey = userInfo?.sub?.takeIf { it.isNotEmpty() }?.let { "oidc_$it" }
                 ?: "lxns_oauth_${UUID.randomUUID().toString().lowercase(Locale.ROOT)}"
+            // Existing archives (including CN-only ones) must verify the player before replacing credentials.
+            // A brand new archive pins its player on first pull and can retry that pull after a network error.
+            val verifyBeforeCommit = session.targetIdentityId != null || identities.any { it.lxns?.accountKey == accountKey }
+            val friendCode = if (verifyBeforeCommit) {
+                retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayer(tokenResp.accessToken) }.friendCode?.takeIf { it > 0L }
+            } else null
             val lxUsername = userInfo?.displayUsername.orEmpty()
             val grantedScopes = tokenResp.scope
             val hasWriteScope = grantedScopes?.split(Regex("\\s+"))?.contains("write_player") ?: true
@@ -2120,7 +2127,7 @@ class DataStore(context: Context) {
                 authMethod = ScoreAuthMethod.LXNS_OAUTH,
                 accountKey = accountKey,
                 displayName = lxUsername.ifEmpty { "落雪用户" },
-                friendCode = null,
+                friendCode = friendCode,
                 hasWriteScope = hasWriteScope,
                 boundAtEpochMs = nowMs
             )
@@ -2176,8 +2183,8 @@ class DataStore(context: Context) {
         val token = rawToken.trim()
         val playerAndScores = retryScoreRead { MaimaiAPI.fetchLXNSPersonalTokenPlayerAndScores(token) }
         val trimmedRemark = remarkName.trim()
-        val accountKey = playerAndScores.player?.friendCode?.let { "fc_$it" }
-            ?: "lxns_pt_${token.sha256Hex().take(16)}"
+        val friendCode = playerAndScores.player?.friendCode?.takeIf { it > 0L }
+        val accountKey = LXNSBinding.personalTokenAccountKey(token, friendCode)
         val nickname = playerAndScores.player?.name?.takeIf { it.isNotEmpty() }
             ?: trimmedRemark.ifEmpty { "落雪用户" }
         val nowMs = System.currentTimeMillis()
@@ -2187,7 +2194,7 @@ class DataStore(context: Context) {
             authMethod = ScoreAuthMethod.LXNS_PERSONAL_TOKEN,
             accountKey = accountKey,
             displayName = nickname,
-            friendCode = playerAndScores.player?.friendCode,
+            friendCode = friendCode,
             hasWriteScope = true,
             boundAtEpochMs = nowMs,
             iconId = playerDecoration.positiveIconId,
@@ -2432,8 +2439,7 @@ class DataStore(context: Context) {
                     installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = false, syncedAt = nowMs,
                         observations = observations(targetId) { listOf(lxSuccess.sample, SourceSample.divingFish(dfSuccess)) }) { cur ->
                         val nextLx = cur.lxns?.copy(
-                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName
                         )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
                         val nextDf = cur.divingFish?.copy(
                             username = dfSuccess.username?.takeIf { it.isNotEmpty() } ?: cur.divingFish.username,
@@ -2460,8 +2466,7 @@ class DataStore(context: Context) {
                     installFetchedRecords(finalRecords, targetId, SyncMode.LXNS, makeActive = false, syncedAt = nowMs,
                         observations = observations(targetId) { listOf(lxSuccess.sample, SourceSample("divingFish", "failed")) }) { cur ->
                         val nextLx = cur.lxns?.copy(
-                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName,
-                            friendCode = lxSuccess.friendCode ?: cur.lxns.friendCode
+                            displayName = lxSuccess.playerName?.takeIf { it.isNotEmpty() } ?: cur.lxns.displayName
                         )?.let { applyLXNSDecoration(lxSuccess.decoration, it) }
                         cur.copy(
                             lxns = nextLx,
@@ -2591,7 +2596,6 @@ class DataStore(context: Context) {
 
     private data class LXNSRawResult(
         val playerName: String?,
-        val friendCode: Long?,
         val decoration: PlayerDecoration,
         val records: List<ProberRecord>,
         val sample: SourceSample
@@ -2897,7 +2901,7 @@ class DataStore(context: Context) {
         }
     }
 
-    private suspend fun fetchLXNSRecordsRaw(identityId: String): LXNSRawResult {
+    private suspend fun fetchLXNSRecordsRaw(identityId: String, forUpload: Boolean = false): LXNSRawResult {
         val identity = identities.firstOrNull { it.id == identityId }
         val lxns = identity?.lxns
             ?: throw MaimaiAPIException.Unauthorized("当前档案未绑定落雪咖啡屋")
@@ -2928,18 +2932,14 @@ class DataStore(context: Context) {
             else -> throw MaimaiAPIException.Unauthorized("落雪认证方式不受支持")
         }
 
+        updateIdentity(identityId) { it.confirmingLXNSPlayer(playerAndScores.player?.friendCode, forUpload) }
         val lookup = scoreImportSongLookup()
         val converted = withContext(Dispatchers.Default) {
             LXNSCatalogConverter.convertScores(playerAndScores.scores, lookup)
         }
-        val actual = playerAndScores.player?.friendCode
-        if (lxns.friendCode != null && lxns.friendCode > 0 && actual != null && actual > 0 && actual != lxns.friendCode) {
-            throw AccountCredentialStore.StorageError.AccountMismatch()
-        }
         return LXNSRawResult(
             sample = withContext(Dispatchers.Default) { SourceSample.lxns(playerAndScores.player, playerAndScores.scores) },
             playerName = playerAndScores.player?.name,
-            friendCode = playerAndScores.player?.friendCode,
             decoration = playerAndScores.player?.decoration ?: PlayerDecoration(),
             records = converted
         )
@@ -2985,8 +2985,7 @@ class DataStore(context: Context) {
             observations = observations(identityId) { listOf(fetched.sample) }) { cur ->
             val curLxns = cur.lxns
             val nextLxns = curLxns?.copy(
-                displayName = fetched.playerName?.takeIf { it.isNotEmpty() } ?: curLxns.displayName,
-                friendCode = fetched.friendCode ?: curLxns.friendCode
+                displayName = fetched.playerName?.takeIf { it.isNotEmpty() } ?: curLxns.displayName
             )?.let { applyLXNSDecoration(fetched.decoration, it) }
             cur.copy(
                 lxns = nextLxns,
@@ -3172,12 +3171,13 @@ class DataStore(context: Context) {
         return WritebackChannelOutcome(uploads.size, result.skippedDeletedCount, result.sampleSkippedSongIds)
     }
 
-    private suspend fun requireLXNSWrite(id: String) {
+    private suspend fun requireLXNSWrite(id: String): LXNSSecret {
         val secret = channelSecret<LXNSSecret>(id, SyncChannelKind.LXNS)
         if (identities.firstOrNull { it.id == id }?.lxns?.hasWriteScope != true ||
             !secret.allowsWrite(fallback = true)) {
             throw MaimaiAPIException.Unauthorized("落雪授权缺少写入权限，请重新授权")
         }
+        return secret
     }
 
     private suspend fun writebackToLXNS(
@@ -3186,8 +3186,7 @@ class DataStore(context: Context) {
         localRecords: List<ProberRecord>,
         cnSongsById: Map<Int, SongData>
     ): WritebackChannelOutcome {
-        val cloudRecords = fetchLXNSRecordsRaw(identityId).records
-        val secret = channelSecret<LXNSSecret>(identityId, SyncChannelKind.LXNS)
+        val cloudRecords = fetchLXNSRecordsRaw(identityId, forUpload = true).records
         val result = ScoreSyncEngine.buildLXNSWriteback(
             localRecords = localRecords,
             cloudRecords = cloudRecords,
@@ -3195,16 +3194,15 @@ class DataStore(context: Context) {
         )
         val uploads = result.uploads
         if (uploads.isEmpty()) {
-            bestEffortUploadLXNSPlayerProfile(identityId, binding)
             return WritebackChannelOutcome(0, result.skippedDeletedCount, result.sampleSkippedSongIds)
         }
 
         try {
             when (binding.authMethod) {
                 ScoreAuthMethod.LXNS_OAUTH -> {
-                    val bearer = validLXNSAccessToken(identityId, forceRefresh = false)
+                    // The preceding read has already refreshed and verified this credential.
+                    val bearer = requireLXNSWrite(identityId).accessToken
                     try {
-                        requireLXNSWrite(identityId)
                         MaimaiAPI.uploadLXNSScoresByBearer(uploads, bearer)
                     } catch (_: MaimaiAPIException.Unauthorized) {
                         val refreshed = validLXNSAccessToken(
@@ -3213,12 +3211,15 @@ class DataStore(context: Context) {
                             failedAccessToken = bearer
                         )
                         requireLXNSWrite(identityId)
+                        val player = retryScoreRead { MaimaiAPI.fetchLXNSOAuthPlayer(refreshed) }
+                        updateIdentity(identityId) { it.confirmingLXNSPlayer(player.friendCode, forUpload = true) }
+                        ticket(identityId)
                         MaimaiAPI.uploadLXNSScoresByBearer(uploads, refreshed)
                     }
                 }
 
                 ScoreAuthMethod.LXNS_PERSONAL_TOKEN -> {
-                    ticket(identityId)
+                    val secret = channelSecret<LXNSSecret>(identityId, SyncChannelKind.LXNS)
                     MaimaiAPI.uploadLXNSScoresByPersonalToken(uploads, secret.personalToken)
                 }
 
@@ -3230,68 +3231,7 @@ class DataStore(context: Context) {
             }
             throw err
         }
-        bestEffortUploadLXNSPlayerProfile(identityId, binding)
         return WritebackChannelOutcome(uploads.size, result.skippedDeletedCount, result.sampleSkippedSongIds)
-    }
-
-    /**
-     * Best-effort LXNS player-profile upload alongside the score writeback:
-     * when this archive has a CN-direct profile and the LXNS credential can
-     * write, the known profile fields ride along so LXNS shows the same
-     * name/rating/decoration. Failures are recorded in diagnostics only and
-     * never change the score upload's outcome (this function does not throw).
-     */
-    private suspend fun bestEffortUploadLXNSPlayerProfile(identityId: String, binding: LXNSBinding) {
-        try {
-            if (!binding.hasWriteScope) return
-            val lower = identityId.lowercase(Locale.ROOT)
-            val identity = identities.firstOrNull { it.id == lower } ?: return
-            val hosted = identity.selfHosted ?: return
-            if (identity.needsLXNSReauthForWrite) return
-            val decoration = identity.resolvedDecoration
-            val payload = MaimaiAPI.makeLXNSPlayerProfilePayload(
-                name = hosted.displayName,
-                rating = hosted.playerRating,
-                courseRank = decoration.courseRank,
-                classRank = decoration.classRank,
-                star = hosted.totalAwake ?: decoration.totalAwake,
-                iconId = decoration.iconId,
-                nameplateId = decoration.nameplateId,
-                frameId = decoration.frameId,
-                trophyId = decoration.trophyId
-            )
-            if (payload.isEmpty) return
-            val start = startDiagnostic("writeback_profile", "开始上传落雪玩家信息", channel = "lxns")
-            try {
-                when (binding.authMethod) {
-                    ScoreAuthMethod.LXNS_OAUTH -> {
-                        val bearer = validLXNSAccessToken(identityId, forceRefresh = false)
-                        requireLXNSWrite(identityId)
-                        MaimaiAPI.uploadLXNSPlayerProfileByBearer(payload, bearer)
-                    }
-
-                    ScoreAuthMethod.LXNS_PERSONAL_TOKEN -> {
-                        val token = channelSecret<LXNSSecret>(identityId, SyncChannelKind.LXNS).personalToken
-                        if (token.isEmpty()) throw MaimaiAPIException.Unauthorized("缺少落雪个人密钥")
-                        ticket(identityId)
-                        MaimaiAPI.uploadLXNSPlayerProfileByPersonalToken(payload, token)
-                    }
-
-                    else -> return
-                }
-                finishDiagnostic("writeback_profile", "落雪玩家信息上传成功", start, channel = "lxns")
-            } catch (err: Throwable) {
-                if (err is CancellationException) throw err
-                recordDiagnosticFailure(
-                    operation = "writeback_profile", channel = "lxns", error = err, start = start,
-                    message = "落雪玩家信息上传失败（不影响成绩上传）"
-                )
-            }
-        } catch (err: CancellationException) {
-            throw err
-        } catch (_: Throwable) {
-            // Best-effort only: profile upload must never fail the score writeback.
-        }
     }
 
     /**

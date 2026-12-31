@@ -64,6 +64,7 @@ import dev.sorrowrain.maimaidata.components.AppEmptyState
 import dev.sorrowrain.maimaidata.components.AppInlineButton
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
+import dev.sorrowrain.maimaidata.components.AppLoadingState
 import dev.sorrowrain.maimaidata.components.AppMenuCapsule
 import dev.sorrowrain.maimaidata.components.AppSectionCard
 import dev.sorrowrain.maimaidata.components.AppSegmentedControl
@@ -403,23 +404,21 @@ fun ScoreRecommendDiscoveryScreen(
     val region = store.serverRegion
     val excluded = store.recommendExcludedKeys
     val scrollState = rememberScrollState()
-    // Pinning and switching buckets reuse the same result. Keep the old viewport in place
-    // while replacing an excluded row. Account, chart or filter changes clear it immediately.
-    val groups = remember(
+    // Keep the remaining rows mounted while an exclusion is refilled. Other query
+    // changes must invalidate both buckets before a result can be tapped.
+    val recommendations = remember(
         store.activeIdentityId, songs, catalog, records, best50, stats, diffStats, region, target, playFilter
-    ) { mutableStateOf<Map<RecommendBucket, List<Pair<RecommendTier, List<ScoreRecommendation>>>>?>(null) }
+    ) { mutableStateOf<Map<RecommendBucket, List<ScoreRecommendation>>?>(null) }
     val filter = playFilter
-    LaunchedEffect(groups, excluded) {
-        groups.value = withContext(Dispatchers.Default) {
+    LaunchedEffect(recommendations, excluded) {
+        recommendations.value = withContext(Dispatchers.Default) {
             RecommendBucket.entries.associateWith { page ->
                 ensureActive()
-                ScoreRecommender.groupedByTier(
-                    ScoreRecommender.recommend(
-                        songs = songs, recordsByKey = records, best50 = best50,
-                        chartStats = stats, diffStats = diffStats, region = region,
-                        bucket = page, targetAchievement = target, playFilter = filter,
-                        excludedKeys = excluded, catalogIndex = catalog
-                    )
+                ScoreRecommender.recommend(
+                    songs = songs, recordsByKey = records, best50 = best50,
+                    chartStats = stats, diffStats = diffStats, region = region,
+                    bucket = page, targetAchievement = target, playFilter = filter,
+                    excludedKeys = excluded, catalogIndex = catalog
                 )
             }
         }
@@ -431,9 +430,9 @@ fun ScoreRecommendDiscoveryScreen(
                 title = "系统推荐",
                 onBack = onBack,
                 scrollState = scrollState,
-                data = groups.value.takeUnless { store.isLoadingLocalData || (songs.isEmpty() && store.isSyncingSongs) },
+                data = recommendations.value.takeUnless { store.isLoadingLocalData || (songs.isEmpty() && store.isSyncingSongs) },
                 loadingMessage = "正在生成推荐…"
-            ) { innerPadding, state, readyGroups ->
+            ) { innerPadding, state, results ->
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
@@ -451,7 +450,14 @@ fun ScoreRecommendDiscoveryScreen(
                         title = { it.title },
                         horizontalPadding = AppTheme.pagePadding
                     ) { pageBucket ->
-                        val tierGroups = readyGroups.getValue(pageBucket)
+                        val pageItems = results?.getValue(pageBucket)
+                        val tierGroups = remember(pageItems, excluded) {
+                            pageItems?.let { rows ->
+                                ScoreRecommender.groupedByTier(rows.filterNot {
+                                    ScoreRecommender.chartPlanKey(it.song.numericId, it.difficultyIndex) in excluded
+                                })
+                            }
+                        }
                         Column(verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
 
                             // 筛选条件 card
@@ -495,7 +501,9 @@ fun ScoreRecommendDiscoveryScreen(
                                 }
                             }
 
-                            if (tierGroups.isEmpty()) {
+                            if (tierGroups == null) {
+                                AppLoadingState(message = "正在生成推荐…")
+                            } else if (tierGroups.isEmpty()) {
                                 AppSectionCard(title = "暂无推荐") {
                                     AppInsetGroup {
                                         Text(

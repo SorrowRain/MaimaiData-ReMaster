@@ -1,5 +1,21 @@
 import SwiftUI
 
+struct ChecklistEmptyCatalog: View {
+    let region: String
+    let onRetry: () -> Void
+
+    var body: some View {
+        AppEmptyState(
+            icon: "arrow.triangle.2.circlepath",
+            title: "暂无\(region)曲库数据",
+            description: "也可前往「设置与数据 → 曲库与数据」更新。"
+        ) {
+            AppPrimaryButton(title: "重新加载曲库", action: onRetry)
+        }
+        .padding(.top, AppTheme.Space.xl)
+    }
+}
+
 enum CheckDisplayMode: Int, CaseIterable {
     case sss = 0
     case fc = 1

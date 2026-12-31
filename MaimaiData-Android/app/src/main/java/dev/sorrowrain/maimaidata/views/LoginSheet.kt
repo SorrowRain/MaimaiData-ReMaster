@@ -3,15 +3,14 @@ package dev.sorrowrain.maimaidata.views
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.rounded.BarChart
@@ -48,6 +47,7 @@ import androidx.navigation.compose.rememberNavController
 import dev.sorrowrain.maimaidata.bridges.CustomTabOAuthLauncher
 import dev.sorrowrain.maimaidata.bridges.QRScannerDialog
 import dev.sorrowrain.maimaidata.components.AppErrorDialog
+import dev.sorrowrain.maimaidata.components.AppFieldHintStyle
 import dev.sorrowrain.maimaidata.components.AppInsetDivider
 import dev.sorrowrain.maimaidata.components.AppInsetGroup
 import dev.sorrowrain.maimaidata.components.AppInsetRow
@@ -56,8 +56,10 @@ import dev.sorrowrain.maimaidata.components.AppQRInputField
 import dev.sorrowrain.maimaidata.services.CNDirectSyncEngine
 import dev.sorrowrain.maimaidata.components.AppPrimaryButton
 import dev.sorrowrain.maimaidata.components.AppSectionCard
+import dev.sorrowrain.maimaidata.components.AppSectionHeaderStyle
 import dev.sorrowrain.maimaidata.components.AppSecureField
 import dev.sorrowrain.maimaidata.components.AppSheetHeader
+import dev.sorrowrain.maimaidata.components.AppSheetScrollColumn
 import dev.sorrowrain.maimaidata.components.AppTextField
 import dev.sorrowrain.maimaidata.models.PlayerIdentity
 import dev.sorrowrain.maimaidata.models.SyncChannelKind
@@ -69,7 +71,15 @@ import dev.sorrowrain.maimaidata.theme.LocalSurfaceLevel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-private const val PLAYER_QR_CODE_GUIDE = "从微信公众号获取玩家码，有效期 10 分钟。可扫码、从相册识码或长按输入框粘贴二维码文本。请勿在游玩时同步。"
+private object BindingGuide {
+    const val playerCode = "从微信公众号获取玩家码，有效期 10 分钟。请勿在游玩时同步。"
+    const val syncModes = "首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。更新游玩次数、FC 和 FS 需用新玩家码。"
+}
+
+private fun Modifier.multiPageSheetSize(): Modifier =
+    statusBarsPadding()
+        .padding(top = AppTheme.Space.s)
+        .fillMaxHeight()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,22 +121,22 @@ fun AddIdentitySheet(
 
     ModalBottomSheet(
         onDismissRequest = requestClose,
+        modifier = Modifier.multiPageSheetSize(),
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = AppTheme.Radius.card, topEnd = AppTheme.Radius.card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp
     ) {
         CompositionLocalProvider(LocalSurfaceLevel provides AppSurfaceLevel.Sheet) {
-            NavHost(navController = navController, startDestination = "sources") {
+            NavHost(
+                navController = navController,
+                startDestination = "sources",
+                modifier = Modifier.weight(1f).fillMaxWidth()
+            ) {
                 composable("sources") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
-                            .padding(bottom = AppTheme.Space.l),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                    AppSheetScrollColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        adjustForKeyboard = false
                     ) {
                         AppSheetHeader(
                             title = "添加档案",
@@ -135,7 +145,7 @@ fun AddIdentitySheet(
 
                         AppSectionCard(
                             title = "选择成绩来源",
-                            subtitle = "已有查分器成绩？选择对应平台，之后可在档案详情中绑定其他账号。"
+                            headerStyle = AppSectionHeaderStyle.SheetSubordinate
                         ) {
                             AppInsetGroup {
                                 availableChannels.forEachIndexed { idx, channel ->
@@ -165,7 +175,8 @@ fun AddIdentitySheet(
                             onRequestClose = requestClose,
                             onDismiss = forceClose,
                             onSubmittingChange = { isSubmitting = it },
-                            onCompleted = onCompleted
+                            onCompleted = onCompleted,
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
@@ -209,6 +220,7 @@ fun ChannelBindSheet(
 
     ModalBottomSheet(
         onDismissRequest = requestClose,
+        modifier = Modifier.multiPageSheetSize(),
         sheetState = sheetState,
         shape = RoundedCornerShape(topStart = AppTheme.Radius.card, topEnd = AppTheme.Radius.card),
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -222,7 +234,8 @@ fun ChannelBindSheet(
                 onRequestClose = requestClose,
                 onDismiss = forceClose,
                 onSubmittingChange = { isSubmitting = it },
-                onCompleted = onCompleted
+                onCompleted = onCompleted,
+                modifier = Modifier.weight(1f).fillMaxWidth()
             )
         }
     }
@@ -236,7 +249,8 @@ private fun ChannelBindFormContent(
     onRequestClose: () -> Unit,
     onDismiss: () -> Unit,
     onSubmittingChange: (Boolean) -> Unit,
-    onCompleted: (String) -> Unit
+    onCompleted: (String) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val store = LocalDataStore.current
     val context = LocalContext.current
@@ -265,6 +279,11 @@ private fun ChannelBindFormContent(
     fun handleRecordSyncFailureAfterLogin(err: MaimaiAPIException.RecordSyncFailedAfterLogin) {
         shouldDismissAfterAlert = true
         errorMessage = err.recoveryMessage
+    }
+
+    fun handleOAuthLaunchFailure() {
+        store.cancelPendingLXNSOAuth()
+        errorMessage = "无法打开授权页面，请检查系统浏览器设置"
     }
 
     LaunchedEffect(store, channel, targetIdentityId) {
@@ -389,7 +408,11 @@ private fun ChannelBindFormContent(
         }
     }
 
-    ChannelBindFormPages(isSubmitting = isSubmitting, onBack = onBack) { secondaryStep, navigateBack, openTokenForm ->
+    ChannelBindFormPages(
+        isSubmitting = isSubmitting,
+        onBack = onBack,
+        modifier = modifier
+    ) { secondaryStep, navigateBack, openTokenForm ->
         AppSheetHeader(
             title = when {
                 !secondaryStep -> "绑定${channel.displayName}"
@@ -405,7 +428,8 @@ private fun ChannelBindFormContent(
             SyncChannelKind.SELF_HOSTED -> {
                 AppSectionCard(
                     title = "玩家二维码",
-                    subtitle = PLAYER_QR_CODE_GUIDE
+                    subtitle = BindingGuide.playerCode,
+                    headerStyle = AppSectionHeaderStyle.SheetSubordinate
                 ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -427,8 +451,8 @@ private fun ChannelBindFormContent(
                         )
 
                         Text(
-                            text = "首次绑定会完整同步。之后可免扫码快速同步达成率和 DX 分数。要更新 FC 和 FS 标记，请用新玩家码完整同步。",
-                            style = AppTheme.AppTypography.caption,
+                            text = BindingGuide.syncModes,
+                            style = AppTheme.AppTypography.bodySecondary,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -439,16 +463,17 @@ private fun ChannelBindFormContent(
             SyncChannelKind.LXNS -> {
                 if (!secondaryStep) {
                     AppSectionCard(
-                        title = "连接落雪咖啡屋",
-                        subtitle = "凭据仅加密保存在本机"
+                        title = "网页授权",
+                        subtitle = "凭据仅加密保存在本机",
+                        headerStyle = AppSectionHeaderStyle.SheetSubordinate
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
                         ) {
                             Text(
-                                text = "将跳转到落雪网页登录，并授权读取和上传成绩。",
-                                style = AppTheme.AppTypography.caption,
+                                text = "登录落雪网页，授权读取和上传成绩。",
+                                style = AppTheme.AppTypography.bodySecondary,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -464,14 +489,15 @@ private fun ChannelBindFormContent(
                                         formSubmitting = true
                                         try {
                                             val authorizeUrl = store.beginLXNSOAuth(targetIdentityId)
-                                            CustomTabOAuthLauncher.launch(context, authorizeUrl)
+                                            if (!CustomTabOAuthLauncher.launch(context, authorizeUrl)) {
+                                                handleOAuthLaunchFailure()
+                                            }
                                         } catch (ce: CancellationException) {
                                             throw ce
                                         } catch (err: MaimaiAPIException) {
                                             errorMessage = err.recoveryMessage
                                         } catch (_: Exception) {
-                                            store.cancelPendingLXNSOAuth()
-                                            errorMessage = "无法打开授权页面，请检查系统浏览器设置"
+                                            handleOAuthLaunchFailure()
                                         } finally {
                                             formSubmitting = false
                                         }
@@ -492,8 +518,9 @@ private fun ChannelBindFormContent(
                     }
                 } else {
                     AppSectionCard(
-                        title = "连接落雪咖啡屋",
-                        subtitle = "凭据仅加密保存在本机"
+                        title = "落雪咖啡屋",
+                        subtitle = "凭据仅加密保存在本机",
+                        headerStyle = AppSectionHeaderStyle.SheetSubordinate
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -503,7 +530,8 @@ private fun ChannelBindFormContent(
                                 value = lxnsPersonalToken,
                                 onValueChange = { lxnsPersonalToken = it },
                                 label = "个人 API 密钥",
-                                placeholder = "粘贴落雪「账号详情」生成的个人 API 密钥",
+                                placeholder = "在「账号详情」中生成",
+                                hintStyle = AppFieldHintStyle.Guidance,
                                 keyboardActions = KeyboardActions(onDone = { submitLXNSPersonalToken() })
                             )
 
@@ -511,7 +539,8 @@ private fun ChannelBindFormContent(
                                 value = remarkName,
                                 onValueChange = { remarkName = it },
                                 label = "备注名称（选填）",
-                                placeholder = "未同步过游戏数据时的备用名称",
+                                placeholder = "没有游戏昵称时使用",
+                                hintStyle = AppFieldHintStyle.Guidance,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                 keyboardActions = KeyboardActions(onDone = { submitLXNSPersonalToken() })
                             )
@@ -531,8 +560,9 @@ private fun ChannelBindFormContent(
             SyncChannelKind.DIVING_FISH -> {
                 if (!secondaryStep) {
                     AppSectionCard(
-                        title = "连接水鱼查分器",
-                        subtitle = "凭据仅加密保存在本机"
+                        title = "账号登录",
+                        subtitle = "凭据仅加密保存在本机",
+                        headerStyle = AppSectionHeaderStyle.SheetSubordinate
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -581,8 +611,9 @@ private fun ChannelBindFormContent(
                     }
                 } else {
                     AppSectionCard(
-                        title = "连接水鱼查分器",
-                        subtitle = "凭据仅加密保存在本机"
+                        title = "水鱼查分器",
+                        subtitle = "凭据仅加密保存在本机",
+                        headerStyle = AppSectionHeaderStyle.SheetSubordinate
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -592,13 +623,14 @@ private fun ChannelBindFormContent(
                                 value = dfImportToken,
                                 onValueChange = { dfImportToken = it },
                                 label = "成绩导入密钥",
-                                placeholder = "粘贴水鱼「编辑个人资料」生成的成绩导入密钥",
+                                placeholder = "在「编辑个人资料」中生成",
+                                hintStyle = AppFieldHintStyle.Guidance,
                                 keyboardActions = KeyboardActions(onDone = { submitDivingFishImportToken() })
                             )
 
                             Text(
-                                text = "成绩导入密钥可同时用于获取和上传成绩。",
-                                style = AppTheme.AppTypography.caption,
+                                text = "此密钥可读取和上传成绩。",
+                                style = AppTheme.AppTypography.bodySecondary,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -634,6 +666,7 @@ private fun ChannelBindFormContent(
 private fun ChannelBindFormPages(
     isSubmitting: Boolean,
     onBack: (() -> Unit)?,
+    modifier: Modifier = Modifier,
     content: @Composable (secondaryStep: Boolean, navigateBack: (() -> Unit)?, openTokenForm: () -> Unit) -> Unit
 ) {
     val navController = rememberNavController()
@@ -643,21 +676,16 @@ private fun ChannelBindFormPages(
     val backToChannel: () -> Unit = { navController.popBackStack() }
     @Composable
     fun FormPage(secondaryStep: Boolean, navigateBack: (() -> Unit)?) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
-                .padding(bottom = AppTheme.Space.l),
-            verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-        ) {
+        AppSheetScrollColumn(modifier = Modifier.fillMaxSize()) {
             content(secondaryStep, navigateBack, openTokenForm)
         }
     }
 
-    NavHost(navController = navController, startDestination = "channel") {
+    NavHost(
+        navController = navController,
+        startDestination = "channel",
+        modifier = modifier
+    ) {
         composable("channel") { FormPage(secondaryStep = false, navigateBack = onBack) }
         composable("token") { FormPage(secondaryStep = true, navigateBack = backToChannel) }
     }
@@ -686,9 +714,9 @@ fun FullSyncSheet(
     )
 
     val subtitle = if (store.identities.size > 1) {
-        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记。$PLAYER_QR_CODE_GUIDE"
+        "将覆盖 ${identity.primaryDisplayName} 的本地成绩标记。${BindingGuide.playerCode}"
     } else {
-        PLAYER_QR_CODE_GUIDE
+        BindingGuide.playerCode
     }
 
     fun runFullSync() {
@@ -729,16 +757,7 @@ fun FullSyncSheet(
         tonalElevation = 0.dp
     ) {
         CompositionLocalProvider(LocalSurfaceLevel provides AppSurfaceLevel.Sheet) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.s)
-                    .padding(bottom = AppTheme.Space.l),
-                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-            ) {
+            AppSheetScrollColumn {
                 AppSheetHeader(
                     title = "完整同步",
                     onClose = { if (!isSubmitting) onDismiss() },

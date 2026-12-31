@@ -208,6 +208,7 @@ enum AppTheme {
         static let body = Font.subheadline
 
         // 3. Compact Record Cells & Outside Section Headers (13pt)
+        static let bodySecondary = Font.footnote
         static let sectionHeader = Font.footnote.weight(.semibold)
         static let cellTitle = Font.footnote.weight(.semibold)
         static let cellMetric = Font.footnote.weight(.medium).monospacedDigit()

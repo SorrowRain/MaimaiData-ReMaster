@@ -230,11 +230,15 @@ internal class RecordRepository private constructor(private val storage: Archive
     fun delete(identityId: String) = serialized { storage.delete(identityId) }
 
     fun recoverDeletions(identities: List<PlayerIdentity>, deleteSecrets: (String) -> Boolean) = serialized {
-        storage.recoverDeletions(identities.mapTo(hashSetOf()) { it.id }, deleteSecrets)
+        var complete = storage.recoverDeletions(identities.mapTo(hashSetOf()) { it.id.lowercase() }, deleteSecrets)
         val accounts = identities.groupBy { it.divingFish?.username.orEmpty() }
         for ((name, players) in accounts) {
-            if (name.isNotEmpty() && players.size == 1) storage.linkLegacyAccount(name, players[0].id, requireCopy = true)
+            if (name.isEmpty() || players.size != 1) continue
+            try { storage.linkLegacyAccount(name, players[0].id, requireCopy = true) }
+            catch (error: CancellationException) { throw error }
+            catch (_: Exception) { complete = false }
         }
+        if (!complete) throw Failure.Unreadable()
     }
 
     fun reset(clearCredentials: () -> Boolean) = serialized { storage.reset(clearCredentials) }

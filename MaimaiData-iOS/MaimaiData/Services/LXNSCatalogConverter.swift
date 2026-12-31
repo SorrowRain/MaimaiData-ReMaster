@@ -524,48 +524,15 @@ enum LXNSCatalogConverter {
                 apBonusEnabled: MaimaiConstants.ServerRegion.cn.usesAPBonus
             )
 
-            let key = "\(songId)_\(canonicalLevelIndex)"
-            if let existing = bestByKey[key], !shouldReplaceScore(existing: existing, candidate: record) {
-                continue
+            let key = ScoreSyncEngine.recordMergeKey(record)
+            if let existing = bestByKey[key] {
+                bestByKey[key] = ScoreSyncEngine.mergePairBest(existing: existing, incoming: record)
+            } else {
+                bestByKey[key] = record
             }
-            bestByKey[key] = record
         }
 
         return Array(bestByKey.values)
-    }
-
-    private static func shouldReplaceScore(existing: ProberRecord, candidate: ProberRecord) -> Bool {
-        if candidate.achievements != existing.achievements {
-            return candidate.achievements > existing.achievements
-        }
-        let fcC = badgeRankFC(candidate.fc)
-        let fcE = badgeRankFC(existing.fc)
-        if fcC != fcE { return fcC > fcE }
-        let fsC = badgeRankFS(candidate.fs)
-        let fsE = badgeRankFS(existing.fs)
-        if fsC != fsE { return fsC > fsE }
-        return candidate.dxScore > existing.dxScore
-    }
-
-    private static func badgeRankFC(_ value: String) -> Int {
-        switch value.lowercased() {
-        case "fc": return 1
-        case "fcp": return 2
-        case "ap": return 3
-        case "app": return 4
-        default: return 0
-        }
-    }
-
-    private static func badgeRankFS(_ value: String) -> Int {
-        switch value.lowercased() {
-        case "sync": return 1
-        case "fs": return 2
-        case "fsp": return 3
-        case "fsd": return 4
-        case "fsdp": return 5
-        default: return 0
-        }
     }
 
     // MARK: - 4. Multi-Region Unified Plate Scopes (CN / INTL / JP)
