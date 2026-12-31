@@ -56,6 +56,12 @@ def decimal_id(value: Any, field: str) -> int:
     return integer(value, field)
 
 
+def stat_id(raw: Any) -> int:
+    n = decimal_id(raw, "stats.id")
+    check(str(n) == raw, "stats.id")
+    return n
+
+
 def number(value: Any, field: str) -> None:
     check((type(value) is int and -(2**63) <= value < 2**63)
           or (type(value) is float and math.isfinite(value)), field)

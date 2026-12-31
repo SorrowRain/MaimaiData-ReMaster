@@ -28,9 +28,9 @@ def stats():
 def catalog(signed_world, monkeypatch):
     validate = feeds.validate
 
-    def validate_small(key, value, old=None):
+    def validate_small(key, value, old=None, **options):
         if key == "aliases" or (key == "stats" and len(value["charts"]) >= 1200):
-            return validate(key, value, old)
+            return validate(key, value, old, **options)
         # Retain converted-row and version guards for the small companion feeds.
         projections.validate_compatibility(key, value, old)
         return feeds.count(key, value)
@@ -61,6 +61,23 @@ def test_rollback_uses_verified_private_baseline_when_live_object_breaks(catalog
     restored = catalog.head()
     assert restored.record["rollbackOf"] == first
     assert catalog.r2.read_object(restored.payload["datasets"]["aliases"]) == as_json(aliases([1422]))
+
+
+def test_signed_rollback_can_predate_a_large_alias_expansion(catalog):
+    path = catalog.input / "aliases.json"
+    original = aliases([1422, *range(1, 50)])
+    expanded = aliases([1422, *range(1, 151)])
+    path.write_bytes(as_json(original))
+    first = catalog.run(bootstrap=True)["version"]
+    path.write_bytes(as_json(expanded))
+    catalog.run()
+    path.write_bytes(as_json(original))
+    with pytest.raises(ValueError, match="lost over 10%"):
+        catalog.run()
+    assert catalog.run(rollback=first)["action"] == "rollback"
+    assert catalog.head().payload["datasets"]["aliases"]["count"] == 900
+    with pytest.raises(ValueError, match="rollback coverage"):
+        feeds.validate("aliases", original, aliases(range(1, 1001)), rollback=True)
 
 
 def test_rollback_recovers_missing_live_stats_with_real_coverage_gates(catalog):
@@ -262,10 +279,13 @@ def test_optional_overseas_clocks_must_decode_as_strings(key, field):
     assert feeds.validate(key, data) == 1550
 
 
-@pytest.mark.parametrize("invalid", [None, [None], [[]], [1], [{"fit_diff": []}], [{"dist": [None]}]])
-def test_bad_stat_slot_does_not_abort_collection_of_other_feeds(tmp_path, monkeypatch, invalid):
+@pytest.mark.parametrize("song_id,invalid", [
+    ("1201", None), ("1201", [None]), ("1201", [[]]), ("1201", [1]),
+    ("1201", [{"fit_diff": []}]), ("1201", [{"dist": [None]}]), ("0", [{}]), ("01", [{}]),
+])
+def test_bad_stat_slot_does_not_abort_collection_of_other_feeds(tmp_path, monkeypatch, song_id, invalid):
     data = stats()
-    data["charts"]["1201"] = invalid
+    data["charts"][song_id] = invalid
     with pytest.raises(ValueError):
         feeds.validate("stats", data)
     payloads = {feeds.FEEDS["stats"].url: as_json(data), feeds.FEEDS["aliases"].url: as_json(aliases([1422]))}

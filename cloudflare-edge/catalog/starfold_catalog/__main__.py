@@ -18,7 +18,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     collect = commands.add_parser("collect")
     collect.add_argument("--incoming", type=Path, required=True)
-    collect.add_argument("--scheduled", action="store_true")
+    collect.add_argument("--scheduled", nargs="?", type=int, choices=range(24), const=datetime.now(UTC).hour,
+                         metavar="UTC_HOUR", help="Limit collection to a scheduled UTC slot")
     collect.add_argument("--artwork-only", action="store_true")
     stage = commands.add_parser("stage")
     stage.add_argument("--work", type=Path, required=True)
@@ -43,7 +44,7 @@ def main():
     if args.command == "collect":
         from .resources import SOURCES
         only = {s for group in SOURCES.values() for s in group} if args.artwork_only else None
-        snapshot.collect(args.incoming, datetime.now(UTC).hour if args.scheduled else None, only=only)
+        snapshot.collect(args.incoming, args.scheduled, only=only)
         return
     key = release.public_key((Path(__file__).resolve().parents[1] / "catalog-key.pub").read_bytes())
     if args.command == "verify":

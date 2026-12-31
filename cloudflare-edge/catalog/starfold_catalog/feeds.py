@@ -137,7 +137,7 @@ def count(key: str, data) -> int:
     return len(data[feed.rows] if feed.rows else data)
 
 
-def validate(key: str, data, old=None) -> int:
+def validate(key: str, data, old=None, *, rollback: bool = False) -> int:
     """Reject truncated successes before merging. Compare stable identities, not only row counts."""
     feed = FEEDS[key]
 
@@ -150,13 +150,13 @@ def validate(key: str, data, old=None) -> int:
             measured = 0
             usable = set()
             for song_id, charts in rows.items():
+                projections.stat_id(song_id)
                 for chart in projections.rows(charts, "stats.charts"):
                     projections.validate_stat(chart)
                     fit = chart.get("fit_diff")
                     if fit is not None and fit > 0:
                         measured += 1
-                        if int(song_id) > 0:
-                            usable.add(song_id)
+                        usable.add(song_id)
             if measured < 4600:
                 raise ValueError("Too few measured charts")
             for level in source["diff_data"].values():
@@ -177,7 +177,11 @@ def validate(key: str, data, old=None) -> int:
         raise ValueError(f"{key}: {len(ids)} rows below initial publication floor")
     if old is not None:
         baseline = identities(old)
-        if len(ids & baseline) < len(baseline) * 0.90:
+        # A signed historical release can legitimately predate new entries.
+        # Keep the client coverage limit, even on an explicit rollback.
+        if rollback and len(baseline) >= 100 and len(ids) * 2 < len(baseline):
+            raise ValueError(f"{key}: insufficient rollback coverage")
+        if not rollback and len(ids & baseline) < len(baseline) * 0.90:
             raise ValueError(f"{key}: lost over 10% of previous identities")
     if key in {"songs", "songs-all"}:
         def major(doc):

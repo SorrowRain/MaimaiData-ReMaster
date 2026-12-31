@@ -116,7 +116,7 @@ def signed_world(tmp_path, monkeypatch):
 @pytest.fixture
 def world(signed_world, monkeypatch):
     # Protocol-only fixtures have tiny feeds. Validation tests use signed_world directly.
-    monkeypatch.setattr(feeds, "validate", lambda key, value, old=None: feeds.count(key, value))
+    monkeypatch.setattr(feeds, "validate", lambda key, value, old=None, **options: feeds.count(key, value))
     return signed_world
 
 
@@ -384,6 +384,23 @@ def test_collector_reaps_uncommitted_checkpoint_only_within_known_history(world,
     monkeypatch.setattr(client, "paginate", list_page)
     assert retention.prune(world.r2, world.key.public_key(), apply=True)["deleted"] == 1
     assert set(client.files) == before - {orphan}
+
+
+@pytest.mark.parametrize("clock", [True, False])
+def test_unchanged_release_reserves_space_for_observations_and_receipts(world, monkeypatch, clock):
+    source = world.input / "dxrating.json"
+    data = world.feeds["dxrating"]
+    source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T16:00:00.000Z"}))
+    world.run(bootstrap=True)
+    before = dict(world.r2.client.files)
+    if clock:
+        source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T18:00:00.000Z"}))
+    else:
+        world.now += 3600
+    monkeypatch.setattr(publish, "RECOVERY_BUDGET", sum(len(v[0]) for v in before.values()) + 1)
+    with pytest.raises(ValueError, match="Storage budget"):
+        world.run()
+    assert before == world.r2.client.files
 
 
 def test_only_a_clock_change_reuses_public_data_but_archives_the_exact_response(world):

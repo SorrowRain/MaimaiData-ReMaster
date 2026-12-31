@@ -22,6 +22,7 @@ BUDGET = 7_500_000_000
 RECOVERY_BUDGET = 8_500_000_000
 ROLLBACK_AGE = 45 * 86400
 FRESHNESS_PATH = "validation/v1/sources.json"
+MAX_RECEIPT_BYTES = 64 * 1024
 MAX_AGE = 7 * 86400
 NORMALIZED = {"catalog": "songs", "fitting": "charts", "collections": "items", "links": "sources", "game": "metadata"}
 
@@ -75,7 +76,7 @@ def _checks(r2: Storage, head: Head, snap: snapshot.Snapshot, version: int, publ
     the clock of a failing source. Only the live head may use this receipt.
     """
     checked = dict(head.record.get("verifiedAt", {}))
-    receipt = r2.get(PRIVATE, FRESHNESS_PATH, 64 * 1024)
+    receipt = r2.get(PRIVATE, FRESHNESS_PATH, MAX_RECEIPT_BYTES)
     if receipt:
         recent = release.open_record("freshness", receipt[0], public)
         if recent["version"] == head.version:
@@ -218,11 +219,15 @@ def _activate(r2: Storage, head: Head, snap: snapshot.Snapshot, normalized: dict
     _cleanup_history(r2, head)
 
 
-def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool, checkpoint: bool = True) -> None:
+def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool, checkpoint: bool,
+            receipt: bool) -> None:
     inventory = r2.list_sizes(PUBLIC, "")
     used = sum(inventory.values()) + sum(r2.list_sizes(PRIVATE, "").values())
     growth = sum(ref["bytes"] for name, ref in refs.items() if OBJECTS + name not in inventory)
     estimate = used + growth + sum(map(len, snap.changes.values())) + sum(map(len, snap.repairs.values()))
+    estimate += snapshot.MAX_OBSERVATION_BYTES * len(snap.observations)
+    if receipt:
+        estimate += MAX_RECEIPT_BYTES
     if checkpoint:
         estimate += history.MAX_BYTES
     log.info("Storage in dedicated buckets: %d bytes; upper bound after release: %d", used, estimate)
@@ -261,7 +266,7 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
         baseline = {}
         for key in ("songs", "plate", "zetaraku", "dxrating", "stats", "aliases"):
             live = _live_projection(r2, head, key)
-            feeds.validate(key, snap.datasets[key], live)
+            feeds.validate(key, snap.datasets[key], live, rollback=True)
             if key in ("songs", "aliases"):
                 baseline[key] = live
         projections.validate_aliases(snap.datasets, baseline)
@@ -302,18 +307,17 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
               "packBytes": {k: idx["pack"]["bytes"] for k, idx in indexes.items()}}
     if dry_run:
         return {**report, "action": "preview"}
+    write_receipt = unchanged and bool(snap.verified) and version - head.version >= 3600
     if not unchanged:
         raw = release.sign(body, public)
-        renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
-        _budget(r2, refs, snap, recovery=bool(rollback) or renewal)
-    elif snap.repairs:
-        _budget(r2, refs, snap, recovery=True, checkpoint=False)
+    renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
+    _budget(r2, refs, snap, recovery=bool(rollback) or renewal, checkpoint=not unchanged, receipt=write_receipt)
     # A missing object is an error even when the feeds have not changed.
     report["uploaded"] = r2.upload(store, refs.values(), public)
     snap.backup(r2)
     snap.save_observations(r2, public, version)
     if unchanged:
-        if snap.verified and version - head.version >= 3600:
+        if write_receipt:
             proof = release.seal("freshness", {"version": head.version, "verifiedAt": verified_at})
             r2.put(PRIVATE, FRESHNESS_PATH, proof, "application/json", expected=receipt_etag)
         return {**report, "action": "unchanged"}

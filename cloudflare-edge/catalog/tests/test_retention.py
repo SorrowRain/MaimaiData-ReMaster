@@ -65,11 +65,12 @@ def test_stale_head_does_not_move_watermark_or_delete_past_a_newer_record(world,
     assert client.files == before
 
 
-def test_gc_retries_lost_post_commit_cleanup_and_never_deletes_a_sealed_shard(world, monkeypatch):
+@pytest.mark.parametrize("gap_days", [0, 21])
+def test_gc_retries_lost_post_commit_cleanup_and_never_deletes_a_sealed_shard(world, monkeypatch, gap_days):
     client = world.r2.client
     public = world.key.public_key()
     checkpoints = []
-    _timestamps(world, monkeypatch, world.now)
+    unknown = PRIVATE, publish._history_key(world.now - 1)
     with monkeypatch.context() as patch:
         patch.setattr(publish, "_cleanup_history", lambda *_: None)
         update = history.update
@@ -78,14 +79,20 @@ def test_gc_retries_lost_post_commit_cleanup_and_never_deletes_a_sealed_shard(wo
             return {**update(*args, **kwargs), "archiveSoon": int(not checkpoints)}
 
         patch.setattr(history, "update", shard_boundary)
-        for index in range(4):
+        for index in range(6):
+            world.now += gap_days * 86400
             _change(world, str(index))
             result = world.run(bootstrap=index == 0)
             checkpoints.append((PRIVATE, publish._history_key(result["version"])))
     assert all(key in client.files for key in checkpoints)
-    assert retention.prune(world.r2, public)["eligible"] == 0
+    # Hold public file ages fixed to exercise only private checkpoint cleanup.
+    _timestamps(world, monkeypatch, world.now)
+    if not gap_days:
+        assert retention.prune(world.r2, public)["eligible"] == 0
+    # An old file without a signed classification must survive.
+    client.files[unknown] = (b"orphan outside ancestry", "unknown")
     world.now += 2 * 86400
     before = set(client.files)
-    assert retention.prune(world.r2, public, apply=True)["deleted"] == 1
-    assert set(client.files) == before - {checkpoints[1]}
+    assert retention.prune(world.r2, public, apply=True)["deleted"] == 3
+    assert set(client.files) == before - set(checkpoints[1:-2])
     assert retention.prune(world.r2, public)["eligible"] == 0

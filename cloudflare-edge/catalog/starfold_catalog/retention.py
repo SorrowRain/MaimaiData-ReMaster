@@ -72,8 +72,9 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
     oldest = min(journal)
     protected = {head.version, head.record["previous"], head.record.get("previousCheckpoint")}
     stale = now - head.version >= publish.MAX_AGE
-    for pattern, prefix in ((RECORD, "releases/"), (CHECKPOINT, "history/v1/")):
-        for key, size in r2.list_sizes(PRIVATE, prefix).items():
+    records = r2.list_sizes(PRIVATE, "releases/")
+    for pattern, entries in ((RECORD, records), (CHECKPOINT, r2.list_sizes(PRIVATE, "history/v1/"))):
+        for key, size in entries.items():
             match = pattern.fullmatch(key)
             if not match:
                 continue
@@ -83,9 +84,15 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
             # A publisher may have lost its connection after switching the
             # manifest and before deleting an obsolete, ordinary checkpoint.
             # An archive boundary is permanent, including across shard rotations.
-            if (pattern is CHECKPOINT and version in journal and version not in protected
-                    and version < now - 86400 and journal[version].record["database"]["stats"]["archiveSoon"] == 0):
-                garbage[PRIVATE, key] = size
+            if pattern is CHECKPOINT and version not in protected and 0 < version < now - 86400:
+                entry = journal.get(version)
+                # The last cleanup might predate the public retention window.
+                # Outside the walk, only a verified record can prove that a
+                # database is disposable. Keep unclassified files for review.
+                if version < oldest and publish.record_path(version) in records:
+                    entry = publish.archived(r2, version, public)
+                if entry and entry.record["database"]["stats"]["archiveSoon"] == 0:
+                    garbage[PRIVATE, key] = size
             # A crash can occur before the journal PUT. All committed
             # checkpoints (including permanently sealed shards) are in
             # the same signed ancestry, irrespective of journal orphans.

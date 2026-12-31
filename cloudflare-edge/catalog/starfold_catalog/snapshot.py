@@ -20,6 +20,7 @@ from .objects import atomic_write, as_json, check
 from .storage import PRIVATE, Storage
 
 log = logging.getLogger(__name__)
+MAX_OBSERVATION_BYTES = 4096
 
 
 def _download_one(key: str, directory: Path) -> bool:
@@ -137,8 +138,10 @@ class Snapshot:
         for name, event in self.observations.items():
             path = f"observations/{name}/{version}.json"
             proof = release.seal("observation", event)
+            if len(proof) > MAX_OBSERVATION_BYTES:
+                raise ValueError("Oversized source observation")
             r2.put(PRIVATE, path, proof, "application/json", immutable=True)
-            if release.open_record("observation", r2.require(PRIVATE, path, 4096), public) != event:
+            if release.open_record("observation", r2.require(PRIVATE, path, MAX_OBSERVATION_BYTES), public) != event:
                 raise ValueError("Unverified source observation")
 
     def backup(self, r2: Storage):

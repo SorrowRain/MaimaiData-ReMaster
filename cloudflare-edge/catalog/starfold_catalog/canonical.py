@@ -16,7 +16,7 @@ from typing import Any
 
 from .projections import (
     COLLECTIONS, KINDS, REQUIRED, Entry, Row, Slot, check, decimal_id, entries,
-    integer, note_counts, number, optional, record_id, rows, text, validate_compatibility, validate_stat,
+    integer, note_counts, number, optional, record_id, rows, stat_id, text, validate_compatibility, validate_stat,
 )
 
 
@@ -262,8 +262,7 @@ def _fitting(data: Row, links: Row) -> Row:
     # a stat based on a reused game number or a missing slot.
     ids = {decimal_id(song["id"], "music.id"): song["cids"] for song in data["music"]}
     for raw_id, values in stats["charts"].items():
-        n = decimal_id(raw_id, "stats.id")
-        check(str(n) == raw_id, "stats.id")
+        n = stat_id(raw_id)
         result["slots"][raw_id] = len(rows(values, "stats.charts"))
         cids = ids.get(n, [])
         for i, row in enumerate(values):
