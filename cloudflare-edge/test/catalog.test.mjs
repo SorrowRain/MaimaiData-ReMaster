@@ -71,6 +71,27 @@ test('manifest aliases share one clean GET cache key and collect no telemetry', 
   assert.equal(env.EDGE_BUCKET.get.mock.callCount(), 0);
 });
 
+test('a zone browser TTL on a cached manifest cannot extend its public lifetime', async t => {
+  const { read, entries, bucket } = fixture(t);
+  await (await read(manifest)).bytes();
+  const entry = [...entries.values()][0];
+  entry.headers.set('Cache-Control', 'public, max-age=14400');
+  entry.headers.set('Age', '37');
+  for (const method of ['GET', 'HEAD']) {
+    for (const conditional of [false, true]) {
+      const response = await read('/v1/catalog', method, conditional ? { 'If-None-Match': etag } : {});
+      assert.equal(response.status, conditional ? 304 : 200);
+      assert.equal(response.headers.get('Cache-Control'), 'public, max-age=60');
+      assert.equal(response.headers.get('Age'), '37');
+      assert.equal(response.headers.get('ETag'), etag);
+      if (conditional || method === 'HEAD') assert.equal(response.body, null);
+      else assert.deepEqual(await response.bytes(), sample);
+    }
+  }
+  assert.equal(bucket.get.mock.callCount(), 1);
+  assert.equal(bucket.head.mock.callCount(), 0);
+});
+
 test('immutable object keys retain the extension, type and bytes on a miss and hit', async t => {
   const { read, bucket, entries } = fixture(t);
   const types = { json: 'application/json; charset=utf-8', png: 'image/png', jpg: 'image/jpeg',
