@@ -10,7 +10,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import publish, resources
+from . import publish, release, resources
 from .objects import MANIFEST, OBJECTS, object_name
 from .storage import PRIVATE, PUBLIC, Storage
 
@@ -45,7 +45,7 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
     keep = set()
     indexes = {}
     for item in journal.values():
-        for ref in item.payload["datasets"].values():
+        for ref in (*item.payload["datasets"].values(), *release.patch_refs(item.payload)):
             keep.add(OBJECTS + object_name(ref))
         resources.check_coverage(item.payload["resources"])
         for kind, ref in item.payload["resources"].items():

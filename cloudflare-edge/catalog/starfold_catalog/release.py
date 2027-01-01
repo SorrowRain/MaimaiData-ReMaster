@@ -12,6 +12,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from . import patches as dataset_patches
 from .objects import as_json, object_name
 
 DOMAIN = b"remaidata-v1\n"  # Existing mobile SignedEnvelopeVerifier wire format.
@@ -33,17 +34,28 @@ def timestamp(seconds: int) -> str:
     return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def unsigned(version: int, datasets: dict, resources: dict, *, verified_at: dict | None = None) -> dict:
-    ages = {}
+def unsigned(version: int, datasets: dict, resources: dict, *, verified_at: dict | None = None,
+             patches: dict | None = None) -> dict:
+    optional = {}
     if verified_at is not None:
         if not isinstance(verified_at, dict) or not verified_at or not verified_at.keys() <= datasets.keys():
             raise ValueError("Invalid verified source list")
         if not all(type(stamp) is int and 0 < stamp <= version for stamp in verified_at.values()):
             raise ValueError("Invalid verified source timestamp")
-        ages = {"verifiedAt": verified_at}
+        optional["verifiedAt"] = verified_at
+    dataset_patches.validate({} if patches is None else patches, datasets)
+    if patches is not None:
+        optional["patches"] = patches
     return {"schemaVersion": 1, "configVersion": version, "audience": "catalog", "issuedAt": timestamp(version),
             "payload": {"expiresAt": timestamp(version + VALID_FOR), "objectBase": ROOT + "objects/",
-                        "datasets": datasets, "resources": resources, **ages}}
+                        "datasets": datasets, "resources": resources, **optional}}
+
+
+def patch_refs(payload: dict):
+    """Both dependencies stay live even after the base release leaves retention."""
+    for hint in payload.get("patches", {}).values():
+        yield hint["base"]
+        yield hint["patch"]
 
 
 def verify(data: bytes, public: ec.EllipticCurvePublicKey) -> dict:
@@ -65,11 +77,13 @@ def verify(data: bytes, public: ec.EllipticCurvePublicKey) -> dict:
         raise ValueError("Invalid release serial")
     payload = body["payload"]
     datasets, resources = payload["datasets"], payload["resources"]
-    if body != unsigned(version, datasets, resources, verified_at=payload.get("verifiedAt")) or as_json(body) != content:
+    if not all(isinstance(group, dict) and group for group in (datasets, resources)):
+        raise ValueError("Empty release group")
+    expected = unsigned(version, datasets, resources, verified_at=payload.get("verifiedAt"),
+                        patches=payload.get("patches"))
+    if body != expected or as_json(body) != content:
         raise ValueError("Unexpected audience, lifetime or schema")
     for group in (datasets, resources):
-        if not isinstance(group, dict) or not group:
-            raise ValueError("Empty release group")
         for name, ref in group.items():
             object_name(ref)
             if (not NAME.fullmatch(name) or ref["ext"] != "json" or ref["bytes"] > 32 * 1024**2

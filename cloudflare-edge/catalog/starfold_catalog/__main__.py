@@ -92,6 +92,9 @@ def main():
         with open(path, "a", encoding="utf-8") as summary:
             print(f"### Catalog {result['version']} ({result['action']})\n", file=summary)
             print(f"Checked {result['objects']} objects, uploaded {result.get('uploaded', 0)}.", file=summary)
+            if result["patchBytes"]:
+                sizes = ", ".join(f"{k} ({n} bytes)" for k, n in sorted(result["patchBytes"].items()))
+                print(f"Single-hop dataset patches — {sizes}.", file=summary)
             print(f"Initial download (before HTTP compression, excluding manifest) — "
                   f"{result['firstDownloadBytes'] / 1_000_000:.2f} MB, "
                   f"legacy full packs {result['fullDownloadBytes'] / 1_000_000:.2f} MB.", file=summary)

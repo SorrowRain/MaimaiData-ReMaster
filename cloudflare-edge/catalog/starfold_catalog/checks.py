@@ -6,7 +6,7 @@ import json
 import logging
 import time
 
-from . import feeds, publish, release, resources
+from . import feeds, patches, publish, release, resources
 from .objects import check, object_name
 
 log = logging.getLogger(__name__)
@@ -38,9 +38,19 @@ def verify_edge(public, minimum: int = 0, *, full: bool = False, covers: bool = 
     resources.check_coverage(payload["resources"])
     if not (feeds.FEEDS.keys() | publish.NORMALIZED.keys()) <= datasets.keys():
         raise ValueError("Missing data projection")
+    hints = payload.get("patches", {})
+    # The pointer may already have advanced on a failed run. A retry must
+    # still exercise every advertised patch through the public endpoint.
     checked = {}
-    for key in (sorted(datasets) if full else ("songs", "stats", "aliases")):
+    for key in sorted(datasets if full else {"songs", "stats", "aliases"} | hints.keys()):
         raw = fetch_object(datasets[key])
+        if key in hints:
+            hint = hints[key]
+            base, patch = fetch_object(hint["base"]), fetch_object(hint["patch"])
+            if patches.apply(base, patch, datasets[key]) != raw:
+                raise ValueError(f"Patch does not reproduce published dataset: {key}")
+            checked[key + "-patch"] = len(patch)
+            del base, patch
         if key in feeds.FEEDS:
             count = feeds.validate(key, feeds.parse(key, raw))
             if count != datasets[key]["count"]:

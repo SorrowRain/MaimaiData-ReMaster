@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import canonical, cover_reuse, feeds, history, media, projections, release, resources, snapshot
+from botocore.exceptions import BotoCoreError, ClientError
+
+from . import canonical, cover_reuse, feeds, history, media, patches, projections, release, resources, snapshot
 from .objects import MANIFEST, OBJECTS, ObjectStore, as_json, check, object_name
 from .storage import PRIVATE, PUBLIC, Storage
 
@@ -198,10 +200,36 @@ def _cleanup_history(r2: Storage, head: Head) -> None:
         r2.client.delete_object(Bucket=PRIVATE, Key=_history_key(obsolete))
 
 
+def _dataset_patches(r2: Storage, store: ObjectStore, previous: dict, datasets: dict, baseline: dict | None) -> dict:
+    hints = {}
+    for key in sorted(patches.KEYS & previous.get("datasets", {}).keys() & datasets.keys()):
+        old, target = previous["datasets"][key], datasets[key]
+        if old["sha256"] == target["sha256"]:
+            if key in previous.get("patches", {}):
+                hints[key] = previous["patches"][key]
+            continue
+        # The only possible base is the last full public projection. Reuse the
+        # signed songs/aliases baseline already loaded for compatibility checks.
+        base = {field: old[field] for field in ("ext", "bytes", "sha256")}
+        try:
+            source = check(as_json(baseline[key]), base) if baseline and key in baseline else r2.read_object(base)
+            delta = patches.create(source, store.read(target))
+            if delta is None:
+                continue
+            hint = {"schemaVersion": 1, "base": base, "targetSha256": target["sha256"],
+                    "patch": store.put(delta, "json")}
+            patches.validate({key: hint}, datasets)
+            hints[key] = hint
+        except (ValueError, OSError, BotoCoreError, ClientError):
+            log.warning("Could not prepare optional patch for %s. Keeping full dataset.", key)
+    return hints
+
+
 def _all_refs(body: dict, indexes: dict) -> dict:
     refs = {}
     payload = body["payload"]
-    for ref in (*payload["datasets"].values(), *payload["resources"].values(), *resources.references(indexes)):
+    for ref in (*payload["datasets"].values(), *payload["resources"].values(),
+                *resources.references(indexes), *release.patch_refs(payload)):
         name = object_name(ref)
         if name in refs and refs[name]["bytes"] != ref["bytes"]:
             raise ValueError("Conflicting references")
@@ -316,12 +344,41 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
                                            offline=prepared, shared=review.shared, distinct=review.distinct,
                                            prior_indexes=prior_indexes)
 
-    body = release.unsigned(version, datasets, groups, verified_at=verified_at)
-    refs = _all_refs(body, indexes)
+    hints = {} if rollback else _dataset_patches(r2, store, previous, datasets, baseline)
     unchanged = ("verifiedAt" in previous and datasets == previous.get("datasets") and groups == previous.get("resources")
                  and not snap.changes and not rollback and version < head.version + 7 * 86400)
+    write_receipt = unchanged and bool(snap.verified) and version - head.version >= 3600
+    renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
+
+    # A missing old patch/base or insufficient space for the optimization must
+    # not prevent a full release. Recompute the budget and verify every required
+    # object again on fallback, before any journal or pointer can be committed.
+    while True:
+        body = release.unsigned(version, datasets, groups, verified_at=verified_at, patches=hints or None)
+        refs = _all_refs(body, indexes)
+        if dry_run:
+            break
+        try:
+            if not unchanged:
+                raw = release.sign(body, public)
+            headroom = _budget(r2, refs, snap, recovery=bool(rollback) or renewal, checkpoint=not unchanged,
+                               receipt=write_receipt)
+            uploaded = r2.upload(store, refs.values(), public, validation_headroom=headroom)
+            break
+        except (ValueError, OSError, BotoCoreError, ClientError):
+            if not hints:
+                raise
+            log.warning("Could not verify release with optional patches. Retrying full datasets only.")
+            hints = {}
+            # Even when all data stayed the same, the current manifest now
+            # advertises an unusable delta. Withdraw it via a new signed head.
+            unchanged = False
+            write_receipt = False
+
     report = {"previous": head.version, "version": head.version if unchanged else version,
               "datasets": {k: d["count"] for k, d in datasets.items()},
+              "patchBytes": {k: h["patch"]["bytes"] for k, h in hints.items()},
+              "newPatches": sorted(k for k, h in hints.items() if previous.get("patches", {}).get(k) != h),
               "images": {k: d["count"] for k, d in groups.items()},
               "changedFeeds": sorted(snap.changes), "clockOnly": sorted(snap.observations),
               "archiveRepairs": sorted(snap.repairs),
@@ -339,14 +396,7 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
                                         for k in ("jacket", "overseas"))
     if dry_run:
         return {**report, "action": "preview"}
-    write_receipt = unchanged and bool(snap.verified) and version - head.version >= 3600
-    if not unchanged:
-        raw = release.sign(body, public)
-    renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
-    headroom = _budget(r2, refs, snap, recovery=bool(rollback) or renewal, checkpoint=not unchanged,
-                       receipt=write_receipt)
-    # A missing object is an error even when the feeds have not changed.
-    report["uploaded"] = r2.upload(store, refs.values(), public, validation_headroom=headroom)
+    report["uploaded"] = uploaded
     snap.backup(r2)
     snap.save_observations(r2, public, version)
     if unchanged:
