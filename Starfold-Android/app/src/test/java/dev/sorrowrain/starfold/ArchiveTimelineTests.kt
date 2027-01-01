@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold
 
+import dev.sorrowrain.starfold.models.ArchiveLink
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SyncMode
 import dev.sorrowrain.starfold.services.*
@@ -153,6 +154,41 @@ class ArchiveTimelineTests {
         assertEquals(listOf(101.0), dx.map { it.value.achievements })
         assertEquals(listOf(1L), history(100_001, level = 10).map { it.seq })
         assertEquals(listOf(2L, 1L), history(100_001, level = 11).map { it.seq })
+    }
+
+    @Test fun completeObservationDatesUnchangedMigrationWithoutInventingGains() {
+        val link = ArchiveLink("binding", 2, null, null)
+        batch(1, SyncMode.QUICK)
+        batch(2)
+        batch(3, SyncMode.QUICK)
+        score(1, 0, to = 3)
+        score(1, 3, achievement = 100.0)
+        score(2, 0, to = 2)
+        score(2, 2, ds = 13.0) // Only the catalog changed.
+        score(100_001, 0, level = 11, type = "utage")
+        score(100_001, 0, level = 10, type = "utage")
+        db.run("INSERT INTO scopes VALUES('keys',?)", """["1:3","2:3","100001:1"]""")
+        db.run("INSERT INTO observations VALUES(2,0,'cn.full','binding',2,900,'complete',1,'keys')")
+        for ((song, level) in listOf(1 to 3, 2 to 3, 100_001 to 1)) {
+            db.run("""
+                INSERT INTO chart_versions(source,binding,version,chart_key,seq,song_id,level_index,achievements,dx_score,play_count,fields)
+                VALUES('cn.full','binding',2,?,2,?,?,'99',1,5,'{}')
+            """, "$song:$level", song, level)
+        }
+        fun points(song: Int, level: Int, through: Long? = null) =
+            ArchiveTimelineReader.history(db, song, level, through, link = link)
+        assertTrue(points(1, 3, 1).isEmpty())
+        assertEquals(listOf(3L, 2L), points(1, 3).map { it.seq })
+        assertEquals(998L, points(1, 3, 2).first().observedAtMs)
+        assertEquals(listOf(2L), points(2, 3).map { it.seq })
+        assertEquals(listOf(2L), points(100_001, 11).map { it.seq })
+        assertTrue(points(100_001, 10).isEmpty())
+        assertTrue(requireNotNull(ArchiveTimelineReader.compare(db, 2)).changes.isEmpty())
+        db.run("UPDATE observations SET coverage='partial'")
+        assertTrue(points(1, 3, 2).isEmpty())
+        db.run("UPDATE observations SET coverage='complete',version=3")
+        db.run("UPDATE chart_versions SET version=3")
+        assertTrue(points(2, 3).isEmpty())
     }
 
     @Test fun largeBatchRanksRoundedGainsWithoutTruncation() {

@@ -150,6 +150,42 @@ final class ArchiveTimelineTests: XCTestCase {
         XCTAssertEqual(try history(100_001, level: 11).map(\.seq), [2, 1])
     }
 
+    func testCompleteObservationDatesUnchangedMigrationWithoutInventingGains() throws {
+        let link = ArchiveLink(id: "binding", version: 2, accountProof: nil, friendProof: nil)
+        try batch(1, .quick)
+        try batch(2)
+        try batch(3, .quick)
+        try score(1, 0, to: 3)
+        try score(1, 3, achievement: 100)
+        try score(2, 0, to: 2)
+        try score(2, 2, ds: 13) // Only the catalog changed.
+        try score(100_001, 0, level: 11, type: "utage")
+        try score(100_001, 0, level: 10, type: "utage")
+        try db.run("INSERT INTO scopes VALUES('keys',?)", [#"["1:3","2:3","100001:1"]"#])
+        try db.run("INSERT INTO observations VALUES(2,0,'cn.full','binding',2,900,'complete',1,'keys')")
+        for (song, level) in [(1, 3), (2, 3), (100_001, 1)] {
+            try db.run("""
+                INSERT INTO chart_versions(source,binding,version,chart_key,seq,song_id,level_index,achievements,dx_score,play_count,fields)
+                VALUES('cn.full','binding',2,?,2,?,?,'99',1,5,'{}')
+                """, ["\(song):\(level)", song, level])
+        }
+        func points(_ song: Int, _ level: Int, _ through: Int64? = nil) throws -> [ArchiveChartPoint] {
+            try ArchiveTimelineReader.history(db, songId: song, levelIndex: level, through: through, link: link)
+        }
+        XCTAssertTrue(try points(1, 3, 1).isEmpty)
+        XCTAssertEqual(try points(1, 3).map(\.seq), [3, 2])
+        XCTAssertEqual(try points(1, 3, 2).first?.observedAtMs, 998)
+        XCTAssertEqual(try points(2, 3).map(\.seq), [2])
+        XCTAssertEqual(try points(100_001, 11).map(\.seq), [2])
+        XCTAssertTrue(try points(100_001, 10).isEmpty)
+        XCTAssertEqual(try ArchiveTimelineReader.compare(db, through: 2)?.changes, [])
+        try db.run("UPDATE observations SET coverage='partial'")
+        XCTAssertTrue(try points(1, 3, 2).isEmpty)
+        try db.run("UPDATE observations SET coverage='complete',version=3")
+        try db.run("UPDATE chart_versions SET version=3")
+        XCTAssertTrue(try points(2, 3).isEmpty)
+    }
+
     func testLargeBatchRanksRoundedGainsWithoutTruncation() throws {
         try batch(1)
         try batch(2)

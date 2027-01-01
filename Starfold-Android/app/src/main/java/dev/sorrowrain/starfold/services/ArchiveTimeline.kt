@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold.services
 
+import dev.sorrowrain.starfold.models.ArchiveLink
 import dev.sorrowrain.starfold.models.SyncHistoryEntry
 import dev.sorrowrain.starfold.models.SyncMode
 import kotlinx.serialization.encodeToString
@@ -100,7 +101,10 @@ internal object ArchiveTimelineReader {
         return ArchiveComparison(pair[1][0]!!.toLong(), pair[1][1]!!.toLong(), changes)
     }
 
-    fun history(db: ArchiveDatabase, songId: Int, levelIndex: Int, seq: Long?, type: String? = null): List<ArchiveChartPoint> {
+    fun history(
+        db: ArchiveDatabase, songId: Int, levelIndex: Int, seq: Long?,
+        type: String? = null, link: ArchiveLink? = null
+    ): List<ArchiveChartPoint> {
         val points = mutableListOf<ArchiveChartPoint>()
         // A direct count has no separate type, while a saved change can identify one explicitly.
         val kind = type ?: when {
@@ -111,7 +115,37 @@ internal object ArchiveTimelineReader {
         val filter = "song_id=? AND level_index=?" + if (kind == null) "" else " AND type=? COLLATE NOCASE"
         val args = listOfNotNull(songId.toString(), levelIndex.toString(), kind)
         visit(db, seq ?: Long.MAX_VALUE, filter, *args.toTypedArray()) { point, _ -> points.add(point) }
+        if (link != null) {
+            val point = confirmedBaseline(db, link, songId, levelIndex, kind ?: "utage", seq ?: Long.MAX_VALUE)
+            if (point != null && points.all { it.seq > point.seq }) points.add(point)
+        }
         return points.sortedByDescending { it.seq }
+    }
+
+    // An unchanged migrated score still starts at zero. Its first complete direct
+    // observation supplies a real timestamp without turning migration into a gain.
+    private fun confirmedBaseline(
+        db: ArchiveDatabase, link: ArchiveLink, songId: Int, levelIndex: Int, type: String, seq: Long
+    ): ArchiveChartPoint? {
+        val rawLevel = if (songId >= 100_000) levelIndex - 10 else levelIndex
+        val row = db.rows("""
+            SELECT c.seq,b.observed_ms,d.title,d.achievements,d.dx_score,d.fc,d.fs
+            FROM observations o
+            CROSS JOIN chart_versions c ON o.seq=c.seq AND o.source=c.source AND o.binding=c.binding AND o.version=c.version
+            JOIN batches b ON b.seq=c.seq
+            JOIN display_scores d ON d.song_id=c.song_id AND d.first_seq<=c.seq AND (d.end_seq IS NULL OR d.end_seq>c.seq)
+            JOIN display_scores origin ON origin.chart_key=d.chart_key AND origin.first_seq=0
+            JOIN scopes s ON s.digest=o.scope AND instr(s.ordered_keys,'"' || c.chart_key || '"')>0
+            WHERE o.source='cn.full' AND o.binding=? COLLATE NOCASE AND o.version=? AND o.seq<=?
+              AND c.chart_key IN (?,?) AND c.song_id=? AND d.level_index=? AND d.type=? COLLATE NOCASE
+              AND o.coverage='complete' AND o.parser>0 AND b.mode='full' AND b.catalog IS NOT 'legacy'
+              AND c.play_count>0 AND c.dx_score=d.dx_score AND ROUND(c.achievements,4)=ROUND(d.achievements,4)
+            ORDER BY o.seq LIMIT 1
+        """, link.id, link.version.toString(), seq.toString(), "$songId:$levelIndex", "$songId:$rawLevel",
+            songId.toString(), levelIndex.toString(), type).firstOrNull() ?: return null
+        val current = score(row, offset = 2)
+        return ArchiveChartPoint(row[0]!!.toLong(), row[1]!!.toLong(), SyncMode.FULL,
+            current.title.ifEmpty { "ID $songId" }, current.value, isRestored = false)
     }
 
     private data class Score(val title: String, val value: ArchiveScoreValue)
@@ -172,11 +206,11 @@ internal object ArchiveTimelineReader {
         }
     }
 
-    private fun score(row: List<String?>): Score {
-        val raw = row[9]!!.toDouble()
+    private fun score(row: List<String?>, offset: Int = 8): Score {
+        val raw = row[offset + 1]!!.toDouble()
         if (!raw.isFinite()) throw RecordRepository.Failure.Unreadable()
-        return Score(row[8]!!, ArchiveScoreValue((raw * 10_000).roundToLong() / 10_000.0,
-            row[10]!!.toInt(), row[11]!!.lowercase(), row[12]!!.lowercase()))
+        return Score(row[offset]!!, ArchiveScoreValue((raw * 10_000).roundToLong() / 10_000.0,
+            row[offset + 2]!!.toInt(), row[offset + 3]!!.lowercase(), row[offset + 4]!!.lowercase()))
     }
 
     private fun merged(active: Collection<Score>, previous: ArchiveScoreValue?, quick: Boolean): Score? {

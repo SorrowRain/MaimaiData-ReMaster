@@ -107,9 +107,12 @@ enum PlayerArchiveReader {
 
     static func chart(_ db: ArchiveDatabase, identity: PlayerIdentity, songId: Int,
                       levelIndex: Int, through seq: Int64?, type: String?) throws -> ArchiveChartHistory {
-        let points = try ArchiveTimelineReader.history(db, songId: songId, levelIndex: levelIndex, through: seq, type: type)
-        let count = identity.selfHosted == nil ? nil : try ArchivePlaysReader.count(
-            db, link: identity.archiveLink(for: .selfHosted), songId: songId, levelIndex: levelIndex, through: seq, type: type)
+        let link = identity.selfHosted == nil ? nil : identity.archiveLink(for: .selfHosted)
+        let points = try ArchiveTimelineReader.history(db, songId: songId, levelIndex: levelIndex,
+                                                       through: seq, type: type, link: link)
+        let count = try link.flatMap {
+            try ArchivePlaysReader.count(db, link: $0, songId: songId, levelIndex: levelIndex, through: seq, type: type)
+        }
         return ArchiveChartHistory(points: points, count: count)
     }
 

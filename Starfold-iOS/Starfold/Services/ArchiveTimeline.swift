@@ -109,7 +109,7 @@ enum ArchiveTimelineReader {
     }
 
     static func history(_ db: ArchiveDatabase, songId: Int, levelIndex: Int,
-                        through seq: Int64?, type: String? = nil) throws -> [ArchiveChartPoint] {
+                        through seq: Int64?, type: String? = nil, link: ArchiveLink? = nil) throws -> [ArchiveChartPoint] {
         var points = [ArchiveChartPoint]()
         // A direct count has no separate type, while a saved change can identify one explicitly.
         let kind = type ?? (songId < 100_000 ? (songId >= 10_000 ? "DX" : "SD") : nil)
@@ -117,7 +117,41 @@ enum ArchiveTimelineReader {
         var arguments: [ArchiveValue] = [songId, levelIndex]
         if let kind { arguments.append(kind) }
         try visit(db, through: seq ?? .max, filter: filter, arguments: arguments) { point, _ in points.append(point) }
+        if let link, let point = try confirmedBaseline(db, link: link, songId: songId, levelIndex: levelIndex,
+                                                         type: kind ?? "utage", through: seq ?? .max),
+           points.allSatisfy({ $0.seq > point.seq }) {
+            points.append(point)
+        }
         return points.sorted { $0.seq > $1.seq }
+    }
+
+    // An unchanged migrated score still starts at zero. Its first complete direct
+    // observation supplies a real timestamp without turning migration into a gain.
+    private static func confirmedBaseline(_ db: ArchiveDatabase, link: ArchiveLink, songId: Int,
+                                          levelIndex: Int, type: String, through seq: Int64) throws -> ArchiveChartPoint? {
+        let rawLevel = songId >= 100_000 ? levelIndex - 10 : levelIndex
+        let row = try db.rows("""
+            SELECT c.seq,b.observed_ms,d.title,d.achievements,d.dx_score,d.fc,d.fs
+            FROM observations o
+            CROSS JOIN chart_versions c ON o.seq=c.seq AND o.source=c.source AND o.binding=c.binding AND o.version=c.version
+            JOIN batches b ON b.seq=c.seq
+            JOIN display_scores d ON d.song_id=c.song_id AND d.first_seq<=c.seq AND (d.end_seq IS NULL OR d.end_seq>c.seq)
+            JOIN display_scores origin ON origin.chart_key=d.chart_key AND origin.first_seq=0
+            JOIN scopes s ON s.digest=o.scope AND instr(s.ordered_keys,'"' || c.chart_key || '"')>0
+            WHERE o.source='cn.full' AND o.binding=? COLLATE NOCASE AND o.version=? AND o.seq<=?
+              AND c.chart_key IN (?,?) AND c.song_id=? AND d.level_index=? AND d.type=? COLLATE NOCASE
+              AND o.coverage='complete' AND o.parser>0 AND b.mode='full' AND b.catalog IS NOT 'legacy'
+              AND c.play_count>0 AND c.dx_score=d.dx_score AND ROUND(c.achievements,4)=ROUND(d.achievements,4)
+            ORDER BY o.seq LIMIT 1
+            """, [link.id, link.version, seq, "\(songId):\(levelIndex)", "\(songId):\(rawLevel)",
+                  songId, levelIndex, type]).first
+        guard let row else { return nil }
+        guard let number = row[0].flatMap(Int64.init), let time = row[1].flatMap(Int64.init)
+        else { throw Failure.unreadable }
+        let current = try score(row, offset: 2)
+        return ArchiveChartPoint(seq: number, observedAtMs: time, mode: .full,
+                                 title: current.title.isEmpty ? "ID \(songId)" : current.title,
+                                 value: current.value, isRestored: false)
     }
 
     private struct Score {
@@ -180,9 +214,9 @@ enum ArchiveTimelineReader {
         }
     }
 
-    private static func score(_ row: [String?]) throws -> Score {
-        guard let title = row[8], let raw = row[9].flatMap(Double.init), raw.isFinite,
-              let dx = row[10].flatMap(Int32.init), let fc = row[11], let fs = row[12]
+    private static func score(_ row: [String?], offset: Int = 8) throws -> Score {
+        guard let title = row[offset], let raw = row[offset + 1].flatMap(Double.init), raw.isFinite,
+              let dx = row[offset + 2].flatMap(Int32.init), let fc = row[offset + 3], let fs = row[offset + 4]
         else { throw Failure.unreadable }
         return Score(title: title, value: ArchiveScoreValue(achievements: (raw * 10_000).rounded() / 10_000,
                                                            dxScore: Int(dx), fc: fc.lowercased(), fs: fs.lowercased()))

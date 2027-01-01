@@ -91,10 +91,9 @@ internal object PlayerArchiveReader {
     }
 
     fun chart(db: ArchiveDatabase, identity: PlayerIdentity, songId: Int, levelIndex: Int, seq: Long?, type: String?): ArchiveChartHistory {
-        val points = ArchiveTimelineReader.history(db, songId, levelIndex, seq, type)
-        val count = identity.selfHosted?.let {
-            ArchivePlaysReader.count(db, identity.archiveLink(SyncChannelKind.SELF_HOSTED), songId, levelIndex, seq, type)
-        }
+        val link = identity.selfHosted?.let { identity.archiveLink(SyncChannelKind.SELF_HOSTED) }
+        val points = ArchiveTimelineReader.history(db, songId, levelIndex, seq, type, link)
+        val count = link?.let { ArchivePlaysReader.count(db, it, songId, levelIndex, seq, type) }
         return ArchiveChartHistory(points, count)
     }
 
