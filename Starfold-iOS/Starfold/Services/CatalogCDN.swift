@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import os
 
 struct CatalogObject: Codable, Sendable, Hashable {
     let sha256: String
@@ -38,6 +40,9 @@ struct CatalogRelease: Codable, Sendable {
     let expiresAt: Date?
     /// Last successful source checks in Unix seconds. No entry means unknown.
     let verifiedAt: [String: Int64]
+    // Transport hints are rebuilt from the verified envelope, never from an exported release.
+    fileprivate var patches: [String: CatalogPatch] = [:]
+    private enum CodingKeys: CodingKey { case configVersion, datasets, resources, expiresAt, verifiedAt }
 
     init(configVersion: Int64, datasets: [String: CatalogObject], resources: [String: CatalogObject],
          expiresAt: Date? = nil, verifiedAt: [String: Int64] = [:]) {
@@ -59,6 +64,66 @@ struct CatalogRelease: Codable, Sendable {
     }
 }
 
+private struct CatalogPatch: Sendable {
+    let base: CatalogObject
+    let patch: CatalogObject
+
+    private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number) else { return nil }
+        return Int(number.stringValue)
+    }
+
+    private static func reference(_ value: Any?) -> CatalogObject? {
+        guard let fields = value as? [String: Any], fields.count == 3,
+              fields["ext"] as? String == "json", let sha = fields["sha256"] as? String,
+              let size = integer(fields["bytes"]) else { return nil }
+        let ref = CatalogObject(sha256: sha, bytes: size, ext: "json")
+        return ref.isValid ? ref : nil
+    }
+
+    static func hints(_ value: Any?, datasets: [String: CatalogObject]) -> [String: Self] {
+        guard let entries = value as? [String: Any] else { return [:] }
+        var result = [String: Self]()
+        for key in ["songs", "aliases", "plate", "zetaraku", "dxrating"] {
+            guard let target = datasets[key], let fields = entries[key] as? [String: Any],
+                  fields.count == 4, integer(fields["schemaVersion"]) == 1,
+                  fields["targetSha256"] as? String == target.sha256,
+                  let base = reference(fields["base"]), let patch = reference(fields["patch"]),
+                  patch.bytes <= 131_072, patch.bytes < target.bytes,
+                  base.sha256 != target.sha256, patch.sha256 != target.sha256,
+                  base.sha256 != patch.sha256 else { continue }
+            result[key] = Self(base: base, patch: patch)
+        }
+        return result
+    }
+
+    func apply(_ raw: Data, to source: Data, target: CatalogObject) -> Data? {
+        guard patch.matches(raw), target.bytes <= source.count + raw.count,
+              !raw.contains(0), String(data: raw, encoding: .utf8) != nil,
+              let document = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              document.count == 2, Self.integer(document["schemaVersion"]) == 1,
+              let ops = document["ops"] as? [[String: Any]], (1...64).contains(ops.count) else { return nil }
+        var output = Data(capacity: target.bytes)
+        var end = 0
+        for op in ops {
+            let remaining = target.bytes - output.count
+            if let text = op["data"] as? String {
+                guard op.count == 1, !text.isEmpty, let literal = Data(base64Encoded: text),
+                      literal.base64EncodedString() == text, literal.count <= remaining else { return nil }
+                output.append(literal)
+            } else {
+                guard op.count == 2, let start = Self.integer(op["start"]), let length = Self.integer(op["length"]),
+                      start >= end, start <= source.count, length > 0, length <= source.count - start,
+                      length <= remaining else { return nil }
+                end = start + length
+                output.append(contentsOf: source[start..<end])
+            }
+        }
+        return end > 0 && target.matches(output) ? output : nil
+    }
+}
+
 private func catalogDigest(_ data: Data) -> String {
     let alphabet = Array("0123456789abcdef".utf8)
     var hex = [UInt8]()
@@ -77,6 +142,7 @@ actor CatalogCDN {
     private static let standardBase = "https://edge.0xsr.dev/v1/catalog/objects/"
     private static let assetsBase = "https://assets.0xsr.dev/v1/catalog/objects/"
     private static let envelopeLimit = 256 * 1024
+    private static let checkpointLimit = 4096
 
     struct Response: Sendable {
         let status: Int
@@ -87,6 +153,16 @@ actor CatalogCDN {
             self.status = status
             self.data = data
             self.etag = etag
+        }
+
+        static func checkHeaders(_ response: URLResponse, limit: Int) throws {
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 304 else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+               http.expectedContentLength > Int64(limit) {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
         }
 
         init(http: HTTPURLResponse, bytes: Data, limit: Int) throws {
@@ -106,54 +182,88 @@ actor CatalogCDN {
     }
 
     typealias Fetch = @Sendable (URL, String?, Int) async throws -> Response
+    typealias StartupWait = @Sendable (Duration) async throws -> Void
+    typealias ManifestCommit = @Sendable (URL, Data) throws -> Void
+    static let atomicCommit: ManifestCommit = { try $1.write(to: $0, options: .atomic) }
+    private static let startupDelays: [Duration] = [.seconds(2), .seconds(4), .seconds(8), .seconds(16)]
 
-    // Retry one interrupted public transfer inside the shared flight. An image
-    // grid must never fan out into a second round of per-row requests.
-    private static func readRemote(_ url: URL, tag: String?, limit: Int, fetch: Fetch) async throws -> Response {
-        let started = ContinuousClock.now
-        do {
-            return try await fetch(url, tag, limit)
-        } catch let error as URLError {
-            guard url.pathExtension == "json" || url.pathExtension == "zip",
-                  [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code),
-                  started.duration(to: .now) < .seconds(60) else { throw error }
-            try await Task.sleep(for: .milliseconds(600))
-            return try await fetch(url, tag, limit)
-        }
-    }
-
-    private let fetch: Fetch
-    private let now: @Sendable () -> Date
-    private let key: String
-    private let root: URL?
-    private lazy var state = (root ?? URL.applicationSupportDirectory).appending(path: "CatalogCDN")
-    private lazy var objects = (root ?? URL.cachesDirectory).appending(path: "CatalogCDNObjects")
-    private var current: Verified?
-    private var lastCheck: Date?
-    private var lastFailure: Date?
-    private var refresh: Flight<CatalogRelease>?
-    private var transfers = [Transfer: Flight<Data>]()
-
-    // All mutations run on this actor. Each subscriber owns its own cancellable
-    // stream, while only the worker removes the flight and publishes its result.
-    private final class Flight<Value: Sendable> {
-        private(set) var completed: Result<Value, Error>?
-        var subscribers = [UUID: AsyncStream<Result<Value, Error>>.Continuation]()
-
-        func finish(_ result: Result<Value, Error>) {
-            completed = result
-            for subscriber in subscribers.values {
-                subscriber.yield(result)
-                subscriber.finish()
+    // Only the first manifest can wait for network permission. Keep that
+    // recovery and the ordinary interrupted-transfer retry mutually exclusive.
+    private static func readRemote(_ url: URL, tag: String?, limit: Int, fetch: Fetch,
+                                   startupWait: StartupWait? = nil) async throws -> Response {
+        var retries = 0
+        while true {
+            let attempt = ContinuousClock.now
+            do {
+                return try await fetch(url, tag, limit)
+            } catch let error as URLError {
+                let elapsed = attempt.duration(to: .now)
+                if let startupWait, elapsed < .seconds(1),
+                   [.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed].contains(error.code) {
+                    guard retries < startupDelays.count else { throw error }
+                    // A late wake still gets one attempt. Never catch up missed deadlines in a burst.
+                    try await startupWait(startupDelays[retries])
+                    try Task.checkCancellation()
+                    retries += 1
+                    continue
+                }
+                guard retries == 0, url.pathExtension == "json" || url.pathExtension == "zip",
+                      [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code),
+                      elapsed < .seconds(60) else { throw error }
+                try await Task.sleep(for: .milliseconds(600))
+                return try await fetch(url, tag, limit)
             }
         }
     }
 
-    private func wait<Value: Sendable>(_ flight: Flight<Value>) async throws -> Value {
+    private let fetch: Fetch
+    private let startupWait: StartupWait
+    private let commit: ManifestCommit
+    private let now: @Sendable () -> Date
+    private let key: String
+    private let root: URL?
+    private lazy var state = (root ?? URL.applicationSupportDirectory).appending(path: "CatalogCDN")
+    private lazy var manifestState = state.appending(path: "manifest-state.v1")
+    private lazy var legacyCheckpoint = state.appending(path: "checkpoint.json")
+    private lazy var legacyEnvelope = state.appending(path: "manifest.json")
+    private lazy var objects = (root ?? URL.cachesDirectory).appending(path: "CatalogCDNObjects")
+    private var current: Verified?
+    private var lastCheck: Date?
+    private var lastFailure: Date?
+    private var canReuseForAssets = false
+    private var refresh: Flight<CatalogRelease>?
+    private var transfers = [Transfer: Flight<Data>]()
+
+    // The actor owns membership. Cancellation can terminate a stream before
+    // its waiter resumes on this actor to remove the entry.
+    private final class Flight<Value: Sendable> {
+        struct Subscriber {
+            let continuation: AsyncStream<Result<Value, Error>>.Continuation
+            let expires: Date
+            let active = OSAllocatedUnfairLock(initialState: true)
+        }
+
+        private(set) var completed: Result<Value, Error>?
+        var subscribers = [UUID: Subscriber]()
+
+        func finish(_ result: Result<Value, Error>) {
+            completed = result
+            for subscriber in subscribers.values {
+                subscriber.continuation.yield(result)
+                subscriber.continuation.finish()
+            }
+        }
+    }
+
+    private func wait<Value: Sendable>(_ flight: Flight<Value>, expires: Date = .distantFuture) async throws -> Value {
         try Task.checkCancellation()
         if let completed = flight.completed { return try completed.get() }
         let id = UUID()
-        let (stream, subscriber) = AsyncStream<Result<Value, Error>>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (stream, continuation) = AsyncStream<Result<Value, Error>>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let subscriber = Flight<Value>.Subscriber(continuation: continuation, expires: expires)
+        continuation.onTermination = { @Sendable [active = subscriber.active] _ in
+            active.withLock { $0 = false }
+        }
         flight.subscribers[id] = subscriber
         defer { flight.subscribers[id] = nil }
         var iterator = stream.makeAsyncIterator()
@@ -163,10 +273,14 @@ actor CatalogCDN {
     }
 
     init(root: URL? = nil, key: String = CatalogCDN.key, now: @escaping @Sendable () -> Date = { Date() },
+         startupWait: @escaping StartupWait = { try await Task.sleep(for: $0) },
+         commit: @escaping ManifestCommit = CatalogCDN.atomicCommit,
          fetch: @escaping Fetch = { try await CatalogHTTP.get($0, etag: $1, limit: $2) }) {
         self.root = root
         self.key = key
         self.now = now
+        self.startupWait = startupWait
+        self.commit = commit
         self.fetch = fetch
     }
 
@@ -193,6 +307,7 @@ actor CatalogCDN {
 
     private struct Verified {
         let release: CatalogRelease
+        let envelope: Data
         let issued: Date
         let expires: Date
         let digest: String
@@ -220,12 +335,77 @@ actor CatalogCDN {
         func permits(_ value: Verified) -> Bool { value.release.configVersion > version || matches(value) }
     }
 
+    // Only an absent file permits migration. An I/O error must not turn an unreadable
+    // version floor into a first install. Keep a bounded prefix even for oversized files.
+    private static func stateBytes(_ url: URL, limit: Int) throws -> Data? {
+        // Foundation can report a directory as a missing file. Check the actual
+        // open error and the descriptor before admitting a legacy record.
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CocoaError(.fileReadUnknown)
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let bytes = try file.read(upToCount: limit + 1) ?? Data()
+        guard bytes.count == min(info.st_size, off_t(limit + 1)) else { throw CocoaError(.fileReadUnknown) }
+        return bytes
+    }
+
+    // A fixed-width JSON header lets either side pin the version even if the
+    // separator is damaged. Only a complete, correctly framed pair can authorize use.
+    private func readManifest() throws -> (Checkpoint?, Verified?, Bool) {
+        let metadata: Data?
+        let envelope: Data?
+        let intact: Bool
+        let offset = Self.checkpointLimit + 1
+        let limit = offset + Self.envelopeLimit
+        let snapshot = try Self.stateBytes(manifestState, limit: limit)
+        if let snapshot {
+            metadata = snapshot.prefix(Self.checkpointLimit)
+            envelope = Data(snapshot.dropFirst(offset))
+            intact = snapshot.count > offset && snapshot.count <= limit && snapshot[Self.checkpointLimit] == 10
+        } else {
+            metadata = try Self.stateBytes(legacyCheckpoint, limit: Self.checkpointLimit)
+            envelope = try Self.stateBytes(legacyEnvelope, limit: Self.envelopeLimit)
+            intact = true
+        }
+        let checkpoint: Checkpoint? = metadata.flatMap {
+            guard $0.count <= Self.checkpointLimit else { return nil }
+            return try? JSONDecoder().decode(Checkpoint.self, from: $0)
+        }
+        let disk = envelope.flatMap { try? verify($0) }
+        guard intact, let checkpoint, let disk, checkpoint.matches(disk), current?.permits(disk) != false else {
+            return (checkpoint, disk, false)
+        }
+        if snapshot == nil {
+            // Migration is best effort. A failed commit leaves both legacy files usable.
+            try? writeManifest(checkpoint, disk)
+        }
+        return (checkpoint, disk, true)
+    }
+
+    private func writeManifest(_ checkpoint: Checkpoint, _ value: Verified) throws {
+        var bytes = try JSONEncoder().encode(checkpoint)
+        guard bytes.count <= Self.checkpointLimit else { throw URLError(.dataLengthExceedsMaximum) }
+        bytes.append(Data(repeating: 32, count: Self.checkpointLimit - bytes.count))
+        bytes.append(10)
+        bytes.append(value.envelope)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        try commit(manifestState, bytes)
+        try? FileManager.default.removeItem(at: legacyCheckpoint)
+        try? FileManager.default.removeItem(at: legacyEnvelope)
+    }
+
     // JSONDecoder accepts integral floating-point literals as Int64. Preserve
     // the wire type here so neither 1.0 nor true becomes a source timestamp.
-    private static func verificationTimes(in body: Data, datasets: [String: CatalogObject],
+    private static func verificationTimes(in payload: [String: Any], datasets: [String: CatalogObject],
                                           issued: Date) throws -> [String: Int64] {
-        guard let document = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let payload = document["payload"] as? [String: Any] else { throw URLError(.cannotParseResponse) }
         guard let value = payload["verifiedAt"] else { return [:] }
         guard let times = value as? [String: NSNumber] else { throw URLError(.cannotParseResponse) }
         var result = [String: Int64]()
@@ -255,33 +435,51 @@ actor CatalogCDN {
               payload.resources.values.allSatisfy({ $0.isValid && $0.ext == "json" }) else {
             throw URLError(.cannotParseResponse)
         }
-        let times = try Self.verificationTimes(in: envelope.rawSignedData, datasets: payload.datasets, issued: issued)
-        let release = CatalogRelease(configVersion: envelope.header.configVersion, datasets: payload.datasets,
+        guard let document = try JSONSerialization.jsonObject(with: envelope.rawSignedData) as? [String: Any],
+              let fields = document["payload"] as? [String: Any] else { throw URLError(.cannotParseResponse) }
+        let times = try Self.verificationTimes(in: fields, datasets: payload.datasets, issued: issued)
+        var release = CatalogRelease(configVersion: envelope.header.configVersion, datasets: payload.datasets,
                                      resources: payload.resources, expiresAt: expires, verifiedAt: times)
-        return Verified(release: release, issued: issued, expires: expires,
+        release.patches = CatalogPatch.hints(fields["patches"], datasets: payload.datasets)
+        return Verified(release: release, envelope: data, issued: issued, expires: expires,
                         digest: catalogDigest(envelope.rawSignedData), base: base)
     }
 
     func release(force: Bool = false) async throws -> CatalogRelease {
+        try await release(request: force ? .manual : .automatic)
+    }
+
+    // An unavailable manifest host must not strand a still-signed image index.
+    // Do not turn an asset read into a successful metadata check or renew its TTL.
+    func assetRelease(force: Bool = false) async throws -> CatalogRelease {
+        do {
+            return try await release(force: force)
+        } catch {
+            try Task.checkCancellation()
+            guard !CatalogPolicy.isCancellation(error), canReuseForAssets, let current, current.valid(at: now()) else { throw error }
+            return current.release
+        }
+    }
+
+    func release(request: CatalogRequest) async throws -> CatalogRelease {
         try Task.checkCancellation()
         if let refresh { return try await wait(refresh) }
         let date = now()
+        // An unknown song needs a recent manifest, but only a user can bypass failure backoff.
+        let freshness: TimeInterval = request == .automatic ? 7200 : (lastFailure == nil ? 15 : 0)
         if let current, current.valid(at: date), let lastCheck,
-           (0..<(force ? 15.0 : 7200.0)).contains(date.timeIntervalSince(lastCheck)) {
+           (0..<freshness).contains(date.timeIntervalSince(lastCheck)) {
             return current.release
         }
-        if let lastFailure, (0..<15).contains(date.timeIntervalSince(lastFailure)) {
+        if !request.userInitiated, let lastFailure, (0..<15).contains(date.timeIntervalSince(lastFailure)) {
             throw URLError(.resourceUnavailable)
         }
 
-        let checkpointURL = state.appending(path: "checkpoint.json")
-        let envelopeURL = state.appending(path: "manifest.json")
-        let checkpoint = try? JSONDecoder().decode(Checkpoint.self, from: Self.read(checkpointURL, limit: 4096))
-        let disk = try? verify(Self.read(envelopeURL, limit: Self.envelopeLimit))
+        canReuseForAssets = false
+        let (checkpoint, disk, reusable) = try readManifest()
         var tag: String?
-        if let disk, let checkpoint, checkpoint.matches(disk), current?.permits(disk) != false,
-           disk.valid(at: date) {
-            if (0..<(force ? 15.0 : 7200.0)).contains(date.timeIntervalSince(checkpoint.checked)) {
+        if reusable, let disk, let checkpoint, disk.valid(at: date) {
+            if (0..<freshness).contains(date.timeIntervalSince(checkpoint.checked)) {
                 current = disk
                 lastCheck = checkpoint.checked
                 return disk.release
@@ -289,12 +487,16 @@ actor CatalogCDN {
             tag = Self.safeETag(checkpoint.etag)
         }
 
+        let firstLoad = current == nil && lastFailure == nil && disk == nil && checkpoint == nil
         let flight = Flight<CatalogRelease>()
         refresh = flight
         Task { [tag] in
             defer { refresh = nil }
+            var receivedEnvelope = false
             do {
-                let response = try await Self.readRemote(Self.manifest, tag: tag, limit: Self.envelopeLimit, fetch: fetch)
+                let response = try await Self.readRemote(Self.manifest, tag: tag, limit: Self.envelopeLimit,
+                                                         fetch: fetch, startupWait: firstLoad ? startupWait : nil)
+                receivedEnvelope = response.status == 200 || response.status == 304
                 let next: Verified
                 switch response.status {
                 case 200:
@@ -313,15 +515,24 @@ actor CatalogCDN {
                 let etag = Self.safeETag(response.etag) ?? (response.status == 304 ? tag : nil)
                 let record = Checkpoint(version: next.release.configVersion, digest: next.digest,
                                         checked: checked, etag: etag)
-                try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
-                if response.status == 200 { try response.data.write(to: envelopeURL, options: .atomic) }
-                try JSONEncoder().encode(record).write(to: checkpointURL, options: .atomic)
+                try writeManifest(record, next)
                 current = next
                 lastCheck = checked
                 lastFailure = nil
                 flight.finish(.success(next.release))
             } catch {
-                lastFailure = now()
+                if CatalogPolicy.isCancellation(error) {
+                    flight.finish(.failure(CancellationError()))
+                    return
+                }
+                let failed = now()
+                lastFailure = failed
+                // An invalid envelope or mismatched checkpoint is not an outage.
+                if !receivedEnvelope, reusable, let disk, let checkpoint, disk.valid(at: failed) {
+                    current = disk
+                    lastCheck = checkpoint.checked
+                    canReuseForAssets = true
+                }
                 flight.finish(.failure(error))
             }
         }
@@ -336,10 +547,8 @@ actor CatalogCDN {
 
     func dataset(_ key: String, in release: CatalogRelease) async throws -> Data {
         guard let ref = release.datasets[key], ref.ext == "json",
-              let expires = release.expiresAt, expires > now() else { throw URLError(.resourceUnavailable) }
-        let bytes = try await data(for: ref)
-        guard expires > now() else { throw URLError(.resourceUnavailable) }
-        return bytes
+              let expires = release.expiresAt else { throw URLError(.resourceUnavailable) }
+        return try await data(for: ref, cache: true, hint: release.patches[key], expires: expires)
     }
 
     private struct Transfer: Hashable {
@@ -348,34 +557,92 @@ actor CatalogCDN {
         let cache: Bool
     }
 
-    func data(for ref: CatalogObject, cache: Bool = true) async throws -> Data {
+    func data(for ref: CatalogObject, cache: Bool = true, expires: Date = .distantFuture) async throws -> Data {
+        try await data(for: ref, cache: cache, hint: nil, expires: expires)
+    }
+
+    private func data(for ref: CatalogObject, cache: Bool, hint: CatalogPatch?, expires: Date) async throws -> Data {
         try Task.checkCancellation()
+        guard expires > now() else { throw URLError(.resourceUnavailable) }
+        let bytes = try await load(ref, cache: cache, hint: hint, expires: expires)
+        guard expires > now() else { throw URLError(.resourceUnavailable) }
+        return bytes
+    }
+
+    private func load(_ ref: CatalogObject, cache: Bool, hint: CatalogPatch?, expires: Date) async throws -> Data {
         guard ref.isValid else { throw URLError(.badURL) }
         let base = current?.base ?? Self.standardBase
         let name = "\(ref.sha256).\(ref.ext)"
         guard let url = URL(string: base + name) else { throw URLError(.badURL) }
         let transfer = Transfer(url: url, bytes: ref.bytes, cache: cache && ref.ext == "json")
-        if let existing = transfers[transfer] { return try await wait(existing) }
+        if let existing = transfers[transfer] { return try await wait(existing, expires: expires) }
         let file = transfer.cache ? objects.appending(path: name) : nil
         let flight = Flight<Data>()
         transfers[transfer] = flight
         Task.detached(priority: .utility) { [fetch] in
+            // Require a live subscriber at every network boundary, including a
+            // patch miss and the retry after a transient connection interruption.
+            let request: Fetch = { url, tag, limit in
+                try await self.requireLiveTransfer(transfer)
+                return try await fetch(url, tag, limit)
+            }
             let result: Result<Data, Error>
             do {
                 if let file, let local = try? Self.read(file, limit: ref.bytes), ref.matches(local) {
                     result = .success(local)
+                } else if let file, let hint,
+                          let rebuilt = try await Self.patched(hint, target: ref, file: file, url: url, fetch: request) {
+                    try? Self.storeObject(rebuilt, at: file)
+                    result = .success(rebuilt)
                 } else {
-                    let response = try await Self.readRemote(url, tag: nil, limit: ref.bytes, fetch: fetch)
+                    let response = try await Self.readRemote(url, tag: nil, limit: ref.bytes, fetch: request)
                     guard response.status == 200, ref.matches(response.data) else { throw URLError(.badServerResponse) }
                     if let file { try? Self.storeObject(response.data, at: file) }
                     result = .success(response.data)
                 }
+            } catch is ClosedTransfer {
+                return // The actor already notified subscribers and closed admission.
             } catch {
                 result = .failure(error)
             }
             await self.finish(transfer, result)
         }
-        return try await wait(flight)
+        return try await wait(flight, expires: expires)
+    }
+
+    // Stay inside the target flight. Never fetch a missing base or retry/cache a patch.
+    private static func patched(_ hint: CatalogPatch, target: CatalogObject, file: URL, url: URL,
+                                fetch: Fetch) async throws -> Data? {
+        let path = file.deletingLastPathComponent().appending(path: hint.base.sha256 + ".json")
+        guard let source = try? read(path, limit: hint.base.bytes), hint.base.matches(source) else { return nil }
+        let patchURL = url.deletingLastPathComponent().appending(path: hint.patch.sha256 + ".json")
+        do {
+            let response = try await fetch(patchURL, nil, hint.patch.bytes)
+            guard response.status == 200 else { return nil }
+            return hint.apply(response.data, to: source, target: target)
+        } catch let closed as ClosedTransfer {
+            throw closed
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
+    private struct ClosedTransfer: Error {}
+
+    private func requireLiveTransfer(_ transfer: Transfer) throws {
+        let date = now()
+        guard let flight = transfers[transfer], flight.subscribers.values.contains(where: { subscriber in
+            subscriber.expires > date && subscriber.active.withLock { $0 }
+        }) else {
+            // Close admission atomically so a later valid caller starts a fresh flight.
+            finish(transfer, .failure(URLError(.resourceUnavailable)))
+            throw ClosedTransfer()
+        }
     }
 
     private func finish(_ transfer: Transfer, _ result: Result<Data, Error>) {
@@ -431,9 +698,10 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
     // Give bulk downloads their own session. Task identifiers are session-local,
     // so each session also owns its delegate queue and pending buffers.
     private static let metadata = makeSession(timeout: 20)
-    private static let packs = makeSession(timeout: 45)
+    // Allow a large first-install ZIP on a slow but progressing mobile connection.
+    private static let packs = makeSession(timeout: 45, resourceTimeout: 600)
 
-    private static func makeSession(timeout: TimeInterval) -> (session: URLSession, delegate: CatalogHTTP) {
+    private static func makeSession(timeout: TimeInterval, resourceTimeout: TimeInterval = 120) -> (session: URLSession, delegate: CatalogHTTP) {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpCookieAcceptPolicy = .never
@@ -442,7 +710,7 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForResource = resourceTimeout
         let delegate = CatalogHTTP()
         return (URLSession(configuration: config, delegate: delegate, delegateQueue: nil), delegate)
     }
@@ -468,14 +736,19 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, let item = pending[dataTask.taskIdentifier],
-              http.statusCode == 200 || http.statusCode == 304,
-              http.statusCode == 304 || http.value(forHTTPHeaderField: "Content-Encoding") != nil ||
-                http.expectedContentLength <= Int64(item.limit) else {
+        guard let item = pending[dataTask.taskIdentifier] else {
             completionHandler(.cancel)
             return
         }
-        completionHandler(.allow)
+        do {
+            try CatalogCDN.Response.checkHeaders(response, limit: item.limit)
+            completionHandler(.allow)
+        } catch {
+            // Rejecting one response must not look like the caller cancelled the entire batch.
+            pending[dataTask.taskIdentifier] = nil
+            item.continuation.resume(throwing: error)
+            completionHandler(.cancel)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

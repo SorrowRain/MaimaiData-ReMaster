@@ -7,9 +7,10 @@ import json
 import os
 import stat
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
-from . import checks, feeds, media, release, resources
+from . import checks, feeds, media, release, resources, snapshot
 from .objects import ObjectStore, as_json, atomic_write, check, object_name
 
 
@@ -35,14 +36,11 @@ def _collected(incoming: Path) -> dict:
     if (not isinstance(status, dict) or not status or not status.keys() <= feeds.FEEDS.keys()
             or not all(type(v) is bool for v in status.values())):
         raise ValueError("Invalid fetch result")
-    # Mirror snapshot.assemble: a failed companion freezes the pair.
-    for pair in (("songs", "music"), ("zetaraku", "dxrating")):
-        if any(status.get(k) is False for k in pair):
-            status.update(dict.fromkeys(pair, False))
+    frozen = snapshot.frozen_sources(k for k, ok in status.items() if not ok)
     data = {}
     for sources in resources.SOURCES.values():
         for key in sources:
-            if status.get(key):
+            if status.get(key) and key not in frozen:
                 raw = _read(incoming / f"{key}.json", feeds.FEED_LIMIT)
                 data[key] = feeds.parse(key, raw)
                 feeds.validate(key, data[key])
@@ -87,7 +85,7 @@ def prepare(public, work: Path, incoming: Path | None, refresh: tuple[str, str] 
                 break
             if source not in collected:
                 ref = payload["datasets"][source]
-                data = feeds.parse(source, checks.fetch_object(ref))
+                data = feeds.parse(source, checks.fetch_object(ref, base=payload["objectBase"]))
                 if feeds.validate(source, data) != ref["count"]:
                     raise ValueError("Invalid release dataset count")
                 if key in resources.feed_identities({source: data})[kind]:
@@ -98,7 +96,7 @@ def prepare(public, work: Path, incoming: Path | None, refresh: tuple[str, str] 
     pending = []
     for kind, keys in sorted(expected.items()):
         ref = previous[kind]
-        raw = checks.fetch_object(ref)
+        raw = checks.fetch_object(ref, base=payload["objectBase"])
         old = resources._checked_index(kind, ref, raw)
         missing = keys - old["items"].keys()
         if refresh and refresh[0] == kind:
@@ -179,7 +177,8 @@ def _check_item(store: ObjectStore, kind: str, item: dict) -> None:
             raise ValueError("Invalid prepared thumbnail size")
 
 
-def load(store: ObjectStore, datasets: dict, previous: dict, refresh: tuple[str, str] | None) -> dict:
+def load(store: ObjectStore, datasets: dict, previous: dict, refresh: tuple[str, str] | None,
+         *, failures: Iterable[str] = ()) -> dict:
     """Trust the publisher's source snapshot and prior refs, not the staging process."""
     _check_directory(store.directory.parent)
     _check_directory(store.directory)
@@ -192,19 +191,28 @@ def load(store: ObjectStore, datasets: dict, previous: dict, refresh: tuple[str,
         raise ValueError("Invalid or stale prepared artwork")
     resources.check_coverage(previous)
     expected = resources.identities(datasets)
-    additions = doc["additions"]
+    frozen = snapshot.frozen_sources(failures)
+    additions = {}
     remaining = resources.IMAGE_BUDGET
-    for kind, updates in additions.items():
-        if (kind not in expected or not isinstance(updates, dict) or not updates
-                or not updates.keys() <= expected[kind] or len(updates) > remaining):
+    for kind, updates in doc["additions"].items():
+        if kind not in expected or not isinstance(updates, dict) or not updates or len(updates) > remaining:
             raise ValueError("Unexpected prepared image targets")
         remaining -= len(updates)
         ref = previous[kind]
         index = resources._checked_index(kind, ref, _read(store.path(ref), ref["bytes"]))
+        # The publisher may have frozen a feed after staging succeeded. Other
+        # feeds sharing this index (e.g. songs-all) can still need new keys.
+        degraded = refresh is None and not frozen.isdisjoint(resources.SOURCES[kind])
+        pattern = resources.OVERSEAS_KEY if kind == "overseas" else resources.NUMERIC_KEY
         for key, item in updates.items():
             if key in index["items"] and (kind, key) != refresh:
                 raise ValueError("Cannot replace existing artwork without a matching refresh")
+            if key not in expected[kind]:
+                if degraded and pattern.fullmatch(key):
+                    continue
+                raise ValueError("Unexpected prepared image targets")
             _check_item(store, kind, item)
+            additions.setdefault(kind, {})[key] = item
     if refresh and refresh[1] not in additions.get(refresh[0], {}):
         raise ValueError("Missing prepared refresh")
     return additions

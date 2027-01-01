@@ -51,6 +51,18 @@ struct ZetarakuNoteCounts: Codable, Sendable {
     let breakCount: Int?
     let total: Int?
 
+    // A partial or inconsistent DXRating row cannot attest a player or team count.
+    var completeNotes: [Int]? {
+        guard let tap, let hold, let slide, let touch, let breakCount, let total, total > 0 else { return nil }
+        let values = [tap, hold, slide, touch, breakCount]
+        var remaining = total
+        for value in values {
+            guard value >= 0, value <= remaining else { return nil }
+            remaining -= value
+        }
+        return remaining == 0 ? values : nil
+    }
+
     enum CodingKeys: String, CodingKey {
         case tap, hold, slide, touch
         case breakCount = "break"
@@ -89,6 +101,8 @@ struct DXDataIdMap: Codable, Sendable {
     let updatedAt: String?
     let idsByKey: [String: Int]
     var versionConstantsByKey: [String: [String: [Double]]]? = nil
+    // Only Utage needs the source evidence after restart. Legacy ID-only maps still decode.
+    var utageByTitle: [String: [DXDataRawSong]]? = nil
 
     /// Versions kept in `versionConstantsByKey`: enough to cover JP
     /// (current + previous) and INTL (current + previous, one version
@@ -100,6 +114,9 @@ struct DXDataIdMap: Codable, Sendable {
         map.reserveCapacity(raw.songs.count + 256)
         var versionConstants: [String: [String: [Double]]] = [:]
 
+        let utage = raw.songs.filter { $0.category == "宴会場" }
+        let byTitle = Dictionary(grouping: utage, by: \.title)
+        let byID = Dictionary(grouping: utage.flatMap(\.sheets).compactMap(\.utageID), by: { $0 })
         let orderedVersions = raw.versions?.map(\.version) ?? []
         var versionRank: [String: Int] = [:]
         for (idx, name) in orderedVersions.enumerated() {
@@ -114,9 +131,9 @@ struct DXDataIdMap: Codable, Sendable {
         for song in raw.songs {
             let cnGenre = ZetarakuCatalogConverter.mapCategoryToCNGenre(song.category)
             if cnGenre == MaimaiConstants.genreUtage {
-                if let rawId = song.sheets.compactMap(\.internalId).first(where: { $0 > 0 }) {
-                    let normalized = rawId < 100_000 ? (100_000 + rawId) : rawId
-                    map["utage|\(song.title)"] = normalized
+                if byTitle[song.title]?.count == 1, song.sheets.count == 1,
+                   let id = song.sheets[0].utageID, byID[id]?.count == 1 {
+                    map["utage|\(song.title)"] = id
                 }
             } else {
                 for sheet in song.sheets {
@@ -182,7 +199,8 @@ struct DXDataIdMap: Codable, Sendable {
         return DXDataIdMap(
             updatedAt: raw.updatedAt,
             idsByKey: map,
-            versionConstantsByKey: versionConstants.isEmpty ? nil : versionConstants
+            versionConstantsByKey: versionConstants.isEmpty ? nil : versionConstants,
+            utageByTitle: byTitle
         )
     }
 
@@ -212,13 +230,15 @@ struct DXDataRawVersion: Decodable, Sendable {
     let version: String
 }
 
-struct DXDataRawSong: Decodable, Sendable {
+struct DXDataRawSong: Codable, Sendable {
     let category: String
     let title: String
     let sheets: [DXDataRawSheet]
+    var artist: String? = nil
+    var imageName: String? = nil
 }
 
-struct DXDataRawSheet: Decodable, Sendable {
+struct DXDataRawSheet: Codable, Sendable {
     let type: String
     let difficulty: String?
     let internalId: Int?
@@ -226,9 +246,16 @@ struct DXDataRawSheet: Decodable, Sendable {
     let version: String?
     let multiverInternalLevelValue: [String: Double]?
     let serverOverrides: [String: DXDataServerOverride]?
+    var level: String? = nil
+    var noteCounts: ZetarakuNoteCounts? = nil
+
+    var utageID: Int? {
+        guard let internalId, internalId > 0 else { return nil }
+        return internalId < 100_000 ? internalId + 100_000 : internalId
+    }
 }
 
-struct DXDataServerOverride: Decodable, Sendable {
+struct DXDataServerOverride: Codable, Sendable {
     let level: String?
     let levelValue: Double?
     let version: String?
@@ -339,7 +366,9 @@ enum ZetarakuCatalogConverter {
     ) -> [SongData] {
         guard let catalog else { return cnSongs }
         var utageMetaByTitle: [String: (comment: String?, kanjis: [String?])] = [:]
-        for zSong in catalog.songs where zSong.category == "宴会場" {
+        let byTitle = Dictionary(grouping: catalog.songs.filter { $0.category == "宴会場" }, by: \.title)
+        for group in byTitle.values where group.count == 1 {
+            let zSong = group[0]
             let trimmedComment = cleanedOptionalText(zSong.comment)
             let kanjis = zSong.sheets.filter { $0.type == "utage" }.map { cleanedOptionalText($0.difficulty) }
             utageMetaByTitle[zSong.title] = (trimmedComment, kanjis)
@@ -400,15 +429,28 @@ enum ZetarakuCatalogConverter {
 
         var cnByExactKey: [CNLookupKey: SongData] = [:]
         var cnShareableAliasesBySong: [String: [String]] = [:]
-        var cnUtageByTitle: [String: SongData] = [:]
+        let cnUtage = enrichedCN.filter(\.isUtage)
+        let cnUtageByTitle = Dictionary(grouping: cnUtage, by: \.title)
+        let cnUtageByID = Dictionary(grouping: cnUtage, by: \.numericId)
+        // Only a sheet visible in at least one overseas projection can claim a numeric ID.
+        // A missing flag is not evidence of availability; the other flag may still be true.
+        var utageIndices: [Int] = []
+        var sourceIdCounts: [String: Int] = [:]
+        for (index, song) in catalog.songs.enumerated() {
+            let visible = song.sheets.contains {
+                $0.type == "utage" && (isSheetAvailable($0, in: .jp) || isSheetAvailable($0, in: .intl))
+            }
+            if visible { utageIndices.append(index) }
+            // A retired song can still own a saved legacy favorite, even though it cannot claim a current number.
+            if visible || song.category == "宴会場" { sourceIdCounts[song.songId, default: 0] += 1 }
+        }
+        let zUtageByTitle = Dictionary(grouping: utageIndices) { catalog.songs[$0].title }
         var baseBPMByNormalizedTitle: [String: Int] = [:]
         var baseNumericIdByNormalizedTitle: [String: Int] = [:]
         cnByExactKey.reserveCapacity(enrichedCN.count)
 
         for cnSong in enrichedCN {
-            if cnSong.isUtage {
-                cnUtageByTitle[cnSong.title] = cnSong
-            } else {
+            if !cnSong.isUtage {
                 let key = CNLookupKey(
                     title: cnSong.title,
                     genre: cnSong.basicInfo.genre,
@@ -507,6 +549,107 @@ enum ZetarakuCatalogConverter {
             presentVersions: presentVersions
         ).flatMap { $0 > 0 ? orderedVersions[$0 - 1] : nil }
 
+        struct UtageIdentity {
+            let legacyId: String
+            let resolvedId: String
+            let matchedCN: SongData?
+            let evidence: DXDataRawSheet?
+            let owner: SongData?
+            let hasTeamEvidence: Bool
+        }
+
+        // A base-song guess cannot claim another named chart's record or favorite,
+        // even after its overseas row retires. Older maps only have compact keys.
+        var claimedUtageIds = Set(cnUtageByID.keys)
+        if let rows = dxIdMap?.utageByTitle {
+            for song in rows.values.joined() {
+                claimedUtageIds.formUnion(song.sheets.compactMap(\.utageID))
+            }
+        } else if let map = dxIdMap {
+            for (key, id) in map.idsByKey where key.hasPrefix("utage|") { claimedUtageIds.insert(id) }
+        }
+        var disputedUtageIds = Set<String>()
+        func resolveUtage(_ zSong: ZetarakuSong) -> UtageIdentity {
+            let title = zSong.title
+            let cnRows = cnUtageByTitle[title] ?? []
+            let cn = cnRows.count == 1 ? cnRows[0] : nil
+            let candidates = dxIdMap?.utageByTitle?[title] ?? []
+            let dxId = dxIdMap?.idsByKey["utage|\(title)"]
+            let dx = verifiedUtage(candidates.first, id: dxId, song: zSong)
+            let owners = (cn?.numericId ?? dxId).flatMap { cnUtageByID[$0] } ?? []
+            // A renamed single can share its record number, never its title or aliases.
+            let ownerConflict = owners.count > 1 || (cn == nil && !candidates.isEmpty && owners.first.map {
+                $0.basicInfo.artist != zSong.artist || $0.charts.count != 1 ||
+                    $0.charts.first?.notes != dx?.noteCounts?.completeNotes || dx?.type != "utage"
+            } == true)
+            // A title collision must not reach either the numeric or base-song fallback.
+            let ambiguous = ownerConflict || zSong.category != "宴会場"
+                || zUtageByTitle[title]?.count != 1 || cnRows.count > 1
+                || candidates.count > 1 || (candidates.first?.sheets.count ?? 1) != 1
+                || (candidates.first?.sheets.first?.utageID != nil && dx == nil)
+                || (cn != nil && (cn?.basicInfo.artist != zSong.artist || (dxId != nil && cn?.numericId != dxId)))
+            // A rejected match cannot donate its known number to a sibling via the base-song fallback.
+            // The compact DX map may omit duplicate numbers, so retain the raw candidates too.
+            if ambiguous {
+                for row in cnRows { disputedUtageIds.insert(row.id) }
+                if let dxId { disputedUtageIds.insert(String(dxId)) }
+                for row in candidates {
+                    for sheet in row.sheets {
+                        if let id = sheet.utageID { disputedUtageIds.insert(String(id)) }
+                    }
+                }
+            }
+            let matchedCN = ambiguous ? nil : cn
+            let legacyId = "zeta_utage_\(zSong.songId)"
+
+            let resolvedId: String = {
+                if ambiguous { return legacyId }
+                if let cnId = matchedCN?.id { return cnId }
+                if let dxId { return String(dxId) }
+                if let derived = deriveUtageNumericId(
+                    for: zSong.title,
+                    baseIds: baseNumericIdByNormalizedTitle
+                ) {
+                    if claimedUtageIds.contains(derived) { disputedUtageIds.insert(String(derived)) }
+                    return String(derived)
+                }
+                return legacyId
+            }()
+
+            // Conflicting identity rules out a join, but cannot turn a team total into player 1.
+            let hasTeamEvidence = (cnRows.contains { $0.charts.count == 2 }
+                || owners.contains { $0.charts.count == 2 }
+                || candidates.contains { $0.sheets.contains { $0.type == "utage2p" } })
+            return UtageIdentity(legacyId: legacyId, resolvedId: resolvedId, matchedCN: matchedCN,
+                                 evidence: ambiguous ? nil : dx, owner: owners.first, hasTeamEvidence: hasTeamEvidence)
+        }
+
+        // The snapshot and favorites both use song.id. Resolve all owners before projecting either region.
+        var utageByIndex: [Int: UtageIdentity] = [:]
+        var utageTargets: [String: Int] = [:]
+        for index in utageIndices {
+            let identity = resolveUtage(catalog.songs[index])
+            utageByIndex[index] = identity
+            utageTargets[identity.resolvedId, default: 0] += 1
+        }
+
+        // Refine only reused source keys that still collide on their original, stable fields.
+        let reused = utageIndices.filter {
+            let id = catalog.songs[$0].songId
+            return cleanedOptionalText(id) == nil || sourceIdCounts[id] != 1
+        }
+        var fallbackIds: [Int: String] = [:]
+        for (key, indices) in Dictionary(grouping: reused, by: { disambiguatedUtageId(catalog.songs[$0]) }) {
+            if indices.count == 1 {
+                fallbackIds[indices[0]] = key
+                continue
+            }
+            let variants = Dictionary(grouping: indices) { utageVariantKey(catalog.songs[$0]) }
+            for (variant, rows) in variants {
+                for index in rows { fallbackIds[index] = variants.count == 1 ? key : key + "#" + variant }
+            }
+        }
+
         var output: [SongData] = []
         var migratedPairs: [(legacyId: String, resolvedId: String)] = []
         output.reserveCapacity(catalog.songs.count + 256)
@@ -519,29 +662,22 @@ enum ZetarakuCatalogConverter {
 
             for (sheetType, rawGroup) in groups {
                 if sheetType == "utage" {
-                    let matchedCN = cnUtageByTitle[zSong.title]
+                    guard let identity = utageByIndex[catalogIdx] else { continue }
+                    let matchedCN = identity.matchedCN
+                    let evidence = identity.evidence
                     let fromVersion = effectiveVersion(of: rawGroup[0], songVersion: zSong.version, region: region)
                     let vRank = versionRank[fromVersion] ?? 0
                     let sortOrder = vRank * 100_000 + catalogIdx * 2
                     let effectiveReleaseDate = (fromVersion == zSong.version)
                         ? zSong.releaseDate
                         : (versionEarliestDate[fromVersion] ?? zSong.releaseDate)
-                    let legacyId = "zeta_utage_\(zSong.songId)"
-
-                    let resolvedId: String = {
-                        if let cnId = matchedCN?.id { return cnId }
-                        if let dxId = dxIdMap?.idsByKey["utage|\(zSong.title)"] { return String(dxId) }
-                        if let derived = deriveUtageNumericId(
-                            for: zSong.title,
-                            baseIds: baseNumericIdByNormalizedTitle
-                        ) {
-                            return String(derived)
-                        }
-                        return legacyId
-                    }()
-
-                    if matchedCN == nil, resolvedId != legacyId {
-                        migratedPairs.append((legacyId: legacyId, resolvedId: resolvedId))
+                    let sourceFallback = fallbackIds[catalogIdx]
+                    let resolvedId: String
+                    if identity.resolvedId != identity.legacyId, utageTargets[identity.resolvedId] == 1,
+                       !disputedUtageIds.contains(identity.resolvedId) {
+                        resolvedId = identity.resolvedId
+                    } else {
+                        resolvedId = sourceFallback ?? identity.legacyId
                     }
 
                     let resolvedBPM = resolveUtageBPM(
@@ -550,28 +686,42 @@ enum ZetarakuCatalogConverter {
                         baseBPMs: baseBPMByNormalizedTitle
                     )
 
-                    let charts: [SongData.RawChart] = rawGroup.enumerated().map { idx, sh in
+                    let single = zSong.sheets.count == 1
+                    let split = single && verifiedPlayers(matchedCN, dx: evidence, sheet: rawGroup[0])
+                    let sheets = split ? [rawGroup[0], rawGroup[0]] : rawGroup
+                    // A second regional row alone is not evidence of per-player counts.
+                    // Never mix a team aggregate with a single side from another source.
+                    let explicitSides = rawGroup.count == 2 && matchedCN?.charts.count == 2 &&
+                        rawGroup.indices.allSatisfy { rawGroup[$0].noteCounts?.completeNotes == matchedCN?.charts[$0].notes }
+                    let team = identity.hasTeamEvidence && !explicitSides
+                    if single, sourceFallback == nil,
+                       let evidence, let id = evidence.utageID, resolvedId == String(id),
+                       split || verifiedUtageFavorite(evidence, sheet: rawGroup[0], owner: identity.owner) {
+                        migratedPairs.append((legacyId: identity.legacyId, resolvedId: resolvedId))
+                    }
+                    let charts: [SongData.RawChart] = sheets.enumerated().map { idx, sh in
                         let charter = cleanedCharter(sh.noteDesigner)
                         let kanji = cleanedOptionalText(sh.difficulty)
-                        if let nc = sh.noteCounts, nc.total != nil {
+                        if !team, let nc = sh.noteCounts, nc.total != nil {
                             return SongData.RawChart(
                                 charter: charter,
                                 notes: [nc.tap ?? 0, nc.hold ?? 0, nc.slide ?? 0, nc.touch ?? 0, nc.breakCount ?? 0],
                                 kanji: kanji
                             )
-                        } else if let cnChart = matchedCN?.charts[safe: idx] {
-                            return SongData.RawChart(
-                                charter: cnChart.charter,
-                                notes: cnChart.notes,
-                                kanji: kanji ?? cnChart.kanji
-                            )
-                        } else {
-                            return SongData.RawChart(charter: charter, notes: [0, 0, 0, 0, 0], kanji: kanji)
                         }
+                        if (!team || split), let cn = matchedCN, cn.charts.count == sheets.count,
+                           rawGroup.count == zSong.sheets.count, cn.level[safe: idx] == sh.level,
+                           let chart = cn.charts[safe: idx], chart.notes.contains(where: { $0 > 0 }),
+                           chart.kanji == sh.difficulty || chart.kanji.map({ "【\($0)】" }) == sh.difficulty {
+                            return SongData.RawChart(charter: chart.charter, notes: chart.notes, kanji: kanji ?? chart.kanji)
+                        }
+                        let fallback = single && !team && evidence?.type == "utage"
+                            ? evidence?.noteCounts?.completeNotes : nil
+                        return SongData.RawChart(charter: charter, notes: fallback ?? [0, 0, 0, 0, 0], kanji: kanji)
                     }
 
-                    let levels = rawGroup.map { effectiveLevel(of: $0, region: region) }
-                    let dsValues = rawGroup.map { effectiveDS(of: $0, region: region) }
+                    let levels = sheets.map { effectiveLevel(of: $0, region: region) }
+                    let dsValues = sheets.map { effectiveDS(of: $0, region: region) }
 
                     let basic = SongData.BasicInfo(
                         artist: zSong.artist,
@@ -596,7 +746,7 @@ enum ZetarakuCatalogConverter {
                             alias: matchedCN?.alias,
                             comment: cleanedOptionalText(zSong.comment),
                             remoteCoverName: zSong.imageName,
-                            preferRemoteCover: matchedCN == nil ? true : nil,
+                            preferRemoteCover: matchedCN == nil || resolvedId != identity.resolvedId ? true : nil,
                             sortOrder: sortOrder,
                             releaseDate: effectiveReleaseDate
                         )
@@ -739,6 +889,81 @@ enum ZetarakuCatalogConverter {
     }
 
     // MARK: - Utage Base Song Lookup Helpers
+
+    // Separate namespace from all legacy keys. UTF-16 lengths keep arbitrary delimiters unambiguous on both clients.
+    private static func disambiguatedUtageId(_ song: ZetarakuSong) -> String {
+        var parts = [song.songId, song.title, song.artist, song.imageName, song.version]
+        for sheet in song.sheets where sheet.type == "utage" {
+            // Include the source availability, never the currently selected region.
+            parts += [sheet.difficulty, sheet.level, sheet.noteDesigner ?? "",
+                      sheet.regions.jp == true ? "jp" : "", sheet.regions.intl == true ? "intl" : ""]
+            let n = sheet.noteCounts
+            parts += [n?.tap, n?.hold, n?.slide, n?.touch, n?.breakCount, n?.total].map { $0.map(String.init) ?? "" }
+        }
+        return "zeta_utage:" + utageKeyParts(parts)
+    }
+
+    private static func utageKeyParts(_ parts: [String]) -> String {
+        parts.map { "\($0.utf16.count):\($0)" }.joined()
+    }
+
+    private static func utageVariantKey(_ song: ZetarakuSong) -> String {
+        // Canonical IEEE-754 bits avoid locale, decimal formatting and signed-zero differences.
+        func number(_ value: Double?) -> String {
+            guard let value else { return "" }
+            return value == 0 ? "0" : String(value.bitPattern, radix: 16)
+        }
+        var parts = [number(song.bpm), song.releaseDate ?? "", song.comment ?? ""]
+        for sheet in song.sheets where sheet.type == "utage" {
+            let intl = sheet.regionOverrides?.intl
+            parts += [sheet.version ?? "", number(sheet.levelValue), number(sheet.internalLevelValue)]
+            parts += [intl?.version ?? "", intl?.level ?? "", number(intl?.levelValue), number(intl?.internalLevelValue)]
+            let regions = sheet.regions
+            parts += [regions.jp, regions.intl, regions.usa, regions.cn].map { $0.map { $0 ? "1" : "0" } ?? "" }
+        }
+        return utageKeyParts(parts)
+    }
+
+    private static func verifiedUtage(_ raw: DXDataRawSong?, id: Int?, song: ZetarakuSong) -> DXDataRawSheet? {
+        guard let raw, let id, raw.title == song.title, raw.category == "宴会場",
+              !song.artist.isEmpty, raw.artist == song.artist, let image = raw.imageName, !image.isEmpty,
+              (image == song.imageName || image + ".png" == song.imageName),
+              raw.sheets.count == 1, let sheet = raw.sheets.first, sheet.utageID == id,
+              sheet.type == "utage" || sheet.type == "utage2p",
+              let first = song.sheets.first, first.type == "utage", !first.difficulty.isEmpty,
+              !first.level.isEmpty, sheet.difficulty == first.difficulty, sheet.level == first.level
+        else { return nil }
+        return sheet
+    }
+
+    // Only an independently verified record can replace a favorite. A CN pair must pass verifiedPlayers.
+    private static func verifiedUtageFavorite(_ dx: DXDataRawSheet, sheet: ZetarakuSheet, owner: SongData?) -> Bool {
+        guard let notes = dx.noteCounts?.completeNotes,
+              sheet.noteCounts?.total == nil || sheet.noteCounts?.completeNotes == notes else { return false }
+        guard let owner else { return true }
+        guard dx.type == "utage", owner.charts.count == 1, owner.level == [sheet.level],
+              let marker = owner.charts[0].kanji, !marker.isEmpty,
+              marker == sheet.difficulty || "【\(marker)】" == sheet.difficulty else { return false }
+        return owner.charts[0].notes == notes
+    }
+
+    // DXRating utage2p is a team aggregate. It can verify two real players, never supply either one.
+    private static func verifiedPlayers(_ cn: SongData?, dx: DXDataRawSheet?, sheet: ZetarakuSheet) -> Bool {
+        guard let cn, cn.charts.count == 2, cn.level == [sheet.level, sheet.level],
+              let dx, dx.type == "utage2p", dx.utageID == cn.numericId,
+              let team = dx.noteCounts?.completeNotes,
+              sheet.noteCounts?.total == nil || sheet.noteCounts?.completeNotes == team
+        else { return false }
+        for player in cn.charts {
+            guard let marker = player.kanji, !marker.isEmpty,
+                  marker == sheet.difficulty || "【\(marker)】" == sheet.difficulty,
+                  player.notes.count == 5, player.notes.contains(where: { $0 > 0 }),
+                  player.notes.allSatisfy({ $0 >= 0 }) else { return false }
+        }
+        return team.indices.allSatisfy { i in
+            team[i] - cn.charts[0].notes[i] == cn.charts[1].notes[i]
+        }
+    }
 
     private static func resolveUtageBPM(
         zSong: ZetarakuSong,

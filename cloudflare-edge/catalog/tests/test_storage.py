@@ -73,6 +73,31 @@ class Inventory:
             yield {"Contents": rows[start:start + 1000]}
 
 
+def test_direct_public_bucket_only_accepts_immutable_content_addresses_and_manifest():
+    client = Inventory()
+    r2 = Storage(client)
+    content = b'{"v":1}'
+    digest = hashlib.sha256(content).hexdigest()
+    key = OBJECTS + digest + ".json"
+    valid = "application/json"
+    for path, mime, body, expected in (
+        (OBJECTS + "unlisted/source.json", valid, content, None),
+        (OBJECTS + digest + ".txt", "text/plain", content, None),
+        (key, valid, b'{"v":2}', None),
+        (key, "image/png", content, None),
+        (key, valid, content, "replace"),
+        (storage.MANIFEST, valid, content, None),
+    ):
+        with pytest.raises(ValueError):
+            r2.put(PUBLIC, path, body, mime, immutable=True, expected=expected)
+    with pytest.raises(ValueError):
+        r2.put(PUBLIC, storage.MANIFEST, content, "application/octet-stream")
+    assert not client.writes
+    assert r2.put(PUBLIC, key, content, valid, immutable=True) == tag(content)
+    assert r2.put(PUBLIC, key, content, valid, immutable=True) == tag(content)
+    assert client.writes == [(PUBLIC, key)]
+
+
 def test_validation_index_drops_collected_objects_but_preserves_restored_bytes(tmp_path, public):
     client = Inventory()
     store = ObjectStore(tmp_path)
@@ -88,6 +113,27 @@ def test_validation_index_drops_collected_objects_but_preserves_restored_bytes(t
     del client.files[PUBLIC, OBJECTS + object_name(refs[2])]
     assert r2.upload(store, [refs[0]], public) == 0
     assert storage._unpack_validation(client.files[PRIVATE, VALIDATION][0], public).keys() == {object_name(refs[0])}
+
+
+def test_preflight_charges_only_net_validation_growth_before_any_put(tmp_path, public):
+    client = Inventory()
+    store = ObjectStore(tmp_path)
+    refs = [store.put(str(i).encode(), "json") for i in range(82)]
+    r2 = Storage(client)
+    for ref in refs[:40]:
+        seed(client, ref, store.read(ref))
+    with pytest.raises(ValueError, match="Storage budget"):
+        r2.upload(store, refs[:41], public, validation_headroom=1)
+    assert not client.writes
+    assert r2.upload(store, refs[:41], public) == 1
+    assert len(client.files[PRIVATE, VALIDATION][0]) > 512
+    # A full second copy cannot fit, but replacing the old index can.
+    assert r2.upload(store, refs[:42], public, validation_headroom=512) == 1
+    client.writes.clear()
+    assert r2.upload(store, refs[:42], public, validation_headroom=0) == 0
+    with pytest.raises(ValueError, match="Storage budget"):
+        r2.upload(store, refs, public, validation_headroom=0)
+    assert not client.writes
 
 
 def test_paged_inventory_reuses_validations_across_releases_and_rollback(tmp_path, public):

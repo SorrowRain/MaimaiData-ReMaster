@@ -25,15 +25,18 @@ import dev.sorrowrain.starfold.components.AppInsetRow
 import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.services.CatalogAssetStatus
 import dev.sorrowrain.starfold.services.CatalogAssets
+import dev.sorrowrain.starfold.services.CatalogDownloadException
+import dev.sorrowrain.starfold.services.CatalogPolicy
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.SyncDiagnostics
 import dev.sorrowrain.starfold.theme.AppTheme
 import dev.sorrowrain.starfold.views.CatalogResourceActions.Action
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,26 +44,28 @@ import kotlinx.coroutines.withContext
 // Only the inventory reader belongs to the page. A download can outlive several visits.
 internal class CatalogResourceActions {
     enum class Action(val label: String) {
-        UPDATE("缩略图更新"), REPAIR("校验修复"), CLEAR("高清缓存清除")
+        UPDATE("曲绘缩略图更新"), REPAIR("校验修复"), CLEAR("高清缓存清除")
     }
 
     var active by mutableStateOf<Action?>(null)
         private set
     var revision by mutableIntStateOf(0)
         private set
-    private var notice: Pair<Action, Boolean>? = null
+    private var notice: Pair<Action, String?>? = null
 
     suspend fun perform(action: Action, expected: Int, operation: suspend () -> Unit) {
         if (active != null || revision != expected) return
         active = action
+        notice = null
         revision++
         try {
             operation()
-            notice = action to false
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            notice = action to true
+            currentCoroutineContext().ensureActive()
+            notice = action to null
+        } catch (error: Exception) {
+            CatalogPolicy.rethrowIfCancelled(error)
+            currentCoroutineContext().ensureActive()
+            notice = action to ((error as? CatalogDownloadException)?.feedback ?: action.label + "未完成，请重试")
         } finally {
             active = null
             revision++
@@ -68,9 +73,10 @@ internal class CatalogResourceActions {
     }
 
     fun takeNotice(originalBytes: Long): Pair<String, Boolean>? {
-        val (action, error) = notice ?: return null
+        val (action, failure) = notice ?: return null
         notice = null
-        val failed = error || (action == Action.CLEAR && originalBytes > 0)
+        if (failure != null) return failure to true
+        val failed = action == Action.CLEAR && originalBytes > 0
         return (action.label + if (failed) "未完成，请重试" else "完成") to failed
     }
 }
@@ -82,7 +88,8 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
     val context = LocalContext.current
     val app = context.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val region = LocalDataStore.current.serverRegion
+    val store = LocalDataStore.current
+    val region = store.serverRegion
     var status by remember { mutableStateOf<CatalogAssetStatus?>(null) }
     var originalBytes by remember { mutableLongStateOf(0L) }
     var loadedRevision by remember { mutableStateOf<Int?>(null) }
@@ -108,7 +115,7 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
                 originalBytes = current.originalBytes + fallback
                 loadedRevision = revision
                 resourceActions.takeNotice(originalBytes)?.let { (text, failed) -> toast.show(text, isError = failed) }
-                // Confirm idle once: region prefetch may start just after the first inventory.
+                // A background cover download can start just after the first inventory.
                 val idle = !current.busy && active == null
                 if (idle && wasIdle) break
                 wasIdle = idle
@@ -121,15 +128,13 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
         if (!available) return
         actionScope.launch {
             resourceActions.perform(action, revision) {
-                withContext(Dispatchers.IO) {
-                    when (action) {
-                        Action.UPDATE -> CatalogAssets.updateAll()
-                        Action.REPAIR -> CatalogAssets.repair()
-                        Action.CLEAR -> {
-                            CatalogAssets.clearOriginals()
-                            CoverImageManager.clearCache(app)
-                            SyncDiagnostics.record(operation = "action", message = "清除高清原图缓存")
-                        }
+                when (action) {
+                    Action.UPDATE -> store.downloadCatalogResources()
+                    Action.REPAIR -> withContext(Dispatchers.IO) { CatalogAssets.repair() }
+                    Action.CLEAR -> withContext(Dispatchers.IO) {
+                        CatalogAssets.clearOriginals()
+                        CoverImageManager.clearCache(app)
+                        SyncDiagnostics.record(operation = "action", message = "清除高清原图缓存")
                     }
                 }
             }
@@ -147,10 +152,10 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
     } ?: "计算中…"
     AppCard {
         AppInsetGroup {
-            AppInsetRow(title = "全部缩略图", subtitle = thumbnailSummary, trailing = {
+            AppInsetRow(title = "曲绘缩略图", subtitle = thumbnailSummary, trailing = {
                 AppInlineButton(title = if (updating) "更新中" else "检查并下载", isLoading = updating,
                     enabled = available || updating,
-                    modifier = Modifier.semantics { contentDescription = if (updating) "正在更新缩略图" else "检查更新并下载全部缩略图" }
+                    modifier = Modifier.semantics { contentDescription = if (updating) "正在更新曲绘缩略图" else "检查更新并下载曲绘缩略图" }
                 ) { start(Action.UPDATE) }
             })
             AppInsetDivider()

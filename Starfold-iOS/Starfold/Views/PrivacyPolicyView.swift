@@ -20,7 +20,7 @@ struct PrivacyPolicyView: View {
                     VStack(alignment: .leading, spacing: AppTheme.Space.m) {
                         policyBlock("本地数据与凭据", "同步时，本机会按档案保存成绩、游玩次数、玩家资料、游戏内设置和历次变化，具体以各来源返回的内容为准。解绑后保留档案，删除档案会清除这些记录。收藏、推分偏好和区服由本机共用。账号凭据由系统安全存储单独保护。")
                         AppInsetDivider()
-                        policyBlock("公开曲库与图片", "曲库、拟合定数和图片优先从 Starfold Edge 下载。服务异常时，设备可能直接访问落雪、水鱼、GitHub、Zetaraku 或 DXRating 等原始来源。首次使用会自动下载曲绘缩略图，可能使用移动数据。")
+                        policyBlock("公开曲库与图片", "曲库、拟合定数和图片优先从 Starfold Edge 下载。服务异常时，设备可能直接访问落雪、水鱼、GitHub、Zetaraku 或 DXRating 等原始来源。首次使用可选择下载曲库和曲绘缩略图，之后会自动更新。浏览时也会按需加载图片，可能使用移动数据。")
                         AppInsetDivider()
                         policyBlock("个人成绩", "设备直接从已绑定的查分器或对应区服的官方接口获取成绩。向查分器回传成绩时，只发送目标平台所需的成绩数据。应用不会自动上传档案做云备份。")
                         AppInsetDivider()

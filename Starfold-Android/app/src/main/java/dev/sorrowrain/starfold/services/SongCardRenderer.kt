@@ -120,15 +120,19 @@ object SongCardRenderer {
         selectedChartIndex: Int,
         region: MaimaiConstants.ServerRegion,
         fitDiffsByIndex: Map<Int, Double>,
-        preloadedCover: Bitmap? = null
+        preloadedCover: Bitmap? = null,
+        userInitiated: Boolean = true
     ): RenderResult {
         val appContext = context.applicationContext
         val cover = preloadedCover ?: run {
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
+            val started = System.nanoTime()
+            val deadline = started + TimeUnit.SECONDS.toNanos(4)
+            val cdnBudget = CatalogImageBudget(started + TimeUnit.MILLISECONDS.toNanos(1_500L))
             withTimeoutOrNull(4_000L) {
-                withTimeoutOrNull(3_500L) {
-                    CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 0, deadlineNanos = deadline)
-                } ?: CoverImageManager.catalogThumbnail(appContext, song)
+                CoverImageManager.loadCoverBitmap(
+                    appContext, song, targetPx = 0, deadlineNanos = deadline,
+                    retry = if (userInitiated) CatalogAssetRetry() else null, cdnBudget = cdnBudget
+                )
             }
         }
 

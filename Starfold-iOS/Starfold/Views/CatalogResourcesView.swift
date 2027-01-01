@@ -7,18 +7,19 @@ final class CatalogResourceActions {
     static let shared = CatalogResourceActions()
 
     enum Action: String {
-        case update = "缩略图更新"
+        case update = "曲绘缩略图更新"
         case repair = "校验修复"
         case clear = "高清缓存清除"
     }
 
     private(set) var active: Action?
     private(set) var revision = 0
-    private var notice: (action: Action, failed: Bool)?
+    private var notice: (action: Action, failure: String?)?
 
     func perform(_ action: Action, revision expected: Int, operation: () async throws -> Void) async {
         guard active == nil, revision == expected else { return }
         active = action
+        notice = nil
         revision &+= 1
         defer {
             active = nil
@@ -26,16 +27,19 @@ final class CatalogResourceActions {
         }
         do {
             try await operation()
-            notice = (action, false)
+            try Task.checkCancellation()
+            notice = (action, nil)
         } catch {
-            notice = (action, true)
+            guard !Task.isCancelled, !CatalogPolicy.isCancellation(error) else { return }
+            notice = (action, (error as? CatalogDownloadError)?.message ?? action.rawValue + "未完成，请重试")
         }
     }
 
     func takeNotice(originalBytes: Int64) -> (text: String, failed: Bool)? {
         guard let notice else { return nil }
         self.notice = nil
-        let failed = notice.failed || (notice.action == .clear && originalBytes > 0)
+        if let failure = notice.failure { return (failure, true) }
+        let failed = notice.action == .clear && originalBytes > 0
         return (notice.action.rawValue + (failed ? "未完成，请重试" : "完成"), failed)
     }
 }
@@ -78,12 +82,12 @@ struct CatalogResourcesView: View {
         AppCard {
             AppInsetGroup {
                 VStack(spacing: 0) {
-                    AppInsetRow(title: "全部缩略图", subtitle: thumbnailSummary) {
+                    AppInsetRow(title: "曲绘缩略图", subtitle: thumbnailSummary) {
                         AppInlineButton(title: updating ? "更新中" : "检查并下载", isLoading: updating,
                                         isDisabled: !available && !updating) {
                             start(.update)
                         }
-                        .accessibilityLabel(updating ? "正在更新缩略图" : "检查更新并下载全部缩略图")
+                        .accessibilityLabel(updating ? "正在更新曲绘缩略图" : "检查更新并下载曲绘缩略图")
                     }
                     AppInsetDivider()
                     AppInsetRow(title: "本地图片占用", subtitle: sizeText(status.map { $0.thumbnailBytes + originalBytes }),
@@ -125,7 +129,7 @@ struct CatalogResourcesView: View {
                 if let notice = actions.takeNotice(originalBytes: originalBytes) {
                     toast.show(notice.text, isError: notice.failed)
                 }
-                // Confirm idle once: region prefetch may start just after the first inventory.
+                // A background cover download can start just after the first inventory.
                 let idle = !current.busy && actions.active == nil
                 if idle && wasIdle { return }
                 wasIdle = idle
@@ -136,10 +140,10 @@ struct CatalogResourcesView: View {
 
     private func start(_ action: CatalogResourceActions.Action) {
         guard available, let revision = loadedRevision else { return }
-        Task { [actions] in
+        Task { [actions, store] in
             await actions.perform(action, revision: revision) {
                 switch action {
-                case .update: try await CatalogAssets.shared.updateAll()
+                case .update: try await store.downloadCatalogResources()
                 case .repair: try await CatalogAssets.shared.repair()
                 case .clear:
                     await CatalogAssets.shared.clearOriginals()

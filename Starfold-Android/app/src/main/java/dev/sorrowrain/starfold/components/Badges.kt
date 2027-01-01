@@ -490,7 +490,7 @@ fun SongCoverBadgeView(
     borderColor: Color? = null,
     showCornerTypeBadge: Boolean = false,
     modifier: Modifier = Modifier,
-    onAmbientCover: ((Bitmap) -> Unit)? = null
+    onAmbientCover: ((Bitmap?) -> Unit)? = null
 ) {
     val shape = RoundedCornerShape(size.cornerRadius)
     val hero = size == SongCoverSize.Hero

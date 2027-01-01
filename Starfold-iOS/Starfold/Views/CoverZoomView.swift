@@ -2,56 +2,73 @@ import SwiftUI
 
 struct CoverZoomView: View {
     let song: SongData
-
-    @ObservedObject var assetChanges = CatalogAssetChanges.shared
-    @State private var loadedImage: (sources: [CatalogImageSource], image: UIImage)?
-    @State private var isLoading = true
+    // A mapping change can replace the preview, but cannot grant a second manual request.
+    @State private var nextLoadIsUserInitiated = true
 
     var body: some View {
-        let key = CatalogImageRequest(identity: CatalogImageSource.covers(for: song), revision: assetChanges.coverRevision)
+        let request = OriginalCoverRequest(song: song)
+        OriginalCoverPreview(title: song.title, request: request, nextLoadIsUserInitiated: $nextLoadIsUserInitiated)
+            .id(request)
+    }
+}
+
+private struct OriginalCoverPreview: View {
+    let title: String
+    let request: OriginalCoverRequest
+    @Binding var nextLoadIsUserInitiated: Bool
+    @State private var original: UIImage?
+    @State private var failed = false
+
+    var body: some View {
         PhotoPreviewScaffold(
-            title: song.title,
-            image: loadedImage?.sources == key.identity ? loadedImage?.image : nil,
+            title: title,
+            image: original,
             imagePadding: AppTheme.Space.l,
-            accessibilityLabel: "\(song.title) 封面，可双击或双指缩放",
+            accessibilityLabel: "\(title) 封面，可双击或双指缩放",
             shareAccessibilityLabel: "分享封面",
             saveAccessibilityLabel: "保存封面到相册",
-            fileNamePrefix: "\(Bundle.appDisplayName)_Cover_\(song.id)"
+            fileNamePrefix: "\(Bundle.appDisplayName)_Cover_\(request.songID)"
         ) {
-            coverPlaceholder
-        }
-        .task(id: key) {
-            // Retry a missing cover on repair, but keep a valid preview stable while zooming or saving.
-            guard !Task.isCancelled, loadedImage?.sources != key.identity else { return }
-            isLoading = true
-            loadedImage = nil
-            let fetched = await CoverImageCache.shared.loadCover(song: song)
-            guard !Task.isCancelled else { return }
-            loadedImage = fetched.map { (key.identity, $0) }
-            isLoading = false
+            placeholder
         }
     }
 
     @ViewBuilder
-    private var coverPlaceholder: some View {
-        if isLoading {
+    private var placeholder: some View {
+        if failed {
             VStack(spacing: AppTheme.Space.m) {
-                ProgressView()
-                    .tint(.white)
-                Text("正在加载曲绘…")
+                Image(systemName: "exclamationmark.triangle")
+                    .font(AppTheme.Typography.metricHero)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .accessibilityHidden(true)
+                Text("原图加载失败")
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(.white.opacity(0.75))
+                AppInlineButton(title: "重试", icon: "arrow.clockwise", tint: .white) {
+                    nextLoadIsUserInitiated = true
+                    failed = false
+                }
+                .accessibilityLabel("重试加载原图")
             }
         } else {
             VStack(spacing: AppTheme.Space.m) {
-                Image("song_jacket_placeholder")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 220, height: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: AppTheme.Radius.chip, style: .continuous))
-                Text("曲绘加载失败，请检查网络连接")
+                ProgressView()
+                    .tint(.white)
+                Text("正在加载原图…")
                     .font(AppTheme.Typography.caption)
                     .foregroundStyle(.white.opacity(0.75))
+            }
+            .task { @MainActor in
+                guard !Task.isCancelled else { return }
+                let userInitiated = nextLoadIsUserInitiated
+                nextLoadIsUserInitiated = false
+                let image = await CoverImageCache.shared.loadOriginalCover(request, userInitiated: userInitiated)
+                guard !Task.isCancelled else { return }
+                if let image {
+                    original = image
+                } else {
+                    failed = true
+                }
             }
         }
     }

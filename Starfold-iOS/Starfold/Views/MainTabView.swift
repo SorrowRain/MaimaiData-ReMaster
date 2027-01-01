@@ -6,6 +6,14 @@ struct MainTabView: View {
     @State private var updateSheetHeight: CGFloat = 320
 
     var body: some View {
+        if store.catalogSetupPhase == .ready {
+            tabs
+        } else {
+            CatalogSetupView()
+        }
+    }
+
+    private var tabs: some View {
         TabView(selection: $selectedTab) {
             SongListView(selectedTab: selectedTab)
                 .tabItem {
@@ -50,6 +58,38 @@ struct MainTabView: View {
             .presentationDetents([.height(max(240, updateSheetHeight))])
             .presentationDragIndicator(.visible)
             .appSheetContainer()
+        }
+    }
+}
+
+private struct CatalogSetupView: View {
+    @Environment(DataStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showPrompt = false
+
+    var body: some View {
+        VStack(spacing: AppTheme.Space.xl) {
+            AppIconPreview(icon: .levels, size: 72)
+            if store.catalogSetupPhase == .downloading {
+                AppLoadingState(message: "正在下载曲库和曲绘")
+                    .multilineTextAlignment(.center)
+                AppSecondaryButton(title: "后台下载") {
+                    store.continueInBackground()
+                }
+            }
+        }
+        .padding(.horizontal, AppTheme.pagePadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .appTabRootBackground()
+        .tint(AppTheme.accent)
+        .onChange(of: store.catalogSetupPhase == .prompt && scenePhase == .active, initial: true) { _, canPresent in
+            if canPresent { showPrompt = true }
+        }
+        .alert("下载曲库和曲绘？", isPresented: $showPrompt) {
+            Button("开始下载") { store.chooseInitialDownload(true) }
+            Button("稍后", role: .cancel) { store.chooseInitialDownload(false) }
+        } message: {
+            Text("歌曲资料、谱面数据和曲绘缩略图共约 35 MB，之后会自动更新。")
         }
     }
 }

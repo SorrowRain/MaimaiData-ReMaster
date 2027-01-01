@@ -30,11 +30,24 @@ enum Best50Renderer {
     }
 
     private enum PrefetchedAsset: Sendable {
-        case cover(Int, UIImage?)
+        case cover(Int, UIImage?, needsOrigin: Bool)
         case icon(UIImage?)
         case plate(UIImage?)
         case trophy((name: String, color: String)?)
         case deadline
+    }
+
+    /// Only an ordinary first-pass miss can enter the origin queue.
+    static func prefetchCover<Image>(
+        allowLegacyNetwork: Bool, load: () async throws -> Image?
+    ) async -> (image: Image?, needsOrigin: Bool) {
+        do {
+            let image = try await load()
+            try Task.checkCancellation()
+            return (image, image == nil && !allowLegacyNetwork)
+        } catch {
+            return (nil, false)
+        }
     }
 
     static func render(
@@ -51,7 +64,12 @@ enum Best50Renderer {
         let records = b35 + b15
         guard !records.isEmpty, !Task.isCancelled else { return nil }
 
-        let deadline = ContinuousClock.now + .seconds(12)
+        let started = ContinuousClock.now
+        let deadline = started + .seconds(12)
+        let cdnBudget = CatalogImageBudget(deadline: started + .seconds(4))
+        let localBudget = CatalogImageBudget(deadline: started)
+        // All artwork in this render shares one retry per failed catalog resource.
+        let retry = CatalogAssetRetry()
         let coverCounts = records.reduce(into: [Int: Int]()) { $0[$1.songId, default: 0] += 1 }
         var seenIds: Set<Int> = []
         let uniqueIds = records.map(\.songId).filter { seenIds.insert($0).inserted }
@@ -71,13 +89,15 @@ enum Best50Renderer {
             }
             group.addTask {
                 let image = if let id = decoration.positiveIconId {
-                    await CoverImageCache.shared.loadPlayerIcon(iconId: id, coalescing: false)
+                    await CoverImageCache.shared.loadPlayerIcon(iconId: id, coalescing: false, retry: retry,
+                                                               cdnBudget: cdnBudget)
                 } else { nil as UIImage? }
                 return .icon(image)
             }
             group.addTask {
                 let image = if let id = decoration.positiveNameplateId {
-                    await CoverImageCache.shared.loadPlayerPlate(plateId: id, coalescing: false)
+                    await CoverImageCache.shared.loadPlayerPlate(plateId: id, coalescing: false, retry: retry,
+                                                                cdnBudget: cdnBudget)
                 } else { nil as UIImage? }
                 return .plate(image)
             }
@@ -85,12 +105,33 @@ enum Best50Renderer {
             group.addTask { .trophy(await trophyMetadata(id: needsTrophy ? decoration.positiveTrophyId : nil)) }
 
             var waiting = uniqueIds.makeIterator()
+            var misses: [Int] = []
+            var nextMiss = 0
             func enqueueCover() -> Bool {
-                guard !Task.isCancelled, ContinuousClock.now < deadline, let id = waiting.next() else { return false }
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { return false }
+                let id: Int
+                let tryOrigin: Bool
+                if let firstPass = waiting.next() {
+                    id = firstPass
+                    tryOrigin = false
+                } else if nextMiss < misses.count {
+                    // Protect all queued local reads from a stalled legacy origin.
+                    id = misses[nextMiss]
+                    nextMiss += 1
+                    tryOrigin = true
+                } else {
+                    return false
+                }
                 let song = songsById[id]
                 return group.addTaskUnlessCancelled {
-                    guard let song else { return .cover(id, nil) }
-                    return .cover(id, await CoverImageCache.shared.loadCover(song: song, coalescing: false, maxPixelSize: 200))
+                    guard let song else { return .cover(id, nil, needsOrigin: false) }
+                    let result = await prefetchCover(allowLegacyNetwork: tryOrigin) {
+                        try await CoverImageCache.shared.loadCoverChecked(
+                            song: song, coalescing: false, maxPixelSize: 200, retry: retry,
+                            cdnBudget: tryOrigin ? localBudget : cdnBudget, allowLegacyNetwork: tryOrigin
+                        )
+                    }
+                    return .cover(id, result.image, needsOrigin: result.needsOrigin)
                 }
             }
             var pending = 3
@@ -98,10 +139,14 @@ enum Best50Renderer {
             while pending > 0, !Task.isCancelled, let asset = await group.next() {
                 pending -= 1
                 switch asset {
-                case let .cover(id, image):
-                    covers[id] = image
-                    completed += coverCounts[id, default: 0]
-                    await onProgress(completed, records.count)
+                case let .cover(id, image, needsOrigin):
+                    if needsOrigin {
+                        misses.append(id)
+                    } else {
+                        covers[id] = image
+                        completed += coverCounts[id, default: 0]
+                        await onProgress(completed, records.count)
+                    }
                     if enqueueCover() { pending += 1 }
                 case let .icon(image): iconImage = image
                 case let .plate(image): plateImage = image

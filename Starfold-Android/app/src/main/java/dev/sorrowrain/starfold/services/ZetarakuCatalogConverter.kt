@@ -56,7 +56,17 @@ data class ZetarakuNoteCounts(
     val touch: Int? = null,
     @SerialName("break") val breakCount: Int? = null,
     val total: Int? = null
-)
+) {
+    // A partial or inconsistent DXRating row cannot attest a player or team count.
+    val completeNotes: List<Int>?
+        get() {
+            val values = listOfNotNull(tap, hold, slide, touch, breakCount)
+            val expected = total ?: return null
+            return values.takeIf {
+                expected > 0 && it.size == 5 && it.all { n -> n >= 0 } && it.sumOf { n -> n.toLong() } == expected.toLong()
+            }
+        }
+}
 
 @Serializable
 data class ZetarakuRegions(
@@ -94,7 +104,9 @@ data class ZetarakuSheetOverride(
 data class DXDataIdMap(
     val updatedAt: String? = null,
     val idsByKey: Map<String, Int> = emptyMap(),
-    var versionConstantsByKey: Map<String, Map<String, List<Double>>>? = null
+    var versionConstantsByKey: Map<String, Map<String, List<Double>>>? = null,
+    // Only Utage needs the source evidence after restart. Legacy ID-only maps still decode.
+    val utageByTitle: Map<String, List<DXDataRawSong>>? = null
 ) {
     companion object {
         /** Versions kept in `versionConstantsByKey`: enough to cover JP (current + previous) and INTL (current + previous, one version behind JP) with one spare, while bounding the persisted JSON size. */
@@ -104,6 +116,9 @@ data class DXDataIdMap(
             val map = HashMap<String, Int>(raw.songs.size + 256)
             val versionConstants: MutableMap<String, Map<String, List<Double>>> = mutableMapOf()
 
+            val utage = raw.songs.filter { it.category == "宴会場" }
+            val byTitle = utage.groupBy { it.title }
+            val byId = utage.flatMap { it.sheets }.mapNotNull { it.utageId }.groupingBy { it }.eachCount()
             val orderedVersions = raw.versions?.map { it.version } ?: emptyList()
             val versionRank = HashMap<String, Int>(orderedVersions.size)
             orderedVersions.forEachIndexed { idx, name -> versionRank[name] = idx }
@@ -119,10 +134,9 @@ data class DXDataIdMap(
             for (song in raw.songs) {
                 val cnGenre = ZetarakuCatalogConverter.mapCategoryToCNGenre(song.category)
                 if (cnGenre == MaimaiConstants.GENRE_UTAGE) {
-                    val rawId = song.sheets.mapNotNull { it.internalId }.firstOrNull { it > 0 }
-                    if (rawId != null) {
-                        val normalized = if (rawId < 100_000) 100_000 + rawId else rawId
-                        map["utage|${song.title}"] = normalized
+                    val id = song.sheets.singleOrNull()?.utageId
+                    if (byTitle[song.title]?.size == 1 && id != null && byId[id] == 1) {
+                        map["utage|${song.title}"] = id
                     }
                 } else {
                     for (sheet in song.sheets) {
@@ -192,7 +206,8 @@ data class DXDataIdMap(
             return DXDataIdMap(
                 updatedAt = raw.updatedAt,
                 idsByKey = map,
-                versionConstantsByKey = versionConstants.ifEmpty { null }
+                versionConstantsByKey = versionConstants.ifEmpty { null },
+                utageByTitle = byTitle
             )
         }
 
@@ -229,7 +244,9 @@ data class DXDataRawVersion(
 data class DXDataRawSong(
     val category: String,
     val title: String,
-    val sheets: List<DXDataRawSheet> = emptyList()
+    val sheets: List<DXDataRawSheet> = emptyList(),
+    val artist: String? = null,
+    val imageName: String? = null
 )
 
 @Serializable
@@ -240,8 +257,13 @@ data class DXDataRawSheet(
     val internalLevelValue: Double? = null,
     val version: String? = null,
     val multiverInternalLevelValue: Map<String, Double>? = null,
-    val serverOverrides: Map<String, DXDataServerOverride>? = null
-)
+    val serverOverrides: Map<String, DXDataServerOverride>? = null,
+    val level: String? = null,
+    val noteCounts: ZetarakuNoteCounts? = null
+) {
+    val utageId: Int?
+        get() = internalId?.takeIf { it > 0 }?.let { if (it < 100_000) it + 100_000 else it }
+}
 
 @Serializable
 data class DXDataServerOverride(
@@ -356,8 +378,9 @@ object ZetarakuCatalogConverter {
     ): List<SongData> {
         if (catalog == null) return cnSongs
         val utageMetaByTitle = HashMap<String, UtageMeta>()
-        for (zSong in catalog.songs) {
-            if (zSong.category != "宴会場") continue
+        val byTitle = catalog.songs.filter { it.category == "宴会場" }.groupBy { it.title }
+        for (group in byTitle.values) {
+            val zSong = group.singleOrNull() ?: continue
             val trimmedComment = cleanedOptionalText(zSong.comment)
             val kanjis = zSong.sheets
                 .filter { it.type == "utage" }
@@ -407,14 +430,30 @@ object ZetarakuCatalogConverter {
 
         val cnByExactKey = HashMap<CNLookupKey, SongData>(enrichedCN.size)
         val cnShareableAliasesBySong = HashMap<String, List<String>>()
-        val cnUtageByTitle = HashMap<String, SongData>()
+        val cnUtage = enrichedCN.filter { it.isUtage }
+        val cnUtageByTitle = cnUtage.groupBy { it.title }
+        val cnUtageById = cnUtage.groupBy { it.numericId }
+        // Only a sheet visible in at least one overseas projection can claim a numeric ID.
+        // A missing flag is not evidence of availability; the other flag may still be true.
+        val utageIndices = ArrayList<Int>()
+        val sourceIdCounts = HashMap<String, Int>()
+        catalog.songs.forEachIndexed { index, song ->
+            val visible = song.sheets.any {
+                it.type == "utage" && (isSheetAvailable(it, MaimaiConstants.ServerRegion.JP) ||
+                    isSheetAvailable(it, MaimaiConstants.ServerRegion.INTL))
+            }
+            if (visible) utageIndices.add(index)
+            // A retired song can still own a saved legacy favorite, even though it cannot claim a current number.
+            if (visible || song.category == "宴会場") {
+                sourceIdCounts[song.songId] = (sourceIdCounts[song.songId] ?: 0) + 1
+            }
+        }
+        val zUtageByTitle = utageIndices.groupingBy { catalog.songs[it].title }.eachCount()
         val baseBPMByNormalizedTitle = HashMap<String, Int>()
         val baseNumericIdByNormalizedTitle = HashMap<String, Int>()
 
         for (cnSong in enrichedCN) {
-            if (cnSong.isUtage) {
-                cnUtageByTitle[cnSong.title] = cnSong
-            } else {
+            if (!cnSong.isUtage) {
                 val key = CNLookupKey(
                     title = cnSong.title,
                     genre = cnSong.basicInfo.genre,
@@ -504,6 +543,96 @@ object ZetarakuCatalogConverter {
         val regionCurrentVersion: String? = currentIdx?.let { orderedVersions[it] }
         val regionPreviousVersion: String? = currentIdx?.let { if (it > 0) orderedVersions[it - 1] else null }
 
+        class UtageIdentity(
+            val legacyId: String,
+            val resolvedId: String,
+            val matchedCN: SongData?,
+            val evidence: DXDataRawSheet?,
+            val owner: SongData?,
+            val hasTeamEvidence: Boolean
+        )
+
+        // A base-song guess cannot claim another named chart's record or favorite,
+        // even after its overseas row retires. Older maps only have compact keys.
+        val claimedUtageIds = cnUtageById.keys.toMutableSet()
+        val rowsByTitle = dxIdMap?.utageByTitle
+        if (rowsByTitle != null) {
+            for (rows in rowsByTitle.values) for (song in rows) {
+                song.sheets.mapNotNullTo(claimedUtageIds) { it.utageId }
+            }
+        } else if (dxIdMap != null) {
+            for ((key, id) in dxIdMap.idsByKey) if (key.startsWith("utage|")) claimedUtageIds.add(id)
+        }
+        val disputedUtageIds = HashSet<String>()
+        fun resolveUtage(zSong: ZetarakuSong): UtageIdentity {
+            val title = zSong.title
+            val cnRows = cnUtageByTitle[title].orEmpty()
+            val cn = cnRows.singleOrNull()
+            val candidates = dxIdMap?.utageByTitle?.get(title).orEmpty()
+            val dxId = dxIdMap?.idsByKey?.get("utage|$title")
+            val dx = verifiedUtage(candidates.singleOrNull(), dxId, zSong)
+            val owners = (cn?.numericId ?: dxId)?.let { cnUtageById[it] }.orEmpty()
+            // A renamed single can share its record number, never its title or aliases.
+            val ownerConflict = owners.size > 1 || (cn == null && candidates.isNotEmpty() && owners.firstOrNull()?.let {
+                it.basicInfo.artist != zSong.artist || it.charts.size != 1 ||
+                    it.charts.firstOrNull()?.notes != dx?.noteCounts?.completeNotes || dx?.type != "utage"
+            } == true)
+            // A title collision must not reach either the numeric or base-song fallback.
+            val ambiguous = ownerConflict || zSong.category != "宴会場" || zUtageByTitle[title] != 1 ||
+                cnRows.size > 1 ||
+                candidates.size > 1 || (candidates.firstOrNull()?.sheets?.size ?: 1) != 1 ||
+                (candidates.firstOrNull()?.sheets?.firstOrNull()?.utageId != null && dx == null) ||
+                (cn != null && (cn.basicInfo.artist != zSong.artist || (dxId != null && cn.numericId != dxId)))
+            // A rejected match cannot donate its known number to a sibling via the base-song fallback.
+            // The compact DX map may omit duplicate numbers, so retain the raw candidates too.
+            if (ambiguous) {
+                for (row in cnRows) disputedUtageIds.add(row.id)
+                dxId?.let { disputedUtageIds.add(it.toString()) }
+                for (row in candidates) {
+                    for (sheet in row.sheets) {
+                        sheet.utageId?.let { disputedUtageIds.add(it.toString()) }
+                    }
+                }
+            }
+            val matchedCN = cn?.takeUnless { ambiguous }
+            val legacyId = "zeta_utage_${zSong.songId}"
+
+            val resolvedId = if (ambiguous) legacyId else matchedCN?.id
+                ?: dxId?.toString()
+                ?: deriveUtageNumericId(zSong.title, baseNumericIdByNormalizedTitle)?.let { derived ->
+                    if (derived in claimedUtageIds) disputedUtageIds.add(derived.toString())
+                    derived.toString()
+                }
+                ?: legacyId
+
+            // Conflicting identity rules out a join, but cannot turn a team total into player 1.
+            val hasTeamEvidence = (cnRows.any { it.charts.size == 2 } || owners.any { it.charts.size == 2 } ||
+                candidates.any { row -> row.sheets.any { it.type == "utage2p" } })
+            return UtageIdentity(legacyId, resolvedId, matchedCN, dx?.takeUnless { ambiguous },
+                owners.singleOrNull(), hasTeamEvidence)
+        }
+
+        // The snapshot and favorites both use song.id. Resolve all owners before projecting either region.
+        val utageByIndex = utageIndices.associateWith { resolveUtage(catalog.songs[it]) }
+        val utageTargets = utageByIndex.values.groupingBy { it.resolvedId }.eachCount()
+
+        // Refine only reused source keys that still collide on their original, stable fields.
+        val reused = utageIndices.filter {
+            val id = catalog.songs[it].songId
+            id.isBlank() || sourceIdCounts[id] != 1
+        }
+        val fallbackIds = HashMap<Int, String>()
+        for ((key, indices) in reused.groupBy { disambiguatedUtageId(catalog.songs[it]) }) {
+            if (indices.size == 1) {
+                fallbackIds[indices[0]] = key
+                continue
+            }
+            val variants = indices.groupBy { utageVariantKey(catalog.songs[it]) }
+            for ((variant, rows) in variants) {
+                for (index in rows) fallbackIds[index] = if (variants.size == 1) key else "$key#$variant"
+            }
+        }
+
         val output = ArrayList<SongData>(catalog.songs.size + 256)
         val migratedPairs = ArrayList<MigratedIdPair>()
 
@@ -515,7 +644,9 @@ object ZetarakuCatalogConverter {
 
             for ((sheetType, rawGroup) in groups) {
                 if (sheetType == "utage") {
-                    val matchedCN = cnUtageByTitle[zSong.title]
+                    val identity = utageByIndex.getValue(catalogIdx)
+                    val matchedCN = identity.matchedCN
+                    val evidence = identity.evidence
                     val fromVersion = effectiveVersion(rawGroup[0], zSong.version, region)
                     val vRank = versionRank[fromVersion] ?: 0
                     val sortOrder = vRank * 100_000 + catalogIdx * 2
@@ -524,55 +655,57 @@ object ZetarakuCatalogConverter {
                     } else {
                         versionEarliestDate[fromVersion] ?: zSong.releaseDate
                     }
-                    val legacyId = "zeta_utage_${zSong.songId}"
-
-                    val resolvedId = matchedCN?.id
-                        ?: dxIdMap?.idsByKey?.get("utage|${zSong.title}")?.toString()
-                        ?: deriveUtageNumericId(zSong.title, baseNumericIdByNormalizedTitle)?.toString()
-                        ?: legacyId
-
-                    if (matchedCN == null && resolvedId != legacyId) {
-                        migratedPairs += MigratedIdPair(legacyId = legacyId, resolvedId = resolvedId)
+                    val sourceFallback = fallbackIds[catalogIdx]
+                    val resolvedId = if (identity.resolvedId != identity.legacyId &&
+                        utageTargets[identity.resolvedId] == 1 && identity.resolvedId !in disputedUtageIds) {
+                        identity.resolvedId
+                    } else {
+                        sourceFallback ?: identity.legacyId
                     }
 
                     val resolvedBPM = resolveUtageBPM(zSong, matchedCN, baseBPMByNormalizedTitle)
 
-                    val charts = rawGroup.mapIndexed { idx, sh ->
+                    val single = zSong.sheets.size == 1
+                    val split = single && verifiedPlayers(matchedCN, evidence, rawGroup[0])
+                    val sheets = if (split) listOf(rawGroup[0], rawGroup[0]) else rawGroup
+                    // A second regional row alone is not evidence of per-player counts.
+                    // Never mix a team aggregate with a single side from another source.
+                    val explicitSides = rawGroup.size == 2 && matchedCN?.charts?.size == 2 &&
+                        rawGroup.indices.all { rawGroup[it].noteCounts?.completeNotes == matchedCN.charts[it].notes }
+                    val team = identity.hasTeamEvidence && !explicitSides
+                    if (single && sourceFallback == null &&
+                        evidence != null && resolvedId == evidence.utageId?.toString() &&
+                        (split || verifiedUtageFavorite(evidence, rawGroup[0], identity.owner))) {
+                        migratedPairs += MigratedIdPair(identity.legacyId, resolvedId)
+                    }
+                    val charts = sheets.mapIndexed { idx, sh ->
                         val charter = cleanedCharter(sh.noteDesigner)
                         val kanji = cleanedOptionalText(sh.difficulty)
                         val nc = sh.noteCounts
-                        if (nc != null && nc.total != null) {
+                        val chart = matchedCN?.charts?.getOrNull(idx)
+                        if (!team && nc?.total != null) {
                             SongData.RawChart(
                                 charter = charter,
                                 notes = listOf(
-                                    nc.tap ?: 0,
-                                    nc.hold ?: 0,
-                                    nc.slide ?: 0,
-                                    nc.touch ?: 0,
-                                    nc.breakCount ?: 0
+                                    nc.tap ?: 0, nc.hold ?: 0, nc.slide ?: 0, nc.touch ?: 0, nc.breakCount ?: 0
                                 ),
                                 kanji = kanji
                             )
+                        } else if ((!team || split) && matchedCN != null && matchedCN.charts.size == sheets.size &&
+                            rawGroup.size == zSong.sheets.size && matchedCN.level.getOrNull(idx) == sh.level &&
+                            chart != null && chart.notes.any { it > 0 } &&
+                            (chart.kanji == sh.difficulty || chart.kanji?.let { "【$it】" } == sh.difficulty)) {
+                            SongData.RawChart(charter = chart.charter, notes = chart.notes, kanji = kanji ?: chart.kanji)
                         } else {
-                            val cnChart = matchedCN?.charts?.getOrNull(idx)
-                            if (cnChart != null) {
-                                SongData.RawChart(
-                                    charter = cnChart.charter,
-                                    notes = cnChart.notes,
-                                    kanji = kanji ?: cnChart.kanji
-                                )
-                            } else {
-                                SongData.RawChart(
-                                    charter = charter,
-                                    notes = listOf(0, 0, 0, 0, 0),
-                                    kanji = kanji
-                                )
-                            }
+                            val fallback = if (single && !team && evidence?.type == "utage") {
+                                evidence.noteCounts?.completeNotes
+                            } else null
+                            SongData.RawChart(charter = charter, notes = fallback ?: listOf(0, 0, 0, 0, 0), kanji = kanji)
                         }
                     }
 
-                    val levels = rawGroup.map { effectiveLevel(it, region) }
-                    val dsValues = rawGroup.map { effectiveDS(it, region) }
+                    val levels = sheets.map { effectiveLevel(it, region) }
+                    val dsValues = sheets.map { effectiveDS(it, region) }
 
                     val basic = SongData.BasicInfo(
                         artist = zSong.artist,
@@ -596,7 +729,7 @@ object ZetarakuCatalogConverter {
                         alias = matchedCN?.alias,
                         comment = cleanedOptionalText(zSong.comment),
                         remoteCoverName = zSong.imageName,
-                        preferRemoteCover = if (matchedCN == null) true else null,
+                        preferRemoteCover = if (matchedCN == null || resolvedId != identity.resolvedId) true else null,
                         sortOrder = sortOrder,
                         releaseDate = effectiveReleaseDate
                     )
@@ -729,6 +862,81 @@ object ZetarakuCatalogConverter {
             releaseDate = releaseDate,
             isDisabled = null
         )
+    }
+
+    // Separate namespace from all legacy keys. UTF-16 lengths keep arbitrary delimiters unambiguous on both clients.
+    private fun disambiguatedUtageId(song: ZetarakuSong): String {
+        val parts = mutableListOf(song.songId, song.title, song.artist, song.imageName, song.version)
+        for (sheet in song.sheets) {
+            if (sheet.type != "utage") continue
+            // Include the source availability, never the currently selected region.
+            parts += listOf(sheet.difficulty, sheet.level, sheet.noteDesigner.orEmpty(),
+                if (sheet.regions.jp == true) "jp" else "", if (sheet.regions.intl == true) "intl" else "")
+            val n = sheet.noteCounts
+            parts += listOf(n?.tap, n?.hold, n?.slide, n?.touch, n?.breakCount, n?.total).map { it?.toString().orEmpty() }
+        }
+        return "zeta_utage:" + utageKeyParts(parts)
+    }
+
+    private fun utageKeyParts(parts: List<String>) = parts.joinToString("") { "${it.length}:$it" }
+
+    private fun utageVariantKey(song: ZetarakuSong): String {
+        // Canonical IEEE-754 bits avoid locale, decimal formatting and signed-zero differences.
+        fun number(value: Double?): String = when (value) {
+            null -> ""
+            else -> if (value == 0.0) "0" else value.toBits().toULong().toString(16)
+        }
+        val parts = mutableListOf(number(song.bpm), song.releaseDate.orEmpty(), song.comment.orEmpty())
+        for (sheet in song.sheets) {
+            if (sheet.type != "utage") continue
+            val intl = sheet.regionOverrides?.intl
+            parts += listOf(sheet.version.orEmpty(), number(sheet.levelValue), number(sheet.internalLevelValue))
+            parts += listOf(intl?.version.orEmpty(), intl?.level.orEmpty(), number(intl?.levelValue), number(intl?.internalLevelValue))
+            val regions = sheet.regions
+            parts += listOf(regions.jp, regions.intl, regions.usa, regions.cn).map { flag ->
+                flag?.let { if (it) "1" else "0" }.orEmpty()
+            }
+        }
+        return utageKeyParts(parts)
+    }
+
+    private fun verifiedUtage(raw: DXDataRawSong?, id: Int?, song: ZetarakuSong): DXDataRawSheet? {
+        if (raw == null || id == null || raw.title != song.title || raw.category != "宴会場" ||
+            song.artist.isEmpty() || raw.artist != song.artist) return null
+        val image = raw.imageName ?: return null
+        if (image.isEmpty() || (image != song.imageName && "$image.png" != song.imageName)) return null
+        val sheet = raw.sheets.singleOrNull() ?: return null
+        val first = song.sheets.firstOrNull() ?: return null
+        return sheet.takeIf {
+            it.utageId == id && (it.type == "utage" || it.type == "utage2p") &&
+                first.type == "utage" && first.difficulty.isNotEmpty() && first.level.isNotEmpty() &&
+                it.difficulty == first.difficulty && it.level == first.level
+        }
+    }
+
+    // Only an independently verified record can replace a favorite. A CN pair must pass verifiedPlayers.
+    private fun verifiedUtageFavorite(dx: DXDataRawSheet, sheet: ZetarakuSheet, owner: SongData?): Boolean {
+        val notes = dx.noteCounts?.completeNotes ?: return false
+        if (sheet.noteCounts?.total != null && sheet.noteCounts.completeNotes != notes) return false
+        if (owner == null) return true
+        val chart = owner.charts.singleOrNull() ?: return false
+        val marker = chart.kanji ?: return false
+        return dx.type == "utage" && owner.level == listOf(sheet.level) && marker.isNotEmpty() &&
+            (marker == sheet.difficulty || "【$marker】" == sheet.difficulty) && chart.notes == notes
+    }
+
+    // DXRating utage2p is a team aggregate. It can verify two real players, never supply either one.
+    private fun verifiedPlayers(cn: SongData?, dx: DXDataRawSheet?, sheet: ZetarakuSheet): Boolean {
+        if (cn == null || cn.charts.size != 2 || cn.level != listOf(sheet.level, sheet.level) ||
+            dx == null || dx.type != "utage2p" || dx.utageId != cn.numericId) return false
+        val team = dx.noteCounts?.completeNotes ?: return false
+        if (sheet.noteCounts?.total != null && sheet.noteCounts.completeNotes != team) return false
+        for (player in cn.charts) {
+            val marker = player.kanji ?: return false
+            if (marker.isEmpty() || (marker != sheet.difficulty && "【$marker】" != sheet.difficulty) ||
+                player.notes.size != 5 || player.notes.none { it > 0 } || player.notes.any { it < 0 }) return false
+        }
+        return team.indices.all { i -> team[i] - cn.charts[0].notes[i] == cn.charts[1].notes[i] }
     }
 
     private fun resolveUtageBPM(

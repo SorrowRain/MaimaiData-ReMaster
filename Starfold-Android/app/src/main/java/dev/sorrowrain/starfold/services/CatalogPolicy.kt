@@ -5,11 +5,21 @@ import dev.sorrowrain.starfold.models.ChartStatsResponse
 import dev.sorrowrain.starfold.models.LXNSAliasListResponse
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.SongData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import java.io.IOException
 
 /** Use converted row counts, since one source song can yield multiple charts. */
 internal object CatalogPolicy {
+    // OkHttp can report cancellation before the parent coroutine is marked cancelled.
+    fun rethrowIfCancelled(error: Throwable) {
+        if (error is CancellationException) throw error
+        if (error is IOException && error.message == "Canceled") {
+            throw CancellationException("Canceled").also { it.initCause(error) }
+        }
+    }
+
     // A page may stop waiting between writing the cache and publishing its in-memory snapshot.
     suspend fun runRefresh(storeScope: CoroutineScope, refresh: suspend () -> Unit) =
         storeScope.async { refresh() }.await()

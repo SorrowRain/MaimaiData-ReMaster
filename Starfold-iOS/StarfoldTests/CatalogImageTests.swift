@@ -34,7 +34,7 @@ final class CatalogImageTests: XCTestCase {
             XCTAssertEqual(sources, [.init(kind: "overseas", id: name)])
             XCTAssertEqual(track.coverCandidateURLs.map(\.lastPathComponent), [name])
             let image = await CatalogImageSource.resolve(
-                sources, original: true,
+                sources, quality: .preferOriginal,
                 fetch: { source, _ in source.kind == "jacket" ? "unrelated local cover" : nil },
                 legacy: { nil }
             )
@@ -45,9 +45,57 @@ final class CatalogImageTests: XCTestCase {
         XCTAssertTrue(missing.coverCandidateURLs.isEmpty)
     }
 
-    func testSameManifestRepairInvalidatesVisibleRequest() {
-        XCTAssertNotEqual(CatalogImageRequest(identity: [jacket], revision: 1),
-                          CatalogImageRequest(identity: [jacket], revision: 2))
+    func testRevisionRefreshKeepsCurrentArtworkOnlyForTheSameCoverIdentity() {
+        let track = song(id: "10008")
+        func identity(_ song: SongData, region: MaimaiConstants.ServerRegion = .cn,
+                      original: Bool = false) -> CoverDisplayIdentity {
+            CoverDisplayIdentity(artwork: OriginalCoverRequest(song: song), region: region, original: original)
+        }
+        let old = CatalogImageRequest(identity: identity(track), revision: 1)
+        let refresh = CatalogImageRequest(identity: identity(track), revision: 2)
+        XCTAssertNotEqual(old, refresh)
+        XCTAssertEqual(old.identity, refresh.identity)
+        XCTAssertNotEqual(old.identity, identity(song(id: "8")))
+        XCTAssertNotEqual(old.identity, identity(song(id: "10008", remote: "other.webp")))
+        XCTAssertNotEqual(old.identity, identity(song(id: "10008", preferRemote: true)))
+        XCTAssertNotEqual(old.identity, identity(track, region: .jp))
+        XCTAssertNotEqual(old.identity, identity(track, original: true))
+    }
+
+    func testArtworkSelectionForwardsTheRenderRetryOnlyWhenProvided() async throws {
+        let track = song(id: "10008")
+        let retry = CatalogAssetRetry()
+        for bounded in [false, true] {
+            let selected = try await CatalogImageSource.requestedArtwork(
+                for: track, deadlineBound: bounded, retry: retry
+            ) { file, id, received in
+                XCTAssertEqual(file, "alt.v2.webp")
+                XCTAssertEqual(id, "8")
+                XCTAssertNotNil(received)
+                return true
+            }
+            XCTAssertEqual(selected?.preferRemoteCover, true)
+            let automatic = try await CatalogImageSource.requestedArtwork(for: track, deadlineBound: bounded) { _, _, received in
+                XCTAssertNil(received)
+                return false
+            }
+            XCTAssertEqual(automatic?.domesticJacketId, 8)
+        }
+    }
+
+    func testTransportCancellationStopsArtworkSelection() async {
+        let track = song(id: "10008")
+        for bounded in [false, true] {
+            do {
+                _ = try await CatalogImageSource.requestedArtwork(for: track, deadlineBound: bounded) { _, _, _ in
+                    throw URLError(.cancelled)
+                }
+                XCTFail("A cancelled lookup must not select a different region")
+            } catch {
+                XCTAssertTrue(CatalogPolicy.isCancellation(error))
+            }
+            XCTAssertFalse(Task.isCancelled)
+        }
     }
 
     func testClearRejectsLateLegacyWriteAndLimitsDiskUsage() throws {
@@ -103,6 +151,26 @@ final class CatalogImageTests: XCTestCase {
         XCTAssertNil(cleared)
     }
 
+    func testLegacyCancellationStopsBeforeTheSecondOriginButOfflineFailureCanAdvance() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = LegacyImageStorage(directory: directory)
+        let first = try XCTUnwrap(URL(string: "https://one.example/8.png"))
+        let second = try XCTUnwrap(URL(string: "https://two.example/8.png"))
+        let plan = LegacyImagePlan(source: jacket, urls: [first, second])
+        for code in [URLError.Code.cancelled, .notConnectedToInternet] {
+            var requests: [URL] = []
+            let image = await plan.resolve(storage: store, generation: store.generation, decode: { $0 }) { url in
+                requests.append(url)
+                if url == first { throw URLError(code) }
+                return Data([8])
+            }
+            XCTAssertEqual(requests, code == .cancelled ? [first] : [first, second])
+            XCTAssertEqual(image, code == .cancelled ? nil : Data([8]))
+            XCTAssertFalse(Task.isCancelled)
+        }
+    }
+
     func testLegacyCompatibilityRequiresExactOverseasIdentity() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -145,7 +213,7 @@ final class CatalogImageTests: XCTestCase {
     func testThumbnailMissTriesNextCatalogSourceBeforeLegacy() async {
         var requests: [String] = []
         let result = await CatalogImageSource.resolve(
-            [jacket, overseas], original: false,
+            [jacket, overseas], quality: .thumbnail,
             fetch: { source, full -> String? in
                 XCTAssertFalse(full)
                 requests.append(source.kind)
@@ -160,7 +228,7 @@ final class CatalogImageTests: XCTestCase {
     func testDetailPublishesPreviewBeforeUpgrade() async {
         var events: [String] = []
         let result = await CatalogImageSource.resolve(
-            [jacket], original: true, preview: { events.append("show " + $0) },
+            [jacket], quality: .preferOriginal, preview: { events.append("show " + $0) },
             fetch: { _, full in
                 let image = full ? "original" : "thumb"
                 events.append(image)
@@ -172,9 +240,122 @@ final class CatalogImageTests: XCTestCase {
         XCTAssertEqual(result, "original")
     }
 
+    func testDetailRefreshKeepsOriginalAndBackgroundUntilAReplacementIsReady() async {
+        let identity = CoverDisplayIdentity(artwork: OriginalCoverRequest(song: song(id: "10008")),
+                                            region: .cn, original: true)
+        var display = CoverDisplayState<String>()
+        var backgrounds: [String?] = []
+        let update = { (image: String) in backgrounds.append(image) }
+        let sources = [jacket, overseas]
+        XCTAssertEqual(display.select(identity, sources: sources) { backgrounds.append(nil) }, .preferOriginal)
+        display.show("thumb", original: false, updateBackground: update)
+        display.show("old", original: true, updateBackground: update)
+        var requests: [CatalogImageSource] = []
+        for response in [nil, "replacement"] {
+            let quality = display.select(identity, sources: sources) { backgrounds.append(nil) }
+            XCTAssertEqual(quality, .refreshOriginal)
+            let next = await CatalogImageSource.resolve(
+                sources, quality: quality,
+                preview: { _ in XCTFail("A preview would overwrite the visible original") },
+                fetch: { source, full -> String? in
+                    XCTAssertTrue(full)
+                    requests.append(source)
+                    return response
+                },
+                legacy: { XCTFail("Keep the visible cover"); return nil }
+            )
+            display.show(next, original: true, updateBackground: update)
+            display.show("late thumbnail", original: false, updateBackground: update)
+            XCTAssertEqual(display.image, response ?? "old")
+        }
+        XCTAssertEqual(requests, [jacket, jacket])
+        XCTAssertEqual(backgrounds, ["thumb", "old", "replacement"])
+
+        XCTAssertEqual(display.select(identity, sources: [overseas]) { backgrounds.append(nil) }, .preferOriginal)
+        XCTAssertNil(display.image)
+        XCTAssertEqual(backgrounds, ["thumb", "old", "replacement", nil])
+        display.show("new thumb", original: false, updateBackground: update)
+        XCTAssertEqual(display.select(identity, sources: [overseas]) { XCTFail("Same artwork") }, .preferOriginal)
+        XCTAssertEqual(display.image, "new thumb")
+    }
+
+    func testDetailPreviewIsNotReportedAsAnOriginalWhenUpgradeFails() async {
+        var shown: [String] = []
+        let result = await CatalogImageSource.resolve(
+            [jacket, overseas], quality: .preferOriginal, preview: { shown.append($0) },
+            fetch: { source, full -> String? in
+                XCTAssertEqual(source, self.jacket)
+                return full ? nil : "thumb"
+            },
+            legacy: { XCTFail("A matching preview is already visible"); return nil }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(shown, ["thumb"])
+    }
+
+    func testZoomTracksOnlySongAndArtworkMapping() {
+        let request = OriginalCoverRequest(song: song(id: "10008"))
+        var updated = song(id: "10008")
+        updated.alias = ["New alias"]
+        XCTAssertEqual(request, OriginalCoverRequest(song: updated))
+        XCTAssertNotEqual(request, OriginalCoverRequest(song: song(id: "8")))
+        XCTAssertNotEqual(request, OriginalCoverRequest(song: song(id: "10008", remote: "other.webp")))
+        XCTAssertNotEqual(request, OriginalCoverRequest(song: song(id: "10008", preferRemote: true)))
+    }
+
+    func testZoomAsksForOneOriginalAndForwardsOnlyTheRequestedRetryIntent() async {
+        let request = OriginalCoverRequest(song: song(id: "10008"))
+        let attempts: [(Bool, Data?)] = [(true, nil), (false, nil), (true, Data([8]))]
+        var intents: [Bool] = []
+        for (manual, expected) in attempts {
+            let result = await request.read(userInitiated: manual) { id, filename, userInitiated in
+                XCTAssertEqual(id, self.jacket.id)
+                XCTAssertEqual(filename, self.overseas.id)
+                intents.append(userInitiated)
+                return expected
+            }
+            XCTAssertEqual(result?.data, expected)
+        }
+        XCTAssertEqual(intents, [true, false, true])
+    }
+
+    func testZoomPreservesDomesticAndOverseasOnlyArtwork() async {
+        let domestic = OriginalCoverRequest(song: song(id: "10008", remote: ""))
+        let remote = OriginalCoverRequest(song: song(id: "12025", preferRemote: true))
+        let unsafe = OriginalCoverRequest(song: song(id: "jp-only", remote: "../other.png"))
+        let cn = await domestic.read(userInitiated: true) { id, filename, _ in
+            XCTAssertEqual(id, self.jacket.id)
+            XCTAssertNil(filename)
+            return Data([1])
+        }
+        let jp = await remote.read(userInitiated: true) { id, filename, _ in
+            XCTAssertNil(id)
+            XCTAssertEqual(filename, self.overseas.id)
+            return Data([2])
+        }
+        let missing = await unsafe.read(userInitiated: true) { _, _, _ in
+            XCTFail("An empty source list must not access the network")
+            return nil
+        }
+        XCTAssertEqual(cn?.source, jacket)
+        XCTAssertEqual(jp?.source, overseas)
+        XCTAssertNil(missing)
+    }
+
+    func testZoomDiscardsOriginalAfterDismissal() async {
+        let request = OriginalCoverRequest(song: song(id: "jp-only"))
+        let image = await Task {
+            await request.read(userInitiated: true) { _, _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+                return Data([8])
+            }
+        }.value
+        XCTAssertNil(image)
+    }
+
     func testOriginalHitSkipsPreviewAndOtherSources() async {
         let result = await CatalogImageSource.resolve(
-            [jacket, overseas], original: true,
+            [jacket, overseas], quality: .preferOriginal,
             fetch: { source, full in
                 XCTAssertEqual(source.kind, "jacket")
                 XCTAssertTrue(full)
@@ -188,7 +369,7 @@ final class CatalogImageTests: XCTestCase {
     func testExportPrefersSameArtworkOfflineAndOnlyThenUsesLegacy() async {
         var variants: [Bool] = []
         let result = await CatalogImageSource.resolve(
-            CatalogImageSource.covers(for: song(id: "12025", preferRemote: true)), original: true,
+            CatalogImageSource.covers(for: song(id: "12025", preferRemote: true)), quality: .preferOriginal,
             fetch: { source, full -> String? in
                 XCTAssertEqual(source.kind, "overseas")
                 variants.append(full)
@@ -199,16 +380,81 @@ final class CatalogImageTests: XCTestCase {
         XCTAssertEqual(variants, [true, false])
         XCTAssertEqual(result, "thumb")
         let fallback = await CatalogImageSource.resolve(
-            [jacket], original: true, fetch: { _, _ in nil }, legacy: { "legacy" }
+            [jacket], quality: .preferOriginal, fetch: { _, _ in nil }, legacy: { "legacy" }
         )
         XCTAssertEqual(fallback, "legacy")
+    }
+
+    func testSharedExportDeadlinePreservesLocalFallbacksAndSkipsQueuedCDNReads() async throws {
+        let budget = CatalogImageBudget(deadline: ContinuousClock.now + .milliseconds(50))
+        let image = try await budget.resolve(catalog: {
+            do {
+                try await Task.sleep(for: .seconds(2))
+                return "late original"
+            } catch {
+                return nil
+            }
+        }, fallback: {
+            await CatalogImageSource.resolve(
+                [overseas], quality: .preferOriginal,
+                fetch: { _, original in original ? nil : "cached thumbnail" },
+                legacy: { XCTFail("The local thumbnail should win"); return nil }
+            )
+        })
+        XCTAssertEqual(image, "cached thumbnail")
+        let queued = try await budget.resolve(catalog: {
+            XCTFail("A queued image must keep the same CDN deadline")
+            return nil
+        }, fallback: {
+            await CatalogImageSource.resolve(
+                [overseas], quality: .thumbnail, fetch: { _, _ in nil }, legacy: { "cached legacy artwork" }
+            )
+        })
+        XCTAssertEqual(queued, "cached legacy artwork")
+    }
+
+    func testCancelledTransportStopsOnlyThatCoverAndSkipsTheOriginQueue() async {
+        let budget = CatalogImageBudget(deadline: .now + .seconds(30))
+        let sources = [jacket, overseas]
+        for quality in [CatalogImageSource.Quality.thumbnail, .preferOriginal] {
+            let cancelled = await Best50Renderer.prefetchCover(allowLegacyNetwork: false) {
+                try await budget.resolve(catalog: {
+                    try await CatalogImageSource.resolve(sources, quality: quality, fetch: { source, full -> String? in
+                        XCTAssertEqual(source, sources[0])
+                        XCTAssertEqual(full, quality == .preferOriginal)
+                        throw CancellationError()
+                    }, legacy: { XCTFail("Unexpected origin request"); return nil })
+                }, fallback: { XCTFail("Cancellation is not a deadline"); return nil })
+            }
+            XCTAssertNil(cancelled.image)
+            XCTAssertFalse(cancelled.needsOrigin)
+            XCTAssertFalse(Task.isCancelled)
+        }
+        let missing = await Best50Renderer.prefetchCover(allowLegacyNetwork: false) { nil as String? }
+        XCTAssertTrue(missing.needsOrigin)
+        let sibling = await Best50Renderer.prefetchCover(allowLegacyNetwork: false) {
+            try await budget.resolve(catalog: { "another cover" }, fallback: { nil })
+        }
+        XCTAssertEqual(sibling.image, "another cover")
+        XCTAssertFalse(sibling.needsOrigin)
+    }
+
+    func testCancelledRenderDiscardsLateCoverWithoutRequeueing() async {
+        let result = await Task {
+            await Best50Renderer.prefetchCover(allowLegacyNetwork: false) {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return "late"
+            }
+        }.value
+        XCTAssertNil(result.image)
+        XCTAssertFalse(result.needsOrigin)
     }
 
     func testCancellationDiscardsLateImageAndStopsFallback() async {
         let source = jacket
         let result = await Task {
             await CatalogImageSource.resolve(
-                [source], original: true,
+                [source], quality: .preferOriginal,
                 preview: { _ in XCTFail("Unexpected preview") },
                 fetch: { _, full in
                     XCTAssertFalse(full)

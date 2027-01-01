@@ -14,9 +14,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from PIL import Image
 
-from starfold_catalog import feeds, publish, release, resources
+from starfold_catalog import checks, feeds, media, publish, release, resources, snapshot, stage
 from starfold_catalog.objects import MANIFEST, OBJECTS, ObjectStore, as_json, object_name
-from starfold_catalog.storage import PRIVATE, PUBLIC, Storage
+from starfold_catalog.storage import PRIVATE, PUBLIC, VALIDATION, Storage
 from test_canonical import sample
 
 
@@ -317,6 +317,36 @@ def test_failed_source_cannot_look_fresh_when_others_advance(world):
     assert report["version"] == times["aliases"] > times["stats"] == times["songs"] == original
 
 
+def test_late_failure_after_staging_still_publishes_healthy_feeds(world, monkeypatch):
+    world.run(bootstrap=True)
+    old = world.head()
+    public = world.key.public_key()
+    work = world.root / "stage"
+    status = world.input / "fetch-status.json"
+    status.write_bytes(as_json({"zetaraku": True}))
+    new = "b" * 64 + ".png"
+    world.feeds["zetaraku"]["songs"].append({"imageName": new})
+    (world.input / "zetaraku.json").write_bytes(as_json(world.feeds["zetaraku"]))
+    art = next((world.extra / "overseas").glob("*.png")).read_bytes()
+    monkeypatch.setattr(feeds, "download", lambda *_: (world.r2.require(PUBLIC, MANIFEST), None))
+    monkeypatch.setattr(checks, "fetch_object", lambda ref, *, base: world.r2.read_object(ref))
+    monkeypatch.setattr(resources, "remote_image", lambda kind, key, store: media.encode(kind, art, store))
+    stage.prepare(public, work, world.input, None)
+    assert new in json.loads((work / "prepared.json").read_bytes())["additions"]["overseas"]
+
+    world.now += 90
+    status.write_bytes(as_json({"zetaraku": True, "dxrating": False, "aliases": True}))
+    (world.input / "fetch-started.json").write_bytes(as_json({"zetaraku": world.now, "aliases": world.now}))
+    (world.input / "aliases.json").write_bytes(as_json({"aliases": [{"song_id": 1422, "aliases": ["new"]}]}))
+    result = publish.run(world.r2, public, ObjectStore(work / "public"), world.input, prepared=True)
+    assert result["action"] == "published" and result["unavailable"] == ["dxrating"]
+    assert result["changedFeeds"] == ["aliases"]
+    current = world.head().payload
+    assert current["resources"] == old.payload["resources"]
+    assert current["verifiedAt"]["zetaraku"] == current["verifiedAt"]["dxrating"] == old.version
+    assert current["verifiedAt"]["aliases"] == world.now
+
+
 def test_retention_keeps_live_references_raw_history_and_unrelated_data(world, monkeypatch):
     from datetime import UTC, datetime
     from starfold_catalog import retention
@@ -403,8 +433,25 @@ def test_unchanged_release_reserves_space_for_observations_and_receipts(world, m
     assert before == world.r2.client.files
 
 
+def test_index_rebuild_and_clock_observation_share_one_budget(world, monkeypatch):
+    source = world.input / "dxrating.json"
+    data = world.feeds["dxrating"]
+    source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T16:00:00.000Z"}))
+    world.run(bootstrap=True)
+    del world.r2.client.files[PRIVATE, VALIDATION]
+    before = dict(world.r2.client.files)
+    source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T18:00:00.000Z"}))
+    with monkeypatch.context() as patch:
+        limit = sum(len(data) for data, _ in before.values()) + snapshot.MAX_OBSERVATION_BYTES
+        patch.setattr(publish, "RECOVERY_BUDGET", limit)
+        with pytest.raises(ValueError, match="Storage budget.*validation index"):
+            world.run()
+    assert world.r2.client.files == before
+    assert world.run()["clockOnly"] == ["dxrating"]
+    assert (PRIVATE, VALIDATION) in world.r2.client.files
+
+
 def test_only_a_clock_change_reuses_public_data_but_archives_the_exact_response(world):
-    from starfold_catalog import snapshot
     source = world.input / "dxrating.json"
     data = world.feeds["dxrating"]
     source.write_bytes(as_json({**data, "updatedAt": "2026-12-31T16:00:00.000Z"}))

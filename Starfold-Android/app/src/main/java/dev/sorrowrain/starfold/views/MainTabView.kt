@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold.views
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -76,10 +78,17 @@ import androidx.navigation.toRoute
 import dev.sorrowrain.starfold.bridges.ExternalLinkLauncher
 import dev.sorrowrain.starfold.components.AppCapsuleLabel
 import dev.sorrowrain.starfold.components.AppCard
+import dev.sorrowrain.starfold.components.AppConfirmDialog
+import dev.sorrowrain.starfold.components.AppIconPreview
 import dev.sorrowrain.starfold.components.AppInsetDivider
+import dev.sorrowrain.starfold.components.AppLoadingState
 import dev.sorrowrain.starfold.components.AppPrimaryButton
+import dev.sorrowrain.starfold.components.AppSecondaryButton
+import dev.sorrowrain.starfold.components.AppTabRootBackground
 import dev.sorrowrain.starfold.components.CapsuleStyle
 import dev.sorrowrain.starfold.models.AppReleaseInfo
+import dev.sorrowrain.starfold.services.AppIconChoice
+import dev.sorrowrain.starfold.services.CatalogSetupPhase
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.theme.AppSurfaceLevel
 import dev.sorrowrain.starfold.theme.AppTheme
@@ -290,6 +299,12 @@ private inline fun <reified T : Any> NavGraphBuilder.rootTab(
 @Composable
 fun MainTabView() {
     val store = LocalDataStore.current
+    val phase = store.catalogSetupPhase
+    if (phase != CatalogSetupPhase.READY) {
+        CatalogSetupView(phase)
+        return
+    }
+
     val context = LocalContext.current
     val navController = rememberNavController()
     val detailController = rememberNavController()
@@ -493,6 +508,35 @@ fun MainTabView() {
             },
             onIgnore = { store.ignoreAppUpdate(pendingRelease) },
             onDismiss = { store.availableAppUpdate = null }
+        )
+    }
+}
+
+@Composable
+private fun CatalogSetupView(phase: CatalogSetupPhase) {
+    val store = LocalDataStore.current
+    AppTabRootBackground {
+        Column(
+            modifier = Modifier.align(Alignment.Center).safeDrawingPadding()
+                .verticalScroll(rememberScrollState()).padding(horizontal = AppTheme.pagePadding),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            AppIconPreview(icon = AppIconChoice.Levels, size = 72.dp)
+            if (phase == CatalogSetupPhase.DOWNLOADING) {
+                BackHandler { store.continueInBackground() }
+                AppLoadingState(message = "正在下载曲库和曲绘")
+                AppSecondaryButton(title = "后台下载", onClick = { store.continueInBackground() })
+            }
+        }
+    }
+    if (phase == CatalogSetupPhase.PROMPT) {
+        AppConfirmDialog(
+            title = "下载曲库和曲绘？",
+            message = "歌曲资料、谱面数据和曲绘缩略图共约 35 MB，之后会自动更新。",
+            confirmText = "开始下载",
+            dismissText = "稍后",
+            onConfirm = { store.chooseInitialDownload(true) },
+            onDismiss = { store.chooseInitialDownload(false) }
         )
     }
 }

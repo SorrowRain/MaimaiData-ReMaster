@@ -125,10 +125,15 @@ class Storage:
         conditions = {"IfMatch": expected} if expected else {"IfNoneMatch": "*"}
         if bucket == PUBLIC:
             if immutable:
-                if not key.startswith(OBJECTS):
-                    raise ValueError("Unexpected public object path")
+                # This bucket is served directly by the CDN. Validate the full
+                # public key and media type here, even for future callers of put().
+                ext = key.rsplit(".", 1)[-1]
+                ref = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "ext": ext}
+                if (expected is not None or key != OBJECTS + object_name(ref)
+                        or content_type != TYPES[ext] or len(data) > MAX_OBJECT_BYTES):
+                    raise ValueError("Unexpected public object, type or write condition")
                 cache = "public, max-age=31536000, immutable"
-            elif key == MANIFEST:
+            elif key == MANIFEST and content_type == TYPES["json"]:
                 cache = "public, max-age=60, must-revalidate"
             else:
                 raise ValueError("Unknown public key")
@@ -161,7 +166,7 @@ class Storage:
         return check(self.require(PUBLIC, OBJECTS + name, ref["bytes"]), ref)
 
     def upload(self, store: ObjectStore, refs: Iterable[dict], public: ec.EllipticCurvePublicKey,
-               workers: int = 6) -> int:
+               workers: int = 6, *, validation_headroom: int | None = None) -> int:
         """Never upload a directory: only objects referenced by the validated graph."""
         inventory = {row["Key"]: (row["Size"], row.get("ETag")) for row in self.inventory(PUBLIC, OBJECTS)}
         saved = self.get(PRIVATE, VALIDATION, MAX_VALIDATION_BYTES)
@@ -184,12 +189,14 @@ class Storage:
                 raise ValueError("Conflicting references")
             pending[name] = ref
 
-        def sync(name: str) -> str:
+        def fingerprint(name: str) -> str:
             ref = pending[name]
             key = OBJECTS + name
             if key not in inventory:
-                self.put(PUBLIC, key, store.read(ref), TYPES[ref["ext"]], immutable=True)
-            elif name not in verified:
+                # Predict the exact signed index before the first write. The
+                # upload still has to pass a separate remote SHA-256 readback.
+                return _content_tag(store.read(ref))
+            if name not in verified:
                 # Cold start with a complete local import. ObjectStore.read
                 # verifies SHA-256 before we compare the transport fingerprint.
                 tag = inventory[key][1]
@@ -201,14 +208,14 @@ class Storage:
                     else:
                         if _content_tag(local) == tag:
                             return tag
-            # Always re-read changed/unknown tags and newly uploaded bytes.
+            # Always re-read changed/unknown tags.
             return _content_tag(self.read_object(ref))
 
-        uploaded = sum(OBJECTS + name not in inventory for name in pending)
-        log.info("Checking %d objects, including %d new uploads", len(pending), uploaded)
+        missing = [name for name in pending if OBJECTS + name not in inventory]
+        log.info("Checking %d objects, including %d new uploads", len(pending), len(missing))
         changes = {}
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for pos, (name, tag) in enumerate(zip(pending, pool.map(sync, pending), strict=True), 1):
+            for pos, (name, tag) in enumerate(zip(pending, pool.map(fingerprint, pending), strict=True), 1):
                 entry = [pending[name]["bytes"], tag]
                 if verified.get(name) != entry:
                     changes[name] = entry
@@ -218,7 +225,24 @@ class Storage:
         # files accumulate indefinitely. A missing object just re-uploaded may
         # have the exact same fingerprint and therefore not appear in changes.
         retained = {name: proof for name, proof in verified.items() if OBJECTS + name in inventory or name in pending}
+        packed = None
         if changes or len(retained) != len(verified):
-            self.put(PRIVATE, VALIDATION, _pack_validation(retained | changes, public), "application/gzip",
+            packed = _pack_validation(retained | changes, public)
+            growth = len(packed) - (len(saved[0]) if saved else 0)
+            if validation_headroom is not None and growth > validation_headroom:
+                raise ValueError("Storage budget exceeded while rebuilding the validation index.")
+
+        def upload_one(name: str) -> None:
+            ref = pending[name]
+            self.put(PUBLIC, OBJECTS + name, store.read(ref), TYPES[ref["ext"]], immutable=True)
+            self.read_object(ref)
+
+        if missing:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for pos, _ in enumerate(pool.map(upload_one, missing), 1):
+                    if pos % 250 == 0:
+                        log.info("Uploaded and verified %d/%d objects", pos, len(missing))
+        if packed is not None:
+            self.put(PRIVATE, VALIDATION, packed, "application/gzip",
                      expected=saved[1] if saved else None)
-        return uploaded
+        return len(missing)

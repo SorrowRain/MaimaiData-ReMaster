@@ -6,17 +6,27 @@ import dev.sorrowrain.starfold.models.PlayerDecoration
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.services.CN2027DSFallback
 import dev.sorrowrain.starfold.services.CN2027DSOverride
+import dev.sorrowrain.starfold.services.CatalogDownloadException
 import dev.sorrowrain.starfold.services.CatalogPolicy
 import dev.sorrowrain.starfold.services.CatalogRelease
+import dev.sorrowrain.starfold.services.CatalogRequest
+import dev.sorrowrain.starfold.services.CatalogSetup
+import dev.sorrowrain.starfold.services.CatalogSetupPhase
 import dev.sorrowrain.starfold.services.CatalogSync
+import dev.sorrowrain.starfold.services.CatalogSyncActivity
 import dev.sorrowrain.starfold.services.CatalogSyncMode
 import dev.sorrowrain.starfold.services.CatalogSyncSource
 import dev.sorrowrain.starfold.services.CatalogSyncTarget
+import dev.sorrowrain.starfold.services.DXDataIdMap
 import dev.sorrowrain.starfold.services.DataStore
+import dev.sorrowrain.starfold.services.DataSyncNotice
 import dev.sorrowrain.starfold.services.TrophyMetadata
+import dev.sorrowrain.starfold.views.CatalogResourceActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,6 +65,9 @@ class CatalogSyncTests {
           {"type":"dx","difficulty":"basic","internalId":42,"internalLevelValue":5.2}]}]}
     """
 
+    private fun stubRelease(version: Long, verifiedAt: Map<String, Long> = emptyMap()) =
+        CatalogRelease(version, emptyMap(), emptyMap(), verifiedAt = verifiedAt)
+
     private class Fixture(
         private val signed: Map<String, String>,
         private val direct: Map<String, String> = emptyMap(),
@@ -62,12 +75,12 @@ class CatalogSyncTests {
         private val firstVersion: Long = 1L,
         private val verifiedAt: Map<String, Long> = emptyMap()
     ) {
-        val requests = CopyOnWriteArrayList<Boolean>()
+        val requests = CopyOnWriteArrayList<CatalogRequest>()
         val reads = CopyOnWriteArrayList<String>()
         val origins = CopyOnWriteArrayList<String>()
 
-        fun batch(force: Boolean = false) = CatalogSync(
-            force,
+        fun batch(request: CatalogRequest = CatalogRequest.AUTOMATIC) = CatalogSync(
+            request,
             release = {
                 requests.add(it)
                 if (offline) throw IOException("offline")
@@ -86,50 +99,586 @@ class CatalogSyncTests {
     }
 
     @Test
+    fun testCatalogSetupDefersAllRequestsAndRemembersLaterUntilManualDownload() = runTest {
+        var saved: Boolean? = null
+        val setup = CatalogSetup(this) { saved = it }
+        assertEquals(CatalogSetupPhase.PREPARING, setup.phase)
+        assertFalse(setup.choose(true))
+        setup.restore(saved, hasCoverPacks = false)
+        setup.continueInBackground()
+        assertEquals(CatalogSetupPhase.PROMPT, setup.phase)
+        assertFalse(setup.hasDecision)
+        assertNull(setup.download(manual = true, covers = { error("No decision yet") }, metadata = { error("No decision yet") }))
+        assertNull(setup.download(manual = false, covers = { error("No decision yet") }, metadata = { error("No decision yet") }))
+        assertTrue(setup.choose(false))
+        assertFalse(setup.choose(true))
+        assertEquals(CatalogSetupPhase.READY, setup.phase)
+        assertEquals(false, saved)
+        assertTrue(setup.allowsRefresh(manual = true))
+        assertNull(setup.download(manual = false, covers = { error("Deferred") }, metadata = { error("Deferred") }))
+
+        val reopened = CatalogSetup(this) { saved = it }
+        reopened.restore(saved, hasCoverPacks = true)
+        assertEquals(CatalogSetupPhase.READY, reopened.phase)
+        assertFalse(reopened.enabled)
+        assertNull(reopened.networkChanged(null, retryDate = { null }, start = { null }))
+        assertNull(reopened.networkChanged(1L, retryDate = { null }, start = {
+            error("Choosing later must suppress foreground and reconnect checks")
+        }))
+        var covers = 0
+        var metadata = 0
+        val first = requireNotNull(reopened.download(manual = true, covers = { covers++ },
+            metadata = { metadata++ }, missingMetadata = { metadata == 0 }))
+        assertEquals(true, saved)
+        first.await()
+        requireNotNull(reopened.download(manual = true, covers = { covers++ }, metadata = { metadata++ })).await()
+        assertEquals(2, covers)
+        assertEquals(1, metadata)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testReconnectDuringOfflineLaunchResumesSilentlyAfterEachCooldown() = runTest {
+        supervisorScope {
+            val failedAt = 1_000_000L
+            fun now() = failedAt + testScheduler.currentTime
+            val setup = CatalogSetup(this, now = ::now) { error("Already opted in") }
+            setup.restore(saved = true, hasCoverPacks = false)
+            assertNull(setup.networkChanged(null, retryDate = { null }, start = { null }))
+            val target = CatalogSyncTarget.SONGS
+            var missing = true
+            val checks = mutableListOf<Long>()
+            var recovered: Deferred<Unit>? = null
+            val launch = requireNotNull(setup.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}, missingMetadata = { missing }, notice = { error("Silent launch") }))
+            val resume = requireNotNull(setup.networkChanged(1L, retryDate = {
+                target.retryDate(if (missing) failedAt else null, now())
+            }, start = {
+                checks += now() - failedAt
+                recovered = setup.download(manual = false, covers = {}, metadata = {
+                    if (target.mode(lastSync = null, attempted = failedAt, now = now()) != null) missing = false
+                }, missingMetadata = { missing }, notice = { error("Silent recovery") })
+                recovered
+            }))
+            assertNull(setup.networkChanged(1L, retryDate = { null }, start = { error("Duplicate callback") }))
+            assertTrue(runCatching { launch.await() }.exceptionOrNull() is IOException)
+            resume.join()
+            requireNotNull(recovered).await()
+            assertFalse(missing)
+            assertEquals(listOf(15_000L, 600_000L), checks)
+            assertEquals(CatalogSetupPhase.READY, setup.phase)
+            assertEquals(failedAt + 300_000L, CatalogSyncTarget.STATS.retryDate(failedAt, now()))
+            assertNull(target.retryDate(now() + 1L, now()))
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testRouteHandoffRetriesUnavailableManifestEvenWhenCachedResourcesWereComplete() = runTest {
+        val setup = CatalogSetup(this, now = { testScheduler.currentTime }) { }
+        setup.restore(saved = true, hasCoverPacks = true)
+        val offline = Fixture(emptyMap(), offline = true)
+        val batch = offline.batch()
+        val checks = mutableListOf<Long>()
+        fun route(id: Long) = setup.networkChanged(id, retryDate = { null }, start = {
+            checks += testScheduler.currentTime
+            null
+        })
+        val launch = requireNotNull(setup.download(manual = false, covers = {}, metadata = {
+            batch.publishedRelease()
+            setup.manifestUnavailable = batch.manifestUnavailable()
+        }, missingMetadata = { false }))
+        assertNull(route(1L))
+        val handoff = requireNotNull(route(2L))
+        assertNull(route(2L))
+        launch.await()
+        handoff.join()
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), offline.requests)
+        assertEquals(listOf(15_000L), checks)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testBackgroundDiscardsQueuedRetryAndNextForegroundRecoversOnce() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this, now = { testScheduler.currentTime }) { }
+            setup.restore(saved = true, hasCoverPacks = false)
+            val offline = requireNotNull(setup.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}))
+            assertTrue(runCatching { offline.await() }.exceptionOrNull() is IOException)
+            var starts = 0
+            var download: Deferred<Unit>? = null
+            fun connection(available: Boolean) = setup.networkChanged(if (available) 1L else null, retryDate = { null }, start = {
+                starts++
+                download = setup.download(manual = false, covers = {}, metadata = {})
+                download
+            })
+            connection(false)
+            connection(true)
+            testScheduler.advanceTimeBy(1_000L)
+            connection(false)
+            testScheduler.advanceTimeBy(19_000L)
+            assertEquals(0, starts)
+            connection(true)?.join()
+            requireNotNull(download).await()
+            connection(false)
+            connection(true)?.join()
+            assertEquals(1, starts)
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testForegroundRecoveryYieldsToManualAndCancelsOnlyTheWaiter() = runTest {
+        val now = 1_000_000L
+        val setup = CatalogSetup(this, now = { now }) { }
+        setup.restore(saved = true, hasCoverPacks = true)
+        var missing = true
+        var starts = 0
+        fun connection(available: Boolean) = setup.networkChanged(if (available) 1L else null, retryDate = {
+            CatalogSyncTarget.STATS.retryDate(if (missing) now else null, now)
+        }, start = {
+            starts++
+            null
+        })
+        connection(false)
+        val pending = requireNotNull(connection(true))
+        val manual = requireNotNull(setup.download(manual = true, covers = {}, metadata = {
+            kotlinx.coroutines.yield()
+            missing = false
+        }, missingMetadata = { missing }))
+        assertNull(connection(false))
+        val foreground = requireNotNull(connection(true))
+        manual.await()
+        pending.join()
+        foreground.join()
+        assertFalse(missing)
+        assertEquals(0, starts)
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun testManualOptInWithCompleteMetadataOnlyChecksCovers() = runTest {
+        var saved: Boolean? = null
+        val setup = CatalogSetup(this) { saved = it }
+        setup.restore(saved = false, hasCoverPacks = false)
+        var covers = 0
+        requireNotNull(setup.download(manual = true, covers = { covers++ },
+            metadata = { error("Metadata already complete") }, missingMetadata = { false })).await()
+        assertEquals(true, saved)
+        assertEquals(1, covers)
+        assertTrue(setup.allowsRefresh(manual = false))
+    }
+
+    @Test
+    fun testSettingsJoinsSilentLaunchWithoutHidingIncompleteMetadata() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = true, hasCoverPacks = true)
+            val launch = requireNotNull(setup.download(manual = false, covers = {}, metadata = {},
+                missingMetadata = { true }, notice = { error("Silent launch") }))
+            val joined = requireNotNull(setup.download(manual = true, covers = { error("Duplicate") },
+                metadata = { error("Duplicate") }))
+            assertTrue(launch === joined)
+            assertTrue(runCatching { joined.await() }.exceptionOrNull() is CatalogDownloadException)
+        }
+    }
+
+    @Test
+    fun testCatalogSetupConsumesChoiceOnceAndKeepsBackgroundWork() = runTest {
+        val writes = mutableListOf<Boolean>()
+        val setup = CatalogSetup(this) { writes += it }
+        setup.restore(saved = null, hasCoverPacks = false)
+        assertTrue(setup.choose(true))
+        assertFalse(setup.choose(false))
+        assertEquals(CatalogSetupPhase.DOWNLOADING, setup.phase)
+        var downloads = 0
+        var metadata = 0
+        val task = requireNotNull(setup.download(manual = false, covers = { downloads++ }, metadata = { metadata++ }))
+        setup.continueInBackground()
+        assertEquals(CatalogSetupPhase.READY, setup.phase)
+        val joined = requireNotNull(setup.download(manual = true, covers = { error("Duplicated work") }, metadata = { error("Duplicated work") }))
+        joined.await()
+        task.await()
+        assertEquals(1, downloads)
+        assertEquals(1, metadata)
+        assertEquals(listOf(true), writes)
+
+        val reopened = CatalogSetup(this) { writes += it }
+        reopened.restore(saved = writes.last(), hasCoverPacks = false)
+        assertEquals(CatalogSetupPhase.READY, reopened.phase)
+        val silent = requireNotNull(reopened.download(manual = false, covers = { downloads++ }, metadata = { metadata++ }))
+        assertEquals(CatalogSetupPhase.READY, reopened.phase)
+        silent.await()
+        assertEquals(2, downloads)
+        assertEquals(2, metadata)
+        assertEquals(listOf(true), writes)
+    }
+
+    @Test
+    fun testCatalogSetupMigratesBothPacksAndLeavesDownloadingOnFailure() = runTest {
+        val writes = mutableListOf<Boolean>()
+        val upgraded = CatalogSetup(this) { writes += it }
+        upgraded.restore(saved = null, hasCoverPacks = true)
+        assertEquals(CatalogSetupPhase.READY, upgraded.phase)
+        assertTrue(upgraded.enabled)
+        assertEquals(listOf(true), writes)
+
+        supervisorScope {
+            val fresh = CatalogSetup(this) { }
+            fresh.restore(saved = null, hasCoverPacks = false)
+            assertTrue(fresh.choose(true))
+            var finishedMetadata = false
+            val failed = requireNotNull(fresh.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {
+                kotlinx.coroutines.yield()
+                finishedMetadata = true
+            }))
+            val joined = requireNotNull(fresh.download(manual = true, covers = { error("Duplicate") }, metadata = { error("Duplicate") }))
+            assertTrue(runCatching { joined.await() }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { failed.await() }.isFailure)
+            assertTrue(finishedMetadata)
+            assertEquals(CatalogSetupPhase.READY, fresh.phase)
+            assertTrue(fresh.enabled)
+        }
+    }
+
+    @Test
+    fun testCancelledStatsWaitsForCoversWithoutNoticeOrAutomaticReplay() = runTest {
+        for (coverFails in listOf(false, true)) {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = true, hasCoverPacks = true)
+            val actions = CatalogResourceActions()
+            val batch = CatalogSync(CatalogRequest.RETRY_INCOMPLETE, release = { stubRelease(1L) },
+                dataset = { _, _ -> throw IOException("Canceled") }, direct = { error("No fallback") })
+            var finished = false
+            val task = requireNotNull(setup.download(manual = true, covers = {
+                kotlinx.coroutines.yield()
+                finished = true
+                if (coverFails) throw IOException("Bad response")
+            }, metadata = {
+                batch.stats(0)
+                setup.manifestUnavailable = batch.manifestUnavailable()
+            }, missingMetadata = { true }, notice = { error("Unexpected banner") }))
+            assertNull(setup.networkChanged(1L, retryDate = { null }, start = { null }))
+            val pending = requireNotNull(setup.networkChanged(2L, retryDate = { null }, start = {
+                error("A cancellation must not start another download")
+            }))
+            val outcome = runCatching {
+                actions.perform(CatalogResourceActions.Action.UPDATE, actions.revision) { task.await() }
+            }
+            pending.join()
+            assertTrue(outcome.exceptionOrNull() is CancellationException)
+            assertNull(actions.takeNotice(0L))
+            assertTrue(finished)
+            assertFalse(setup.retrying)
+            requireNotNull(setup.download(manual = true, covers = {}, metadata = {})).await()
+        }
+    }
+
+    @Test
+    fun testCancelledCoverRequestReleasesSetupAndAllowsRetry() = runTest {
+        val setup = CatalogSetup(this) { }
+        setup.restore(saved = null, hasCoverPacks = false)
+        assertTrue(setup.choose(true))
+        var metadataFinished = false
+        val task = requireNotNull(setup.download(manual = false, covers = {
+            throw CancellationException("Cancelled cover request")
+        }, metadata = {
+            kotlinx.coroutines.yield()
+            metadataFinished = true
+        }))
+        assertTrue(runCatching { task.await() }.exceptionOrNull() is CancellationException)
+        assertTrue(metadataFinished)
+        assertEquals(CatalogSetupPhase.READY, setup.phase)
+        requireNotNull(setup.download(manual = true, covers = {}, metadata = { error("Unexpected retry") })).await()
+    }
+
+    @Test
+    fun testFirstDownloadReportsOnceAndImmediatelyRetriesOnlyIncompleteResources() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = null, hasCoverPacks = false)
+            assertTrue(setup.choose(true))
+            val notices = mutableListOf<DataSyncNotice?>()
+            var missing = true
+            var metadata = 0
+            var covers = 0
+            fun start(retry: Boolean) = setup.download(manual = retry, retry = retry, covers = {
+                covers++
+                if (covers == 1) throw IOException("offline")
+            }, metadata = {
+                metadata++
+                if (metadata == 3) missing = false
+            }, missingMetadata = { missing }, notice = { notices += it })
+            val initial = requireNotNull(start(retry = false))
+            setup.continueInBackground()
+            assertTrue(runCatching { initial.await() }.isFailure)
+            assertEquals(CatalogSetupPhase.READY, setup.phase)
+            assertEquals(1, notices.size)
+            assertEquals(DataSyncNotice.Kind.RESOURCES, notices.single()?.kind)
+            val partial = requireNotNull(start(retry = true))
+            assertTrue(setup.retrying)
+            assertTrue(start(retry = true) === partial)
+            assertTrue(runCatching { partial.await() }.isFailure)
+            assertFalse(setup.retrying)
+            assertEquals(2, notices.size)
+            assertEquals(DataSyncNotice.Kind.RESOURCES, notices.last()?.kind)
+            requireNotNull(start(retry = true)).await()
+            assertNull(start(retry = true))
+            assertEquals(3, notices.size)
+            assertNull(notices.last())
+            assertEquals(3, metadata)
+            assertEquals(2, covers)
+        }
+    }
+
+    @Test
+    fun testCoverOnlyRetrySkipsMetadataAndLaterLaunchFailureIsSilent() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = null, hasCoverPacks = false)
+            assertTrue(setup.choose(true))
+            var notice: DataSyncNotice? = null
+            val initial = requireNotNull(setup.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}, notice = { notice = it }))
+            assertTrue(runCatching { initial.await() }.isFailure)
+            assertEquals(DataSyncNotice.Kind.RESOURCES, notice?.kind)
+            var retries = 0
+            requireNotNull(setup.download(manual = true, retry = true, covers = { retries++ },
+                metadata = { error("Already complete") }, notice = { notice = it })).await()
+            assertEquals(1, retries)
+            assertNull(notice)
+            val reopened = CatalogSetup(this) { }
+            reopened.restore(saved = true, hasCoverPacks = false)
+            val silent = requireNotNull(reopened.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}, missingMetadata = { true }, notice = { error("Silent launch") }))
+            assertTrue(runCatching { silent.await() }.exceptionOrNull() is IOException)
+        }
+    }
+
+    @Test
+    fun testResourceRetryIsImmediateAndReusesCommittedData() {
+        val now = 100_000_000L
+        for (target in CatalogSyncTarget.entries) {
+            assertNull(target.mode(now - 900_000_000L, null, now, CatalogRequest.RETRY_INCOMPLETE, publication = stubRelease(2L)))
+            assertEquals(CatalogSyncMode.REFRESH, target.mode(null, now, now, CatalogRequest.RETRY_INCOMPLETE))
+            val failed = now
+            val saved = now - 600_000L
+            assertEquals(CatalogSyncMode(allowOrigin = false, signedVersion = 2L), target.mode(
+                saved, failed, now, CatalogRequest.RETRY_INCOMPLETE, signedVersion = 2L, publication = stubRelease(2L)))
+            assertNull(target.mode(saved, failed, now, CatalogRequest.RETRY_INCOMPLETE, signedVersion = 2L,
+                publication = stubRelease(1L)))
+        }
+    }
+
+    @Test
+    fun testAutomaticBatchDoesNotInheritConcurrentSetupRetry() = runTest {
+        val setup = CatalogSetup(this) { }
+        setup.restore(saved = true, hasCoverPacks = true)
+        val automatic = Fixture(emptyMap())
+        val repair = Fixture(emptyMap())
+        val now = 100_000L
+        var missing = true
+        requireNotNull(setup.download(manual = true, covers = {}, metadata = {
+            val background = automatic.batch()
+            val retry = repair.batch(CatalogRequest.RETRY_INCOMPLETE)
+            val backgroundRelease = async { background.publishedRelease() }
+            val retryRelease = async { retry.publishedRelease() }
+            val first = backgroundRelease.await()
+            val second = retryRelease.await()
+            assertTrue(setup.retrying)
+            for (target in listOf(CatalogSyncTarget.OVERSEAS, CatalogSyncTarget.STATS)) {
+                assertNull(target.mode(null, now, now, background.request, publication = first))
+                assertEquals(CatalogSyncMode.REFRESH, target.mode(null, now, now, retry.request, publication = second))
+            }
+            missing = false
+        }, missingMetadata = { missing })).await()
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), automatic.requests)
+        assertEquals(listOf(CatalogRequest.RETRY_INCOMPLETE), repair.requests)
+    }
+
+    @Test
+    fun testSilentCatalogActivityReservesWorkUntilFinished() {
+        val activity = CatalogSyncActivity()
+        assertTrue(activity.begin(silent = true))
+        assertTrue(activity.busy)
+        assertFalse(activity.begin(silent = true))
+        assertFalse(activity.showsProgress)
+        var message: String? = null
+        assertFalse(activity.begin(silent = false) { message = it })
+        assertEquals("正在检查更新，请稍后重试。", message)
+        assertFalse(activity.showsProgress)
+        activity.finish()
+        assertFalse(activity.busy)
+        assertFalse(activity.showsProgress)
+        assertTrue(activity.begin(silent = false))
+        assertTrue(activity.showsProgress)
+    }
+
+    @Test
+    fun testSongRecoveryCanReplaySignedAliasesWithoutBypassingFailureOrOriginProtection() = runTest {
+        val now = 2_000_000_000L
+        val names = """{"aliases":[{"song_id":8,"aliases":["Old"]},{"song_id":9,"aliases":["Added"]}]}"""
+        val seed = Fixture(mapOf("songs" to songs)).batch().songs(emptyList()).value
+        val old = Fixture(mapOf("aliases" to names)).batch().aliases(seed)
+        val newer = songs.replace("\"songs\":[", "\"songs\":[$addedSong,")
+        val fixture = Fixture(mapOf("songs" to newer, "aliases" to names))
+        val batch = fixture.batch()
+        val recovered = batch.songs(old.value)
+        assertNull(recovered.value.first { it.numericId == 10009 }.alias?.firstOrNull())
+
+        fun mode(replay: Boolean, attempted: Long? = null, origin: Long? = null, request: CatalogRequest = CatalogRequest.AUTOMATIC,
+                 published: Long = 1L) = CatalogSyncTarget.ALIASES.mode(
+            now, attempted, now, request, signedVersion = 1L, originVersion = origin,
+            publication = stubRelease(published), reapplyAliases = replay
+        )
+        assertNull(mode(false))
+        assertNull(mode(true, attempted = now))
+        assertNull(mode(true, origin = 1L))
+        assertEquals(mode(true), mode(true, request = CatalogRequest.MANUAL))
+        assertNull(mode(true, request = CatalogRequest.RETRY_INCOMPLETE, published = 0L))
+        assertNull(mode(true, published = 0L))
+        val replay = requireNotNull(mode(true))
+        assertFalse(replay.allowOrigin)
+        val applied = batch.aliases(recovered.value, replay)
+        assertEquals(listOf("Added"), applied.value.first { it.numericId == 10009 }.alias)
+        assertEquals(listOf("1/songs", "1/aliases"), fixture.reads)
+        assertTrue(fixture.origins.isEmpty())
+    }
+
+    @Test
+    fun testManualSongRecoveryReusesValidatedOriginAliasesAndProtectsTheirReceipt() = runTest {
+        val seed = Fixture(mapOf("songs" to songs)).batch().songs(emptyList()).value
+        val names = """{"aliases":[{"song_id":8,"aliases":["Old"]},{"song_id":9,"aliases":["Added"]}]}"""
+        val first = Fixture(emptyMap(), direct = mapOf("aliases" to names), offline = true).batch()
+        assertTrue(runCatching { first.songs(seed) }.isFailure)
+        val initial = first.aliases(seed)
+        assertEquals(CatalogSyncSource.Origin(0L), initial.source)
+        val newer = songs.replace("\"songs\":[", "\"songs\":[$addedSong,")
+        val now = 100_000L
+        for (request in listOf(CatalogRequest.RETRY_INCOMPLETE, CatalogRequest.MANUAL)) {
+            val fixture = Fixture(mapOf("songs" to newer, "aliases" to aliases), direct = mapOf("aliases" to names),
+                firstVersion = 200L, verifiedAt = mapOf("aliases" to 100L))
+            val batch = fixture.batch(request)
+            val publication = if (request == CatalogRequest.MANUAL) null else batch.publishedRelease()
+            assertNull(CatalogSyncTarget.ALIASES.mode(now, null, now, batch.request,
+                originVersion = 0L, publication = publication))
+            val songMode = requireNotNull(CatalogSyncTarget.SONGS.mode(null, now, now, batch.request, publication = publication))
+            val recovered = batch.songs(initial.value, songMode)
+            val mode = requireNotNull(CatalogSyncTarget.ALIASES.mode(now, null, now, batch.request,
+                originVersion = 0L, publication = publication, reapplyAliases = true))
+            assertEquals(100L, mode.originThrough)
+            val replay = batch.aliases(recovered.value, mode, replay = initial.response)
+            assertNull("Replaying a local response must not advance its origin receipt", replay.source)
+            assertEquals(listOf("Added"), replay.value.first { it.numericId == 10009 }.alias)
+            assertTrue(fixture.origins.isEmpty())
+            // After a restart the response is gone. Stale signed aliases must still be rejected.
+            val fallback = batch.aliases(recovered.value, mode)
+            assertEquals(CatalogSyncSource.Origin(200L), fallback.source)
+            assertEquals(listOf("Added"), fallback.value.first { it.numericId == 10009 }.alias)
+            assertEquals(listOf("aliases"), fixture.origins)
+            assertEquals(listOf("200/songs"), fixture.reads)
+        }
+    }
+
+    @Test
+    fun testAutomaticProbeUsesOnlyNewerSignedDataAndSharesPin() = runTest {
+        val now = 2_000_000_000L
+        val fixture = Fixture(mapOf("songs" to songs), direct = mapOf("stats" to stats), firstVersion = 42L)
+        val batch = fixture.batch()
+        val publication = batch.publishedRelease()
+        assertEquals(42L, publication?.configVersion)
+        for (target in CatalogSyncTarget.entries) {
+            fun check(signed: Long, lastSync: Long?) = target.mode(
+                lastSync, null, now, signedVersion = signed, publication = publication
+            )
+            assertEquals(false, check(41L, now)?.allowOrigin)
+            assertNull(check(42L, now))
+            assertNull(check(42L, now - 700_000_000L))
+            assertNull(check(43L, now))
+            assertEquals(true, check(42L, null)?.allowOrigin)
+        }
+        val mode = requireNotNull(CatalogSyncTarget.SONGS.mode(
+            now, null, now, signedVersion = 41L, publication = publication
+        ))
+        assertEquals(42L, batch.songs(emptyList(), mode).version)
+        assertTrue(runCatching { batch.stats(0, mode) }.isFailure)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fixture.requests)
+        assertTrue(fixture.origins.isEmpty())
+    }
+
+    @Test
     fun testSeedAndFailureUseSeparateClocksFromSuccessfulRefreshes() {
         val now = 2_000_000_000L
         for (target in CatalogSyncTarget.entries) {
             val auto = if (target == CatalogSyncTarget.STATS) 432_000_000L else 604_800_000L
             val manual = if (target == CatalogSyncTarget.STATS) 300_000L else 600_000L
-            fun due(age: Long?, attempt: Long? = null, force: Boolean = false, backfill: Boolean = false) =
-                target.mode(age?.let { now - it }, attempt?.let { now - it }, now, force, backfill, signedVersion = 1L) != null
-            assertEquals(CatalogSyncMode.REFRESH, target.mode(null, null, now, false))
-            assertEquals(CatalogSyncMode.SIGNED_ONLY, target.mode(now, null, now, false))
-            assertNull(target.mode(now, now, now, false))
-            assertNull(target.mode(now, null, now, true))
-            assertNull(target.mode(now, null, now, force = false, originVersion = 0L))
+            fun due(age: Long?, attempt: Long? = null, request: CatalogRequest = CatalogRequest.AUTOMATIC, backfill: Boolean = false) =
+                target.mode(age?.let { now - it }, attempt?.let { now - it }, now, request, backfill, signedVersion = 1L) != null
+            assertEquals(CatalogSyncMode.REFRESH, target.mode(null, null, now))
+            assertEquals(CatalogSyncMode.SIGNED_ONLY, target.mode(now, null, now))
+            assertNull(target.mode(now, now, now))
+            assertNull(target.mode(now, null, now, CatalogRequest.MANUAL))
+            assertNull(target.mode(now, null, now, originVersion = 0L))
             assertTrue(due(null))
             assertFalse(due(null, attempt = manual - 1))
             assertTrue(due(null, attempt = manual))
-            assertFalse(due(null, attempt = 1_000, force = true))
-            assertFalse(due(null, attempt = 29_999, force = true))
-            assertTrue(due(null, attempt = 30_000, force = true))
+            assertTrue(due(null, attempt = 0, request = CatalogRequest.MANUAL))
+            assertTrue(due(1, attempt = 0, request = CatalogRequest.MANUAL))
+            assertFalse(due(1, attempt = 0))
             assertFalse(due(auto - 1))
             assertTrue(due(auto))
-            assertFalse(due(manual - 1, force = true))
-            assertTrue(due(manual, force = true))
+            assertFalse(due(manual - 1, request = CatalogRequest.MANUAL))
+            assertTrue(due(manual, request = CatalogRequest.MANUAL))
             assertTrue(due(manual, backfill = true))
             assertTrue(due(-1, attempt = -1))
         }
     }
 
     @Test
-    fun testFailedAttemptsThrottleManualAndUnknownSongRetries() {
+    fun testManualFailureRetryPreservesOriginFloorAndRecoversWithoutWaiting() = runTest {
+        val saved = 1_000_000L
+        val now = saved + 1_000L
+        val stale = stubRelease(1_005L, mapOf("songs" to 999L))
+        val target = CatalogSyncTarget.SONGS
+        for (request in listOf(CatalogRequest.MANUAL, CatalogRequest.RETRY_INCOMPLETE)) {
+            val mode = requireNotNull(target.mode(
+                saved, now, now, request, originVersion = 900L, publication = stale
+            ))
+            assertEquals(1_000L, mode.originThrough)
+            assertFalse(mode.accepts(stale, CatalogSync.Key.SONGS))
+            val fixture = Fixture(
+                mapOf("songs" to "invalid"), direct = mapOf("songs" to songs),
+                firstVersion = 1_005L, verifiedAt = mapOf("songs" to 999L)
+            )
+            val retry = fixture.batch(request).songs(emptyList(), mode)
+            assertEquals(CatalogSyncSource.Origin(1_005L), retry.source)
+            assertTrue(fixture.reads.isEmpty())
+            assertEquals(listOf("songs"), fixture.origins)
+        }
+        assertNull(target.mode(saved, now, now, originVersion = 900L, publication = stale))
+    }
+
+    @Test
+    fun testUnknownSongRetriesRemainAutomatic() {
         val now = 100_000_000L
         val failed = now - 1_000L
-        assertEquals(29, CatalogSyncTarget.retrySeconds(failed, null, now))
-        assertEquals(0, CatalogSyncTarget.retrySeconds(failed, failed, now))
-        assertEquals(0, CatalogSyncTarget.retrySeconds(now - 30_000L, null, now))
         assertFalse(CatalogSyncTarget.unknownSongDue(now - 43_199_999L, now))
         assertTrue(CatalogSyncTarget.unknownSongDue(now - 43_200_000L, now))
-        assertNull(CatalogSyncTarget.SONGS.mode(null, failed, now, force = true, unknownSong = true))
-        assertNull(CatalogSyncTarget.SONGS.mode(null, now - 30_000L, now, force = true, unknownSong = true))
+        assertNull(CatalogSyncTarget.SONGS.mode(null, failed, now, CatalogRequest.UNKNOWN_SONG))
+        assertNull(CatalogSyncTarget.SONGS.mode(null, now - 30_000L, now, CatalogRequest.UNKNOWN_SONG))
         val unknown = requireNotNull(CatalogSyncTarget.SONGS.mode(
-            now, null, now, force = true, signedVersion = 3L, unknownSong = true
+            now, null, now, CatalogRequest.UNKNOWN_SONG, signedVersion = 3L
         ))
         assertTrue(unknown.allowOrigin)
-        assertFalse(unknown.accepts(2L))
-        assertTrue(unknown.accepts(3L))
+        assertFalse(unknown.accepts(stubRelease(2L), CatalogSync.Key.SONGS))
+        assertTrue(unknown.accepts(stubRelease(3L), CatalogSync.Key.SONGS))
     }
 
     @Test
@@ -142,13 +691,13 @@ class CatalogSyncTests {
         assertEquals(CatalogSyncSource.Origin(1L), fit.source)
         val saved = 100_000L
         val now = saved + 600_000L
-        val mode = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, force = false, originVersion = 1L))
-        val statsMode = requireNotNull(CatalogSyncTarget.STATS.mode(saved, null, now, force = false, originVersion = 1L))
+        val mode = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, originVersion = 1L))
+        val statsMode = requireNotNull(CatalogSyncTarget.STATS.mode(saved, null, now, originVersion = 1L))
         assertFalse(mode.allowOrigin)
-        assertFalse(mode.accepts(100L, verifiedAt = 101L))
-        assertFalse(mode.accepts(101L))
-        assertFalse(mode.accepts(101L, verifiedAt = 100L))
-        assertTrue(mode.accepts(101L, verifiedAt = 101L))
+        assertFalse(mode.accepts(stubRelease(100L, mapOf("songs" to 101L)), CatalogSync.Key.SONGS))
+        assertFalse(mode.accepts(stubRelease(101L), CatalogSync.Key.SONGS))
+        assertFalse(mode.accepts(stubRelease(101L, mapOf("songs" to 100L)), CatalogSync.Key.SONGS))
+        assertTrue(mode.accepts(stubRelease(101L, mapOf("songs" to 101L)), CatalogSync.Key.SONGS))
         val old = Fixture(data, direct = data)
         val batch = old.batch()
         assertTrue(runCatching { batch.songs(cn.value, mode) }.isFailure)
@@ -158,18 +707,18 @@ class CatalogSyncTests {
         assertEquals(CatalogSyncSource.Signed(101L), newer.songs(cn.value, mode).source)
 
         // No manifest was available during the direct fetch, or its clock ran ahead.
-        val unobserved = requireNotNull(CatalogSyncTarget.STATS.mode(saved, null, now, force = false, originVersion = 0L))
-        assertFalse(unobserved.accepts(99L, verifiedAt = 99L))
-        val ahead = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, force = true, originVersion = 120L))
-        assertFalse(ahead.accepts(120L, verifiedAt = 120L))
-        assertTrue(ahead.accepts(121L, verifiedAt = 121L))
-        val legacy = requireNotNull(CatalogSyncTarget.SONGS.mode(now, null, now, force = false))
-        assertTrue(legacy.accepts(1L))
+        val unobserved = requireNotNull(CatalogSyncTarget.STATS.mode(saved, null, now, originVersion = 0L))
+        assertFalse(unobserved.accepts(stubRelease(99L, mapOf("stats" to 99L)), CatalogSync.Key.STATS))
+        val ahead = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, request = CatalogRequest.MANUAL, originVersion = 120L))
+        assertFalse(ahead.accepts(stubRelease(120L, mapOf("songs" to 120L)), CatalogSync.Key.SONGS))
+        assertTrue(ahead.accepts(stubRelease(121L, mapOf("songs" to 121L)), CatalogSync.Key.SONGS))
+        val legacy = requireNotNull(CatalogSyncTarget.SONGS.mode(now, null, now))
+        assertTrue(legacy.accepts(stubRelease(1L), CatalogSync.Key.SONGS))
 
         // A forced retry may use the origin, but must carry forward the signed floor.
-        val manual = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, force = true, signedVersion = 120L))
+        val manual = requireNotNull(CatalogSyncTarget.SONGS.mode(saved, null, now, request = CatalogRequest.MANUAL, signedVersion = 120L))
         val older = Fixture(data, direct = data, firstVersion = 119L)
-        val retried = older.batch(force = true).songs(cn.value, manual)
+        val retried = older.batch(CatalogRequest.MANUAL).songs(cn.value, manual)
         assertEquals(CatalogSyncSource.Origin(120L), retried.source)
         assertTrue(older.reads.isEmpty())
     }
@@ -181,6 +730,13 @@ class CatalogSyncTests {
         val fixture = Fixture(data, direct = data, firstVersion = 200L,
             verifiedAt = mapOf("songs" to 99L, "aliases" to 100L, "stats" to 150L))
         val batch = fixture.batch()
+        val publication = batch.publishedRelease()
+        assertNull(CatalogSyncTarget.SONGS.mode(
+            100_000L, null, 6_100_000L, originVersion = 0L, publication = publication
+        ))
+        assertEquals(protectedMode, CatalogSyncTarget.STATS.mode(
+            100_000L, null, 6_100_000L, originVersion = 0L, publication = publication
+        ))
         val initial = Fixture(data).batch().songs(emptyList()).value
         assertTrue(runCatching { batch.songs(initial, protectedMode) }.isFailure)
         assertTrue(runCatching { batch.aliases(initial, protectedMode) }.isFailure)
@@ -196,6 +752,61 @@ class CatalogSyncTests {
     }
 
     @Test
+    fun testAutomaticProbeSkipsStaleSourcesAfterDirectSuccessAndResumesWhenVerified() = runTest {
+        val saved = 100_000L
+        val now = saved + 6_000_000L
+        val data = mapOf("aliases" to aliases, "plate" to plates)
+        val seed = Fixture(mapOf("songs" to songs)).batch().songs(emptyList()).value
+        val direct = Fixture(emptyMap(), direct = data, offline = true).batch()
+        val names = direct.aliases(seed)
+        val rules = direct.plates(0)
+        assertEquals(CatalogSyncSource.Origin(0L), names.source)
+        assertEquals(CatalogSyncSource.Origin(0L), rules.source)
+
+        // A cached release, a new publication reusing old objects, and missing verification.
+        val stale = listOf(
+            99L to mapOf("aliases" to 99L, "plate" to 99L), 200L to mapOf("aliases" to 100L, "plate" to 99L),
+            200L to emptyMap<String, Long>()
+        )
+        for ((version, times) in stale) {
+            val fixture = Fixture(data, direct = data, firstVersion = version, verifiedAt = times)
+            val batch = fixture.batch()
+            val publication = batch.publishedRelease()
+            for (target in listOf(CatalogSyncTarget.ALIASES, CatalogSyncTarget.PLATE)) {
+                assertNull(target.mode(saved, null, now, originVersion = 0L, publication = publication))
+                assertEquals(true, target.mode(null, null, now, originVersion = 0L, publication = publication)?.allowOrigin)
+                assertEquals(CatalogSyncMode.SIGNED_ONLY, target.mode(saved, null, now, publication = publication))
+                assertEquals(true, target.mode(saved, null, now, CatalogRequest.MANUAL, originVersion = 0L, publication = publication)?.allowOrigin)
+            }
+            assertNull(CatalogSyncTarget.ALIASES.mode(
+                saved, null, now, originVersion = 0L, publication = publication, reapplyAliases = true
+            ))
+            assertTrue(fixture.reads.isEmpty() && fixture.origins.isEmpty())
+            val due = requireNotNull(CatalogSyncTarget.PLATE.mode(
+                saved, null, saved + 7 * 86_400_000L, originVersion = 0L, publication = publication
+            ))
+            assertTrue(due.allowOrigin)
+            val renewed = batch.plates(1, due)
+            assertEquals(CatalogSyncSource.Origin(maxOf(100L, version)), renewed.source)
+            assertEquals(listOf(CatalogRequest.AUTOMATIC), fixture.requests)
+        }
+
+        val fresh = Fixture(data, firstVersion = 201L, verifiedAt = mapOf("aliases" to 101L, "plate" to 100L))
+        val batch = fresh.batch()
+        val publication = batch.publishedRelease()
+        assertNull(CatalogSyncTarget.PLATE.mode(saved, null, now, originVersion = 0L, publication = publication))
+        assertNull(CatalogSyncTarget.ALIASES.mode(saved, now, now, originVersion = 0L, publication = publication))
+        val mode = requireNotNull(CatalogSyncTarget.ALIASES.mode(
+            saved, null, now, originVersion = 0L, publication = publication
+        ))
+        assertFalse(mode.allowOrigin)
+        val recovered = batch.aliases(names.value, mode)
+        assertEquals(CatalogSyncSource.Signed(201L), recovered.source)
+        assertEquals(listOf("201/aliases"), fresh.reads)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fresh.requests)
+    }
+
+    @Test
     fun testBothOverseasSourcesMustBeVerifiedAfterTheOriginFetch() = runTest {
         val data = mapOf("zetaraku" to overseas, "dxrating" to mapping)
         val protectedMode = CatalogSyncMode(allowOrigin = false, originThrough = 100L)
@@ -203,11 +814,23 @@ class CatalogSyncTests {
             mapOf("zetaraku" to 110L, "dxrating" to 99L), mapOf("zetaraku" to 100L, "dxrating" to 110L))
         for (times in stale) {
             val fixture = Fixture(data, direct = data, firstVersion = 200L, verifiedAt = times)
-            assertTrue(runCatching { fixture.batch().overseas(null, null, protectedMode) }.isFailure)
+            val batch = fixture.batch()
+            val publication = batch.publishedRelease()
+            assertNull(CatalogSyncTarget.OVERSEAS.mode(
+                100_000L, null, 6_100_000L, originVersion = 0L, publication = publication
+            ))
+            assertTrue(runCatching { batch.overseas(null, null, protectedMode) }.isFailure)
             assertTrue(fixture.reads.isEmpty() && fixture.origins.isEmpty())
         }
         val fresh = Fixture(data, firstVersion = 200L, verifiedAt = mapOf("zetaraku" to 110L, "dxrating" to 101L))
-        val pair = fresh.batch().overseas(null, null, protectedMode)
+        val batch = fresh.batch()
+        val publication = batch.publishedRelease()
+        val scheduled = requireNotNull(CatalogSyncTarget.OVERSEAS.mode(
+            100_000L, null, 6_100_000L, originVersion = 0L, publication = publication
+        ))
+        assertEquals(protectedMode, scheduled)
+        val pair = batch.overseas(null, null, scheduled)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fresh.requests)
         assertEquals(CatalogSyncSource.Signed(200L), pair.source)
     }
 
@@ -244,7 +867,7 @@ class CatalogSyncTests {
         assertEquals(1, count)
         assertNull(error)
         assertEquals(7, projection)
-        assertEquals(listOf(false), fixture.requests)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fixture.requests)
     }
 
     @Test
@@ -301,18 +924,19 @@ class CatalogSyncTests {
         val newer = songs.replace("\"songs\":[", "\"songs\":[$addedSong,")
         val initial = Fixture(mapOf("songs" to songs)).batch().songs(emptyList()).value
         val stale = Fixture(mapOf("songs" to songs), direct = mapOf("songs" to newer))
-        val result = stale.batch(force = true).songs(initial, unknownSongIds = setOf(10009))
+        val result = stale.batch(CatalogRequest.UNKNOWN_SONG).songs(initial, unknownSongIds = setOf(10009))
+        assertEquals(listOf(CatalogRequest.UNKNOWN_SONG), stale.requests)
         assertEquals(CatalogSyncSource.Origin(1L), result.source)
         assertEquals(setOf(10008, 10009), result.value.map { it.numericId }.toSet())
         assertEquals(listOf("songs"), stale.origins)
 
         val current = Fixture(mapOf("songs" to newer))
-        val signed = current.batch(force = true).songs(initial, unknownSongIds = setOf(10009))
+        val signed = current.batch(CatalogRequest.UNKNOWN_SONG).songs(initial, unknownSongIds = setOf(10009))
         assertEquals(CatalogSyncSource.Signed(1L), signed.source)
         assertTrue(current.origins.isEmpty())
 
         val unresolved = Fixture(mapOf("songs" to songs), direct = mapOf("songs" to songs))
-        assertTrue(runCatching { unresolved.batch(force = true).songs(initial, unknownSongIds = setOf(10009)) }.isFailure)
+        assertTrue(runCatching { unresolved.batch(CatalogRequest.UNKNOWN_SONG).songs(initial, unknownSongIds = setOf(10009)) }.isFailure)
         assertEquals(listOf("songs"), unresolved.origins)
     }
 
@@ -413,7 +1037,7 @@ class CatalogSyncTests {
     fun testConcurrentBatchPinsOneReleaseAndUsesOnlyRequestedDatasets() = runTest {
         val fixture = Fixture(mapOf("songs" to songs, "aliases" to aliases, "plate" to plates,
             "stats" to stats, "zetaraku" to overseas, "dxrating" to mapping))
-        val batch = fixture.batch(force = true)
+        val batch = fixture.batch(CatalogRequest.MANUAL)
         val songsTask = async { batch.songs(emptyList()) }
         val statsTask = async { batch.stats(0) }
         val overseasTask = async { batch.overseas(null, null) }
@@ -422,7 +1046,8 @@ class CatalogSyncTests {
         val pair = overseasTask.await()
         val names = batch.aliases(cn.value)
         val plate = batch.plates(0)
-        assertEquals(listOf(1L, 1L, 1L, 1L, 1L), listOf(cn.version, fit.version, pair.version, names.version, plate.version))
+        assertEquals(listOf(1L, 1L, 1L, 1L), listOf(cn.version, fit.version, pair.version, plate.version))
+        assertEquals(CatalogSyncSource.Signed(1L), names.source)
         assertEquals(10008, cn.value.single().numericId)
         assertEquals(listOf("Name"), names.value.single().alias)
         assertEquals(1, plate.value.groups.size)
@@ -430,7 +1055,7 @@ class CatalogSyncTests {
         assertEquals(98.2, fit.value.stats.diffData?.get("5")?.achievements ?: 0.0, 0.001)
         assertEquals(10042, pair.value.idMap.idsByKey.values.single())
         assertNotNull(pair.value.idMap.versionConstantsByKey)
-        assertEquals(listOf(true), fixture.requests)
+        assertEquals(listOf(CatalogRequest.MANUAL), fixture.requests)
         assertEquals(listOf("1/aliases", "1/dxrating", "1/plate", "1/songs", "1/stats", "1/zetaraku"), fixture.reads.sorted())
         assertTrue(fixture.origins.isEmpty())
     }
@@ -441,14 +1066,20 @@ class CatalogSyncTests {
         val batch = fixture.batch()
         assertEquals(CatalogSyncSource.Origin(0L), batch.songs(emptyList()).source)
         assertEquals(CatalogSyncSource.Origin(0L), batch.stats(0).source)
-        assertEquals(listOf(false), fixture.requests)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fixture.requests)
         assertTrue(fixture.reads.isEmpty())
     }
 
     @Test
     fun testRetryOfFreshDirectOrLegacyDataNeverPollsTheOrigin() = runTest {
         val fixture = Fixture(emptyMap(), direct = mapOf("stats" to stats), offline = true)
-        assertTrue(runCatching { fixture.batch().stats(1, CatalogSyncMode.SIGNED_ONLY) }.isFailure)
+        val batch = fixture.batch()
+        val publication = batch.publishedRelease()
+        val now = 2_000_000_000L
+        assertNull(publication)
+        assertNull(CatalogSyncTarget.STATS.mode(now, null, now, signedVersion = 1L, publication = publication))
+        assertTrue(runCatching { batch.stats(1, CatalogSyncMode.SIGNED_ONLY) }.isFailure)
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), fixture.requests)
         assertTrue(fixture.origins.isEmpty())
     }
 
@@ -462,7 +1093,7 @@ class CatalogSyncTests {
         val cn = batch.songs(initial)
         val names = batch.aliases(cn.value)
         assertNull(cn.version)
-        assertNull(names.version)
+        assertEquals(CatalogSyncSource.Origin(1L), names.source)
         assertEquals(listOf("Name"), names.value.single().alias)
         assertTrue(runCatching { batch.stats(100) }.isFailure)
         assertTrue(runCatching { batch.plates(1) }.isFailure)
@@ -498,9 +1129,102 @@ class CatalogSyncTests {
 
     @Test
     fun testCancellationDoesNotStartDirectFallback() = runTest {
-        val batch = CatalogSync(release = { throw CancellationException("cancelled") },
-            direct = { error("Cancelled catalog request retried at origin") })
-        assertTrue(runCatching { batch.stats(0) }.exceptionOrNull() is CancellationException)
+        for (cause in listOf(CancellationException("cancelled"), IOException("Canceled"))) {
+            val batch = CatalogSync(release = { throw cause },
+                direct = { error("Cancelled catalog request retried at origin") })
+            assertTrue(runCatching { batch.stats(0) }.exceptionOrNull() is CancellationException)
+        }
+    }
+
+    @Test
+    fun testDeferredManualDownloadRebuildsOldOverseasMapOnceWithCompleteReceipts() = runTest {
+        val fixture = Fixture(mapOf("zetaraku" to overseas, "dxrating" to mapping))
+        val batch = fixture.batch(CatalogRequest.RETRY_INCOMPLETE)
+        val now = 1_000_000L
+        val setup = CatalogSetup(this) { }
+        setup.restore(saved = false, hasCoverPacks = true)
+        var map = DXDataIdMap(
+            idsByKey = mapOf("Overseas|舞萌|DX" to 10042),
+            versionConstantsByKey = mapOf("Overseas|舞萌|DX" to mapOf("V" to listOf(5.2)))
+        )
+        var runs = 0
+        fun start(manual: Boolean) = setup.download(manual = manual, covers = {}, metadata = {
+            runs++
+            assertTrue(setup.retrying)
+            val publication = batch.publishedRelease()
+            val target = CatalogSyncTarget.OVERSEAS
+            assertEquals(false, target.mode(
+                now, now, now, batch.request, signedVersion = 1L, publication = publication, overseasMap = map
+            )?.allowOrigin)
+            val mode = requireNotNull(target.mode(
+                now, null, now, batch.request, signedVersion = 1L, publication = publication, overseasMap = map
+            ))
+            assertFalse(mode.allowOrigin)
+            map = batch.overseas(null, map, mode).value.idMap
+        }, overseasMap = map, missingMetadata = { false })
+        assertNull(start(manual = false))
+        requireNotNull(start(manual = true)).await()
+        assertEquals(0, map.utageByTitle?.size)
+        requireNotNull(start(manual = true)).await()
+        assertEquals(1, runs)
+        assertTrue(fixture.origins.isEmpty())
+    }
+
+    @Test
+    fun testOldOverseasPairRebuildsOnceWithoutInvalidatingOfflineData() = runTest {
+        val root = Files.createTempDirectory("catalog-replay").toFile()
+        try {
+            val pair = File(root, "pair")
+            val legacy = File(root, "songs")
+            val ids = File(root, "ids")
+            val previous = """
+                {"catalog":$overseas,"idMap":{"idsByKey":{"Overseas|舞萌|DX":10042},
+                 "versionConstantsByKey":{"Overseas|舞萌|DX":{"V":[5.2]}}}}
+            """
+            pair.writeText(previous)
+            val old = CatalogSync.localOverseas(pair, legacy, ids, expectsPair = true)
+            assertFalse(old.needsRefresh)
+            assertEquals("Overseas", old.catalog?.songs?.single()?.title)
+            val map = requireNotNull(old.idMap)
+            assertNull(map.utageByTitle)
+            assertNotNull(map.versionConstantsByKey)
+
+            val now = 1_000_000L
+            val target = CatalogSyncTarget.OVERSEAS
+            val replay = requireNotNull(target.mode(
+                now, null, now, signedVersion = 2L, publication = stubRelease(2L), overseasMap = map
+            ))
+            assertFalse(replay.allowOrigin)
+            assertFalse(replay.accepts(stubRelease(1L), CatalogSync.Key.ZETARAKU))
+            assertNull(target.mode(now, null, now, signedVersion = 2L, publication = stubRelease(1L), overseasMap = map))
+            assertEquals(2L, target.mode(now, now, now, CatalogRequest.MANUAL, signedVersion = 2L, overseasMap = map)?.signedVersion)
+            assertEquals(replay, target.mode(now, null, now, CatalogRequest.MANUAL, signedVersion = 2L, overseasMap = map))
+            assertNull(target.mode(now, null, now, CatalogRequest.MANUAL, originVersion = 1L, overseasMap = map))
+            val protectedMode = requireNotNull(target.mode(
+                now - 600_000L, null, now, originVersion = 1L, overseasMap = map
+            ))
+            assertFalse(protectedMode.allowOrigin)
+            assertFalse(protectedMode.accepts(stubRelease(401L, mapOf("zetaraku" to 400L, "dxrating" to 400L)), CatalogSync.Key.ZETARAKU))
+            assertTrue(protectedMode.accepts(stubRelease(401L, mapOf("zetaraku" to 401L, "dxrating" to 401L)), CatalogSync.Key.ZETARAKU))
+
+            val offline = Fixture(emptyMap(), offline = true)
+            assertTrue(runCatching { offline.batch().overseas(old.catalog, map, replay) }.isFailure)
+            assertTrue(offline.origins.isEmpty())
+            assertEquals(previous, pair.readText())
+
+            val fixture = Fixture(mapOf("zetaraku" to overseas, "dxrating" to mapping), firstVersion = 2L)
+            val result = fixture.batch().overseas(old.catalog, map, replay)
+            assertEquals(CatalogSyncSource.Signed(2L), result.source)
+            CatalogSync.persist(result.value, pair)
+            val fresh = CatalogSync.localOverseas(pair, legacy, ids, expectsPair = true)
+            assertFalse(fresh.needsRefresh)
+            assertEquals(0, fresh.idMap?.utageByTitle?.size)
+            assertNull(target.mode(
+                now, null, now, signedVersion = 2L, publication = stubRelease(2L), overseasMap = fresh.idMap
+            ))
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test

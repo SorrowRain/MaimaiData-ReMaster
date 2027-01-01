@@ -14,6 +14,7 @@ import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerDecoration
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SongData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -59,6 +60,21 @@ object Best50Renderer {
         val trophyBackfill: Pair<String, String>?
     )
 
+    internal data class PrefetchedImage<T>(val image: T?, val needsOrigin: Boolean)
+
+    /** Only an ordinary first-pass miss can enter the origin queue. */
+    internal suspend fun <T : Any> prefetchImage(
+        allowLegacyNetwork: Boolean = true, load: suspend () -> T?
+    ): PrefetchedImage<T> = try {
+        val image = load()
+        currentCoroutineContext().ensureActive()
+        PrefetchedImage(image, image == null && !allowLegacyNetwork)
+    } catch (_: CancellationException) {
+        // A transport cancellation belongs to this image. The render itself can still be cancelled.
+        currentCoroutineContext().ensureActive()
+        PrefetchedImage(null, false)
+    }
+
     suspend fun render(
         context: Context,
         playerName: String,
@@ -85,13 +101,30 @@ object Best50Renderer {
         // Keep progress and completed assets confined to Main; image loaders do their own IO.
         withContext(Dispatchers.Main.immediate) {
             // One budget for queued covers, network fallback, and personal decorations.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            val started = System.nanoTime()
+            val deadline = started + TimeUnit.SECONDS.toNanos(12)
+            val cdnBudget = CatalogImageBudget(started + TimeUnit.SECONDS.toNanos(4))
+            val localBudget = CatalogImageBudget(started)
             withTimeoutOrNull(12_000L) {
+                // All artwork in this render shares one retry per failed catalog resource.
+                val retry = CatalogAssetRetry()
                 val icon = async {
-                    decoration.positiveIconId?.let { iconImage = CoverImageManager.loadPlayerIconBitmap(appContext, it, deadline) }
+                    decoration.positiveIconId?.let {
+                        iconImage = prefetchImage {
+                            CoverImageManager.loadPlayerIconBitmap(
+                                appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                            )
+                        }.image
+                    }
                 }
                 val plate = async {
-                    decoration.positiveNameplateId?.let { plateImage = CoverImageManager.loadPlayerPlateBitmap(appContext, it, deadline) }
+                    decoration.positiveNameplateId?.let {
+                        plateImage = prefetchImage {
+                            CoverImageManager.loadPlayerPlateBitmap(
+                                appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                            )
+                        }.image
+                    }
                 }
                 val trophy = async {
                     if (cleaned(decoration.trophyName) == null || validTrophyColorKey(decoration.trophyColor) == null) {
@@ -99,17 +132,35 @@ object Best50Renderer {
                     }
                 }
                 val semaphore = Semaphore(8)
-                coverCounts.map { (id, count) ->
-                    async {
-                        val bitmap = songsById[id]?.let { song ->
-                            semaphore.withPermit {
-                                CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 200, deadlineNanos = deadline)
-                            }
+                suspend fun fetch(id: Int, allowLegacyNetwork: Boolean): PrefetchedImage<Bitmap> {
+                    val song = songsById[id] ?: return PrefetchedImage(null, false)
+                    return semaphore.withPermit {
+                        prefetchImage(allowLegacyNetwork) {
+                            CoverImageManager.loadCoverBitmap(
+                                appContext, song, targetPx = 200, deadlineNanos = deadline, retry = retry,
+                                cdnBudget = if (allowLegacyNetwork) localBudget else cdnBudget,
+                                allowLegacyNetwork = allowLegacyNetwork
+                            )
                         }
-                        if (bitmap != null) covers[id] = bitmap
-                        completed += count
-                        onProgress(completed, records.size)
                     }
+                }
+                fun finishCover(id: Int, bitmap: Bitmap?) {
+                    if (bitmap != null) covers[id] = bitmap
+                    completed += coverCounts.getValue(id)
+                    onProgress(completed, records.size)
+                }
+                val misses = coverCounts.keys.map { id ->
+                    async {
+                        val result = fetch(id, allowLegacyNetwork = false)
+                        if (result.needsOrigin) id else {
+                            finishCover(id, result.image)
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+                // Protect all queued local reads from a stalled legacy origin.
+                misses.map { id ->
+                    async { finishCover(id, fetch(id, allowLegacyNetwork = true).image) }
                 }.awaitAll()
                 icon.await()
                 plate.await()

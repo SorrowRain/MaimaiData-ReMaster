@@ -18,6 +18,7 @@ function etagMatches(request: Request, etag: string | null): boolean {
   }) ?? false;
 }
 
+const catalogManifestCacheControl = 'public, max-age=60';
 const catalogTypes: Record<string, string> = {
   json: 'application/json; charset=utf-8',
   png: 'image/png',
@@ -63,6 +64,12 @@ async function serveCatalog(request: Request, bucket: R2Bucket | undefined, ctx:
     cached = await caches.default.match(cacheKey);
   } catch { /* Cache availability must not block R2 reads. */ }
   if (cached?.status === 200 && cached.body && cached.headers.has('ETag')) {
+    // Cache API hits can carry the zone's longer Browser Cache TTL. Restore
+    // the pointer's policy on a writable response, preserving Age and ETag.
+    if (manifest) {
+      cached = new Response(cached.body, cached);
+      cached.headers.set('Cache-Control', catalogManifestCacheControl);
+    }
     return applyCatalogConditions(request, cached, ctx);
   }
   if (cached?.body) ctx.waitUntil(cached.body.cancel().catch(() => {}));
@@ -80,7 +87,7 @@ async function serveCatalog(request: Request, bucket: R2Bucket | undefined, ctx:
       'Content-Type': catalogTypes[object?.[1] ?? 'json'],
       'Content-Length': String(metadata.size),
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': manifest ? 'public, max-age=60' : 'public, max-age=31536000, immutable'
+      'Cache-Control': manifest ? catalogManifestCacheControl : 'public, max-age=31536000, immutable'
     });
     const response = new Response(data?.body ?? null, { headers });
     // A clone can buffer the entire slower branch. Stream large packs straight from R2.

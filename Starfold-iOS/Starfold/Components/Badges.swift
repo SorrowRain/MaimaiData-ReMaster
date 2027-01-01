@@ -324,7 +324,7 @@ struct SongCoverBadgeView: View {
     var size: Size = .list
     var borderColor: Color? = nil
     var showCornerTypeBadge: Bool = false
-    var onAmbientCover: ((UIImage) -> Void)? = nil
+    var onAmbientCover: ((UIImage?) -> Void)? = nil
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)

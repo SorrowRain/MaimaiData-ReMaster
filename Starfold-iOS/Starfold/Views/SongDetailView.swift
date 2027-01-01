@@ -26,8 +26,8 @@ struct SongDetailView: View {
     @State private var songCardPreview: SongCardPreviewModel?
     @State private var toast = ToastState()
     @State private var copyTrigger = 0
-    @ObservedObject private var assetChanges = CatalogAssetChanges.shared
-    @State private var ambientCover: (song: SongData, revision: Int64, image: UIImage)?
+    @Environment(\.catalogRegion) private var region
+    @State private var ambientCover: (identity: CoverDisplayIdentity, image: UIImage)?
 
     init(song: SongData, initialDifficulty: DifficultyType? = nil) {
         _currentSong = State(initialValue: song)
@@ -151,7 +151,7 @@ struct SongDetailView: View {
 
     private var headerCard: some View {
         let song = currentSong
-        let revision = assetChanges.coverRevision
+        let identity = CoverDisplayIdentity(artwork: OriginalCoverRequest(song: song), region: region, original: true)
         let counterpart = store.counterpartSong(for: song)
         let genre = MaimaiConstants.genreColors(for: song.basicInfo.genre).bg
         let isDark = colorScheme == .dark
@@ -168,7 +168,7 @@ struct SongDetailView: View {
                         song: song,
                         size: .hero,
                         showCornerTypeBadge: true,
-                        onAmbientCover: { ambientCover = (song, revision, $0) }
+                        onAmbientCover: { image in ambientCover = image.map { (identity, $0) } }
                     )
                 }
                 .buttonStyle(.plain)
@@ -212,9 +212,7 @@ struct SongDetailView: View {
         .background {
             ZStack {
                 surface
-                if let ambientCover, ambientCover.revision == revision, ambientCover.song.id == song.id,
-                   ambientCover.song.remoteCoverName == song.remoteCoverName,
-                   ambientCover.song.preferRemoteCover == song.preferRemoteCover {
+                if let ambientCover, ambientCover.identity == identity {
                     GeometryReader { geometry in
                         Image(uiImage: ambientCover.image)
                             .resizable()
@@ -1012,7 +1010,8 @@ private final class SongCardPreviewModel: Identifiable {
             song: song,
             selectedChartIndex: requestedIndex,
             region: region,
-            fitDiffsByIndex: fitDiffsByIndex
+            fitDiffsByIndex: fitDiffsByIndex,
+            userInitiated: request.retryAfter == nil
         )
         guard !Task.isCancelled, selectedChartIndex == requestedIndex else { return }
         missingRevision = result.usedFallbackCover ? revision : nil

@@ -1,3 +1,4 @@
+import Network
 import SwiftUI
 
 @main
@@ -19,8 +20,26 @@ struct StarfoldApp: App {
                         MaimaiAPI.clearLegacyProberCache()
                         await store.bootstrap()
                     }
+                    .task(id: scenePhase == .active && store.automaticCatalogEnabled) {
+                        guard scenePhase == .active, store.automaticCatalogEnabled else { return }
+                        let monitor = NWPathMonitor()
+                        let (paths, updates) = AsyncStream<Int?>.makeStream()
+                        monitor.pathUpdateHandler = { path in
+                            let route = path.availableInterfaces.first { path.usesInterfaceType($0.type) }
+                            updates.yield(path.status == .satisfied ? (route?.index ?? 0) : nil)
+                        }
+                        monitor.start(queue: .main)
+                        defer { monitor.cancel() }
+                        for await route in paths {
+                            guard !Task.isCancelled else { return }
+                            store.catalogNetworkChanged(route: route)
+                        }
+                    }
                     .onChange(of: scenePhase) { _, newPhase in
-                        guard newPhase == .active else { return }
+                        guard newPhase == .active else {
+                            store.catalogNetworkChanged(route: nil)
+                            return
+                        }
                         store.retryCredentialStoreIfNeeded()
                         Task { await store.checkAppUpdateIfNeeded(manual: false) }
                     }

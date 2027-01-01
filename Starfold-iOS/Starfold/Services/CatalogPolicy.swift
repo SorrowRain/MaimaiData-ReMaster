@@ -2,6 +2,11 @@ import Foundation
 
 /// Use converted row counts, since one source song can yield multiple charts.
 enum CatalogPolicy {
+    // Transport cancellation can arrive before the parent task is marked cancelled.
+    static func isCancellation(_ error: Error?) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
+    }
+
     // A CN major spans 500 version codes. Patch numbers can vary across mirrors.
     static func cnMajor(_ version: Int) -> Int { version / 500 * 500 }
 

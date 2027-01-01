@@ -291,6 +291,7 @@ internal fun SongListScreen(
                                     when (kind) {
                                         DataSyncNotice.Kind.SONGS -> store.refreshCatalog(force = true)
                                         DataSyncNotice.Kind.STATS -> store.refreshChartStatsIfStale(force = true)
+                                        DataSyncNotice.Kind.RESOURCES -> store.retryCatalogResources()
                                     }
                                 }
                             },
@@ -410,7 +411,7 @@ private fun SongListResults(
             val announcement = store.globalAnnouncement
             val notice = store.syncNotice
             val retryingStats = notice?.kind == DataSyncNotice.Kind.STATS && store.isSyncingStats
-            val syncing = store.isLoadingLocalData || store.isSyncingSongs || retryingStats
+            val syncing = store.isLoadingLocalData || store.isSyncingSongs || retryingStats || store.isRetryingCatalogResources
             val hasBanner = announcement != null || syncing || notice != null
             Column(
                 modifier = Modifier.fillMaxWidth().padding(top = if (hasBanner) AppTheme.itemSpacing else 0.dp),
@@ -423,6 +424,7 @@ private fun SongListResults(
                     SyncStatusBanner(
                         message = when {
                             store.isLoadingLocalData -> "正在读取本地曲库…"
+                            store.isRetryingCatalogResources -> "正在补齐曲库和曲绘…"
                             store.isSyncingSongs -> "正在同步曲库与规则…"
                             else -> "正在同步拟合定数…"
                         },
