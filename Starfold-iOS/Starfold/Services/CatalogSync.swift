@@ -46,9 +46,12 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
 
     func mode(lastSync: Date?, signedVersion: Int64 = 0, originVersion: Int64? = nil, attempted: Date?,
               now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false,
-              publishedVersion: Int64? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false) -> CatalogSyncMode? {
+              publishedVersion: Int64? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false,
+              overseasMap: DXDataIdMap? = nil) -> CatalogSyncMode? {
+        // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
+        let rebuild = self == .overseas && overseasMap != nil && overseasMap?.utageByTitle == nil
         // A resource retry keeps completed datasets and uses the manual failure clock.
-        if retryIncomplete, lastSync != nil, attempted == nil, !reapplyAliases { return nil }
+        if retryIncomplete, lastSync != nil, attempted == nil, !reapplyAliases, !rebuild { return nil }
         let retry = (force || retryIncomplete) && !unknownSong ? Self.failureRetry : cooldown
         guard CatalogPolicy.needsRefresh(attempted, now: now, interval: retry) else { return nil }
         if originVersion != nil && !CatalogPolicy.needsRefresh(lastSync, now: now, interval: cooldown) { return nil }
@@ -59,11 +62,12 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
         // A matching version is sufficient only if the local payload survived.
         if !force, lastSync != nil, signedVersion > 0, let publishedVersion, publishedVersion <= signedVersion {
             // Aliases may have been applied to the seed while the songs request failed.
-            let replay = (self == .aliases && reapplyAliases) || (retryIncomplete && attempted != nil)
+            let replay = rebuild || (self == .aliases && reapplyAliases) || (retryIncomplete && attempted != nil)
             guard replay, originVersion == nil, publishedVersion == signedVersion else { return nil }
             return CatalogSyncMode(allowOrigin: false, signedVersion: signedVersion, originThrough: nil)
         }
-        guard refresh || (!force && (signedVersion == 0 || originVersion != nil || publishedVersion != nil)) else {
+        // A manual or region-switch request may have no probe. Rebuilding alone never enables origin.
+        guard refresh || rebuild || (!force && (signedVersion == 0 || originVersion != nil || publishedVersion != nil)) else {
             return nil
         }
 
@@ -175,7 +179,11 @@ struct CatalogSync: Sendable {
     private let direct: Reader
 
     init(force: Bool = false,
-         release: @escaping @Sendable (Bool) async throws -> CatalogRelease = { try await CatalogCDN.shared.release(force: $0) },
+         release: @escaping @Sendable (Bool) async throws -> CatalogRelease = {
+             let value = try await CatalogCDN.shared.release(force: $0)
+             await CatalogAssets.shared.observe(value)
+             return value
+         },
          dataset: @escaping @Sendable (String, CatalogRelease) async throws -> Data = { try await CatalogCDN.shared.dataset($0, in: $1) },
          direct: @escaping Reader = { try await MaimaiAPI.fetchPublicData($0) }) {
         self.release = { try await release(force) }

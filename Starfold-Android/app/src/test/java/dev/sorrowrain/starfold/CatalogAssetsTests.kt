@@ -1,5 +1,7 @@
 package dev.sorrowrain.starfold
 
+import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.CatalogImageSource
 import dev.sorrowrain.starfold.services.CatalogAssetFiles
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.services.CatalogAssetIndex
@@ -14,6 +16,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -46,7 +49,10 @@ class CatalogAssetsTests {
         val kind: String = "jacket",
         labels: List<String> = listOf("a", "b", "c", "d", "a"),
         hd: String = "",
-        firstOffset: Int? = null
+        firstOffset: Int? = null,
+        jacket: CatalogObject? = null,
+        subset: Fixture? = null,
+        shared: Map<String, String> = mapOf("JP-0.png" to "8")
     ) {
         val objects = mutableMapOf<String, ByteArray>()
         val rows = mutableMapOf<String, CatalogAssetIndex.Item>()
@@ -93,6 +99,20 @@ class CatalogAssetsTests {
                 put("kind", kind)
                 put("futureField", true)
                 put("pack", Json.encodeToJsonElement(pack))
+                if (jacket != null && subset != null) {
+                    objects[subset.pack.sha256] = subset.objects.getValue(subset.pack.sha256)
+                    put("supplement", buildJsonObject {
+                        put("schemaVersion", 1)
+                        put("jacketSha256", jacket.sha256)
+                        put("pack", Json.encodeToJsonElement(subset.pack))
+                        put("shared", Json.encodeToJsonElement(shared))
+                        put("offsets", buildJsonObject {
+                            for (i in 0 until subset.rows.size) {
+                                put("JP-${i + 1}.png", subset.rows.getValue("JP-$i.png").offset)
+                            }
+                        })
+                    })
+                }
                 put("items", buildJsonObject {
                     for ((id, row) in rows) {
                         put(id, buildJsonObject {
@@ -118,6 +138,7 @@ class CatalogAssetsTests {
         val resume = CompletableDeferred<Unit>()
         var hold: CatalogObject? = null
         var holdWrite = false
+        var holdRangeFailure = false
         var holdFirst = emptySet<CatalogObject>()
 
         fun set(version: Long, vararg fixtures: Fixture, unavailable: Set<CatalogObject> = emptySet()) {
@@ -138,6 +159,7 @@ class CatalogAssetsTests {
                 if (holdWrite && started.complete(Unit)) resume.await()
                 writeBytesAtomically(file, bytes)
             },
+            onRangeFailure = { if (holdRangeFailure && started.complete(Unit)) resume.await() },
             release = { force ->
                 checks.add(force)
                 if (offline) throw IOException("Offline")
@@ -228,6 +250,518 @@ class CatalogAssetsTests {
     }
 
     @Test
+    fun foreignVariantWinsEvenWhenSongHasDomesticIdentity() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("variant"))
+        val overseas = Fixture("overseas", listOf("same", "variant"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, overseas)
+        source.store(files).updateCovers()
+        source.offline = true
+        val store = source.store(files)
+        val history = source.history.toList()
+        val song = SongData(
+            basicInfo = SongData.BasicInfo("", 100, "", "", false, "", ""),
+            charts = emptyList(), ds = emptyList(), id = "10008", level = emptyList(), title = "Same title",
+            type = "DX", remoteCoverName = "JP-1.png"
+        )
+        val selected = CatalogImageSource.artwork(song, store::needsOverseasCover)
+        val sources = CatalogImageSource.covers(selected)
+        assertEquals(listOf(CatalogImageSource("overseas", "JP-1.png")), sources)
+        assertTrue(selected.coverCandidateUrls.single().endsWith("/JP-1.png"))
+        assertEquals(8, song.domesticJacketId)
+        val thumb = CatalogImageSource.resolve(sources, original = false,
+            fetch = { item, full -> store.image(item.kind, item.id, full) }, legacy = { null })
+        assertArrayEquals("thumb-variant".encodeToByteArray(), thumb)
+        assertFalse(store.needsOverseasCover("JP-0.png", "8"))
+        assertTrue(store.needsOverseasCover("JP-0.png", "9"))
+        assertEquals(history, source.history)
+    }
+
+    @Test
+    fun manualCatalogAdvanceAllowsNewSingleWithoutAnyPacks() = runBlocking {
+        val first = Fixture("jacket", listOf("a"))
+        val second = Fixture("jacket", listOf("a", "new"))
+        val store = source.store(files)
+        source.set(1, first)
+        store.image("jacket", "8", false)
+        source.set(2, second)
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to second.index)))
+        store.observe(CatalogRelease(1, emptyMap(), mapOf("jacket" to first.index)))
+        assertArrayEquals("thumb-new".encodeToByteArray(), store.image("jacket", "9", false))
+        assertEquals(listOf(second.index, second.rows.getValue("9").thumb), source.history)
+        assertTrue(files.loadState().installed.isEmpty())
+    }
+
+    @Test
+    fun supplementCountsOnlyRequiredImagesAndKeepsSinglesAndOriginalsSeparate() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra", "extra"))
+        val overseas = Fixture("overseas", listOf("different", "extra", "extra"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, overseas)
+        val store = source.store(files)
+        source.hold = small.pack
+        val preparation = async { store.prepareCoversChecked() }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            val pending = store.status()
+            assertEquals(7, pending.total)
+            assertEquals(5, pending.ready)
+        } finally {
+            source.resume.complete(Unit)
+        }
+        preparation.await()
+        assertEquals(listOf(jacket.index, jacket.pack, overseas.index, small.pack), source.history)
+        val pin = files.loadState().installed.getValue("overseas")
+        assertEquals(overseas.index, pin.index)
+        assertTrue(pin.baseSupplement)
+        assertTrue(pin.supplement)
+        val cold = Source().apply { offline = true }.store(files)
+        val status = cold.status()
+        assertEquals(7, status.total)
+        assertEquals(7, status.ready)
+        assertArrayEquals("thumb-extra".encodeToByteArray(), cold.image("overseas", "JP-2.png", false))
+        assertArrayEquals("thumb-a".encodeToByteArray(), cold.image("jacket", "8", false))
+        assertArrayEquals("thumb-a".encodeToByteArray(), cold.image("overseas", "JP-0.png", false))
+        assertNull(cold.image("overseas", "JP-0.png", true))
+
+        // A separately cached overseas object has priority over the display fallback.
+        val row = overseas.rows.getValue("JP-0.png")
+        files.file(row.thumb).writeBytes(overseas.objects.getValue(row.thumb.sha256))
+        val thumb = store.image("overseas", "JP-0.png", false)
+        val hd = store.image("overseas", "JP-0.png", true)
+        assertArrayEquals("thumb-different".encodeToByteArray(), thumb)
+        assertArrayEquals("orig-different".encodeToByteArray(), hd)
+        assertEquals(pin, files.loadState().installed["overseas"])
+        files.file(row.thumb).writeText("bad")
+        files.file(row.original, true).writeText("bad")
+        source.set(1, jacket, overseas)
+        store.repair()
+        assertEquals(setOf(row.thumb, row.original), source.history.toSet())
+        source.offline = true
+        val reopened = source.store(files)
+        assertArrayEquals(thumb, reopened.image("overseas", "JP-0.png", false))
+        assertArrayEquals(hd, reopened.image("overseas", "JP-0.png", true))
+        assertEquals(7, reopened.status().ready)
+    }
+
+    @Test
+    fun newDomesticSongStillServesOldOverseasIdOffline() = runBlocking {
+        val original = Fixture("jacket", listOf("a", "b", "c", "d"))
+        val exclusive = Fixture("overseas", listOf("jp", "old-1", "old-2"))
+        source.set(1, original, exclusive)
+        val store = source.store(files)
+        store.updateCovers()
+        assertArrayEquals("thumb-jp".encodeToByteArray(), store.image("overseas", "JP-0.png", false))
+
+        // The new domestic ID only exists in the sparse overlay. An old song
+        // catalog still asks for the full JP filename after the old ZIP retires.
+        val jacket = Fixture("jacket", listOf("a", "b", "c", "d", "new-cn"))
+        val small = Fixture("overseas", listOf("new-1", "new-2"))
+        val shared = Fixture("overseas", listOf("jp", "new-1", "new-2"), jacket = jacket.index,
+            subset = small, shared = mapOf("JP-0.png" to "12"))
+        source.set(2, jacket, shared)
+        store.updateCovers()
+        val installed = files.loadState().installed
+        assertEquals(original.index, installed["jacket"]?.base)
+        assertFalse(files.file(exclusive.pack).exists())
+        val offline = Source().apply { offline = true }
+        val cold = offline.store(files)
+        assertArrayEquals("thumb-new-cn".encodeToByteArray(), cold.image("overseas", "JP-0.png", false))
+        assertTrue(offline.checks.isEmpty())
+        assertTrue(offline.history.isEmpty())
+        val row = shared.rows.getValue("JP-0.png")
+        assertFalse(files.file(row.thumb).exists())
+        assertNull(cold.image("overseas", "JP-0.png", true))
+        source.set(2, jacket, shared)
+        assertArrayEquals("orig-jp".encodeToByteArray(), store.image("overseas", "JP-0.png", true))
+        assertEquals(listOf(row.original), source.history)
+        assertEquals(installed, files.loadState().installed)
+    }
+
+    @Test
+    fun sharedThumbnailRequiresLivePairAndIntactDomesticBytes() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra"))
+        val shared = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, shared)
+        val singles = source.store(files)
+        singles.image("jacket", "8", false)
+        singles.image("overseas", "JP-0.png", true)
+        val offline = Source().apply { offline = true }
+        assertNull(offline.store(files).image("overseas", "JP-0.png", false))
+        singles.updateCovers()
+        val valid = files.loadState()
+        val other = Fixture("jacket", listOf("wrong"))
+        for (ref in listOf(other.index, other.pack)) {
+            writeBytesAtomically(files.file(ref), other.objects.getValue(ref.sha256))
+        }
+        val pins = valid.installed
+        val pin = pins.getValue("overseas")
+        val missing = pins - "jacket"
+        val mismatched = pins + ("jacket" to CatalogAssetPin(1, other.index, other.index))
+        val expired = pins + ("overseas" to pin.copy(bindingExpiresAt = 1L))
+        val unbound = pins + ("overseas" to pin.copy(supplement = false))
+        source.offline = true
+        for (invalid in listOf(missing, mismatched, expired, unbound)) {
+            files.save(valid.copy(installed = invalid))
+            assertNull(source.store(files).image("overseas", "JP-0.png", false))
+        }
+        files.save(valid)
+        files.file(jacket.pack).writeBytes(ByteArray(jacket.pack.bytes))
+        assertNull(source.store(files).image("overseas", "JP-0.png", false))
+        assertTrue(jacket.pack.sha256 in files.loadState().damagedPacks)
+    }
+
+    @Test
+    fun newerOverseasSingleDoesNotInheritInstalledMapping() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra"))
+        val shared = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, shared)
+        source.store(files).updateCovers()
+        val changed = Fixture("overseas", listOf("changed", "extra"))
+        source.set(2, jacket, changed)
+        val store = source.store(files)
+        assertArrayEquals("orig-changed".encodeToByteArray(), store.image("overseas", "JP-0.png", true))
+        val offline = Source().apply { offline = true }
+        assertNull(offline.store(files).image("overseas", "JP-0.png", false))
+        assertArrayEquals("thumb-changed".encodeToByteArray(), store.image("overseas", "JP-0.png", false))
+        assertEquals(shared.index, files.loadState().installed["overseas"]?.index)
+    }
+
+    @Test
+    fun standaloneLegacyOverseasRepairDoesNotInstallJacket() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra"))
+        val full = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = small)
+        writeBytesAtomically(files.file(full.index), full.objects.getValue(full.index.sha256))
+        val pin = CatalogAssetPin(1, full.index, full.index)
+        files.save(CatalogAssetState(installed = mapOf("overseas" to pin)))
+        source.set(1, jacket, full)
+        source.store(files).repair()
+        assertEquals(listOf(full.pack), source.history)
+        assertEquals(mapOf("overseas" to pin), files.loadState().installed)
+
+        // A newer on-demand original must survive repair of the exact old full ZIP.
+        val changed = Fixture("overseas", listOf("new", "new-extra"), jacket = jacket.index,
+            subset = Fixture("overseas", listOf("new-extra")))
+        source.set(2, jacket, changed)
+        val store = source.store(files)
+        assertArrayEquals("orig-new".encodeToByteArray(), store.image("overseas", "JP-0.png", true))
+        source.set(2, jacket, changed)
+        store.repair()
+        assertTrue(source.history.isEmpty())
+        assertEquals(mapOf("overseas" to pin), files.loadState().installed)
+        assertEquals(changed.index, files.loadState().singles["overseas"]?.index)
+        source.offline = true
+        assertArrayEquals("thumb-jp".encodeToByteArray(), source.store(files).image("overseas", "JP-0.png", false))
+    }
+
+    @Test
+    fun ordinaryFastPathRepairsDamagedAndMissingOverlays() = runBlocking {
+        val jacket = Fixture()
+        source.setCovers(1, jacket)
+        val store = source.store(files)
+        store.updateCovers()
+        val patch = Fixture("jacket", listOf("x", "b", "c", "d", "x"))
+        val thumb = patch.rows.getValue("8").thumb
+        source.setCovers(2, patch)
+        store.updateCovers()
+        for (missing in listOf(false, true)) {
+            if (missing) assertTrue(files.file(thumb).delete()) else files.file(thumb).writeBytes(ByteArray(thumb.bytes))
+            source.setCovers(2, patch)
+            source.store(files).prepareCoversChecked()
+            assertEquals(listOf(thumb), source.history)
+            assertArrayEquals("thumb-x".encodeToByteArray(), files.looseImage(thumb, false))
+        }
+    }
+
+    @Test
+    fun supplementSparseOverlayDamageRepairAndRollback() = runBlocking {
+        val jacket = Fixture()
+        val old = Fixture("overseas", listOf("e", "f", "g", "h"))
+        val first = Fixture("overseas", listOf("shared", "e", "f", "g", "h"), jacket = jacket.index, subset = old)
+        source.set(1, jacket, first)
+        val store = source.store(files)
+        store.updateCovers()
+        val next = Fixture("overseas", listOf("f", "x", "g", "h"))
+        val patch = Fixture("overseas", listOf("changed", "f", "x", "g", "h"), jacket = jacket.index, subset = next)
+        val x = patch.rows.getValue("JP-2.png").thumb
+        source.set(2, jacket, patch)
+        store.prepareCoversChecked()
+        assertEquals(listOf(patch.index, x), source.history)
+        val pin = files.loadState().installed.getValue("overseas")
+        assertEquals(first.index, pin.base)
+        assertTrue(pin.baseSupplement)
+        val cold = source.store(files)
+        assertArrayEquals("thumb-f".encodeToByteArray(), cold.image("overseas", "JP-1.png", false))
+        assertArrayEquals("thumb-x".encodeToByteArray(), cold.image("overseas", "JP-2.png", false))
+        files.file(x).writeText("bad")
+        source.set(2, jacket, patch)
+        cold.repair()
+        assertEquals(listOf(x), source.history)
+        files.file(old.pack).writeBytes(ByteArray(old.pack.bytes))
+        source.set(2, jacket, patch, unavailable = setOf(next.pack))
+        expectDownloadFailure { cold.repair() }
+        assertEquals(listOf(next.pack), source.history)
+        assertTrue(old.pack.sha256 in files.loadState().damagedPacks)
+        assertEquals(6, cold.status().ready)
+        source.set(2, jacket, patch)
+        cold.repair()
+        assertEquals(listOf(next.pack), source.history)
+        assertFalse(files.file(old.pack).exists())
+        assertFalse(files.file(x).exists())
+
+        val rollback = Fixture("overseas", listOf("one", "two", "three"))
+        source.set(3, jacket, rollback)
+        cold.updateCovers()
+        assertEquals(listOf(rollback.index, rollback.pack), source.history)
+        assertFalse(files.file(next.pack).exists())
+        val status = source.store(files).status()
+        assertEquals(8, status.total)
+        assertEquals(8, status.ready)
+    }
+
+    @Test
+    fun currentPairSkipsVerificationButChecksSparseFiles() = runBlocking {
+        val jacket = Fixture()
+        val old = Fixture("overseas", listOf("e", "f"))
+        val first = Fixture("overseas", listOf("shared", "e", "f"), jacket = jacket.index, subset = old)
+        source.set(1, jacket, first)
+        source.store(files).updateCovers()
+        val checks = AtomicInteger()
+        val observed = CatalogAssetFiles(files.directory, files.originals) {
+            checks.incrementAndGet()
+        }
+        val cold = source.store(observed)
+        cold.prepareCoversChecked()
+        assertEquals(0, checks.get())
+        cold.repair()
+        assertEquals(2, checks.get())
+
+        val small = Fixture("overseas", listOf("x", "f"))
+        val patch = Fixture("overseas", listOf("shared", "x", "f"), jacket = jacket.index, subset = small)
+        val x = patch.rows.getValue("JP-1.png").thumb
+        source.set(2, jacket, patch)
+        cold.updateCovers()
+        checks.set(0)
+        val sparse = source.store(observed)
+        sparse.prepareCoversChecked()
+        assertEquals(0, checks.get())
+        files.file(x).writeBytes(ByteArray(x.bytes))
+        source.set(2, jacket, patch)
+        sparse.prepareCoversChecked()
+        assertTrue(checks.get() > 0)
+        assertEquals(listOf(x), source.history)
+        assertArrayEquals("thumb-x".encodeToByteArray(), files.looseImage(x, false))
+    }
+
+    @Test
+    fun failedPairCleanupWaitsForReaderAndRetiresOlderCandidates() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("prior"))
+        val first = Fixture("overseas", listOf("shared", "prior"), jacket = jacket.index, subset = small)
+        val store = source.store(files)
+        source.set(1, jacket, first)
+        store.updateCovers()
+        val next = Fixture("jacket", listOf("new", "newer"))
+        val subset = Fixture("overseas", listOf("e", "f"))
+        val upgrade = Fixture("overseas", listOf("shared", "e", "f"), jacket = next.index, subset = subset)
+        source.hold = jacket.rows.getValue("8").original
+        val row = async { store.image("jacket", "8", true) }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            source.set(2, next, upgrade, unavailable = setOf(subset.pack))
+            expectDownloadFailure { store.updateCovers() }
+            assertTrue(files.file(next.pack).exists())
+        } finally {
+            source.resume.complete(Unit)
+        }
+        row.await()
+
+        val sparse = Fixture("jacket", listOf("x", "b", "c", "d", "a"))
+        val x = sparse.rows.getValue("8").thumb
+        val newer = Fixture("overseas", listOf("shared", "e", "f"), jacket = sparse.index, subset = subset)
+        source.set(3, sparse, newer, unavailable = setOf(subset.pack))
+        expectDownloadFailure { store.updateCovers() }
+        assertTrue(x in source.history)
+        for (ref in listOf(next.index, upgrade.index, next.pack, x)) assertFalse(files.file(ref).exists())
+        assertTrue(files.file(jacket.pack).exists())
+        assertTrue(files.file(small.pack).exists())
+    }
+
+    @Test
+    fun repairPackFallbackDoesNotRetryCoveredOverlay() = runBlocking {
+        val jacket = Fixture()
+        val old = Fixture("overseas", listOf("e", "f"))
+        val first = Fixture("overseas", listOf("shared", "e", "f"), jacket = jacket.index, subset = old)
+        val store = source.store(files)
+        source.set(1, jacket, first)
+        store.updateCovers()
+        val small = Fixture("overseas", listOf("x", "f"))
+        val patch = Fixture("overseas", listOf("shared", "x", "f"), jacket = jacket.index, subset = small)
+        val x = patch.rows.getValue("JP-1.png").thumb
+        source.set(2, jacket, patch)
+        store.updateCovers()
+        files.file(x).writeText("bad")
+        source.set(2, jacket, patch, unavailable = setOf(x))
+        store.repair()
+        assertEquals(listOf(x, small.pack), source.history)
+        assertFalse(files.file(x).exists())
+        source.offline = true
+        assertArrayEquals("thumb-x".encodeToByteArray(), source.store(files).image("overseas", "JP-1.png", false))
+    }
+
+    @Test
+    fun firstSupplementFailureKeepsTargetAcrossReopen() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("e", "f"))
+        val overseas = Fixture("overseas", listOf("shared", "e", "f"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, overseas, unavailable = setOf(small.pack))
+        val store = source.store(files)
+        expectDownloadFailure { store.updateCovers() }
+        assertEquals(overseas.index, files.loadState().supplementTarget)
+        assertEquals(7, store.status().total)
+        store.repair() // Only the jacket is installed.
+        for (reader in listOf(store, source.store(files))) {
+            val status = reader.status()
+            assertEquals(5, status.ready)
+            assertEquals(7, status.total)
+            assertFalse(reader.hasCoverPacks())
+        }
+        source.set(1, jacket, overseas)
+        store.updateCovers()
+        assertNull(files.loadState().supplementTarget)
+        val restored = source.store(files).status()
+        assertEquals(7, restored.ready)
+        assertEquals(7, restored.total)
+    }
+
+    @Test
+    fun oldHandleCannotMarkRepairedPackDamaged() = runBlocking {
+        val jacket = Fixture()
+        source.setCovers(1, jacket)
+        source.holdRangeFailure = true
+        val store = source.store(files)
+        store.updateCovers()
+        files.file(jacket.pack).writeBytes(ByteArray(jacket.pack.bytes))
+        val reader = async { store.image("jacket", "8", false) }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            store.repair()
+            source.offline = true
+        } finally {
+            source.resume.complete(Unit)
+        }
+        assertArrayEquals("thumb-a".encodeToByteArray(), reader.await())
+        assertFalse(jacket.pack.sha256 in files.loadState().damagedPacks)
+        assertEquals(6, source.store(files).status().ready)
+    }
+
+    @Test
+    fun supplementMigrationReusesLegacyFullZip() = runBlocking {
+        val jacket = Fixture()
+        val legacy = Fixture("overseas", listOf("old", "extra"))
+        val small = Fixture("overseas", listOf("extra"))
+        val upgraded = Fixture("overseas", listOf("old", "extra"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, legacy)
+        source.store(files).updateCovers()
+        source.set(2, jacket, upgraded)
+        source.store(files).updateCovers()
+        assertEquals(listOf(upgraded.index), source.history)
+        val pin = files.loadState().installed.getValue("overseas")
+        assertFalse(pin.baseSupplement)
+        assertTrue(pin.supplement)
+        source.offline = true
+        val cold = source.store(files)
+        assertArrayEquals("thumb-old".encodeToByteArray(), cold.image("overseas", "JP-0.png", false))
+        assertArrayEquals("thumb-extra".encodeToByteArray(), cold.image("overseas", "JP-1.png", false))
+        val status = cold.status()
+        assertEquals(6, status.total)
+        assertEquals(6, status.ready)
+    }
+
+    @Test
+    fun failedPairUpdateProtectsBothPinsAndNeverRetriesFullZip() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("prior"))
+        val first = Fixture("overseas", listOf("shared", "prior"), jacket = jacket.index, subset = small)
+        val store = source.store(files)
+        source.set(1, jacket, first, unavailable = setOf(jacket.pack))
+        expectDownloadFailure { store.prepareCoversChecked() }
+        assertEquals(listOf(jacket.index, jacket.pack, first.index), source.history)
+        assertTrue(files.loadState().installed.isEmpty())
+        source.set(1, jacket, first)
+        store.updateCovers()
+        val old = files.loadState().installed
+        val next = Fixture("jacket", listOf("new", "newer"))
+        val subset = Fixture("overseas", listOf("e", "f"))
+        val upgrade = Fixture("overseas", listOf("new-shared", "e", "f"), jacket = next.index, subset = subset)
+        source.set(2, next, upgrade, unavailable = setOf(next.pack))
+        expectDownloadFailure { store.updateCovers() }
+        assertEquals(listOf(next.index, next.pack), source.history)
+        assertEquals(old, files.loadState().installed)
+        source.set(2, next, upgrade, unavailable = setOf(subset.pack))
+        expectDownloadFailure { store.updateCovers() }
+        assertEquals(listOf(next.pack, upgrade.index, subset.pack), source.history)
+        assertEquals(old, files.loadState().installed)
+        assertArrayEquals("orig-f".encodeToByteArray(), store.image("overseas", "JP-2.png", true))
+        assertEquals(old, files.loadState().installed)
+        source.offline = true
+        val cold = source.store(files)
+        assertArrayEquals("thumb-prior".encodeToByteArray(), cold.image("overseas", "JP-1.png", false))
+        assertArrayEquals("thumb-a".encodeToByteArray(), cold.image("jacket", "8", false))
+        val status = cold.status()
+        assertEquals(6, status.ready)
+        assertEquals(6, status.total)
+    }
+
+    @Test
+    fun invalidSupplementFallsBackButCorruptMemberDoesNot() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra"))
+        val labels = listOf("shared", "extra")
+        val wrong = Fixture("overseas", labels, jacket = small.index, subset = small)
+        val absent = Fixture("overseas", labels, jacket = jacket.index, subset = small, shared = mapOf("JP-0.png" to "999"))
+        val overlap = Fixture("overseas", labels, jacket = jacket.index, subset = small, shared = mapOf("JP-1.png" to "8"))
+        val badRange = Fixture("overseas", listOf("extra"), firstOffset = -1)
+        val invalid = Fixture("overseas", labels, jacket = jacket.index, subset = badRange)
+        for (fixture in listOf(wrong, absent, overlap, invalid)) {
+            source.set(1, jacket, fixture)
+            source.store(files).updateCovers()
+            assertFalse(small.pack in source.history)
+            assertFalse(files.loadState().installed.getValue("overseas").supplement)
+        }
+        files.directory.deleteRecursively()
+        val bad = Fixture("overseas", listOf("extra"), firstOffset = 0)
+        val corrupt = Fixture("overseas", labels, jacket = jacket.index, subset = bad)
+        source.set(2, jacket, corrupt)
+        try {
+            source.store(files).updateCovers()
+            fail("Expected bad supplement member")
+        } catch (_: IllegalArgumentException) {}
+        assertEquals(listOf(jacket.index, jacket.pack, corrupt.index, bad.pack), source.history)
+        assertNull(files.loadState().installed["overseas"])
+    }
+
+    @Test
+    fun supplementRejectsAmbiguousKeysAndNonIntegerOffsets() {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("extra"))
+        val fixture = Fixture("overseas", listOf("shared", "extra"), jacket = jacket.index, subset = small)
+        val text = fixture.objects.getValue(fixture.index.sha256).decodeToString()
+        val offset = small.rows.getValue("JP-0.png").offset
+        val range = "\"JP-1.png\":$offset"
+        for (invalid in listOf("$range,\"JP-1\\u002epng\":$offset", "$range.0", "\"JP-1.png\":\"$offset\"")) {
+            val bytes = text.replace(range, invalid).encodeToByteArray()
+            val ref = CatalogObject(bytes.toByteString().sha256().hex(), bytes.size, "json", 2)
+            val index = CatalogAssetIndex.decode(bytes, ref, "overseas")
+            assertNull(index.supplement)
+            assertEquals(2, index.items.size)
+        }
+    }
+
+    @Test
     fun cancelledPreparationStopsBeforeTheNextRegion() = runBlocking {
         val jacket = Fixture()
         val overseas = Fixture("overseas", listOf("foreign"))
@@ -275,6 +809,84 @@ class CatalogAssetsTests {
         assertArrayEquals(pack, files.file(icon.pack).readBytes())
         source.offline = true
         assertArrayEquals(recovered, source.store(files).image("icon", "8", false))
+    }
+
+    @Test
+    fun missingLegacyIndexProtectsExistingFilesButAllowsCoverCollection() = runBlocking {
+        val icon = Fixture("icon", listOf("old"))
+        val newer = Fixture("icon", listOf("new"))
+        val pin = CatalogAssetPin(1, icon.index, icon.index)
+        val unknown = Fixture("icon", listOf("unknown"))
+        val loose = unknown.rows.getValue("8").thumb
+        writeBytesAtomically(files.file(loose), unknown.objects.getValue(loose.sha256))
+        for (group in listOf(icon, unknown)) {
+            writeBytesAtomically(files.file(group.pack), group.objects.getValue(group.pack.sha256))
+        }
+        files.save(CatalogAssetState(installed = mapOf("icon" to pin)))
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("prior"))
+        val first = Fixture("overseas", listOf("shared", "prior"), jacket = jacket.index, subset = small)
+        source.set(2, newer, jacket, first)
+        source.store(files).prepareCoversChecked()
+        val next = Fixture("jacket", listOf("next", "more"))
+        val extra = Fixture("overseas", listOf("e", "f"))
+        val second = Fixture("overseas", listOf("shared", "e", "f"), jacket = next.index, subset = extra)
+        source.set(3, newer, next, second, unavailable = setOf(extra.pack))
+        expectDownloadFailure { source.store(files).prepareCoversChecked() }
+        assertTrue(next.pack in source.history)
+        assertFalse(files.file(next.pack).exists())
+        source.set(3, newer, next, second)
+        source.store(files).prepareCoversChecked()
+        assertTrue(source.history.none { it in listOf(icon.index, icon.pack, newer.index, newer.pack) })
+        for (ref in listOf(jacket.index, jacket.pack, small.pack)) assertFalse(files.file(ref).exists())
+        source.set(3, newer, next, second)
+        expectDownloadFailure { source.store(files).repair() }
+        assertEquals(listOf(icon.index), source.history)
+        for (ref in listOf(icon.pack, unknown.pack, loose)) assertTrue(files.file(ref).exists())
+        val release = CatalogRelease(3, emptyMap(), mapOf(
+            "icon" to newer.index, "jacket" to next.index, "overseas" to second.index
+        ))
+        val store = CatalogAssetStore(files, release = { release }, fetch = { ref, cache ->
+            assertTrue(cache)
+            assertEquals(icon.index, ref)
+            icon.objects.getValue(ref.sha256)
+        })
+        store.repair()
+        assertEquals(pin, files.loadState().installed["icon"])
+        assertFalse(files.file(unknown.pack).exists())
+        assertFalse(files.file(loose).exists())
+        source.offline = true
+        assertArrayEquals("thumb-old".encodeToByteArray(), source.store(files).image("icon", "8", false))
+    }
+
+    @Test
+    fun legacyRepairRestoresOnlyExactSparseIndexes() = runBlocking {
+        val base = Fixture("icon", listOf("a", "b"))
+        val patch = Fixture("icon", listOf("x", "b"))
+        val thumb = patch.rows.getValue("8").thumb
+        val pin = CatalogAssetPin(2, patch.index, base.index)
+        writeBytesAtomically(files.file(base.pack), base.objects.getValue(base.pack.sha256))
+        writeBytesAtomically(files.file(thumb), patch.objects.getValue(thumb.sha256))
+        writeBytesAtomically(files.file(patch.index), ByteArray(patch.index.bytes))
+        files.save(CatalogAssetState(installed = mapOf("icon" to pin)))
+        val wrong = CatalogAssetStore(files, release = { error("No manifest required") },
+            fetch = { _, _ -> base.objects.getValue(base.index.sha256) })
+        try {
+            wrong.repair()
+            fail("Expected digest mismatch")
+        } catch (_: IllegalArgumentException) {}
+        assertNull(files.localIndex(patch.index, "icon"))
+        val store = CatalogAssetStore(files, release = { error("No manifest required") }, fetch = { ref, cache ->
+            assertTrue(cache)
+            assertTrue(ref == base.index || ref == patch.index)
+            base.objects[ref.sha256] ?: patch.objects.getValue(ref.sha256)
+        })
+        store.repair()
+        assertEquals(pin, files.loadState().installed["icon"])
+        source.offline = true
+        val cold = source.store(files)
+        assertArrayEquals("thumb-x".encodeToByteArray(), cold.image("icon", "8", false))
+        assertArrayEquals("thumb-b".encodeToByteArray(), cold.image("icon", "9", false))
     }
 
     @Test

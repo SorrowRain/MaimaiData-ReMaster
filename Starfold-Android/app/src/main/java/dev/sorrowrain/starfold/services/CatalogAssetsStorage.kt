@@ -22,8 +22,14 @@ internal data class CatalogAssetPin(
     val index: CatalogObject,
     val base: CatalogObject? = null,
     // Partial installs keep one previous index, never a chain of older pins.
-    val previous: CatalogObject? = null
+    val previous: CatalogObject? = null,
+    // An old full ZIP can supply a new subset, or the reverse after rollback.
+    val baseSupplement: Boolean = false,
+    val supplement: Boolean = false,
+    val bindingExpiresAt: Long? = null
 ) {
+    fun physical(index: CatalogAssetIndex?) = if (baseSupplement) index?.supplement?.subset else index
+
     val valid: Boolean get() = version > 0 && index.isValid && index.ext == "json" &&
         (base == null || base.isValid && base.ext == "json") &&
         (previous == null || base == null && previous.isValid && previous.ext == "json" && previous != index)
@@ -36,10 +42,34 @@ internal data class CatalogAssetState(
     val singles: Map<String, CatalogAssetPin> = emptyMap(),
     // Preserve the denominator for unrequested groups when Settings is opened offline.
     val counts: Map<String, Int> = emptyMap(),
-    val damagedPacks: Set<String> = emptySet()
+    val damagedPacks: Set<String> = emptySet(),
+    // A first download can fail after validating the binding, before a ZIP is installed.
+    val supplementTarget: CatalogObject? = null
 ) {
     val version: Long
         get() = maxOf(installed.values.maxOfOrNull { it.version } ?: 0, singles.values.maxOfOrNull { it.version } ?: 0)
+    fun pendingSupplement(release: CatalogRelease?): CatalogObject? {
+        val target = supplementTarget ?: return null
+        val jacket = installed["jacket"] ?: return null
+        if (!target.isValid || target.ext != "json" || "overseas" in installed) return null
+        if (release != null && (release.resources["jacket"] != jacket.index || release.resources["overseas"] != target))
+            return null
+        return target
+    }
+
+    // Substitution is only authorized by the installed pair, never a newer
+    // partial index, an old mapping, or an expired release.
+    fun sharedJacket(release: CatalogRelease?): CatalogAssetPin? {
+        val overseas = installed["overseas"] ?: return null
+        val jacket = installed["jacket"] ?: return null
+        val now = System.currentTimeMillis()
+        if (!overseas.supplement || jacket.version != overseas.version || jacket.supplement || jacket.baseSupplement ||
+            "overseas" in singles || "jacket" in singles || (overseas.bindingExpiresAt ?: Long.MAX_VALUE) <= now) return null
+        if (release != null && (release.resources["overseas"] != overseas.index ||
+            release.resources["jacket"] != jacket.index || (release.expiresAt ?: Long.MAX_VALUE) <= now)) return null
+        return jacket
+    }
+
     fun current(kind: String) = singles[kind] ?: installed[kind]
 
     fun candidates(kind: String): List<CatalogObject> {
@@ -49,8 +79,13 @@ internal data class CatalogAssetState(
 }
 
 internal class CatalogAssetIndex private constructor(
-    val kind: String, val pack: CatalogObject, val items: Map<String, Item>
+    val kind: String, val pack: CatalogObject, val items: Map<String, Item>, val supplement: Supplement? = null
 ) {
+    class Supplement(val jacketSha256: String, val shared: Map<String, String>, val subset: CatalogAssetIndex) {
+        fun matches(ref: CatalogObject, jacket: CatalogAssetIndex) =
+            jacket.kind == "jacket" && jacketSha256 == ref.sha256 && shared.values.all { it in jacket.items }
+    }
+
     data class Item(val original: CatalogObject, val thumb: CatalogObject, val offset: Int)
 
     val offsets = items.values.associate { it.thumb.sha256 to it.offset }
@@ -76,8 +111,10 @@ internal class CatalogAssetIndex private constructor(
 
         fun decode(bytes: ByteArray, ref: CatalogObject, kind: String): CatalogAssetIndex {
             require(ref.isValid && ref.ext == "json" && ref.matches(bytes))
-            val doc = assetJson.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)).jsonObject
+            val text = bytes.decodeToString(throwOnInvalidSequence = true)
+            val doc = assetJson.parseToJsonElement(text).jsonObject
             require(doc.integer("schemaVersion") == 1 && kind.isNotEmpty() && doc["kind"] == JsonPrimitive(kind))
+            require(kind != "jacket" || unambiguous(text))
             val pack = doc.ref("pack")
             val raw = doc.getValue("items").jsonObject
             require(raw.isNotEmpty() && (ref.count == null || raw.size == ref.count))
@@ -90,7 +127,61 @@ internal class CatalogAssetIndex private constructor(
                 require(offset in 0..pack.bytes - thumb.bytes)
                 Item(row.ref("original"), thumb, offset)
             }
-            return CatalogAssetIndex(kind, pack, items)
+            // Optional metadata must not make the complete signed index unusable.
+            val supplement = if (kind == "overseas" && "supplement" in doc) try {
+                require(unambiguous(text))
+                supplement(doc.getValue("supplement").jsonObject, items)
+            } catch (_: Exception) { null } else null
+            return CatalogAssetIndex(kind, pack, items, supplement)
+        }
+
+        private fun supplement(doc: JsonObject, items: Map<String, Item>): Supplement {
+            require(doc.integer("schemaVersion") == 1)
+            val jacket = doc.getValue("jacketSha256") as JsonPrimitive
+            require(jacket.isString)
+            val pack = doc.ref("pack")
+            val offsets = doc.getValue("offsets").jsonObject
+            val shared = doc.getValue("shared").jsonObject.mapValues { (id, value) ->
+                require(id in items && id !in offsets && value is JsonPrimitive && value.isString)
+                value.content
+            }
+            require(shared.isNotEmpty() && shared.values.toSet().size == shared.size)
+            require(offsets.size + shared.size == items.size && (pack.count == null || pack.count == offsets.size))
+            val rows = offsets.keys.associateWith { id ->
+                val item = items.getValue(id)
+                val offset = offsets.integer(id)
+                require(offset in 0..pack.bytes - item.thumb.bytes)
+                item.copy(offset = offset)
+            }
+            return Supplement(jacket.content, shared, CatalogAssetIndex("overseas", pack, rows))
+        }
+
+        // JsonObject coalesces duplicate keys. Scan already parsed JSON, decoding
+        // escaped keys for comparison before opting into the extension.
+        private fun unambiguous(text: String): Boolean {
+            val keys = ArrayDeque<MutableSet<String>>()
+            var i = 0
+            while (i < text.length) {
+                when (text[i++]) {
+                    '{' -> keys.addLast(hashSetOf())
+                    '}' -> keys.removeLast()
+                    '"' -> {
+                        val start = i
+                        var escaped = false
+                        while (text[i] != '"') {
+                            if (text[i] == '\\') { escaped = true; i++ }
+                            i++
+                        }
+                        val end = i++
+                        while (i < text.length && text[i] <= ' ') i++
+                        if (text.getOrNull(i) != ':') continue
+                        val key = if (escaped) assetJson.decodeFromString<String>(text.substring(start - 1, end + 1))
+                            else text.substring(start, end)
+                        if (!keys.last().add(key)) return false
+                    }
+                }
+            }
+            return keys.isEmpty()
         }
     }
 
@@ -105,7 +196,9 @@ internal class CatalogAssetIndex private constructor(
     }
 }
 
-internal class CatalogAssetFiles(val directory: File, val originals: File) {
+internal class CatalogAssetFiles(
+    val directory: File, val originals: File, val observeVerification: () -> Unit = {}
+) {
     private val stateFile = File(directory, "installed.json")
 
     fun file(ref: CatalogObject, original: Boolean = false): File =
@@ -118,7 +211,7 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         val singles = state.singles.filter { (kind, pin) ->
             pin.valid && pin.base == null && pin.version > (installed[kind]?.version ?: 0L)
         }
-        CatalogAssetState(installed, singles, state.counts.filterValues { it >= 0 }, state.damagedPacks)
+        state.copy(installed = installed, singles = singles, counts = state.counts.filterValues { it >= 0 })
     } catch (_: Exception) {
         CatalogAssetState()
     }
@@ -163,7 +256,9 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
     }
 
     /** Packs cover thumbnails only. Check existing originals without touching their LRU timestamps. */
-    fun damagedSingles(partial: List<CatalogAssetIndex>, installed: List<CatalogAssetIndex>): List<Pair<CatalogObject, Boolean>> {
+    fun damagedSingles(
+        partial: List<CatalogAssetIndex>, installed: List<CatalogAssetIndex>, covered: Map<String, CatalogAssetIndex>
+    ): List<Pair<CatalogObject, Boolean>> {
         val present = inventory().files.keys.toMutableSet()
         val damaged = mutableListOf<Pair<CatalogObject, Boolean>>()
         fun check(ref: CatalogObject, original: Boolean) {
@@ -172,7 +267,7 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         }
         for (index in partial) {
             for (item in index.items.values) {
-                check(item.thumb, false)
+                if (covered[index.kind]?.offsets?.containsKey(item.thumb.sha256) != true) check(item.thumb, false)
                 check(item.original, true)
             }
         }
@@ -183,6 +278,7 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
     }
 
     sealed interface Plan {
+        data object UseFull : Plan
         data object UsePack : Plan
         data class Patch(val missing: List<CatalogObject>) : Plan
         data class DownloadPack(val damaged: Boolean = false) : Plan
@@ -195,6 +291,7 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
             RandomAccessFile(file, "r").use { input ->
+                observeVerification()
                 val buffer = ByteArray(64 * 1024)
                 fun hash(length: Int): String {
                     var remaining = length
@@ -216,6 +313,15 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         } catch (_: IOException) {
             false
         }
+    }
+
+    fun present(pack: CatalogObject, damaged: Set<String>) =
+        pack.sha256 !in damaged && file(pack).length() == pack.bytes.toLong()
+
+    // The pin already verified all ZIP ranges. Sparse overlays live independently.
+    fun available(target: CatalogAssetIndex, base: CatalogAssetIndex, damaged: Set<String>): Boolean {
+        if (!present(base.pack, damaged)) return false
+        return target.pack == base.pack || patchThumbnails(target, base).all { looseImage(it, false) != null }
     }
 
     fun patchThumbnails(index: CatalogAssetIndex, base: CatalogAssetIndex): List<CatalogObject> =
@@ -249,24 +355,53 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         return Inventory(usable + hd, thumbs.values.sum(), hd.values.sum())
     }
 
-    /** A missing index means we cannot prove that any previous file is obsolete. */
+    private fun legacyList(ref: CatalogObject) = File(directory, "unresolved-" + ref.sha256 + ".json")
+
+    // Collectible installations are frozen. Only files already present when the
+    // index disappeared can belong to that installation. Save those names before
+    // staging new covers, and retire the list once the exact index is readable.
+    fun legacyFiles(ref: CatalogObject): Set<String>? {
+        val list = legacyList(ref)
+        runCatching { assetJson.decodeFromString<Set<String>>(list.readText()) }.getOrNull()?.let { return it }
+        val candidates = directory.list()?.filterNot { it.endsWith(".json") }?.toSet() ?: return null
+        runCatching { writeBytesAtomically(list, assetJson.encodeToString(candidates).encodeToByteArray()) }
+        return candidates
+    }
+
     fun obsolete(
         state: CatalogAssetState, indexes: Map<CatalogObject, CatalogAssetIndex>,
         active: Set<CatalogObject>, verified: Map<String, CatalogAssetPin>
     ): List<File> {
         val keep = hashSetOf(stateFile)
+        val legacy = mutableSetOf<String>()
+        var keepOriginals = false
+        var keepThumbnails = false
+        fun protect(ref: CatalogObject): Boolean {
+            val list = legacyList(ref)
+            if (list in keep) return true
+            legacy.addAll(legacyFiles(ref) ?: return false)
+            keep.add(list)
+            return true
+        }
         for (ref in active) if (ref.isValid && ref.ext == "json") keep.add(file(ref))
         for ((kind, pin) in state.installed.toList() + state.singles.toList()) {
             val base = pin.base?.let {
-                val previous = indexes[it]?.takeIf { old -> old.kind == kind } ?: return emptyList()
+                val previous = pin.physical(indexes[it])?.takeIf { old -> old.kind == kind }
                 keep.add(file(it))
-                keep.add(file(previous.pack))
+                if (previous != null) keep.add(file(previous.pack))
+                else if (kind == "jacket" || kind == "overseas" || !protect(it)) return emptyList()
                 previous
             }
             val covered = verified[kind] == pin && base != null && base.pack.sha256 !in state.damagedPacks
             for (ref in listOfNotNull(pin.index, pin.previous)) {
-                val index = indexes[ref]?.takeIf { it.kind == kind } ?: return emptyList()
                 keep.add(file(ref))
+                val index = indexes[ref]?.takeIf { it.kind == kind }
+                if (index == null) {
+                    keepOriginals = true
+                    if (pin.base == null || kind == "jacket" || kind == "overseas") keepThumbnails = true
+                    else if (!protect(ref)) return emptyList()
+                    continue
+                }
                 for (item in index.items.values) {
                     // A loose file may be the only usable copy after pack damage.
                     if (!covered || base?.offsets?.containsKey(item.thumb.sha256) != true) keep.add(file(item.thumb))
@@ -274,7 +409,13 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
                 }
             }
         }
-        return inventory().files.keys.filterNot(keep::contains)
+        return inventory().files.keys.filter { candidate ->
+            when {
+                candidate in keep || candidate.name in legacy -> false
+                candidate.parentFile == originals -> !keepOriginals
+                else -> !keepThumbnails || candidate.extension == "zip" || candidate.extension == "json"
+            }
+        }
     }
 
     fun trimOriginals(limit: Long, newest: File): Long {

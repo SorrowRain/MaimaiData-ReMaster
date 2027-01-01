@@ -6,6 +6,7 @@ import dev.sorrowrain.starfold.models.PlayerDecoration
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.services.CN2027DSFallback
 import dev.sorrowrain.starfold.services.CN2027DSOverride
+import dev.sorrowrain.starfold.services.CatalogDownloadException
 import dev.sorrowrain.starfold.services.CatalogPolicy
 import dev.sorrowrain.starfold.services.CatalogRelease
 import dev.sorrowrain.starfold.services.CatalogSetup
@@ -115,12 +116,40 @@ class CatalogSyncTests {
         assertFalse(reopened.enabled)
         var covers = 0
         var metadata = 0
-        val first = requireNotNull(reopened.download(manual = true, covers = { covers++ }, metadata = { metadata++ }))
+        val first = requireNotNull(reopened.download(manual = true, covers = { covers++ },
+            metadata = { metadata++ }, missingMetadata = { metadata == 0 }))
         assertEquals(true, saved)
         first.await()
         requireNotNull(reopened.download(manual = true, covers = { covers++ }, metadata = { metadata++ })).await()
         assertEquals(2, covers)
         assertEquals(1, metadata)
+    }
+
+    @Test
+    fun testManualOptInWithCompleteMetadataOnlyChecksCovers() = runTest {
+        var saved: Boolean? = null
+        val setup = CatalogSetup(this) { saved = it }
+        setup.restore(saved = false, hasCoverPacks = false)
+        var covers = 0
+        requireNotNull(setup.download(manual = true, covers = { covers++ },
+            metadata = { error("Metadata already complete") }, missingMetadata = { false })).await()
+        assertEquals(true, saved)
+        assertEquals(1, covers)
+        assertTrue(setup.allowsRefresh(manual = false))
+    }
+
+    @Test
+    fun testSettingsJoinsSilentLaunchWithoutHidingIncompleteMetadata() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = true, hasCoverPacks = true)
+            val launch = requireNotNull(setup.download(manual = false, covers = {}, metadata = {},
+                missingMetadata = { true }, notice = { error("Silent launch") }))
+            val joined = requireNotNull(setup.download(manual = true, covers = { error("Duplicate") },
+                metadata = { error("Duplicate") }))
+            assertTrue(launch === joined)
+            assertTrue(runCatching { joined.await() }.exceptionOrNull() is CatalogDownloadException)
+        }
     }
 
     @Test
@@ -781,6 +810,63 @@ class CatalogSyncTests {
         val batch = CatalogSync(release = { throw CancellationException("cancelled") },
             direct = { error("Cancelled catalog request retried at origin") })
         assertTrue(runCatching { batch.stats(0) }.exceptionOrNull() is CancellationException)
+    }
+
+    @Test
+    fun testOldOverseasPairRebuildsOnceWithoutInvalidatingOfflineData() = runTest {
+        val root = Files.createTempDirectory("catalog-replay").toFile()
+        try {
+            val pair = File(root, "pair")
+            val legacy = File(root, "songs")
+            val ids = File(root, "ids")
+            val previous = """
+                {"catalog":$overseas,"idMap":{"idsByKey":{"Overseas|舞萌|DX":10042},
+                 "versionConstantsByKey":{"Overseas|舞萌|DX":{"V":[5.2]}}}}
+            """
+            pair.writeText(previous)
+            val old = CatalogSync.localOverseas(pair, legacy, ids, expectsPair = true)
+            assertFalse(old.needsRefresh)
+            assertEquals("Overseas", old.catalog?.songs?.single()?.title)
+            val map = requireNotNull(old.idMap)
+            assertNull(map.utageByTitle)
+            assertNotNull(map.versionConstantsByKey)
+
+            val now = 1_000_000L
+            val target = CatalogSyncTarget.OVERSEAS
+            val replay = requireNotNull(target.mode(
+                now, null, now, false, signedVersion = 2L, publishedVersion = 2L, overseasMap = map
+            ))
+            assertFalse(replay.allowOrigin)
+            assertFalse(replay.accepts(1L))
+            assertNull(target.mode(now, null, now, false, signedVersion = 2L, publishedVersion = 1L, overseasMap = map))
+            assertNull(target.mode(now, now, now, true, signedVersion = 2L, overseasMap = map))
+            assertEquals(replay, target.mode(now, null, now, true, signedVersion = 2L, overseasMap = map))
+            assertNull(target.mode(now, null, now, true, originVersion = 1L, overseasMap = map))
+            val protectedMode = requireNotNull(target.mode(
+                now - 600_000L, null, now, false, originVersion = 1L, overseasMap = map
+            ))
+            assertFalse(protectedMode.allowOrigin)
+            assertFalse(protectedMode.accepts(401L, verifiedAt = 400L))
+            assertTrue(protectedMode.accepts(401L, verifiedAt = 401L))
+
+            val offline = Fixture(emptyMap(), offline = true)
+            assertTrue(runCatching { offline.batch().overseas(old.catalog, map, replay) }.isFailure)
+            assertTrue(offline.origins.isEmpty())
+            assertEquals(previous, pair.readText())
+
+            val fixture = Fixture(mapOf("zetaraku" to overseas, "dxrating" to mapping), firstVersion = 2L)
+            val result = fixture.batch().overseas(old.catalog, map, replay)
+            assertEquals(CatalogSyncSource.Signed(2L), result.source)
+            CatalogSync.persist(result.value, pair)
+            val fresh = CatalogSync.localOverseas(pair, legacy, ids, expectsPair = true)
+            assertFalse(fresh.needsRefresh)
+            assertEquals(0, fresh.idMap?.utageByTitle?.size)
+            assertNull(target.mode(
+                now, null, now, false, signedVersion = 2L, publishedVersion = 2L, overseasMap = fresh.idMap
+            ))
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test

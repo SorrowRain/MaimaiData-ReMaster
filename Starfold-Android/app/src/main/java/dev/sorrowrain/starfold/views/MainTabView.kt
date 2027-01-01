@@ -524,7 +524,7 @@ private fun CatalogSetupView(phase: CatalogSetupPhase) {
     if (phase == CatalogSetupPhase.PROMPT) {
         AppConfirmDialog(
             title = "下载曲库和曲绘？",
-            message = "歌曲资料、谱面数据和曲绘缩略图共约 50 MB，之后会自动更新。",
+            message = "歌曲资料、谱面数据和曲绘缩略图共约 35 MB，之后会自动更新。",
             confirmText = "开始下载",
             dismissText = "稍后",
             onConfirm = { store.chooseInitialDownload(true) },

@@ -14,7 +14,7 @@ final class CatalogResourceActions {
 
     private(set) var active: Action?
     private(set) var revision = 0
-    private var notice: (action: Action, failed: Bool)?
+    private var notice: (action: Action, failure: String?)?
 
     func perform(_ action: Action, revision expected: Int, operation: () async throws -> Void) async {
         guard active == nil, revision == expected else { return }
@@ -26,16 +26,17 @@ final class CatalogResourceActions {
         }
         do {
             try await operation()
-            notice = (action, false)
+            notice = (action, nil)
         } catch {
-            notice = (action, true)
+            notice = (action, (error as? CatalogDownloadError)?.message ?? action.rawValue + "未完成，请重试")
         }
     }
 
     func takeNotice(originalBytes: Int64) -> (text: String, failed: Bool)? {
         guard let notice else { return nil }
         self.notice = nil
-        let failed = notice.failed || (notice.action == .clear && originalBytes > 0)
+        if let failure = notice.failure { return (failure, true) }
+        let failed = notice.action == .clear && originalBytes > 0
         return (notice.action.rawValue + (failed ? "未完成，请重试" : "完成"), failed)
     }
 }

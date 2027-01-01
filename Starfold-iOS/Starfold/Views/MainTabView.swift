@@ -89,7 +89,7 @@ private struct CatalogSetupView: View {
             Button("开始下载") { store.chooseInitialDownload(true) }
             Button("稍后", role: .cancel) { store.chooseInitialDownload(false) }
         } message: {
-            Text("歌曲资料、谱面数据和曲绘缩略图共约 50 MB，之后会自动更新。")
+            Text("歌曲资料、谱面数据和曲绘缩略图共约 35 MB，之后会自动更新。")
         }
     }
 }

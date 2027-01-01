@@ -266,6 +266,114 @@ class MultiRegionTests {
         assertEquals("【魔】", enrichedCN[0].resolvedCharts[0].kanji)
     }
 
+    private val utageZeta =
+        """
+        {"songId":"one","category":"宴会場","title":"[X]Test","artist":"Band","imageName":"cover.png",
+         "version":"MAGiCAL","sheets":[{"type":"utage","difficulty":"【X】","level":"13?","internalLevelValue":13.4,
+         "regions":{"jp":true,"intl":true},"regionOverrides":{"intl":{"level":"12+?","internalLevelValue":12.8,
+         "version":"CiRCLE PLUS"}}}]}
+        """.trimIndent()
+
+    private val utageDX =
+        """
+        {"category":"宴会場","title":"[X]Test","artist":"Band","imageName":"cover",
+         "sheets":[{"type":"utage2p","internalId":123,"difficulty":"【X】","level":"13?",
+         "noteCounts":{"tap":7,"hold":9,"slide":11,"touch":13,"break":15,"total":55}}]}
+        """.trimIndent()
+
+    private val buddyCN = SongData(
+        basicInfo = SongData.BasicInfo("Band", 120, "CN", "宴会場", false, "[X]Test", "25000"),
+        charts = listOf(
+            SongData.RawChart("L", listOf(1, 2, 3, 4, 5), "X"),
+            SongData.RawChart("R", listOf(6, 7, 8, 9, 10), "X")
+        ),
+        ds = listOf(13.0, 13.0), id = "100123", level = listOf("13?", "13?"), title = "[X]Test", type = "DX"
+    )
+
+    private fun convertUtage(
+        dx: String, cn: List<SongData> = emptyList(), zeta: String = utageZeta,
+        region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.JP
+    ): ZetarakuCatalogConverter.ConversionOutput {
+        val json = MaimaiAPI.json
+        val raw = json.decodeFromString<DXDataRawCatalog>("""{"songs":[$dx]}""")
+        val cached = json.encodeToString(DXDataIdMap.serializer(), DXDataIdMap.extract(raw))
+        val map = json.decodeFromString<DXDataIdMap>(cached)
+        val catalog = json.decodeFromString<ZetarakuCatalog>("""{"songs":[$zeta]}""")
+        return ZetarakuCatalogConverter.convertWithMigrations(catalog, region, cn, map)
+    }
+
+    @Test
+    fun testDXDataIdMapLegacyJSONDecodesWithoutVersionConstants() {
+        val legacy = MaimaiAPI.json.decodeFromString<DXDataIdMap>("""{"idsByKey":{"曲|舞萌|DX":10001}}""")
+        assertEquals(10001, legacy.idsByKey["曲|舞萌|DX"])
+        assertTrue(legacy.versionConstantsByKey == null)
+        assertTrue(legacy.utageByTitle == null)
+    }
+
+    @Test
+    fun testUtageRestoresVerifiedPlayersWithRegionalMetadata() {
+        val song = convertUtage(utageDX, listOf(buddyCN), region = MaimaiConstants.ServerRegion.INTL).songs.single()
+        assertEquals("100123", song.id)
+        assertEquals(buddyCN.charts.map { it.notes }, song.charts.map { it.notes })
+        assertEquals(listOf(10, 11), song.resolvedCharts.map { it.recordLevelIndex })
+        assertEquals(listOf(12.8, 12.8), song.ds)
+        assertEquals(listOf("12+?", "12+?"), song.level)
+        assertEquals("CiRCLE PLUS", song.basicInfo.version)
+        assertEquals(listOf(13.4, 13.4), convertUtage(utageDX, listOf(buddyCN)).songs.single().ds)
+    }
+
+    @Test
+    fun testUtageNeverUsesTeamOrOnePlayerAsAnUnverifiedSide() {
+        val wrongSplit = utageDX.replace("\"tap\":7,\"hold\":9", "\"tap\":8,\"hold\":8")
+        for (dx in listOf(wrongSplit, utageDX.replace("123", "124"), "")) {
+            val song = convertUtage(dx, listOf(buddyCN)).songs.single()
+            assertEquals(listOf(0), song.resolvedCharts.map { it.totalNotes })
+        }
+        assertEquals(listOf(0), convertUtage(utageDX).songs.single().resolvedCharts.map { it.totalNotes })
+    }
+
+    @Test
+    fun testUtageSingleNeedsExactCompleteEvidenceAndKeepsLocalNotes() {
+        val single = utageDX.replace("utage2p", "utage")
+        val renamed = SongData(
+            basicInfo = SongData.BasicInfo("Band", 120, "CN", "宴会場", false, "[宴]Test", "25000"),
+            charts = listOf(SongData.RawChart("CN", listOf(7, 9, 11, 13, 15), "X")),
+            ds = listOf(13.0), id = "100123", level = listOf("13?"), title = "[宴]Test", type = "DX",
+            alias = listOf("CN only")
+        )
+        val song = convertUtage(single, listOf(renamed)).songs.single()
+        assertTrue(song.alias == null)
+        assertEquals("-", song.charts.first().charter)
+        assertEquals(listOf(listOf(7, 9, 11, 13, 15)), song.charts.map { it.notes })
+        assertEquals("[X]Test", song.title)
+        assertEquals("100123", song.id)
+        val local = utageZeta.replace(
+            "\"regions\"", "\"noteCounts\":{\"tap\":1,\"hold\":0,\"slide\":0,\"touch\":0,\"break\":0,\"total\":1},\"regions\""
+        )
+        assertEquals(listOf(1), convertUtage(single, zeta = local).songs.single().resolvedCharts.map { it.totalNotes })
+        for ((old, new) in listOf(
+            "Band" to "Other", "cover" to "other", "【X】" to "【Y】", "13?" to "14?",
+            "[X]" to "[宴]", "\"touch\":13," to "", "55" to "54", "123" to "0"
+        )) {
+            val result = convertUtage(single.replace(old, new))
+            assertEquals(old, listOf(0), result.songs.single().resolvedCharts.map { it.totalNotes })
+        }
+    }
+
+    @Test
+    fun testUtageDuplicateTitlesStayIndependent() {
+        val both = utageZeta + "," + utageZeta.replace("\"one\"", "\"two\"")
+        val result = convertUtage(utageDX, listOf(buddyCN), both)
+        assertEquals(listOf("zeta_utage_one", "zeta_utage_two"), result.songs.map { it.id })
+        assertTrue(result.migratedIdPairs.isEmpty())
+        assertTrue(result.songs.all { song -> song.resolvedCharts.map { it.totalNotes } == listOf(0) })
+        val reused = utageDX.replace("Test", "Other")
+        assertEquals("zeta_utage_one", convertUtage("$utageDX,$reused").songs.single().id)
+        val other = utageDX.replace("123", "124")
+        assertEquals("zeta_utage_one", convertUtage("$utageDX,$other").songs.single().id)
+        assertEquals("zeta_utage_one", convertUtage(utageDX, listOf(buddyCN, buddyCN)).songs.single().id)
+    }
+
     @Test
     fun testDynamicB15VersionWindowForINTLAndJP() {
         val json = """

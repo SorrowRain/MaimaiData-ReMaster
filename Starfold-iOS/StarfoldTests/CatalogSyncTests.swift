@@ -95,13 +95,45 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertFalse(reopened.enabled)
         var covers = 0
         var metadata = 0
-        let first = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 }, metadata: { metadata += 1 }))
+        let first = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 },
+                                                    metadata: { metadata += 1 }, missingMetadata: { metadata == 0 }))
         XCTAssertEqual(saved, true)
         try await first.value
         let next = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 }, metadata: { metadata += 1 }))
         try await next.value
         XCTAssertEqual(covers, 2)
         XCTAssertEqual(metadata, 1)
+    }
+
+    @MainActor
+    func testManualOptInWithCompleteMetadataOnlyChecksCovers() async throws {
+        var saved: Bool?
+        let setup = CatalogSetup { saved = $0 }
+        setup.restore(saved: false, hasCoverPacks: false)
+        var covers = 0
+        let download = try XCTUnwrap(setup.download(manual: true, covers: { covers += 1 },
+                                                    metadata: { XCTFail("Metadata already complete") },
+                                                    missingMetadata: { false }))
+        try await download.value
+        XCTAssertEqual(saved, true)
+        XCTAssertEqual(covers, 1)
+        XCTAssertTrue(setup.allowsRefresh(manual: false))
+    }
+
+    @MainActor
+    func testSettingsJoinsSilentLaunchWithoutHidingIncompleteMetadata() async throws {
+        let setup = CatalogSetup { _ in }
+        setup.restore(saved: true, hasCoverPacks: true)
+        let launch = try XCTUnwrap(setup.download(manual: false, covers: {}, metadata: {},
+                                                  missingMetadata: { true }, notice: { _ in XCTFail("Silent launch") }))
+        let joined = try XCTUnwrap(setup.download(manual: true, covers: { XCTFail() }, metadata: { XCTFail() }))
+        XCTAssertEqual(launch, joined)
+        do {
+            try await joined.value
+            XCTFail("Settings must report the missing dataset")
+        } catch {
+            XCTAssertEqual(error as? CatalogDownloadError, .incompleteMetadata)
+        }
     }
 
     @MainActor
@@ -841,6 +873,65 @@ final class CatalogSyncTests: XCTestCase {
             _ = try await batch.stats(replacing: 0)
             XCTFail("Cancelled request returned data")
         } catch is CancellationError { }
+    }
+
+    func testOldOverseasPairRebuildsOnceWithoutInvalidatingOfflineData() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pair = root.appendingPathComponent("pair")
+        let legacy = root.appendingPathComponent("songs")
+        let ids = root.appendingPathComponent("ids")
+        let previous = """
+        {"catalog":\(Self.overseas),"idMap":{"idsByKey":{"Overseas|舞萌|DX":10042},
+         "versionConstantsByKey":{"Overseas|舞萌|DX":{"V":[5.2]}}}}
+        """
+        try Data(previous.utf8).write(to: pair)
+        let old = CatalogSync.localOverseas(pair: pair, legacySongs: legacy, legacyMap: ids, expectsPair: true)
+        XCTAssertFalse(old.needsRefresh)
+        XCTAssertEqual(old.catalog?.songs.first?.title, "Overseas")
+        let map = try XCTUnwrap(old.idMap)
+        XCTAssertNil(map.utageByTitle)
+        XCTAssertNotNil(map.versionConstantsByKey)
+
+        let now = Date(timeIntervalSince1970: 1_000)
+        let target = CatalogSyncTarget.overseas
+        let replay = try XCTUnwrap(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
+                                               force: false, publishedVersion: 2, overseasMap: map))
+        XCTAssertFalse(replay.allowOrigin)
+        XCTAssertFalse(replay.accepts(1))
+        XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
+                                 force: false, publishedVersion: 1, overseasMap: map))
+        XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: now, now: now,
+                                 force: true, overseasMap: map))
+        XCTAssertEqual(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
+                                   force: true, overseasMap: map), replay)
+        XCTAssertNil(target.mode(lastSync: now, originVersion: 1, attempted: nil, now: now,
+                                 force: true, overseasMap: map))
+        let protected = try XCTUnwrap(target.mode(lastSync: now.addingTimeInterval(-600), originVersion: 1,
+                                                  attempted: nil, now: now, force: false, overseasMap: map))
+        XCTAssertFalse(protected.allowOrigin)
+        XCTAssertFalse(protected.accepts(401, verifiedAt: 400))
+        XCTAssertTrue(protected.accepts(401, verifiedAt: 401))
+
+        let offline = Fixture([:], offline: true)
+        do {
+            _ = try await offline.batch().overseas(replacing: old.catalog, previousMap: map, mode: replay)
+            XCTFail("Offline replay must retain the existing pair")
+        } catch { }
+        let origins = await offline.origins
+        XCTAssertTrue(origins.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: pair), Data(previous.utf8))
+
+        let fixture = Fixture(["zetaraku": Self.overseas, "dxrating": Self.mapping], firstVersion: 2)
+        let result = try await fixture.batch().overseas(replacing: old.catalog, previousMap: map, mode: replay)
+        XCTAssertEqual(result.source, .signed(2))
+        try await CatalogSync.persist(result.value, to: pair)
+        let fresh = CatalogSync.localOverseas(pair: pair, legacySongs: legacy, legacyMap: ids, expectsPair: true)
+        XCTAssertFalse(fresh.needsRefresh)
+        XCTAssertEqual(fresh.idMap?.utageByTitle?.count, 0)
+        XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
+                                 force: false, publishedVersion: 2, overseasMap: fresh.idMap))
     }
 
     func testOverseasSnapshotIsAtomicAndLegacyCacheStaysReadable() async throws {

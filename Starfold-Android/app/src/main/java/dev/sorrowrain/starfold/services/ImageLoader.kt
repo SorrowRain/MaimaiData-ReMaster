@@ -65,6 +65,15 @@ internal data class CatalogImageSource(val kind: String, val id: String) {
             return listOfNotNull(jacket, overseas)
         }
 
+        // The same request copy drives the list, zoom, exports and fallback URLs.
+        suspend fun artwork(
+            song: SongData, preferOverseas: suspend (String, String) -> Boolean = CatalogAssets::needsOverseasCover
+        ): SongData {
+            val id = song.domesticJacketId ?: return song
+            val file = song.coverFileName ?: return song
+            return if (preferOverseas(file, id.toString())) song.copy(preferRemoteCover = true) else song
+        }
+
         // Keep the preferred artwork even when only its thumbnail is available offline.
         suspend fun <T : Any> resolve(
             sources: List<CatalogImageSource>,
@@ -323,13 +332,16 @@ object CoverImageManager {
         targetPx: Int = 200,
         deadlineNanos: Long? = null,
         preview: (suspend (Bitmap) -> Unit)? = null
-    ): Bitmap? = loadImage(context, CatalogImageSource.covers(song), targetPx, deadlineNanos, preview = preview) {
-        song.coverCandidateUrls
+    ): Bitmap? {
+        val selected = CatalogImageSource.artwork(song)
+        return loadImage(context, CatalogImageSource.covers(selected), targetPx, deadlineNanos, preview = preview) {
+            selected.coverCandidateUrls
+        }
     }
 
     /** Give a slow export a final chance to find a local thumbnail without retrying legacy hosts. */
     suspend fun catalogThumbnail(context: Context, song: SongData): Bitmap? =
-        loadImage(context, CatalogImageSource.covers(song), 200, deadlineNanos = null) { emptyList() }
+        loadImage(context, CatalogImageSource.covers(CatalogImageSource.artwork(song)), 200, deadlineNanos = null) { emptyList() }
 
     private suspend fun loadImage(
         context: Context,

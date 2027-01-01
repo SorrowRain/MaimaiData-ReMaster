@@ -1,15 +1,61 @@
 package dev.sorrowrain.starfold
 
+import dev.sorrowrain.starfold.services.CatalogSetup
+import dev.sorrowrain.starfold.services.DataSyncNotice
 import dev.sorrowrain.starfold.views.CatalogResourceActions
 import dev.sorrowrain.starfold.views.CatalogResourceActions.Action
 import java.io.IOException
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CatalogResourcesViewTests {
+    @Test
+    fun settingsAfterLaterRetriesOnlyMissingMetadataAndReportsCooldown() = runTest {
+        supervisorScope {
+            var now = 100_000_000L
+            var saved: Boolean? = null
+            val setup = CatalogSetup(this, now = { now }) { saved = it }
+            setup.restore(saved = null, hasCoverPacks = false)
+            assertTrue(setup.choose(false))
+            assertFalse(setup.allowsRefresh(manual = false))
+            val actions = CatalogResourceActions()
+            var banner: DataSyncNotice? = null
+            var covers = 0
+            var metadata = 0
+            suspend fun tap(): Pair<String, Boolean>? {
+                actions.perform(Action.UPDATE, actions.revision) {
+                    requireNotNull(setup.download(manual = true, covers = { covers++ }, metadata = {
+                        assertTrue(setup.retrying)
+                        metadata++
+                    }, missingMetadata = { metadata < 2 }, notice = { banner = it })).await()
+                }
+                return actions.takeNotice(0L)
+            }
+
+            assertEquals("曲库数据未全部下载，请稍后重试。" to true, tap())
+            assertEquals(true, saved)
+            assertEquals(DataSyncNotice.Kind.RESOURCES, banner?.kind)
+            now += 29_000L
+            assertEquals("部分资源未下载，请在 1 秒后重试。" to true, tap())
+            assertEquals(1, covers)
+            assertEquals(1, metadata)
+            now += 1_000L
+            assertEquals(false, tap()?.second)
+            assertNull(banner)
+            assertEquals(1, covers)
+            assertEquals(2, metadata)
+            assertEquals(false, tap()?.second)
+            assertEquals(2, covers)
+            assertEquals(2, metadata)
+        }
+    }
+
     @Test
     fun actionExcludesOtherWorkAndInvalidatesEarlierReads() = runTest {
         val actions = CatalogResourceActions()

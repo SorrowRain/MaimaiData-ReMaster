@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import XCTest
+import os
 @testable import Starfold
 
 private struct AssetFixture: Sendable {
@@ -9,7 +10,15 @@ private struct AssetFixture: Sendable {
         let thumb: CatalogObject
         let offset: Int
     }
+    private struct Supplement: Encodable {
+        let schemaVersion = 1
+        let jacketSha256: String
+        let pack: CatalogObject
+        let offsets: [String: Int]
+        let shared: [String: String]
+    }
     private struct Document: Encodable {
+        let supplement: Supplement?
         let schemaVersion = 1
         let kind: String
         let pack: CatalogObject
@@ -24,7 +33,8 @@ private struct AssetFixture: Sendable {
     let objects: [String: Data]
 
     init(_ kind: String = "jacket", _ labels: [String] = ["a", "b", "c", "d", "a"],
-         hd: String = "", firstOffset: Int? = nil) throws {
+         hd: String = "", firstOffset: Int? = nil, jacket: CatalogObject? = nil, subset: AssetFixture? = nil,
+         shared: [String: String] = ["JP-0.png": "8"]) throws {
         var objects = [String: Data]()
         func put(_ bytes: Data, _ ext: String, count: Int? = nil) -> CatalogObject {
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -53,7 +63,17 @@ private struct AssetFixture: Sendable {
         pack = put(data, "zip")
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        index = put(try encoder.encode(Document(kind: kind, pack: pack, items: rows)), "json", count: rows.count)
+        var supplement: Supplement?
+        if let jacket, let subset {
+            objects[subset.pack.sha256] = subset.objects[subset.pack.sha256]
+            var ranges = [String: Int]()
+            for i in 0..<subset.rows.count {
+                ranges["JP-\(i + 1).png"] = subset.rows["JP-\(i).png"]?.offset
+            }
+            supplement = Supplement(jacketSha256: jacket.sha256, pack: subset.pack, offsets: ranges, shared: shared)
+        }
+        let doc = Document(supplement: supplement, kind: kind, pack: pack, items: rows)
+        index = put(try encoder.encode(doc), "json", count: rows.count)
         self.objects = objects
     }
 }
@@ -67,6 +87,7 @@ private actor AssetSource {
     private var checks = [Bool]()
     private var pause: (Set<String>, XCTestExpectation)?
     private var pendingWrite: XCTestExpectation?
+    private var failedRead: XCTestExpectation?
     private var gate: CheckedContinuation<Void, Never>?
 
     func set(_ groups: [AssetFixture], version: Int64, unavailable: [CatalogObject] = []) {
@@ -87,6 +108,13 @@ private actor AssetSource {
 
     func hold(_ ref: CatalogObject, started: XCTestExpectation) { holdFirst([ref], started: started) }
     func holdWrite(started: XCTestExpectation) { pendingWrite = started }
+    func holdRangeFailure(started: XCTestExpectation) { failedRead = started }
+
+    func rangeFailed() async {
+        guard let failedRead else { return }
+        self.failedRead = nil
+        await withCheckedContinuation { gate = $0; failedRead.fulfill() }
+    }
 
     func write(_ files: CatalogAssetFiles, ref: CatalogObject, data: Data) async throws {
         if let pendingWrite {
@@ -126,8 +154,10 @@ private actor AssetSource {
         return bytes
     }
 
-    nonisolated func store(_ root: URL, limit: Int64 = 1_048_576) -> CatalogAssets {
-        CatalogAssets(root: root, originalLimit: limit,
+    nonisolated func store(_ root: URL, limit: Int64 = 1_048_576,
+                           observeVerification: @escaping @Sendable () -> Void = {}) -> CatalogAssets {
+        CatalogAssets(root: root, originalLimit: limit, observeVerification: observeVerification,
+                      onRangeFailure: { await self.rangeFailed() },
                       writeThumbnail: { try await self.write($0, ref: $1, data: $2) },
                       release: { try await self.release(force: $0) },
                       fetch: { try await self.fetch($0, cache: $1) })
@@ -204,6 +234,562 @@ final class CatalogAssetsTests: XCTestCase {
         XCTAssertNil(hd)
     }
 
+    func testForeignVariantWinsEvenWhenSongHasDomesticIdentity() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["variant"])
+        let overseas = try AssetFixture("overseas", ["same", "variant"], jacket: jacket.index, subset: small)
+        await source.set([jacket, overseas], version: 1)
+        try await source.store(root).updateCovers()
+        await source.disconnect()
+        let store = source.store(root)
+        let history = await source.history()
+        let song = SongData(
+            basicInfo: .init(artist: "", bpm: 100, from: "", genre: "", isNew: false, title: "", version: ""),
+            charts: [], ds: [], oldDs: nil, id: "10008", level: [], title: "Same title", type: "DX",
+            remoteCoverName: "JP-1.png"
+        )
+        let selected = await CatalogImageSource.artwork(for: song) { file, id in
+            await store.needsOverseasCover(file, jacketID: id)
+        }
+        let sources = CatalogImageSource.covers(for: selected)
+        XCTAssertEqual(sources, [.init(kind: "overseas", id: "JP-1.png")])
+        XCTAssertEqual(selected.coverCandidateURLs.map(\.lastPathComponent), ["JP-1.png"])
+        XCTAssertEqual(song.domesticJacketId, 8)
+        let thumb = await CatalogImageSource.resolve(sources, original: false, fetch: { source, full in
+            await store.image(kind: source.kind, id: source.id, original: full)
+        }, legacy: { nil })
+        XCTAssertEqual(thumb, Data("thumb-variant".utf8))
+        let shared = await store.needsOverseasCover("JP-0.png", jacketID: "8")
+        let wrongTarget = await store.needsOverseasCover("JP-0.png", jacketID: "9")
+        XCTAssertFalse(shared)
+        XCTAssertTrue(wrongTarget)
+        let requests = await source.history()
+        XCTAssertEqual(requests, history)
+    }
+
+    func testManualCatalogAdvanceAllowsNewSingleWithoutAnyPacks() async throws {
+        let first = try AssetFixture("jacket", ["a"])
+        let second = try AssetFixture("jacket", ["a", "new"])
+        let store = source.store(root)
+        await source.set([first], version: 1)
+        _ = await store.image(kind: "jacket", id: "8", original: false)
+        await source.set([second], version: 2)
+        await store.observe(CatalogRelease(configVersion: 2, datasets: [:], resources: ["jacket": second.index]))
+        await store.observe(CatalogRelease(configVersion: 1, datasets: [:], resources: ["jacket": first.index]))
+        let image = await store.image(kind: "jacket", id: "9", original: false)
+        XCTAssertEqual(image, Data("thumb-new".utf8))
+        let requests = await source.history()
+        XCTAssertEqual(requests, [second.index, try XCTUnwrap(second.rows["9"]?.thumb)])
+        XCTAssertTrue(files.loadState().installed.isEmpty)
+    }
+
+    func testSupplementCountsOnlyRequiredImagesAndKeepsSinglesAndOriginalsSeparate() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra", "extra"])
+        let overseas = try AssetFixture("overseas", ["different", "extra", "extra"], jacket: jacket.index, subset: small)
+        await source.set([jacket, overseas], version: 1)
+        let store = source.store(root)
+        let started = expectation(description: "Supplement in flight")
+        await source.hold(small.pack, started: started)
+        let preparation = Task { try await store.prepareCoversChecked() }
+        await fulfillment(of: [started], timeout: 5)
+        let pending = await store.status()
+        XCTAssertEqual(pending.total, 7)
+        XCTAssertEqual(pending.ready, 5)
+        await source.resume()
+        try await preparation.value
+        let first = await source.history()
+        XCTAssertEqual(first, [jacket.index, jacket.pack, overseas.index, small.pack])
+        let pin = try XCTUnwrap(files.loadState().installed["overseas"])
+        XCTAssertEqual(pin.index, overseas.index)
+        XCTAssertEqual(pin.baseSupplement, true)
+        XCTAssertEqual(pin.supplement, true)
+        let offline = AssetSource()
+        await offline.disconnect()
+        let cold = offline.store(root)
+        let status = await cold.status()
+        XCTAssertEqual(status.total, 7)
+        XCTAssertEqual(status.ready, 7)
+        let extra = await cold.image(kind: "overseas", id: "JP-2.png", original: false)
+        let domestic = await cold.image(kind: "jacket", id: "8", original: false)
+        let foreign = await cold.image(kind: "overseas", id: "JP-0.png", original: false)
+        let foreignHD = await cold.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(extra, Data("thumb-extra".utf8))
+        XCTAssertEqual(domestic, Data("thumb-a".utf8))
+        XCTAssertEqual(foreign, domestic)
+        XCTAssertNil(foreignHD)
+
+        // A separately cached overseas object has priority over the display fallback.
+        let row = try XCTUnwrap(overseas.rows["JP-0.png"])
+        try files.write(XCTUnwrap(overseas.objects[row.thumb.sha256]), to: files.url(row.thumb))
+        let thumb = await store.image(kind: "overseas", id: "JP-0.png", original: false)
+        let hd = await store.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(thumb, Data("thumb-different".utf8))
+        XCTAssertEqual(hd, Data("orig-different".utf8))
+        XCTAssertEqual(files.loadState().installed["overseas"], pin)
+        try Data("bad".utf8).write(to: files.url(row.thumb))
+        try Data("bad".utf8).write(to: files.url(row.original, original: true))
+        await source.set([jacket, overseas], version: 1)
+        try await store.repair()
+        let repairs = await source.history()
+        XCTAssertEqual(Set(repairs), [row.thumb, row.original])
+        await source.disconnect()
+        let reopened = source.store(root)
+        let saved = await reopened.image(kind: "overseas", id: "JP-0.png", original: false)
+        let savedHD = await reopened.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(saved, thumb)
+        XCTAssertEqual(savedHD, hd)
+        let reopenedStatus = await reopened.status()
+        XCTAssertEqual(reopenedStatus.ready, 7)
+    }
+
+    func testNewDomesticSongStillServesOldOverseasIDOffline() async throws {
+        let original = try AssetFixture("jacket", ["a", "b", "c", "d"])
+        let exclusive = try AssetFixture("overseas", ["jp", "old-1", "old-2"])
+        await source.set([original, exclusive], version: 1)
+        let store = source.store(root)
+        try await store.updateCovers()
+        let before = await store.image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertEqual(before, Data("thumb-jp".utf8))
+
+        // The new domestic ID only exists in the sparse overlay. An old song
+        // catalog still asks for the full JP filename after the old ZIP retires.
+        let jacket = try AssetFixture("jacket", ["a", "b", "c", "d", "new-cn"])
+        let small = try AssetFixture("overseas", ["new-1", "new-2"])
+        let shared = try AssetFixture("overseas", ["jp", "new-1", "new-2"], jacket: jacket.index,
+                                      subset: small, shared: ["JP-0.png": "12"])
+        await source.set([jacket, shared], version: 2)
+        try await store.updateCovers()
+        let installed = files.loadState().installed
+        XCTAssertEqual(installed["jacket"]?.base, original.index)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(exclusive.pack).path))
+        let offline = AssetSource()
+        await offline.disconnect()
+        let cold = offline.store(root)
+        let displayed = await cold.image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertEqual(displayed, Data("thumb-new-cn".utf8))
+        let checks = await offline.manifestChecks()
+        let requests = await offline.history()
+        XCTAssertTrue(checks.isEmpty)
+        XCTAssertTrue(requests.isEmpty)
+        let row = try XCTUnwrap(shared.rows["JP-0.png"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(row.thumb).path))
+        let missingHD = await cold.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertNil(missingHD)
+        await source.set([jacket, shared], version: 2)
+        let hd = await store.image(kind: "overseas", id: "JP-0.png", original: true)
+        let downloads = await source.history()
+        XCTAssertEqual(hd, Data("orig-jp".utf8))
+        XCTAssertEqual(downloads, [row.original])
+        XCTAssertEqual(files.loadState().installed, installed)
+    }
+
+    func testSharedThumbnailRequiresLivePairAndIntactDomesticBytes() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra"])
+        let shared = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: small)
+        await source.set([jacket, shared], version: 1)
+        let singles = source.store(root)
+        _ = await singles.image(kind: "jacket", id: "8", original: false)
+        _ = await singles.image(kind: "overseas", id: "JP-0.png", original: true)
+        let offline = AssetSource()
+        await offline.disconnect()
+        let unavailable = await offline.store(root).image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertNil(unavailable)
+        try await singles.updateCovers()
+        let valid = files.loadState()
+        let other = try AssetFixture("jacket", ["wrong"])
+        for ref in [other.index, other.pack] {
+            try files.write(XCTUnwrap(other.objects[ref.sha256]), to: files.url(ref))
+        }
+        var missing = valid
+        missing.installed["jacket"] = nil
+        var mismatched = valid
+        mismatched.installed["jacket"] = CatalogAssetPin(version: 1, index: other.index, base: other.index, previous: nil)
+        var expired = valid
+        expired.installed["overseas"]?.bindingExpiresAt = .distantPast
+        var unbound = valid
+        unbound.installed["overseas"]?.supplement = nil
+        await source.disconnect()
+        for invalid in [missing, mismatched, expired, unbound] {
+            try files.save(invalid)
+            let image = await source.store(root).image(kind: "overseas", id: "JP-0.png", original: false)
+            XCTAssertNil(image)
+        }
+        try files.save(valid)
+        try Data(repeating: 0, count: jacket.pack.bytes).write(to: files.url(jacket.pack))
+        let broken = await source.store(root).image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertNil(broken)
+        XCTAssertTrue(files.loadState().damagedPacks.contains(jacket.pack.sha256))
+    }
+
+    func testNewerOverseasSingleDoesNotInheritInstalledMapping() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra"])
+        let shared = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: small)
+        await source.set([jacket, shared], version: 1)
+        try await source.store(root).updateCovers()
+        let changed = try AssetFixture("overseas", ["changed", "extra"])
+        await source.set([jacket, changed], version: 2)
+        let store = source.store(root)
+        let hd = await store.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(hd, Data("orig-changed".utf8))
+        let offline = AssetSource()
+        await offline.disconnect()
+        let absent = await offline.store(root).image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertNil(absent)
+        let thumbnail = await store.image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertEqual(thumbnail, Data("thumb-changed".utf8))
+        XCTAssertEqual(files.loadState().installed["overseas"]?.index, shared.index)
+    }
+
+    func testStandaloneLegacyOverseasRepairDoesNotInstallJacket() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra"])
+        let full = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: small)
+        try files.write(XCTUnwrap(full.objects[full.index.sha256]), to: files.url(full.index))
+        let pin = CatalogAssetPin(version: 1, index: full.index, base: full.index, previous: nil)
+        try files.save(CatalogAssetState(installed: ["overseas": pin]))
+        await source.set([jacket, full], version: 1)
+        try await source.store(root).repair()
+        let history = await source.history()
+        XCTAssertEqual(history, [full.pack])
+        XCTAssertEqual(files.loadState().installed, ["overseas": pin])
+
+        // A newer on-demand original must survive repair of the exact old full ZIP.
+        let changed = try AssetFixture("overseas", ["new", "new-extra"], jacket: jacket.index,
+                                       subset: AssetFixture("overseas", ["new-extra"]))
+        await source.set([jacket, changed], version: 2)
+        let store = source.store(root)
+        let hd = await store.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(hd, Data("orig-new".utf8))
+        await source.set([jacket, changed], version: 2)
+        try await store.repair()
+        let retry = await source.history()
+        XCTAssertTrue(retry.isEmpty)
+        XCTAssertEqual(files.loadState().installed, ["overseas": pin])
+        XCTAssertEqual(files.loadState().singles["overseas"]?.index, changed.index)
+        await source.disconnect()
+        let image = await source.store(root).image(kind: "overseas", id: "JP-0.png", original: false)
+        XCTAssertEqual(image, Data("thumb-jp".utf8))
+    }
+
+    func testOrdinaryFastPathRepairsDamagedAndMissingOverlays() async throws {
+        let jacket = try AssetFixture()
+        try await source.setCovers(jacket, version: 1)
+        let store = source.store(root)
+        try await store.updateCovers()
+        let patch = try AssetFixture("jacket", ["x", "b", "c", "d", "x"])
+        let thumb = try XCTUnwrap(patch.rows["8"]?.thumb)
+        try await source.setCovers(patch, version: 2)
+        try await store.updateCovers()
+        for missing in [false, true] {
+            if missing { try FileManager.default.removeItem(at: files.url(thumb)) }
+            else { try Data(repeating: 0, count: thumb.bytes).write(to: files.url(thumb)) }
+            try await source.setCovers(patch, version: 2)
+            try await source.store(root).prepareCoversChecked()
+            let history = await source.history()
+            XCTAssertEqual(history, [thumb])
+            XCTAssertEqual(files.looseImage(thumb, original: false), Data("thumb-x".utf8))
+        }
+    }
+
+    func testSupplementSparseOverlayDamageRepairAndRollback() async throws {
+        let jacket = try AssetFixture()
+        let old = try AssetFixture("overseas", ["e", "f", "g", "h"])
+        let first = try AssetFixture("overseas", ["shared", "e", "f", "g", "h"], jacket: jacket.index, subset: old)
+        await source.set([jacket, first], version: 1)
+        let store = source.store(root)
+        try await store.updateCovers()
+        let next = try AssetFixture("overseas", ["f", "x", "g", "h"])
+        let patch = try AssetFixture("overseas", ["changed", "f", "x", "g", "h"], jacket: jacket.index, subset: next)
+        let x = try XCTUnwrap(patch.rows["JP-2.png"]?.thumb)
+        await source.set([jacket, patch], version: 2)
+        try await store.prepareCoversChecked()
+        let requests = await source.history()
+        XCTAssertEqual(requests, [patch.index, x])
+        let pin = try XCTUnwrap(files.loadState().installed["overseas"])
+        XCTAssertEqual(pin.base, first.index)
+        XCTAssertEqual(pin.baseSupplement, true)
+        let cold = source.store(root)
+        let retained = await cold.image(kind: "overseas", id: "JP-1.png", original: false)
+        let changed = await cold.image(kind: "overseas", id: "JP-2.png", original: false)
+        XCTAssertEqual(retained, Data("thumb-f".utf8))
+        XCTAssertEqual(changed, Data("thumb-x".utf8))
+        try Data("bad".utf8).write(to: files.url(x))
+        await source.set([jacket, patch], version: 2)
+        try await cold.repair()
+        let patchRepair = await source.history()
+        XCTAssertEqual(patchRepair, [x])
+        try Data(repeating: 0, count: old.pack.bytes).write(to: files.url(old.pack))
+        await source.set([jacket, patch], version: 2, unavailable: [next.pack])
+        do { try await cold.repair(); XCTFail("Expected failed supplement repair") } catch {}
+        let failed = await source.history()
+        XCTAssertEqual(failed, [next.pack])
+        XCTAssertTrue(files.loadState().damagedPacks.contains(old.pack.sha256))
+        let damaged = await cold.status()
+        XCTAssertEqual(damaged.ready, 6)
+        await source.set([jacket, patch], version: 2)
+        try await cold.repair()
+        let repair = await source.history()
+        XCTAssertEqual(repair, [next.pack])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(old.pack).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(x).path))
+
+        let rollback = try AssetFixture("overseas", ["one", "two", "three"])
+        await source.set([jacket, rollback], version: 3)
+        try await cold.updateCovers()
+        let rolledBack = await source.history()
+        XCTAssertEqual(rolledBack, [rollback.index, rollback.pack])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(next.pack).path))
+        let status = await source.store(root).status()
+        XCTAssertEqual(status.total, 8)
+        XCTAssertEqual(status.ready, 8)
+    }
+
+    func testCurrentPairSkipsVerificationButChecksSparseFiles() async throws {
+        let jacket = try AssetFixture()
+        let old = try AssetFixture("overseas", ["e", "f"])
+        let first = try AssetFixture("overseas", ["shared", "e", "f"], jacket: jacket.index, subset: old)
+        await source.set([jacket, first], version: 1)
+        try await source.store(root).updateCovers()
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        let observe: @Sendable () -> Void = { checks.withLock { $0 += 1 } }
+        let cold = source.store(root, observeVerification: observe)
+        try await cold.prepareCoversChecked()
+        XCTAssertEqual(checks.withLock { $0 }, 0)
+        try await cold.repair()
+        XCTAssertEqual(checks.withLock { $0 }, 2)
+
+        let small = try AssetFixture("overseas", ["x", "f"])
+        let patch = try AssetFixture("overseas", ["shared", "x", "f"], jacket: jacket.index, subset: small)
+        let x = try XCTUnwrap(patch.rows["JP-1.png"]?.thumb)
+        await source.set([jacket, patch], version: 2)
+        try await cold.updateCovers()
+        checks.withLock { $0 = 0 }
+        let sparse = source.store(root, observeVerification: observe)
+        try await sparse.prepareCoversChecked()
+        XCTAssertEqual(checks.withLock { $0 }, 0)
+        try Data(repeating: 0, count: x.bytes).write(to: files.url(x))
+        await source.set([jacket, patch], version: 2)
+        try await sparse.prepareCoversChecked()
+        XCTAssertGreaterThan(checks.withLock { $0 }, 0)
+        let requests = await source.history()
+        XCTAssertEqual(requests, [x])
+        XCTAssertEqual(files.looseImage(x, original: false), Data("thumb-x".utf8))
+    }
+
+    func testFailedPairCleanupWaitsForReaderAndRetiresOlderCandidates() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["prior"])
+        let first = try AssetFixture("overseas", ["shared", "prior"], jacket: jacket.index, subset: small)
+        let store = source.store(root)
+        await source.set([jacket, first], version: 1)
+        try await store.updateCovers()
+        let next = try AssetFixture("jacket", ["new", "newer"])
+        let subset = try AssetFixture("overseas", ["e", "f"])
+        let upgrade = try AssetFixture("overseas", ["shared", "e", "f"], jacket: next.index, subset: subset)
+        let started = expectation(description: "Old original in flight")
+        await source.hold(try XCTUnwrap(jacket.rows["8"]?.original), started: started)
+        let row = Task { await store.image(kind: "jacket", id: "8", original: true) }
+        await fulfillment(of: [started], timeout: 5)
+        await source.set([next, upgrade], version: 2, unavailable: [subset.pack])
+        do { try await store.updateCovers(); XCTFail("Expected failed supplement") } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.url(next.pack).path))
+        await source.resume()
+        _ = await row.value
+
+        let sparse = try AssetFixture("jacket", ["x", "b", "c", "d", "a"])
+        let x = try XCTUnwrap(sparse.rows["8"]?.thumb)
+        let newer = try AssetFixture("overseas", ["shared", "e", "f"], jacket: sparse.index, subset: subset)
+        await source.set([sparse, newer], version: 3, unavailable: [subset.pack])
+        do { try await store.updateCovers(); XCTFail("Expected failed supplement") } catch {}
+        let history = await source.history()
+        XCTAssertTrue(history.contains(x))
+        for ref in [next.index, upgrade.index, next.pack, x] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(ref).path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.url(jacket.pack).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: files.url(small.pack).path))
+    }
+
+    func testRepairPackFallbackDoesNotRetryCoveredOverlay() async throws {
+        let jacket = try AssetFixture()
+        let old = try AssetFixture("overseas", ["e", "f"])
+        let first = try AssetFixture("overseas", ["shared", "e", "f"], jacket: jacket.index, subset: old)
+        let store = source.store(root)
+        await source.set([jacket, first], version: 1)
+        try await store.updateCovers()
+        let small = try AssetFixture("overseas", ["x", "f"])
+        let patch = try AssetFixture("overseas", ["shared", "x", "f"], jacket: jacket.index, subset: small)
+        let x = try XCTUnwrap(patch.rows["JP-1.png"]?.thumb)
+        await source.set([jacket, patch], version: 2)
+        try await store.updateCovers()
+        try Data("bad".utf8).write(to: files.url(x))
+        await source.set([jacket, patch], version: 2, unavailable: [x])
+        try await store.repair()
+        let history = await source.history()
+        XCTAssertEqual(history, [x, small.pack])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(x).path))
+        await source.disconnect()
+        let restored = await source.store(root).image(kind: "overseas", id: "JP-1.png", original: false)
+        XCTAssertEqual(restored, Data("thumb-x".utf8))
+    }
+
+    func testFirstSupplementFailureKeepsTargetAcrossReopen() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["e", "f"])
+        let overseas = try AssetFixture("overseas", ["shared", "e", "f"], jacket: jacket.index, subset: small)
+        await source.set([jacket, overseas], version: 1, unavailable: [small.pack])
+        let store = source.store(root)
+        do { try await store.updateCovers(); XCTFail("Expected failed supplement") } catch {}
+        XCTAssertEqual(files.loadState().supplementTarget, overseas.index)
+        let failed = await store.status()
+        XCTAssertEqual(failed.total, 7)
+        try await store.repair() // Only the jacket is installed.
+        for reader in [store, source.store(root)] {
+            let status = await reader.status()
+            XCTAssertEqual(status.ready, 5)
+            XCTAssertEqual(status.total, 7)
+            let complete = await reader.hasCoverPacks()
+            XCTAssertFalse(complete)
+        }
+        await source.set([jacket, overseas], version: 1)
+        try await store.updateCovers()
+        XCTAssertNil(files.loadState().supplementTarget)
+        let restored = await source.store(root).status()
+        XCTAssertEqual(restored.ready, 7)
+        XCTAssertEqual(restored.total, 7)
+    }
+
+    func testOldHandleCannotMarkRepairedPackDamaged() async throws {
+        let jacket = try AssetFixture()
+        try await source.setCovers(jacket, version: 1)
+        let started = expectation(description: "Old ZIP read failed before recheck")
+        let store = source.store(root)
+        await source.holdRangeFailure(started: started)
+        try await store.updateCovers()
+        try Data(repeating: 0, count: jacket.pack.bytes).write(to: files.url(jacket.pack))
+        let reader = Task { await store.image(kind: "jacket", id: "8", original: false) }
+        await fulfillment(of: [started], timeout: 5)
+        do { try await store.repair() } catch { await source.resume(); throw error }
+        await source.disconnect()
+        await source.resume()
+        let image = await reader.value
+        XCTAssertEqual(image, Data("thumb-a".utf8))
+        XCTAssertFalse(files.loadState().damagedPacks.contains(jacket.pack.sha256))
+        let status = await source.store(root).status()
+        XCTAssertEqual(status.ready, 6)
+    }
+
+    func testSupplementMigrationReusesLegacyFullZip() async throws {
+        let jacket = try AssetFixture()
+        let legacy = try AssetFixture("overseas", ["old", "extra"])
+        let small = try AssetFixture("overseas", ["extra"])
+        let upgraded = try AssetFixture("overseas", ["old", "extra"], jacket: jacket.index, subset: small)
+        await source.set([jacket, legacy], version: 1)
+        try await source.store(root).updateCovers()
+        await source.set([jacket, upgraded], version: 2)
+        try await source.store(root).updateCovers()
+        let requests = await source.history()
+        XCTAssertEqual(requests, [upgraded.index])
+        let pin = try XCTUnwrap(files.loadState().installed["overseas"])
+        XCTAssertTrue(pin.baseSupplement != true)
+        XCTAssertEqual(pin.supplement, true)
+        await source.disconnect()
+        let cold = source.store(root)
+        let shared = await cold.image(kind: "overseas", id: "JP-0.png", original: false)
+        let unique = await cold.image(kind: "overseas", id: "JP-1.png", original: false)
+        XCTAssertEqual(shared, Data("thumb-old".utf8))
+        XCTAssertEqual(unique, Data("thumb-extra".utf8))
+        let status = await cold.status()
+        XCTAssertEqual(status.total, 6)
+        XCTAssertEqual(status.ready, 6)
+    }
+
+    func testFailedPairUpdateProtectsBothPinsAndNeverRetriesFullZip() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["prior"])
+        let first = try AssetFixture("overseas", ["shared", "prior"], jacket: jacket.index, subset: small)
+        let store = source.store(root)
+        await source.set([jacket, first], version: 1, unavailable: [jacket.pack])
+        do { try await store.prepareCoversChecked(); XCTFail("Jacket missing on first install") } catch {}
+        let initial = await source.history()
+        XCTAssertEqual(initial, [jacket.index, jacket.pack, first.index])
+        XCTAssertTrue(files.loadState().installed.isEmpty)
+        await source.set([jacket, first], version: 1)
+        try await store.updateCovers()
+        let old = files.loadState().installed
+        let next = try AssetFixture("jacket", ["new", "newer"])
+        let subset = try AssetFixture("overseas", ["e", "f"])
+        let upgrade = try AssetFixture("overseas", ["new-shared", "e", "f"], jacket: next.index, subset: subset)
+        await source.set([next, upgrade], version: 2, unavailable: [next.pack])
+        do { try await store.updateCovers(); XCTFail("Expected failed domestic install") } catch {}
+        let blocked = await source.history()
+        XCTAssertEqual(blocked, [next.index, next.pack])
+        XCTAssertEqual(files.loadState().installed, old)
+        await source.set([next, upgrade], version: 2, unavailable: [subset.pack])
+        do { try await store.updateCovers(); XCTFail("Expected failed supplement") } catch {}
+        let failed = await source.history()
+        XCTAssertEqual(failed, [next.pack, upgrade.index, subset.pack])
+        XCTAssertEqual(files.loadState().installed, old)
+        let hd = await store.image(kind: "overseas", id: "JP-2.png", original: true)
+        XCTAssertEqual(hd, Data("orig-f".utf8))
+        XCTAssertEqual(files.loadState().installed, old)
+        await source.disconnect()
+        let cold = source.store(root)
+        let prior = await cold.image(kind: "overseas", id: "JP-1.png", original: false)
+        let priorJacket = await cold.image(kind: "jacket", id: "8", original: false)
+        XCTAssertEqual(prior, Data("thumb-prior".utf8))
+        XCTAssertEqual(priorJacket, Data("thumb-a".utf8))
+        let status = await cold.status()
+        XCTAssertEqual(status.ready, 6)
+        XCTAssertEqual(status.total, 6)
+    }
+
+    func testInvalidSupplementFallsBackButCorruptMemberDoesNot() async throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra"])
+        let labels = ["shared", "extra"]
+        let wrong = try AssetFixture("overseas", labels, jacket: small.index, subset: small)
+        let absent = try AssetFixture("overseas", labels, jacket: jacket.index, subset: small, shared: ["JP-0.png": "999"])
+        let overlap = try AssetFixture("overseas", labels, jacket: jacket.index, subset: small, shared: ["JP-1.png": "8"])
+        let badRange = try AssetFixture("overseas", ["extra"], firstOffset: -1)
+        let invalid = try AssetFixture("overseas", labels, jacket: jacket.index, subset: badRange)
+        for fixture in [wrong, absent, overlap, invalid] {
+            await source.set([jacket, fixture], version: 1)
+            try await source.store(root).updateCovers()
+            let history = await source.history()
+            XCTAssertFalse(history.contains(small.pack))
+            XCTAssertTrue(files.loadState().installed["overseas"]?.supplement != true)
+        }
+        try FileManager.default.removeItem(at: files.directory)
+        let bad = try AssetFixture("overseas", ["extra"], firstOffset: 0)
+        let corrupt = try AssetFixture("overseas", labels, jacket: jacket.index, subset: bad)
+        await source.set([jacket, corrupt], version: 2)
+        do { try await source.store(root).updateCovers(); XCTFail("Expected bad supplement member") } catch {}
+        let requests = await source.history()
+        XCTAssertEqual(requests, [jacket.index, jacket.pack, corrupt.index, bad.pack])
+        XCTAssertNil(files.loadState().installed["overseas"])
+    }
+
+    func testSupplementRejectsAmbiguousKeysAndNonIntegerOffsets() throws {
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["extra"])
+        let fixture = try AssetFixture("overseas", ["shared", "extra"], jacket: jacket.index, subset: small)
+        let text = String(decoding: try XCTUnwrap(fixture.objects[fixture.index.sha256]), as: UTF8.self)
+        let offset = try XCTUnwrap(small.rows["JP-0.png"]?.offset)
+        let range = "\"JP-1.png\":\(offset)"
+        for invalid in ["\(range),\"JP-1\\u002epng\":\(offset)", "\(range).0", "\"JP-1.png\":\"\(offset)\""] {
+            let bytes = Data(text.replacingOccurrences(of: range, with: invalid).utf8)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            let ref = CatalogObject(sha256: digest, bytes: bytes.count, ext: "json", count: 2)
+            let index = try CatalogAssetIndex(bytes, ref: ref, kind: "overseas")
+            XCTAssertNil(index.supplement)
+            XCTAssertEqual(index.items.count, 2)
+        }
+    }
+
     func testCancelledPreparationStopsBeforeTheNextRegion() async throws {
         let jacket = try AssetFixture()
         let overseas = try AssetFixture("overseas", ["foreign"])
@@ -253,6 +839,88 @@ final class CatalogAssetsTests: XCTestCase {
         await source.disconnect()
         let offline = await source.store(root).image(kind: "icon", id: "8", original: false)
         XCTAssertEqual(offline, recovered)
+    }
+
+    func testMissingLegacyIndexProtectsExistingFilesButAllowsCoverCollection() async throws {
+        let icon = try AssetFixture("icon", ["old"])
+        let newer = try AssetFixture("icon", ["new"])
+        let pin = CatalogAssetPin(version: 1, index: icon.index, base: icon.index, previous: nil)
+        let unknown = try AssetFixture("icon", ["unknown"])
+        let loose = try XCTUnwrap(unknown.rows["8"]?.thumb)
+        try files.write(XCTUnwrap(unknown.objects[loose.sha256]), to: files.url(loose))
+        for group in [icon, unknown] {
+            try files.write(XCTUnwrap(group.objects[group.pack.sha256]), to: files.url(group.pack))
+        }
+        try files.save(CatalogAssetState(installed: ["icon": pin]))
+        let jacket = try AssetFixture()
+        let small = try AssetFixture("overseas", ["prior"])
+        let first = try AssetFixture("overseas", ["shared", "prior"], jacket: jacket.index, subset: small)
+        await source.set([newer, jacket, first], version: 2)
+        try await source.store(root).prepareCoversChecked()
+        let next = try AssetFixture("jacket", ["next", "more"])
+        let extra = try AssetFixture("overseas", ["e", "f"])
+        let second = try AssetFixture("overseas", ["shared", "e", "f"], jacket: next.index, subset: extra)
+        await source.set([newer, next, second], version: 3, unavailable: [extra.pack])
+        do { try await source.store(root).prepareCoversChecked(); XCTFail("Expected failed supplement") } catch {}
+        let staged = await source.history()
+        XCTAssertTrue(staged.contains(next.pack))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(next.pack).path))
+        await source.set([newer, next, second], version: 3)
+        try await source.store(root).prepareCoversChecked()
+        let requests = await source.history()
+        XCTAssertTrue(requests.allSatisfy { ![icon.index, icon.pack, newer.index, newer.pack].contains($0) })
+        for ref in [jacket.index, jacket.pack, small.pack] {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(ref).path))
+        }
+        await source.set([newer, next, second], version: 3)
+        do { try await source.store(root).repair(); XCTFail("Historical index unavailable") } catch {}
+        let repair = await source.history()
+        XCTAssertEqual(repair, [icon.index])
+        for ref in [icon.pack, unknown.pack, loose] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: files.url(ref).path))
+        }
+        let release = try await source.release(force: true)
+        let store = CatalogAssets(root: root, release: { _ in release }, fetch: { ref, cache in
+            XCTAssertTrue(cache)
+            XCTAssertEqual(ref, icon.index)
+            return try XCTUnwrap(icon.objects[ref.sha256])
+        })
+        try await store.repair()
+        XCTAssertEqual(files.loadState().installed["icon"], pin)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(unknown.pack).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(loose).path))
+        await source.disconnect()
+        let offline = await source.store(root).image(kind: "icon", id: "8", original: false)
+        XCTAssertEqual(offline, Data("thumb-old".utf8))
+    }
+
+    func testLegacyRepairRestoresOnlyExactSparseIndexes() async throws {
+        let base = try AssetFixture("icon", ["a", "b"])
+        let patch = try AssetFixture("icon", ["x", "b"])
+        let thumb = try XCTUnwrap(patch.rows["8"]?.thumb)
+        let pin = CatalogAssetPin(version: 2, index: patch.index, base: base.index, previous: nil)
+        try files.write(XCTUnwrap(base.objects[base.pack.sha256]), to: files.url(base.pack))
+        try files.write(XCTUnwrap(patch.objects[thumb.sha256]), to: files.url(thumb))
+        try files.write(Data(repeating: 0, count: patch.index.bytes), to: files.url(patch.index))
+        try files.save(CatalogAssetState(installed: ["icon": pin]))
+        let wrong = CatalogAssets(root: root, release: { _ in throw URLError(.notConnectedToInternet) },
+                                  fetch: { _, _ in try XCTUnwrap(base.objects[base.index.sha256]) })
+        do { try await wrong.repair(); XCTFail("Expected digest mismatch") } catch {}
+        XCTAssertNil(files.localIndex(patch.index, kind: "icon"))
+        let store = CatalogAssets(root: root, release: { _ in throw URLError(.notConnectedToInternet) },
+                                  fetch: { ref, cache in
+            XCTAssertTrue(cache)
+            XCTAssertTrue([base.index, patch.index].contains(ref))
+            return try XCTUnwrap(base.objects[ref.sha256] ?? patch.objects[ref.sha256])
+        })
+        try await store.repair()
+        XCTAssertEqual(files.loadState().installed["icon"], pin)
+        await source.disconnect()
+        let cold = source.store(root)
+        let changed = await cold.image(kind: "icon", id: "8", original: false)
+        let reused = await cold.image(kind: "icon", id: "9", original: false)
+        XCTAssertEqual(changed, Data("thumb-x".utf8))
+        XCTAssertEqual(reused, Data("thumb-b".utf8))
     }
 
     func testLegacyPatchRequiresEachMissingDigestWithoutInvalidatingTheBase() async throws {

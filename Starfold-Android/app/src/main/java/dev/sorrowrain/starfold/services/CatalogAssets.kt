@@ -94,6 +94,9 @@ object CatalogAssets {
     suspend fun prepareCoversChecked() = checkNotNull(store()).prepareCoversChecked()
     suspend fun image(kind: String, id: String, original: Boolean): ByteArray? = store()?.image(kind, id, original)
     suspend fun revision(): Long = store()?.revision() ?: 0L
+    internal fun observe(release: CatalogRelease) { instance?.observe(release) }
+    internal suspend fun needsOverseasCover(filename: String, jacketId: String) =
+        store()?.needsOverseasCover(filename, jacketId) ?: false
     suspend fun status(): CatalogAssetStatus = store()?.status() ?: CatalogAssetStatus()
     suspend fun updateCovers() = checkNotNull(store()).updateCovers()
     suspend fun repair() = checkNotNull(store()).repair()
@@ -105,6 +108,7 @@ internal class CatalogAssetStore(
     private val files: CatalogAssetFiles,
     private val originalLimit: Long = 192L * 1_048_576,
     private val writeThumbnail: suspend (File, ByteArray) -> Unit = { file, data -> writeBytesAtomically(file, data) },
+    private val onRangeFailure: suspend () -> Unit = {},
     private val release: suspend (Boolean) -> CatalogRelease = CatalogCDN::release,
     private val fetch: suspend (CatalogObject, Boolean) -> ByteArray = CatalogCDN::data
 ) {
@@ -126,9 +130,26 @@ internal class CatalogAssetStore(
     @Volatile private var originalEpoch = 0L
     private var originalSize: Long? = null
     private var readers = 0
-    private val pendingCleanup = mutableMapOf<String, CatalogAssetPin>()
+    private var needsCleanup = false
+    private val verifiedForCleanup = mutableMapOf<String, CatalogAssetPin>()
 
     fun revision(): Long = state.version
+
+    // A manual metadata refresh can advance the manifest without opting in to any packs.
+    fun observe(release: CatalogRelease) = synchronized(publication) {
+        if (release.configVersion > (latest?.configVersion ?: 0L) &&
+            release.configVersion >= state.version &&
+            (release.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis()) latest = release
+    }
+
+    // A shared song identity can have different art. No network requests for row planning.
+    suspend fun needsOverseasCover(filename: String, jacketId: String): Boolean = withContext(Dispatchers.IO) {
+        val snapshot = state
+        val index = localIndex(snapshot.current("overseas")?.index, "overseas")
+        val extra = index?.supplement ?: return@withContext false
+        filename in index.items && (extra.shared[filename] != jacketId ||
+            extra.jacketSha256 != snapshot.current("jacket")?.index?.sha256)
+    }
 
     // Only complete installations have pins here. Loose images never opt a user in.
     fun hasCoverPacks(): Boolean = state.installed.keys.containsAll(coverKinds)
@@ -171,7 +192,9 @@ internal class CatalogAssetStore(
     }
 
     private suspend fun run(job: Job) = shared(jobs, job) {
-        maintenance.withLock { refresh(job) }
+        maintenance.withLock {
+            try { refresh(job) } finally { cleanup() }
+        }
     }
 
     private suspend fun manifest(force: Boolean): CatalogRelease {
@@ -210,18 +233,48 @@ internal class CatalogAssetStore(
         val kinds = coverKinds.filter { job != Job.REPAIR || it in state.installed }
         if (kinds.isEmpty() && state.singles.isEmpty()) return verifyLegacyPacks()
         val value = manifest(force = !auto)
+        // Keep a previous supplement and its exact jacket live until both replacements are ready.
+        val paired = state.installed["overseas"]?.supplement == true
+        if (paired) {
+            if (auto && currentPair(value)) return
+            // A failed pair can leave staged ZIPs and loose overlays.
+            synchronized(publication) { needsCleanup = true }
+        }
+        for ((kind, pin) in state.installed) {
+            if (kind in coverKinds) continue
+            for (ref in listOfNotNull(pin.index, pin.base).distinct()) {
+                if (!files.present(ref, emptySet())) files.legacyFiles(ref)
+            }
+        }
+        val standalone = if (job == Job.REPAIR && !paired && kinds == listOf("overseas"))
+            state.installed["overseas"] else null
+        val staged = mutableListOf<Installation>()
         var failure: Exception? = null
         for (kind in kinds) {
             try {
+                if (paired && failure != null) break
                 val ref = value.resources[kind] ?: throw IOException("Missing catalog resource")
-                install(kind, ref, value, auto)
+                install(kind, standalone?.index ?: ref, value, auto, jacketReady = failure == null && "jacket" in kinds,
+                    standaloneVersion = standalone?.version)?.let(staged::add)
+                if (!paired || kind == "overseas") {
+                    publish(staged, value)
+                    staged.clear()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (failure == null) failure = e // Do not prevent another region from installing.
+                staged.clear()
+                if (failure == null) failure = e // Legacy full packs can still install independently.
             }
         }
         if (job == Job.REPAIR) {
+            try {
+                verifyLegacyPacks()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (failure == null) failure = e
+            }
             try {
                 repairSingles(value)
             } catch (e: CancellationException) {
@@ -230,19 +283,43 @@ internal class CatalogAssetStore(
                 if (failure == null) failure = e
             }
         }
-        cleanup()
         failure?.let { throw it }
-        if (job == Job.REPAIR) verifyLegacyPacks()
     }
 
-    // Legacy collectibles are read-only here. Keep their pins and any usable ranges
-    // so a damaged member can fall back to a verified single on demand.
-    private fun verifyLegacyPacks() {
-        for ((kind, pin) in state.installed) {
-            if (kind in coverKinds) continue
-            val index = localIndex(pin.index, kind, recheck = true) ?: throw IOException("Invalid cached index")
-            val base = localIndex(pin.base, kind, recheck = pin.base != pin.index)
-                ?: throw IOException("Invalid cached base index")
+    private fun currentPair(release: CatalogRelease): Boolean {
+        val snapshot = state
+        val jacket = snapshot.installed["jacket"] ?: return false
+        val overseas = snapshot.installed["overseas"] ?: return false
+        if (jacket.version != release.configVersion || overseas.version != release.configVersion ||
+            jacket.index != release.resources["jacket"] || overseas.index != release.resources["overseas"] ||
+            jacket.supplement || jacket.baseSupplement || overseas.bindingExpiresAt != release.expiresAt) return false
+        val domestic = localIndex(jacket.index, "jacket", recheck = true) ?: return false
+        val foreign = localIndex(overseas.index, "overseas", recheck = true) ?: return false
+        val extra = foreign.supplement ?: return false
+        if (!extra.matches(jacket.index, domestic)) return false
+        val domesticBase = if (jacket.base == jacket.index) domestic else
+            localIndex(jacket.base, "jacket", recheck = true) ?: return false
+        val foreignBase = if (overseas.base == overseas.index) foreign else
+            localIndex(overseas.base, "overseas", recheck = true) ?: return false
+        val physical = overseas.physical(foreignBase) ?: return false
+        return files.available(domestic, domesticBase, snapshot.damagedPacks) &&
+            files.available(extra.subset, physical, snapshot.damagedPacks) && state == snapshot
+    }
+
+    // Only explicit repair can restore a missing installed index. Never advance
+    // collectible pins to the current release or redownload a collectible ZIP.
+    private suspend fun verifyLegacyPacks() {
+        suspend fun pinnedIndex(ref: CatalogObject, kind: String): CatalogAssetIndex {
+            localIndex(ref, kind, recheck = true)?.let { return it }
+            val index = resolve(ref, kind, recheck = true)
+            synchronized(publication) { needsCleanup = true }
+            CatalogAssetChanges.advance(setOf(kind))
+            return index
+        }
+        suspend fun verify(pin: CatalogAssetPin, kind: String) {
+            val ref = pin.base ?: throw IOException("Missing cached base index")
+            val index = pinnedIndex(pin.index, kind)
+            val base = if (ref == pin.index) index else pinnedIndex(ref, kind)
             if (!files.verifiedPack(base)) {
                 markDamaged(base.pack)
                 throw IOException("Damaged cached pack")
@@ -251,6 +328,18 @@ internal class CatalogAssetStore(
                 throw IOException("Missing or damaged cached thumbnail")
             }
         }
+        var failure: Exception? = null
+        for ((kind, pin) in state.installed) {
+            if (kind in coverKinds) continue
+            try {
+                verify(pin, kind)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (failure == null) failure = e
+            }
+        }
+        failure?.let { throw it }
     }
 
     private suspend fun repairSingles(release: CatalogRelease) {
@@ -283,9 +372,19 @@ internal class CatalogAssetStore(
         }
         // Sparse installs may still use an old ZIP. Only the current index owns originals.
         val installed = state.installed.mapNotNull { (kind, pin) ->
-            if (release.resources[kind] == pin.index) localIndex(pin.index, kind) else null
+            if (release.resources[kind] != pin.index && verifiedForCleanup[kind] != pin) return@mapNotNull null
+            val index = localIndex(pin.index, kind) ?: return@mapNotNull null
+            // Shared overseas thumbnails may have been fetched individually.
+            if (pin.supplement) { partial.add(index); null } else index
         }
-        for ((ref, original) in files.damagedSingles(partial, installed)) {
+        val covered = synchronized(publication) {
+            verifiedForCleanup.mapNotNull { (kind, pin) ->
+                val base = pin.physical(pin.base?.let { indexes[it] })
+                if (state.installed[kind] == pin && base != null && base.pack.sha256 !in state.damagedPacks)
+                    kind to base else null
+            }.toMap()
+        }
+        for ((ref, original) in files.damagedSingles(partial, installed, covered)) {
             try {
                 val file = files.file(ref, original)
                 withWriter<Unit>(file) {
@@ -315,40 +414,74 @@ internal class CatalogAssetStore(
         failure?.let { throw it }
     }
 
-    private suspend fun install(kind: String, ref: CatalogObject, release: CatalogRelease, auto: Boolean) {
-        // A sparse install needs both files on disk. The base only supplies offsets,
-        // never the current ID mapping, even when the newer index is unreadable.
+    private data class Installation(
+        val pin: CatalogAssetPin, val pack: CatalogObject, val kind: String, val repaired: Boolean, val count: Int
+    )
+
+    private suspend fun install(
+        kind: String, ref: CatalogObject, release: CatalogRelease, auto: Boolean, jacketReady: Boolean,
+        standaloneVersion: Long?
+    ): Installation? {
         val installed = state.installed[kind]
         val oldRef = installed?.base
         val local = localIndex(ref, kind, recheck = true)
-        val index = local ?: resolve(ref, kind, recheck = !auto)
-        val old = if (oldRef == ref) index else localIndex(oldRef, kind, recheck = true)
+        val full = local ?: resolve(ref, kind, recheck = !auto)
+        // Keep the full signed index for singles and originals. Only physical ZIP
+        // offsets and the set of thumbnails to install come from the subset.
+        // A standalone legacy repair must stay on the full overseas view.
+        val subset = full.supplement?.takeIf { standaloneVersion == null }?.let { extra ->
+            val jacket = release.resources["jacket"]
+            val domestic = jacket?.let { indexes[it] }
+            if (!jacketReady || jacket == null || domestic == null) throw IOException("Jacket pack unavailable")
+            extra.subset.takeIf { extra.matches(jacket, domestic) }
+        }
+        if (subset != null && installed == null) synchronized(publication) {
+            checkCurrent(release)
+            val next = state.copy(supplementTarget = ref, counts = state.counts + (kind to subset.items.size))
+            if (next != state) {
+                files.save(next)
+                state = next
+            }
+        }
+        val index = subset ?: full
+        val previous = if (oldRef == ref) full else localIndex(oldRef, kind, recheck = true)
+        val old = installed?.physical(previous)
         if (auto && local != null && installed?.index == ref && installed.version == release.configVersion &&
-            old != null && old.pack.sha256 !in state.damagedPacks &&
-            files.file(old.pack).length() == old.pack.bytes.toLong()) return
+            state.installed["overseas"]?.index == release.resources["overseas"] &&
+            state.installed["overseas"]?.supplement != true && subset == null &&
+            old != null && files.available(index, old, state.damagedPacks) &&
+            old.pack.sha256 !in state.damagedPacks) return null
         var repaired = local == null && installed?.index == ref
-        val base = when (val plan = files.plan(index, old)) {
-            CatalogAssetFiles.Plan.UsePack -> ref
+        var pin = CatalogAssetPin(standaloneVersion ?: release.configVersion, ref, ref,
+            baseSupplement = subset != null, supplement = subset != null,
+            bindingExpiresAt = if (subset != null) release.expiresAt else null)
+        var pack = index.pack
+        // A pre-upgrade client may already have downloaded the entire ZIP.
+        val plan = if (subset != null && files.verifiedPack(full)) CatalogAssetFiles.Plan.UseFull
+            else files.plan(index, old)
+        when (plan) {
+            CatalogAssetFiles.Plan.UseFull -> {
+                pin = pin.copy(baseSupplement = false)
+                pack = full.pack
+            }
+            CatalogAssetFiles.Plan.UsePack -> Unit
             is CatalogAssetFiles.Plan.Patch -> {
-                var pin = checkNotNull(oldRef)
                 repaired = repaired || plan.missing.isNotEmpty()
-                for (thumb in plan.missing) {
-                    if (fillPatch(thumb, automatic = auto)) continue
-                    // Release the single-file reservation before falling back to a full pack.
+                if (plan.missing.all { fillPatch(it, automatic = auto) }) {
+                    val prior = checkNotNull(installed)
+                    pin = pin.copy(base = prior.base, baseSupplement = prior.baseSupplement)
+                    pack = checkNotNull(old).pack
+                } else {
                     downloadPack(index, automatic = false)
-                    pin = ref
-                    break
                 }
-                pin
             }
             is CatalogAssetFiles.Plan.DownloadPack -> {
                 if (plan.damaged && old != null) markDamaged(old.pack)
                 downloadPack(index, automatic = auto)
                 repaired = true
-                ref
             }
         }
-        publish(kind, release, ref, base, repaired)
+        return Installation(pin, pack, kind, repaired, index.items.size)
     }
 
     private suspend fun fillPatch(thumb: CatalogObject, automatic: Boolean): Boolean = withWriter(files.file(thumb)) {
@@ -365,6 +498,7 @@ internal class CatalogAssetStore(
     private suspend fun downloadPack(index: CatalogAssetIndex, automatic: Boolean) {
         val bytes = download(index.pack, automatic)
         try {
+            files.observeVerification()
             index.verify(bytes)
             writeBytesAtomically(files.file(index.pack), bytes)
         } catch (e: Exception) {
@@ -373,41 +507,55 @@ internal class CatalogAssetStore(
         }
     }
 
-    private fun publish(
-        kind: String, release: CatalogRelease, ref: CatalogObject, base: CatalogObject?,
-        repaired: Boolean = false, replaced: Boolean = false
-    ) {
-        val changed = synchronized(publication) {
+    private fun publish(packs: List<Installation>, release: CatalogRelease) {
+        if (packs.isEmpty()) return
+        val changed = mutableSetOf<String>()
+        synchronized(publication) {
             checkCurrent(release)
-            val current = state.current(kind)
-            if (base == null && current?.index == ref) {
-                if (replaced) CatalogAssetChanges.queueReplacement(scope, kind)
-                return
+            val counts = release.counts().toMutableMap()
+            val target = state.pendingSupplement(release)?.takeIf { packs.none { it.kind == "overseas" } }
+            if (target != null) state.counts["overseas"]?.let { counts["overseas"] = it }
+            var next = state.copy(counts = counts, supplementTarget = target)
+            for ((pin, pack, kind, repaired, count) in packs) {
+                val current = state.current(kind)
+                counts[kind] = count
+                val singles = if ((next.singles[kind]?.version ?: 0) <= pin.version) next.singles - kind else next.singles
+                next = next.copy(installed = next.installed + (kind to pin), singles = singles,
+                    damagedPacks = next.damagedPacks - pack.sha256)
+                if (repaired || current == null || current.index != pin.index || current.base != pin.base ||
+                    current.baseSupplement != pin.baseSupplement || current.supplement != pin.supplement ||
+                    current.bindingExpiresAt != pin.bindingExpiresAt ||
+                    pack.sha256 in state.damagedPacks) changed.add(kind)
             }
-            val prior = if (base == null) state.singles[kind] else null
-            // If the last index could not be read, keep its usable fallback instead.
-            val previous = prior?.let { if (indexes.containsKey(it.index)) it.index else it.previous }
-            val pin = CatalogAssetPin(release.configVersion, ref, base, previous?.takeUnless { it == ref })
-            val next = if (base != null) {
-                val digest = indexes[base]?.pack?.sha256
-                state.copy(installed = state.installed + (kind to pin), singles = state.singles - kind,
-                    counts = release.counts(), damagedPacks = if (digest == null) state.damagedPacks else state.damagedPacks - digest)
-            } else {
-                state.copy(singles = state.singles + (kind to pin), counts = release.counts())
-            }
-            // A manifest-only version bump still updates the pin on disk.
-            val different = current == null || current.index != ref || current.base != base ||
-                next.damagedPacks != state.damagedPacks
             if (next != state) {
                 files.save(next)
                 state = next
             }
-            // A rotation retires older singles even for groups that never install a pack.
-            // Do not displace an outstanding verification of the installed ZIP.
-            if (base != null || (prior != null && kind !in pendingCleanup)) pendingCleanup[kind] = pin
-            different
+            needsCleanup = true
+            for (entry in packs) verifiedForCleanup[entry.kind] = entry.pin
         }
-        if (changed || repaired) CatalogAssetChanges.advance(setOf(kind))
+        CatalogAssetChanges.advance(changed)
+    }
+
+    private fun publishSingle(kind: String, release: CatalogRelease, ref: CatalogObject, replaced: Boolean) {
+        synchronized(publication) {
+            checkCurrent(release)
+            if (state.current(kind)?.index == ref) {
+                if (replaced) CatalogAssetChanges.queueReplacement(scope, kind)
+                return
+            }
+            val prior = state.singles[kind]
+            val previous = prior?.let { if (indexes.containsKey(it.index)) it.index else it.previous }
+            val pin = CatalogAssetPin(release.configVersion, ref, previous = previous?.takeUnless { it == ref })
+            val target = state.pendingSupplement(release)
+            val counts = if (state.installed["overseas"]?.supplement == true || target != null)
+                state.counts else release.counts()
+            val next = state.copy(singles = state.singles + (kind to pin), counts = counts, supplementTarget = target)
+            files.save(next)
+            state = next
+            if (prior != null) needsCleanup = true
+        }
+        CatalogAssetChanges.advance(setOf(kind))
     }
 
     private fun markDamaged(pack: CatalogObject) {
@@ -490,7 +638,7 @@ internal class CatalogAssetStore(
         return try {
             loadImage(snapshot, kind, id, original, epoch, replacing)
         } finally {
-            val collect = synchronized(publication) { --readers == 0 && pendingCleanup.isNotEmpty() }
+            val collect = synchronized(publication) { --readers == 0 && needsCleanup }
             if (collect && maintenance.tryLock()) {
                 try { cleanup() } finally { maintenance.unlock() }
             } else if (collect) {
@@ -503,22 +651,13 @@ internal class CatalogAssetStore(
         snapshot: CatalogAssetState, kind: String, id: String, original: Boolean, epoch: Long, replacing: String?
     ): ByteArray? {
         val installed = snapshot.installed[kind]
-        val base = if (original) null else localIndex(installed?.base, kind)
-        fun read(ref: CatalogObject): ByteArray? {
-            if (!original && base != null) {
-                base.offsets[ref.sha256]?.let { offset ->
-                    files.packedImage(ref, base.pack, offset)?.let { return it }
-                    markDamaged(base.pack)
-                }
-            }
-            return files.looseImage(ref, original)
-        }
+        val base = if (original) null else installed?.physical(localIndex(installed.base, kind))
         if (replacing == null) {
             // A partial index cannot hide the previous installation or delay a verified hit.
             for (ref in snapshot.candidates(kind)) {
                 val item = localIndex(ref, kind)?.items?.get(id) ?: continue
                 val displayed = if (original) item.original else item.thumb
-                val data = read(displayed) ?: continue
+                val data = read(displayed, original, base) ?: continue
                 val current = latest
                 val desired = current?.resources?.get(kind)
                 if (!maintenance.isLocked && current != null && desired != null && desired != ref &&
@@ -529,6 +668,9 @@ internal class CatalogAssetStore(
                 }
                 return data
             }
+            if (kind == "overseas" && !original && base != null) {
+                sharedThumbnail(id, snapshot, base)?.let { return it }
+            }
         }
         return try {
             currentCoroutineContext().ensureActive()
@@ -538,7 +680,7 @@ internal class CatalogAssetStore(
             val item = resolve(ref, kind).items[id] ?: return null
             val obj = if (original) item.original else item.thumb
             val data = withWriter(files.file(obj, original)) {
-                read(obj)?.let { return@withWriter it }
+                read(obj, original, base)?.let { return@withWriter it }
                 currentCoroutineContext().ensureActive()
                 val bytes = download(obj, automatic = true)
                 currentCoroutineContext().ensureActive()
@@ -554,7 +696,7 @@ internal class CatalogAssetStore(
             if (latest?.resources?.get(kind) != ref) return null
             if (original && epoch != originalEpoch) return data
             try {
-                publish(kind, release, ref, base = null, replaced = replacing != null && replacing != obj.sha256)
+                publishSingle(kind, release, ref, replaced = replacing != null && replacing != obj.sha256)
             } catch (_: IOException) { /* Best effort for singles. */ }
             data
         } catch (e: CancellationException) {
@@ -562,6 +704,40 @@ internal class CatalogAssetStore(
         } catch (_: Exception) {
             null
         }
+    }
+
+    // A stale song catalog may still ask for the overseas-only source. Resolve
+    // the pinned domestic thumbnail locally, without publishing it as overseas.
+    private suspend fun sharedThumbnail(
+        id: String, snapshot: CatalogAssetState, overseasBase: CatalogAssetIndex
+    ): ByteArray? {
+        currentCoroutineContext().ensureActive()
+        val jacket = snapshot.sharedJacket(latest) ?: return null
+        val foreign = snapshot.installed["overseas"] ?: return null
+        val extra = localIndex(foreign.index, "overseas")?.supplement ?: return null
+        if (extra.jacketSha256 != jacket.index.sha256) return null
+        val mapped = extra.shared[id] ?: return null
+        val thumb = localIndex(jacket.index, "jacket")?.items?.get(mapped)?.thumb ?: return null
+        val base = localIndex(jacket.base, "jacket") ?: return null
+        if (!files.present(overseasBase.pack, snapshot.damagedPacks) ||
+            !files.present(base.pack, snapshot.damagedPacks)) return null
+        val data = read(thumb, false, base) ?: return null
+        return data.takeIf { state == snapshot && state.sharedJacket(latest) == jacket }
+    }
+
+    private suspend fun read(ref: CatalogObject, original: Boolean, base: CatalogAssetIndex?): ByteArray? {
+        if (!original && base != null) {
+            base.offsets[ref.sha256]?.let { offset ->
+                files.packedImage(ref, base.pack, offset)?.let { return it }
+                onRangeFailure()
+                // A repair may have atomically replaced the file behind the old handle.
+                synchronized(publication) {
+                    files.packedImage(ref, base.pack, offset)?.let { return it }
+                    markDamaged(base.pack)
+                }
+            }
+        }
+        return files.looseImage(ref, original)
     }
 
     private suspend fun cacheSingle(
@@ -586,16 +762,24 @@ internal class CatalogAssetStore(
 
     suspend fun status(): CatalogAssetStatus = withContext(Dispatchers.IO) {
         val snapshot = state
-        val known = latest?.counts() ?: snapshot.counts
+        // A newer single must not change the size of a previously installed pair.
+        val paired = snapshot.installed["overseas"]?.supplement == true
+        val current = latest
+        val pending = snapshot.pendingSupplement(current)
+        val known = if (paired || pending != null) snapshot.counts else current?.counts() ?: snapshot.counts
         val inventory = files.inventory(verifyLoose = true)
         var ready = 0
         var total = 0L
         for (kind in coverKinds) {
             val candidates = snapshot.candidates(kind).mapNotNull { localIndex(it, kind) }
-            val count = known[kind] ?: candidates.firstOrNull()?.items?.size ?: 0
+            val installed = snapshot.installed[kind]
+            val subset = if (kind == "overseas" && pending != null) localIndex(pending, kind)?.supplement?.subset
+                else installed?.takeIf { it.supplement }?.let { indexes[it.index]?.supplement?.subset }
+            val count = subset?.items?.size ?: known[kind] ?: candidates.firstOrNull()?.items?.size ?: 0
             total += count
-            val index = candidates.firstOrNull() ?: continue
-            val base = localIndex(snapshot.installed[kind]?.base, kind)
+            val target = if (paired) installed?.let { indexes[it.index] } else null
+            val index = subset ?: target ?: candidates.firstOrNull() ?: continue
+            val base = installed?.physical(localIndex(installed.base, kind))
             val packed = base?.takeIf {
                 it.pack.sha256 !in snapshot.damagedPacks && inventory.files[files.file(it.pack)] == it.pack.bytes.toLong()
             }
@@ -615,10 +799,12 @@ internal class CatalogAssetStore(
 
     private fun cleanup() {
         val (snapshot, verified) = synchronized(publication) {
-            if (pendingCleanup.isEmpty() || readers != 0) return
-            state to pendingCleanup.toMap()
+            if (!needsCleanup || readers != 0 || writing.isNotEmpty()) return
+            state to verifiedForCleanup.toMap()
         }
         val live = latest?.resources.orEmpty().values.toMutableSet()
+        snapshot.supplementTarget?.let(live::add)
+        synchronized(loading) { live.addAll(loading.keys) }
         for ((kind, pin) in snapshot.installed.toList() + snapshot.singles.toList()) {
             for (ref in listOfNotNull(pin.index, pin.previous, pin.base)) {
                 live.add(ref)
@@ -627,10 +813,11 @@ internal class CatalogAssetStore(
         }
         val obsolete = files.obsolete(snapshot, indexes, live, verified)
         synchronized(publication) {
-            if (readers != 0 || state != snapshot) return
+            if (readers != 0 || writing.isNotEmpty() || state != snapshot) return
             obsolete.forEach { it.delete() }
             indexes.keys.retainAll(live)
-            pendingCleanup.clear()
+            verifiedForCleanup.clear()
+            needsCleanup = false
         }
     }
 }

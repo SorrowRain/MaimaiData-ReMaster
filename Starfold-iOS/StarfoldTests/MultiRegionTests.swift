@@ -248,6 +248,100 @@ final class MultiRegionTests: XCTestCase {
         XCTAssertEqual(enrichedCN[0].resolvedCharts[0].kanji, "【魔】")
     }
 
+    private var utageZeta: String {
+        """
+        {"songId":"one","category":"宴会場","title":"[X]Test","artist":"Band","imageName":"cover.png",
+         "version":"MAGiCAL","sheets":[{"type":"utage","difficulty":"【X】","level":"13?","internalLevelValue":13.4,
+         "regions":{"jp":true,"intl":true},"regionOverrides":{"intl":{"level":"12+?","internalLevelValue":12.8,
+         "version":"CiRCLE PLUS"}}}]}
+        """
+    }
+
+    private var utageDX: String {
+        """
+        {"category":"宴会場","title":"[X]Test","artist":"Band","imageName":"cover",
+         "sheets":[{"type":"utage2p","internalId":123,"difficulty":"【X】","level":"13?",
+         "noteCounts":{"tap":7,"hold":9,"slide":11,"touch":13,"break":15,"total":55}}]}
+        """
+    }
+
+    private var buddyCN: SongData {
+        SongData(
+            basicInfo: .init(artist: "Band", bpm: 120, from: "CN", genre: "宴会場", isNew: false,
+                             title: "[X]Test", version: "25000"),
+            charts: [.init(charter: "L", notes: [1, 2, 3, 4, 5], kanji: "X"),
+                     .init(charter: "R", notes: [6, 7, 8, 9, 10], kanji: "X")],
+            ds: [13, 13], oldDs: nil, id: "100123", level: ["13?", "13?"], title: "[X]Test", type: "DX", alias: nil
+        )
+    }
+
+    private func convertUtage(_ dx: String, cn: [SongData] = [], zeta: String? = nil,
+                              region: MaimaiConstants.ServerRegion = .jp) throws -> ZetarakuCatalogConverter.ConversionOutput {
+        let decoder = JSONDecoder()
+        let raw = try decoder.decode(DXDataRawCatalog.self, from: Data("{\"songs\":[\(dx)]}".utf8))
+        let cached = try JSONEncoder().encode(DXDataIdMap.extract(from: raw))
+        let map = try decoder.decode(DXDataIdMap.self, from: cached)
+        let catalog = try decoder.decode(ZetarakuCatalog.self, from: Data("{\"songs\":[\(zeta ?? utageZeta)]}".utf8))
+        return ZetarakuCatalogConverter.convertWithMigrations(catalog, region: region, cnReference: cn, dxIdMap: map)
+    }
+
+    func testUtageRestoresVerifiedPlayersWithRegionalMetadata() throws {
+        let song = try XCTUnwrap(convertUtage(utageDX, cn: [buddyCN], region: .intl).songs.first)
+        XCTAssertEqual(song.id, "100123")
+        XCTAssertEqual(song.charts.map(\.notes), buddyCN.charts.map(\.notes))
+        XCTAssertEqual(song.resolvedCharts.map(\.recordLevelIndex), [10, 11])
+        XCTAssertEqual(song.ds, [12.8, 12.8])
+        XCTAssertEqual(song.level, ["12+?", "12+?"])
+        XCTAssertEqual(song.basicInfo.version, "CiRCLE PLUS")
+        XCTAssertEqual(try convertUtage(utageDX, cn: [buddyCN]).songs.first?.ds, [13.4, 13.4])
+    }
+
+    func testUtageNeverUsesTeamOrOnePlayerAsAnUnverifiedSide() throws {
+        let wrongSplit = utageDX.replacingOccurrences(of: "\"tap\":7,\"hold\":9", with: "\"tap\":8,\"hold\":8")
+        for dx in [wrongSplit, utageDX.replacingOccurrences(of: "123", with: "124"), ""] {
+            let song = try XCTUnwrap(convertUtage(dx, cn: [buddyCN]).songs.first)
+            XCTAssertEqual(song.resolvedCharts.map(\.totalNotes), [0])
+        }
+        XCTAssertEqual(try convertUtage(utageDX).songs.first?.resolvedCharts.map(\.totalNotes), [0])
+    }
+
+    func testUtageSingleNeedsExactCompleteEvidenceAndKeepsLocalNotes() throws {
+        let single = utageDX.replacingOccurrences(of: "utage2p", with: "utage")
+        let renamed = SongData(
+            basicInfo: .init(artist: "Band", bpm: 120, from: "CN", genre: "宴会場", isNew: false,
+                             title: "[宴]Test", version: "25000"),
+            charts: [.init(charter: "CN", notes: [7, 9, 11, 13, 15], kanji: "X")], ds: [13], oldDs: nil,
+            id: "100123", level: ["13?"], title: "[宴]Test", type: "DX", alias: ["CN only"]
+        )
+        let song = try XCTUnwrap(convertUtage(single, cn: [renamed]).songs.first)
+        XCTAssertNil(song.alias)
+        XCTAssertEqual(song.charts.first?.charter, "-")
+        XCTAssertEqual(song.charts.map(\.notes), [[7, 9, 11, 13, 15]])
+        XCTAssertEqual(song.title, "[X]Test")
+        XCTAssertEqual(song.id, "100123")
+        let local = utageZeta.replacingOccurrences(of: "\"regions\"", with:
+            "\"noteCounts\":{\"tap\":1,\"hold\":0,\"slide\":0,\"touch\":0,\"break\":0,\"total\":1},\"regions\"")
+        XCTAssertEqual(try convertUtage(single, zeta: local).songs.first?.resolvedCharts.map(\.totalNotes), [1])
+        for (old, new) in [("Band", "Other"), ("cover", "other"), ("【X】", "【Y】"), ("13?", "14?"),
+                           ("[X]", "[宴]"), ("\"touch\":13,", ""), ("55", "54"), ("123", "0")] {
+            let result = try convertUtage(single.replacingOccurrences(of: old, with: new))
+            XCTAssertEqual(result.songs.first?.resolvedCharts.map(\.totalNotes), [0], old)
+        }
+    }
+
+    func testUtageDuplicateTitlesStayIndependent() throws {
+        let both = utageZeta + "," + utageZeta.replacingOccurrences(of: "\"one\"", with: "\"two\"")
+        let result = try convertUtage(utageDX, cn: [buddyCN], zeta: both)
+        XCTAssertEqual(result.songs.map(\.id), ["zeta_utage_one", "zeta_utage_two"])
+        XCTAssertTrue(result.migratedIdPairs.isEmpty)
+        XCTAssertTrue(result.songs.allSatisfy { $0.resolvedCharts.map(\.totalNotes) == [0] })
+        let reused = utageDX.replacingOccurrences(of: "Test", with: "Other")
+        XCTAssertEqual(try convertUtage(utageDX + "," + reused).songs.first?.id, "zeta_utage_one")
+        let other = utageDX.replacingOccurrences(of: "123", with: "124")
+        XCTAssertEqual(try convertUtage(utageDX + "," + other).songs.first?.id, "zeta_utage_one")
+        XCTAssertEqual(try convertUtage(utageDX, cn: [buddyCN, buddyCN]).songs.first?.id, "zeta_utage_one")
+    }
+
     func testDynamicB15VersionWindowForINTLAndJP() throws {
         let json = """
         {
@@ -428,6 +522,7 @@ final class MultiRegionTests: XCTestCase {
         let decoded = try JSONDecoder().decode(DXDataIdMap.self, from: legacy)
         XCTAssertEqual(decoded.idsByKey["曲|舞萌|DX"], 10001)
         XCTAssertNil(decoded.versionConstantsByKey)
+        XCTAssertNil(decoded.utageByTitle)
 
         // Round-trip with history keeps the new field.
         let withHistory = DXDataIdMap(

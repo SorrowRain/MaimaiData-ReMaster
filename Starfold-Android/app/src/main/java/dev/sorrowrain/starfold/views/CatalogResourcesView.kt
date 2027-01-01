@@ -25,6 +25,7 @@ import dev.sorrowrain.starfold.components.AppInsetRow
 import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.services.CatalogAssetStatus
 import dev.sorrowrain.starfold.services.CatalogAssets
+import dev.sorrowrain.starfold.services.CatalogDownloadException
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.SyncDiagnostics
@@ -48,7 +49,7 @@ internal class CatalogResourceActions {
         private set
     var revision by mutableIntStateOf(0)
         private set
-    private var notice: Pair<Action, Boolean>? = null
+    private var notice: Pair<Action, String?>? = null
 
     suspend fun perform(action: Action, expected: Int, operation: suspend () -> Unit) {
         if (active != null || revision != expected) return
@@ -56,11 +57,11 @@ internal class CatalogResourceActions {
         revision++
         try {
             operation()
-            notice = action to false
+            notice = action to null
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            notice = action to true
+        } catch (error: Exception) {
+            notice = action to ((error as? CatalogDownloadException)?.feedback ?: action.label + "未完成，请重试")
         } finally {
             active = null
             revision++
@@ -68,9 +69,10 @@ internal class CatalogResourceActions {
     }
 
     fun takeNotice(originalBytes: Long): Pair<String, Boolean>? {
-        val (action, error) = notice ?: return null
+        val (action, failure) = notice ?: return null
         notice = null
-        val failed = error || (action == Action.CLEAR && originalBytes > 0)
+        if (failure != null) return failure to true
+        val failed = action == Action.CLEAR && originalBytes > 0
         return (action.label + if (failed) "未完成，请重试" else "完成") to failed
     }
 }

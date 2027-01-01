@@ -58,10 +58,13 @@ internal enum class CatalogSyncTarget {
     fun mode(
         lastSync: Long?, attempted: Long?, now: Long, force: Boolean, backfill: Boolean = false,
         signedVersion: Long = 0, originVersion: Long? = null, unknownSong: Boolean = false,
-        publishedVersion: Long? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false
+        publishedVersion: Long? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false,
+        overseasMap: DXDataIdMap? = null
     ): CatalogSyncMode? {
+        // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
+        val rebuild = this == OVERSEAS && overseasMap != null && overseasMap.utageByTitle == null
         // A resource retry keeps completed datasets and uses the manual failure clock.
-        if (retryIncomplete && lastSync != null && attempted == null && !reapplyAliases) return null
+        if (retryIncomplete && lastSync != null && attempted == null && !reapplyAliases && !rebuild) return null
         val retry = if ((force || retryIncomplete) && !unknownSong) FAILURE_RETRY_MS else cooldown
         if (!CatalogPolicy.needsRefresh(attempted, now, retry)) return null
         if (originVersion != null && !CatalogPolicy.needsRefresh(lastSync, now, cooldown)) return null
@@ -70,11 +73,12 @@ internal enum class CatalogSyncTarget {
         // A matching version is sufficient only if the local payload survived.
         if (!force && lastSync != null && signedVersion > 0L && publishedVersion != null && publishedVersion <= signedVersion) {
             // Aliases may have been applied to the seed while the songs request failed.
-            val replay = (this == ALIASES && reapplyAliases) || (retryIncomplete && attempted != null)
+            val replay = rebuild || (this == ALIASES && reapplyAliases) || (retryIncomplete && attempted != null)
             if (!replay || originVersion != null || publishedVersion != signedVersion) return null
             return CatalogSyncMode(allowOrigin = false, signedVersion = signedVersion)
         }
-        if (!refresh && (force || (signedVersion > 0L && originVersion == null && publishedVersion == null))) return null
+        // A manual or region-switch request may have no probe. Rebuilding alone never enables origin.
+        if (!refresh && !rebuild && (force || (signedVersion > 0L && originVersion == null && publishedVersion == null))) return null
 
         // Legacy seed timestamps have no origin marker and must not block the first signed publication.
         val through = if (originVersion != null && lastSync != null && lastSync in 1L..now) {
@@ -102,7 +106,9 @@ internal typealias CatalogSyncReader = suspend (CatalogSync.Key) -> ByteArray
 /** One instance per refresh. Concurrent consumers share one signed manifest, including failures. */
 internal class CatalogSync(
     private val force: Boolean = false,
-    private val release: suspend (Boolean) -> CatalogRelease = { CatalogCDN.release(force = it) },
+    private val release: suspend (Boolean) -> CatalogRelease = {
+        CatalogCDN.release(force = it).also(CatalogAssets::observe)
+    },
     private val dataset: suspend (String, CatalogRelease) -> ByteArray = { key, pin -> CatalogCDN.dataset(key, pin) },
     private val direct: CatalogSyncReader = MaimaiAPI::fetchPublicData
 ) {

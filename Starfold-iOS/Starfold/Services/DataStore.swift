@@ -5,6 +5,18 @@ enum CatalogSetupPhase: Equatable {
     case preparing, prompt, downloading, ready
 }
 
+enum CatalogDownloadError: Error, Equatable {
+    case incompleteMetadata
+    case cooldown(Int)
+
+    var message: String {
+        switch self {
+        case .incompleteMetadata: return "曲库数据未全部下载，请稍后重试。"
+        case .cooldown(let seconds): return "部分资源未下载，请在 \(seconds) 秒后重试。"
+        }
+    }
+}
+
 /// Keep automatic checks silent and acknowledge a manual tap during a check.
 struct CatalogSyncActivity {
     static let busyMessage = "正在检查更新，请稍后重试。"
@@ -85,23 +97,26 @@ final class CatalogSetup {
             if retry && !retrying { notice(.init(kind: .resources, message: CatalogSyncActivity.busyMessage)) }
             return running
         }
-        if retry {
-            guard failedAt != nil else { return nil }
+        if retry && failedAt == nil { return nil }
+        let resuming = manual && failedAt != nil
+        if resuming {
             let seconds = CatalogSyncTarget.retrySeconds(attempted: failedAt, lastSync: nil, now: now())
             guard seconds == 0 else {
-                notice(.init(kind: .resources, message: "部分资源未下载，请在 \(seconds) 秒后重试。"))
+                let error = CatalogDownloadError.cooldown(seconds)
+                if !retry { return Task { throw error } }
+                notice(.init(kind: .resources, message: error.message))
                 return nil
             }
         }
-        // Capture intent before the user can move this download into the background.
-        let report = phase == .downloading || retry
-        let includeMetadata = retry ? missingMetadata() : !manual || !enabled
-        let includeCovers = !retry || needsCovers
+        // Opt-in survives a failure. Receipts decide which datasets still need work.
+        let report = phase == .downloading || manual
+        let includeMetadata = !manual || missingMetadata()
+        let includeCovers = !resuming || needsCovers || (!retry && !includeMetadata)
         if !enabled {
             enabled = true
             persist(true)
         }
-        retrying = retry
+        retrying = retry || (manual && includeMetadata)
         let task = Task {
             defer {
                 running = nil
@@ -116,23 +131,22 @@ final class CatalogSetup {
                 needsCovers = false
             } catch {
                 needsCovers = true
-                if report { reportIncomplete(notice) }
+                if report && !(error is CancellationError) { reportIncomplete(notice) }
                 throw error
             }
+            // A settings tap can also join a silent launch check.
+            if missingMetadata() {
+                if report { reportIncomplete(notice) }
+                throw CatalogDownloadError.incompleteMetadata
+            }
             if report {
-                guard !missingMetadata() else {
-                    reportIncomplete(notice)
-                    throw CatalogSetupError.incomplete
-                }
                 failedAt = nil
-                if retry { notice(nil) }
+                if resuming { notice(nil) }
             }
         }
         running = task
         return task
     }
-
-    private enum CatalogSetupError: Error { case incomplete }
 
     private func reportIncomplete(_ notice: @MainActor (DataSyncNotice?) -> Void) {
         failedAt = now()
@@ -789,7 +803,7 @@ final class DataStore {
     }
 
     private func startServices() {
-        startCatalogDownload(retry: false)
+        startCatalogDownload(manual: false)
         Task { await checkLaunchUpdates() }
     }
 
@@ -801,14 +815,15 @@ final class DataStore {
             syncNotice = .init(kind: .resources, message: CatalogSyncActivity.busyMessage)
             return
         }
-        startCatalogDownload(retry: true)
+        startCatalogDownload(manual: true, retry: true)
     }
 
-    private func startCatalogDownload(retry: Bool) {
-        catalogSetup.download(manual: retry, retry: retry, covers: {
-            if retry { try await CatalogAssets.shared.updateCovers() }
+    @discardableResult
+    private func startCatalogDownload(manual: Bool, retry: Bool = false) -> Task<Void, Error>? {
+        catalogSetup.download(manual: manual, retry: retry, covers: {
+            if manual { try await CatalogAssets.shared.updateCovers() }
             else { try await CatalogAssets.shared.prepareCoversChecked() }
-        }, metadata: { await self.refreshCatalogMetadata(manual: retry) }, missingMetadata: {
+        }, metadata: { await self.refreshCatalogMetadata(manual: manual) }, missingMetadata: {
             UserDefaults.standard.bool(forKey: Keys.aliasesPending) || CatalogSyncTarget.allCases.contains {
                 self.catalogLastSync($0) == nil || self.catalogAttempt($0) != nil
             }
@@ -818,10 +833,7 @@ final class DataStore {
     }
 
     func downloadCatalogResources() async throws {
-        let task = catalogSetup.download(manual: true, covers: {
-            try await CatalogAssets.shared.updateCovers()
-        }, metadata: { await self.refreshCatalogMetadata(manual: true) })
-        try await task?.value
+        try await startCatalogDownload(manual: true)?.value
     }
 
     private func refreshCatalogMetadata(manual: Bool) async {
@@ -1125,7 +1137,8 @@ final class DataStore {
                            originVersion: (defaults.object(forKey: target.originKey) as? NSNumber)?.int64Value,
                            attempted: catalogAttempt(target), now: now, force: force,
                            backfill: backfill, unknownSong: unknownSong, publishedVersion: publishedVersion,
-                           reapplyAliases: reapplyAliases, retryIncomplete: catalogSetup.retrying && !force)
+                           reapplyAliases: reapplyAliases, retryIncomplete: catalogSetup.retrying && !force,
+                           overseasMap: dxDataIdMap)
     }
 
     private func showCatalogRetryIfNeeded(_ targets: [CatalogSyncTarget], now: Date, notifySettings: Bool) -> Bool {

@@ -50,6 +50,7 @@ import dev.sorrowrain.starfold.models.SyncPlan
 import dev.sorrowrain.starfold.models.WritebackChannelStatus
 import dev.sorrowrain.starfold.models.WritebackSummary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import dev.sorrowrain.starfold.models.ChannelSecret
 import dev.sorrowrain.starfold.models.bindingKey
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -135,6 +136,13 @@ data class DataSyncNotice(
 }
 
 enum class CatalogSetupPhase { PREPARING, PROMPT, DOWNLOADING, READY }
+
+internal class CatalogDownloadException(val feedback: String) : IOException(feedback) {
+    companion object {
+        fun incompleteMetadata() = CatalogDownloadException("曲库数据未全部下载，请稍后重试。")
+        fun cooldown(seconds: Int) = CatalogDownloadException("部分资源未下载，请在 ${seconds} 秒后重试。")
+    }
+}
 
 /** Keep automatic checks silent and acknowledge a manual tap during a check. */
 internal class CatalogSyncActivity {
@@ -222,23 +230,26 @@ internal class CatalogSetup(
             if (retry && !retrying) notice(DataSyncNotice(DataSyncNotice.Kind.RESOURCES, CatalogSyncActivity.BUSY_MESSAGE))
             return it
         }
-        if (retry) {
-            if (failedAt == null) return null
+        if (retry && failedAt == null) return null
+        val resuming = manual && failedAt != null
+        if (resuming) {
             val seconds = CatalogSyncTarget.retrySeconds(failedAt, null, now())
             if (seconds > 0) {
-                notice(DataSyncNotice(DataSyncNotice.Kind.RESOURCES, "部分资源未下载，请在 ${seconds} 秒后重试。"))
+                val error = CatalogDownloadException.cooldown(seconds)
+                if (!retry) return CompletableDeferred<Unit>().apply { completeExceptionally(error) }
+                notice(DataSyncNotice(DataSyncNotice.Kind.RESOURCES, error.feedback))
                 return null
             }
         }
-        // Capture intent before the user can move this download into the background.
-        val report = phase == CatalogSetupPhase.DOWNLOADING || retry
-        val includeMetadata = if (retry) missingMetadata() else !manual || !enabled
-        val includeCovers = !retry || needsCovers
+        // Opt-in survives a failure. Receipts decide which datasets still need work.
+        val report = phase == CatalogSetupPhase.DOWNLOADING || manual
+        val includeMetadata = !manual || missingMetadata()
+        val includeCovers = !resuming || needsCovers || (!retry && !includeMetadata)
         if (!enabled) {
             enabled = true
             persist(true)
         }
-        retrying = retry
+        retrying = retry || (manual && includeMetadata)
         val task = scope.async(start = CoroutineStart.LAZY) {
             try {
                 runCatalogBranches({
@@ -248,13 +259,14 @@ internal class CatalogSetup(
                         needsCovers = false
                     }
                 }, { if (includeMetadata) metadata() })
+                // A settings tap can also join a silent launch check.
+                if (missingMetadata()) throw CatalogDownloadException.incompleteMetadata()
                 if (report) {
-                    if (missingMetadata()) throw IOException("Incomplete catalog")
                     failedAt = null
-                    if (retry) notice(null)
+                    if (resuming) notice(null)
                 }
             } catch (error: Exception) {
-                if (report) {
+                if (report && error !is CancellationException) {
                     failedAt = now()
                     notice(DataSyncNotice(DataSyncNotice.Kind.RESOURCES, "部分资源未下载，可先使用本地曲库。"))
                 }
@@ -936,7 +948,7 @@ class DataStore(context: Context) {
     }
 
     private fun startServices() {
-        startCatalogDownload(retry = false)
+        startCatalogDownload(manual = false)
         storeScope.launch { checkLaunchUpdates() }
     }
 
@@ -949,24 +961,22 @@ class DataStore(context: Context) {
             syncNotice = DataSyncNotice(DataSyncNotice.Kind.RESOURCES, CatalogSyncActivity.BUSY_MESSAGE)
             return
         }
-        startCatalogDownload(retry = true)
+        startCatalogDownload(manual = true, retry = true)
     }
 
-    private fun startCatalogDownload(retry: Boolean) {
-        catalogSetup.download(manual = retry, retry = retry, covers = {
-            if (retry) CatalogAssets.updateCovers() else CatalogAssets.prepareCoversChecked()
-        }, metadata = { refreshCatalogMetadata(manual = retry) }, missingMetadata = {
+    private fun startCatalogDownload(manual: Boolean, retry: Boolean = false): Deferred<Unit>? =
+        catalogSetup.download(manual = manual, retry = retry, covers = {
+            if (manual) CatalogAssets.updateCovers() else CatalogAssets.prepareCoversChecked()
+        }, metadata = { refreshCatalogMetadata(manual = manual) }, missingMetadata = {
             prefs.getBoolean(PreferenceKeys.aliasesPending, false) || CatalogSyncTarget.entries.any {
                 catalogLastSync(it) == null || readOptionalEpochMs(it.retryKey) != null
             }
         }, notice = {
             if (it != null || syncNotice?.kind == DataSyncNotice.Kind.RESOURCES) syncNotice = it
         })
-    }
 
     suspend fun downloadCatalogResources() = withContext(Dispatchers.Main.immediate) {
-        catalogSetup.download(manual = true, covers = { CatalogAssets.updateCovers() },
-            metadata = { refreshCatalogMetadata(manual = true) })?.await()
+        startCatalogDownload(manual = true)?.await()
         Unit
     }
 
@@ -1341,7 +1351,7 @@ class DataStore(context: Context) {
         force = force, backfill = backfill, signedVersion = prefs.getLong(target.versionKey, 0L),
         originVersion = prefs.getLong(target.originKey, -1L).takeIf { it >= 0L }, unknownSong = unknownSong,
         publishedVersion = publishedVersion, reapplyAliases = reapplyAliases,
-        retryIncomplete = catalogSetup.retrying && !force
+        retryIncomplete = catalogSetup.retrying && !force, overseasMap = dxDataIdMap
     )
 
     private fun showCatalogRetryIfNeeded(targets: List<CatalogSyncTarget>, now: Long, notifySettings: Boolean): Boolean {

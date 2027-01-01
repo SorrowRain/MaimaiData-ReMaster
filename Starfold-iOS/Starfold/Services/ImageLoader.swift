@@ -19,6 +19,18 @@ struct CatalogImageSource: Hashable, Sendable {
         return [jacket, overseas].compactMap { $0 }
     }
 
+    /// Use the same regional artwork for the list, zoom, exports and legacy URLs.
+    /// Only the request copy changes. The song and its score identity stay intact.
+    static func artwork(for song: SongData, preferOverseas: (String, String) async -> Bool = {
+        await CatalogAssets.shared.needsOverseasCover($0, jacketID: $1)
+    }) async -> SongData {
+        guard let id = song.domesticJacketId, let file = song.coverFileName,
+              await preferOverseas(file, String(id)) else { return song }
+        var selected = song
+        selected.preferRemoteCover = true
+        return selected
+    }
+
     /// During a partial rollout the same release may yield a previous known-good image.
     func memoryKey(revision: Int64, original: Bool, data: Data) -> String {
         let digest = Data(SHA256.hash(data: data)).base64EncodedString()
@@ -187,17 +199,18 @@ final class CoverImageCache: @unchecked Sendable {
         song: SongData, coalescing: Bool = true, maxPixelSize: Int? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
     ) async -> UIImage? {
-        await loadImage(
-            sources: CatalogImageSource.covers(for: song), original: maxPixelSize == nil,
+        let selected = await CatalogImageSource.artwork(for: song)
+        return await loadImage(
+            sources: CatalogImageSource.covers(for: selected), original: maxPixelSize == nil,
             coalescing: coalescing, maxPixelSize: maxPixelSize, preview: preview,
-            legacyURLs: { song.coverCandidateURLs }
+            legacyURLs: { selected.coverCandidateURLs }
         )
     }
 
     /// The last slice of an export budget may still recover a local thumbnail. Never retry legacy hosts here.
     func catalogThumbnail(for song: SongData) async -> UIImage? {
         await loadImage(
-            sources: CatalogImageSource.covers(for: song), original: false,
+            sources: CatalogImageSource.covers(for: await CatalogImageSource.artwork(for: song)), original: false,
             coalescing: false, legacyURLs: { [] }
         )
     }

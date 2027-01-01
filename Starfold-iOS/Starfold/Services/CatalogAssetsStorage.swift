@@ -8,6 +8,14 @@ struct CatalogAssetPin: Codable, Sendable, Equatable {
     let base: CatalogObject?
     // Partial installs keep one previous index, never a chain of older pins.
     let previous: CatalogObject?
+    // An old full ZIP can supply a new subset, or the reverse after rollback.
+    var baseSupplement: Bool?
+    var supplement: Bool?
+    var bindingExpiresAt: Date?
+
+    func physical(_ index: CatalogAssetIndex?) -> CatalogAssetIndex? {
+        baseSupplement == true ? index?.supplement?.subset : index
+    }
 
     var valid: Bool {
         version > 0 && index.isValid && index.ext == "json"
@@ -24,9 +32,33 @@ struct CatalogAssetState: Codable, Sendable, Equatable {
     // Preserve the denominator for unrequested groups when Settings is opened offline.
     var counts: [String: Int] = [:]
     var damagedPacks: Set<String> = []
+    // A first download can fail after validating the binding, before a ZIP is installed.
+    var supplementTarget: CatalogObject?
 
     var version: Int64 {
         max(installed.values.reduce(0) { max($0, $1.version) }, singles.values.reduce(0) { max($0, $1.version) })
+    }
+
+    func pendingSupplement(in release: CatalogRelease?) -> CatalogObject? {
+        guard let target = supplementTarget, target.isValid, target.ext == "json",
+              let jacket = installed["jacket"], installed["overseas"] == nil else { return nil }
+        if let release, release.resources["jacket"] != jacket.index || release.resources["overseas"] != target { return nil }
+        return target
+    }
+
+    // Substitution is only authorized by the installed pair, never a newer
+    // partial index, an old mapping, or an expired release.
+    func sharedJacket(in release: CatalogRelease?) -> CatalogAssetPin? {
+        guard let overseas = installed["overseas"], overseas.supplement == true,
+              let jacket = installed["jacket"], jacket.version == overseas.version,
+              jacket.supplement != true, jacket.baseSupplement != true,
+              singles["overseas"] == nil, singles["jacket"] == nil,
+              (overseas.bindingExpiresAt ?? .distantFuture) > Date() else { return nil }
+        if let release {
+            guard release.resources["overseas"] == overseas.index, release.resources["jacket"] == jacket.index,
+                  (release.expiresAt ?? .distantFuture) > Date() else { return nil }
+        }
+        return jacket
     }
 
     func current(_ kind: String) -> CatalogAssetPin? { singles[kind] ?? installed[kind] }
@@ -49,17 +81,67 @@ struct CatalogAssetIndex: Sendable {
         let kind: String
         let pack: CatalogObject
         let items: [String: Item]
+        let supplement: OptionalSupplement?
     }
 
+    // Optional metadata must not make the complete signed index unusable.
+    private struct OptionalSupplement: Decodable {
+        struct Fields: Decodable {
+            let schemaVersion: Int
+            let jacketSha256: String
+            let pack: CatalogObject
+            let offsets: [String: Int]
+            let shared: [String: String]
+        }
+        let fields: Fields?
+        init(from decoder: Decoder) { fields = try? Fields(from: decoder) }
+    }
+
+    final class Supplement: Sendable {
+        let jacketSha256: String
+        let shared: [String: String]
+        let subset: CatalogAssetIndex
+
+        func matches(_ ref: CatalogObject, jacket: CatalogAssetIndex) -> Bool {
+            jacket.kind == "jacket" && jacketSha256 == ref.sha256 && shared.values.allSatisfy { jacket.items[$0] != nil }
+        }
+
+        fileprivate init?(jacketSha256: String, pack: CatalogObject, offsets: [String: Int],
+                          shared: [String: String], items: [String: Item]) {
+            guard pack.isValid, pack.ext == "zip", pack.count == nil || pack.count == offsets.count,
+                  !shared.isEmpty, Set(shared.values).count == shared.count,
+                  offsets.count + shared.count == items.count,
+                  shared.keys.allSatisfy({ items[$0] != nil && offsets[$0] == nil }) else { return nil }
+            var rows = [String: Item]()
+            for (id, offset) in offsets {
+                guard let item = items[id], offset >= 0, offset <= pack.bytes - item.thumb.bytes else { return nil }
+                rows[id] = Item(original: item.original, thumb: item.thumb, offset: offset)
+            }
+            self.jacketSha256 = jacketSha256
+            self.shared = shared
+            subset = CatalogAssetIndex(pack: pack, items: rows)
+        }
+    }
+
+    let supplement: Supplement?
     let kind: String
     let pack: CatalogObject
     let items: [String: Item]
     let offsets: [String: Int]
 
+    private init(pack: CatalogObject, items: [String: Item]) {
+        kind = "overseas"
+        self.pack = pack
+        self.items = items
+        offsets = items.values.reduce(into: [:]) { $0[$1.thumb.sha256] = $1.offset }
+        supplement = nil
+    }
+
     init(_ data: Data, ref: CatalogObject, kind: String) throws {
         guard ref.isValid, ref.ext == "json", ref.matches(data) else { throw URLError(.badServerResponse) }
         let doc = try JSONDecoder().decode(Document.self, from: data)
         guard doc.schemaVersion == 1, !kind.isEmpty, doc.kind == kind,
+              kind != "jacket" || Self.unambiguous(data),
               doc.pack.isValid, doc.pack.ext == "zip", !doc.items.isEmpty,
               ref.count == nil || ref.count == doc.items.count else { throw URLError(.cannotParseResponse) }
 
@@ -73,10 +155,57 @@ struct CatalogAssetIndex: Sendable {
             }
             offsets[item.thumb.sha256] = item.offset
         }
+        if kind == "overseas", let extra = doc.supplement?.fields, extra.schemaVersion == 1,
+           Self.unambiguous(data) {
+            supplement = Supplement(jacketSha256: extra.jacketSha256, pack: extra.pack,
+                                    offsets: extra.offsets, shared: extra.shared, items: doc.items)
+        } else {
+            supplement = nil
+        }
         self.kind = kind
         self.pack = doc.pack
         self.items = doc.items
         self.offsets = offsets
+    }
+
+    // Decoders can silently coalesce duplicate keys. Scan the already parsed JSON
+    // before opting into the extension, decoding escaped keys for comparison.
+    private static func unambiguous(_ data: Data) -> Bool {
+        let bytes = Array(data)
+        var keys = [Set<String>]()
+        var inSupplement = false
+        var i = 0
+        while i < bytes.count {
+            let token = bytes[i]
+            i += 1
+            switch token {
+            case 123: keys.append([])
+            case 125:
+                guard keys.popLast() != nil else { return false }
+                if keys.count == 1 { inSupplement = false }
+            case 34:
+                let start = i
+                var escaped = false
+                while i < bytes.count && bytes[i] != 34 {
+                    if bytes[i] == 92 { escaped = true; i += 1 }
+                    i += 1
+                }
+                let end = i
+                i += 1
+                while i < bytes.count && bytes[i] <= 32 { i += 1 }
+                guard i < bytes.count, bytes[i] == 58 else { continue }
+                let key: String? = escaped
+                    ? (try? JSONDecoder().decode(String.self, from: Data(bytes[(start - 1)...end])))
+                    : String(decoding: bytes[start..<end], as: UTF8.self)
+                guard let key, !keys.isEmpty, keys[keys.count - 1].insert(key).inserted else { return false }
+                if keys.count == 1 { inSupplement = key == "supplement" }
+            case 46, 69, 101:
+                // JSONDecoder also accepts 1.0 and 1e0 as integer offsets.
+                if inSupplement && i > 1 && (48...57).contains(bytes[i - 2]) { return false }
+            default: break
+            }
+        }
+        return keys.isEmpty
     }
 
     /// ZIP_STORED. No archive member name or upstream id is ever interpreted as a path.
@@ -98,6 +227,7 @@ private extension CatalogObject {
 struct CatalogAssetFiles: Sendable {
     let directory: URL
     let originals: URL
+    var observeVerification: @Sendable () -> Void = {}
 
     private var stateURL: URL { directory.appending(path: "installed.json") }
 
@@ -160,7 +290,8 @@ struct CatalogAssetFiles: Sendable {
     }
 
     /// Packs cover thumbnails only. Check existing originals without touching their LRU timestamps.
-    func damagedSingles(in partial: [CatalogAssetIndex], installed: [CatalogAssetIndex]) -> [(ref: CatalogObject, original: Bool)] {
+    func damagedSingles(in partial: [CatalogAssetIndex], installed: [CatalogAssetIndex],
+                        covered: [String: CatalogAssetIndex]) -> [(ref: CatalogObject, original: Bool)] {
         var present = inventory().files
         var damaged = [(CatalogObject, Bool)]()
         func check(_ ref: CatalogObject, original: Bool) {
@@ -170,7 +301,7 @@ struct CatalogAssetFiles: Sendable {
         }
         for index in partial {
             for item in index.items.values {
-                check(item.thumb, original: false)
+                if covered[index.kind]?.offsets[item.thumb.sha256] == nil { check(item.thumb, original: false) }
                 check(item.original, original: true)
             }
         }
@@ -181,6 +312,7 @@ struct CatalogAssetFiles: Sendable {
     }
 
     enum Plan: Sendable {
+        case useFull
         case usePack
         case patch([CatalogObject])
         case downloadPack(damaged: Bool)
@@ -188,7 +320,20 @@ struct CatalogAssetFiles: Sendable {
 
     func verifiedPack(_ index: CatalogAssetIndex) -> Bool {
         guard let data = bytes(index.pack) else { return false }
+        observeVerification()
         return (try? index.verify(data)) != nil
+    }
+
+    func present(_ pack: CatalogObject, damaged: Set<String>) -> Bool {
+        !damaged.contains(pack.sha256) && (try? url(pack).resourceValues(forKeys: [.fileSizeKey]).fileSize) == pack.bytes
+    }
+
+    // The pin already verified all ZIP ranges. Sparse overlays live independently.
+    func available(_ target: CatalogAssetIndex, base: CatalogAssetIndex, damaged: Set<String>) -> Bool {
+        guard present(base.pack, damaged: damaged) else { return false }
+        return target.pack == base.pack || patchThumbnails(target, base: base).allSatisfy {
+            looseImage($0, original: false) != nil
+        }
     }
 
     func patchThumbnails(_ index: CatalogAssetIndex, base: CatalogAssetIndex) -> [CatalogObject] {
@@ -246,23 +391,53 @@ struct CatalogAssetFiles: Sendable {
         return result
     }
 
-    /// Build the live set from all pins. If any index is unreadable, defer collection
-    /// until repair can reconstruct the complete set.
+    private func legacyList(_ ref: CatalogObject) -> URL {
+        directory.appending(path: "unresolved-\(ref.sha256).json")
+    }
+
+    // Collectible installations are frozen. Only files already present when the
+    // index disappeared can belong to that installation. Save those names before
+    // staging new covers, and retire the list once the exact index is readable.
+    func legacyFiles(_ ref: CatalogObject) -> Set<String>? {
+        let list = legacyList(ref)
+        if let data = try? Data(contentsOf: list),
+           let names = try? JSONDecoder().decode(Set<String>.self, from: data) { return names }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
+        let candidates = Set(names.filter { !$0.hasSuffix(".json") })
+        try? write(JSONEncoder().encode(candidates), to: list)
+        return candidates
+    }
+
     func obsolete(_ state: CatalogAssetState, indexes: [CatalogObject: CatalogAssetIndex],
                   active: Set<CatalogObject>, verified: [String: CatalogAssetPin]) -> [URL] {
         var keep: Set<URL> = [stateURL]
+        var legacy = Set<String>()
+        var keepOriginals = false, keepThumbnails = false
+        func protect(_ ref: CatalogObject) -> Bool {
+            let list = legacyList(ref)
+            if keep.contains(list) { return true }
+            guard let names = legacyFiles(ref) else { return false }
+            legacy.formUnion(names)
+            keep.insert(list)
+            return true
+        }
         for ref in active where ref.isValid && ref.ext == "json" { keep.insert(url(ref)) }
         for (kind, pin) in Array(state.installed) + Array(state.singles) {
-            let base = pin.base.flatMap { indexes[$0] }
+            let base = pin.physical(pin.base.flatMap { indexes[$0] })
             if let ref = pin.base {
-                guard let base, base.kind == kind else { return [] }
                 keep.insert(url(ref))
-                keep.insert(url(base.pack))
+                if let base, base.kind == kind { keep.insert(url(base.pack)) }
+                else if kind == "jacket" || kind == "overseas" || !protect(ref) { return [] }
             }
             let covered = verified[kind] == pin && base.map { !state.damagedPacks.contains($0.pack.sha256) } == true
             for ref in [pin.index, pin.previous].compactMap({ $0 }) {
-                guard let index = indexes[ref], index.kind == kind else { return [] }
                 keep.insert(url(ref))
+                guard let index = indexes[ref], index.kind == kind else {
+                    keepOriginals = true
+                    if pin.base == nil || kind == "jacket" || kind == "overseas" { keepThumbnails = true }
+                    else if !protect(ref) { return [] }
+                    continue
+                }
                 for item in index.items.values {
                     // A loose file may be the only usable copy after pack damage.
                     if !covered || base?.offsets[item.thumb.sha256] == nil { keep.insert(url(item.thumb)) }
@@ -270,7 +445,11 @@ struct CatalogAssetFiles: Sendable {
                 }
             }
         }
-        return inventory().files.keys.filter { !keep.contains($0) }
+        return inventory().files.keys.filter { file in
+            if keep.contains(file) || legacy.contains(file.lastPathComponent) { return false }
+            if file.deletingLastPathComponent().path == originals.path { return !keepOriginals }
+            return !keepThumbnails || file.pathExtension == "zip" || file.pathExtension == "json"
+        }
     }
 
     func trimOriginals(limit: Int64, keeping newest: URL) -> Int64 {
