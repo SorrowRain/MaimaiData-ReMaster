@@ -3,10 +3,9 @@ import XCTest
 
 final class CatalogResourcesViewTests: XCTestCase {
     @MainActor
-    func testSettingsAfterLaterRetriesOnlyMissingMetadataAndReportsCooldown() async {
-        var now = Date(timeIntervalSince1970: 100_000)
+    func testSettingsAfterLaterImmediatelyRetriesOnlyMissingMetadata() async {
         var saved: Bool?
-        let setup = CatalogSetup(now: { now }) { saved = $0 }
+        let setup = CatalogSetup { saved = $0 }
         setup.restore(saved: nil, hasCoverPacks: false)
         XCTAssertTrue(setup.choose(false))
         XCTAssertFalse(setup.allowsRefresh(manual: false))
@@ -27,16 +26,11 @@ final class CatalogResourcesViewTests: XCTestCase {
 
         let failed = await tap()
         XCTAssertEqual(saved, true)
-        XCTAssertEqual(failed?.text, "曲库数据未全部下载，请稍后重试。")
+        XCTAssertEqual(failed?.text, "曲库数据未全部下载，请重试。")
         XCTAssertEqual(failed?.failed, true)
         XCTAssertEqual(banner?.kind, .resources)
-        now.addTimeInterval(29)
-        let blocked = await tap()
-        XCTAssertEqual(blocked?.text, "部分资源未下载，请在 1 秒后重试。")
-        XCTAssertEqual(blocked?.failed, true)
         XCTAssertEqual(covers, 1)
         XCTAssertEqual(metadata, 1)
-        now.addTimeInterval(1)
         let retried = await tap()
         XCTAssertEqual(retried?.failed, false)
         XCTAssertNil(banner)
@@ -56,6 +50,7 @@ final class CatalogResourcesViewTests: XCTestCase {
             XCTAssertEqual(actions.active, .update)
             let inProgress = actions.revision
             XCTAssertNotEqual(inProgress, initial)
+            await actions.perform(.update, revision: inProgress) { XCTFail("Duplicate download") }
             await actions.perform(.repair, revision: inProgress) { XCTFail("Concurrent repair") }
         }
         XCTAssertNil(actions.active)

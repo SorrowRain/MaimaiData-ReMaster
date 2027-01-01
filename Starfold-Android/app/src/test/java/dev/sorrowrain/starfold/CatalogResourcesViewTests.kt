@@ -16,11 +16,10 @@ import org.junit.Test
 
 class CatalogResourcesViewTests {
     @Test
-    fun settingsAfterLaterRetriesOnlyMissingMetadataAndReportsCooldown() = runTest {
+    fun settingsAfterLaterImmediatelyRetriesOnlyMissingMetadata() = runTest {
         supervisorScope {
-            var now = 100_000_000L
             var saved: Boolean? = null
-            val setup = CatalogSetup(this, now = { now }) { saved = it }
+            val setup = CatalogSetup(this) { saved = it }
             setup.restore(saved = null, hasCoverPacks = false)
             assertTrue(setup.choose(false))
             assertFalse(setup.allowsRefresh(manual = false))
@@ -38,14 +37,11 @@ class CatalogResourcesViewTests {
                 return actions.takeNotice(0L)
             }
 
-            assertEquals("曲库数据未全部下载，请稍后重试。" to true, tap())
+            assertEquals("曲库数据未全部下载，请重试。" to true, tap())
             assertEquals(true, saved)
             assertEquals(DataSyncNotice.Kind.RESOURCES, banner?.kind)
-            now += 29_000L
-            assertEquals("部分资源未下载，请在 1 秒后重试。" to true, tap())
             assertEquals(1, covers)
             assertEquals(1, metadata)
-            now += 1_000L
             assertEquals(false, tap()?.second)
             assertNull(banner)
             assertEquals(1, covers)
@@ -64,6 +60,7 @@ class CatalogResourcesViewTests {
             assertEquals(Action.UPDATE, actions.active)
             val inProgress = actions.revision
             assertNotEquals(inProgress, initial)
+            actions.perform(Action.UPDATE, inProgress) { throw AssertionError("Duplicate download") }
             actions.perform(Action.REPAIR, inProgress) { throw AssertionError("Concurrent repair") }
         }
         assertNull(actions.active)

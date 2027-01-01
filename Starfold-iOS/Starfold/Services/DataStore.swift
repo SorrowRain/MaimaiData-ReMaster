@@ -7,14 +7,8 @@ enum CatalogSetupPhase: Equatable {
 
 enum CatalogDownloadError: Error, Equatable {
     case incompleteMetadata
-    case cooldown(Int)
 
-    var message: String {
-        switch self {
-        case .incompleteMetadata: return "曲库数据未全部下载，请稍后重试。"
-        case .cooldown(let seconds): return "部分资源未下载，请在 \(seconds) 秒后重试。"
-        }
-    }
+    var message: String { "曲库数据未全部下载，请重试。" }
 }
 
 /// Keep automatic checks silent and acknowledge a manual tap during a check.
@@ -46,14 +40,12 @@ final class CatalogSetup {
     private(set) var phase = CatalogSetupPhase.preparing
     private(set) var enabled = false
     private let persist: (Bool) -> Void
-    private let now: () -> Date
     private(set) var retrying = false
-    @ObservationIgnored private var failedAt: Date?
+    @ObservationIgnored private var hasFailure = false
     @ObservationIgnored private var needsCovers = true
     @ObservationIgnored private var running: Task<Void, Error>?
 
-    init(now: @escaping () -> Date = { Date() }, persist: @escaping (Bool) -> Void) {
-        self.now = now
+    init(persist: @escaping (Bool) -> Void) {
         self.persist = persist
     }
 
@@ -98,17 +90,8 @@ final class CatalogSetup {
             if retry && !retrying { notice(.init(kind: .resources, message: CatalogSyncActivity.busyMessage)) }
             return running
         }
-        if retry && failedAt == nil { return nil }
-        let resuming = manual && failedAt != nil
-        if resuming {
-            let seconds = CatalogSyncTarget.retrySeconds(attempted: failedAt, lastSync: nil, now: now())
-            guard seconds == 0 else {
-                let error = CatalogDownloadError.cooldown(seconds)
-                if !retry { return Task { throw error } }
-                notice(.init(kind: .resources, message: error.message))
-                return nil
-            }
-        }
+        if retry && !hasFailure { return nil }
+        let resuming = manual && hasFailure
         // Opt-in survives a failure. Receipts decide which datasets still need work.
         let report = phase == .downloading || manual
         let includeMetadata = !manual || missingMetadata() || CatalogSync.Overseas.needsRebuild(overseasMap)
@@ -141,7 +124,7 @@ final class CatalogSetup {
                 throw CatalogDownloadError.incompleteMetadata
             }
             if report {
-                failedAt = nil
+                hasFailure = false
                 if resuming { notice(nil) }
             }
         }
@@ -150,7 +133,7 @@ final class CatalogSetup {
     }
 
     private func reportIncomplete(_ notice: @MainActor (DataSyncNotice?) -> Void) {
-        failedAt = now()
+        hasFailure = true
         notice(.init(kind: .resources, message: "部分资源未下载，可先使用本地曲库。"))
     }
 }
@@ -175,6 +158,7 @@ final class DataStore {
     private var regionEpoch = 0
     private var projectionEpoch = 0
     @ObservationIgnored private var pendingUnknownSongs = CatalogSync.PendingSongs()
+    @ObservationIgnored private var pendingAliases: LXNSAliasListResponse?
     private(set) var chartStats: [Int: [ChartStatEntry]] = [:]
     private(set) var chartDiffStats: [String: ChartDiffStat] = [:]
     private(set) var records: [ProberRecord] = [] {
@@ -838,10 +822,9 @@ final class DataStore {
     }
 
     private func refreshCatalogMetadata(manual: Bool) async {
-        let batch = CatalogSync(force: manual)
-        let silent = !manual || catalogSetup.retrying
-        async let catalogs: Void = syncCatalogs(batch: batch, force: false, notifySettings: false, silent: silent)
-        async let stats: Void = syncStats(batch: batch, force: false, notifySettings: false, silent: silent)
+        let batch = CatalogSync(request: manual ? .retryIncomplete : .automatic)
+        async let catalogs: Void = syncCatalogs(batch: batch, notifySettings: false, silent: true)
+        async let stats: Void = syncStats(batch: batch, notifySettings: false, silent: true)
         _ = await (catalogs, stats)
     }
 
@@ -1129,35 +1112,20 @@ final class DataStore {
         (UserDefaults.standard.object(forKey: target.retryKey) as? Double).map(Date.init(timeIntervalSince1970:))
     }
 
-    private func catalogMode(_ target: CatalogSyncTarget, now: Date, force: Bool = false,
-                             backfill: Bool = false, unknownSong: Bool = false, publication: CatalogRelease? = nil,
+    private func catalogMode(_ target: CatalogSyncTarget, now: Date, request: CatalogRequest = .automatic,
+                             backfill: Bool = false, publication: CatalogRelease? = nil,
                              reapplyAliases: Bool = false) -> CatalogSyncMode? {
         let defaults = UserDefaults.standard
         return target.mode(lastSync: catalogLastSync(target),
                            signedVersion: Int64(defaults.integer(forKey: target.versionKey)),
                            originVersion: (defaults.object(forKey: target.originKey) as? NSNumber)?.int64Value,
-                           attempted: catalogAttempt(target), now: now, force: force,
-                           backfill: backfill, unknownSong: unknownSong, publication: publication,
-                           reapplyAliases: reapplyAliases, retryIncomplete: catalogSetup.retrying && !force,
+                           attempted: catalogAttempt(target), now: now, request: request,
+                           backfill: backfill, publication: publication, reapplyAliases: reapplyAliases,
                            overseasMap: dxDataIdMap)
     }
 
-    private func showCatalogRetryIfNeeded(_ targets: [CatalogSyncTarget], now: Date, notifySettings: Bool) -> Bool {
-        let seconds = targets.map {
-            CatalogSyncTarget.retrySeconds(attempted: catalogAttempt($0), lastSync: catalogLastSync($0), now: now)
-        }.max() ?? 0
-        guard seconds > 0 else { return false }
-        if notifySettings {
-            catalogSyncToast = "更新未完成，请在 \(seconds) 秒后重试。"
-        } else {
-            syncNotice = DataSyncNotice(kind: targets.first == .stats ? .stats : .songs,
-                                        message: "更新未完成，失败后请等待 30 秒再重试。")
-        }
-        return true
-    }
-
     private func recordCatalogFailure(_ target: CatalogSyncTarget, _ error: Error) {
-        guard !Task.isCancelled, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+        guard !Task.isCancelled, !CatalogPolicy.isCancellation(error) else { return }
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: target.retryKey)
     }
 
@@ -1191,34 +1159,33 @@ final class DataStore {
     }
 
     func syncAllCatalogsAndRules(force: Bool = false, notifySettings: Bool = false) async {
-        await syncCatalogs(batch: CatalogSync(force: force), force: force, notifySettings: notifySettings)
+        await syncCatalogs(batch: CatalogSync(request: force ? .manual : .automatic), notifySettings: notifySettings)
     }
 
-    private func syncCatalogs(batch: CatalogSync, force: Bool, notifySettings: Bool, silent: Bool = false) async {
-        guard !isFetchingCNSongs, !isFetchingZetaraku, !isLoadingLocalData, catalogSetup.allowsRefresh(manual: force) else {
+    private func syncCatalogs(batch: CatalogSync, notifySettings: Bool, silent: Bool = false) async {
+        guard !isFetchingCNSongs, !isFetchingZetaraku, !isLoadingLocalData,
+              catalogSetup.allowsRefresh(manual: batch.request.userInitiated) else {
             if notifySettings { catalogSyncToast = CatalogSyncActivity.busyMessage }
             return
         }
         guard catalogActivity.begin(silent: silent, onBusy: { if notifySettings { catalogSyncToast = $0 } }) else { return }
-        await performCatalogBatch(batch, force: force, notifySettings: notifySettings)
+        await performCatalogBatch(batch, notifySettings: notifySettings)
         catalogActivity.finish()
-        await drainUnknownSongs()
+        if !Task.isCancelled { await drainUnknownSongs() }
     }
 
-    private func performCatalogBatch(_ batch: CatalogSync, force: Bool, notifySettings: Bool) async {
+    private func performCatalogBatch(_ batch: CatalogSync, notifySettings: Bool) async {
+        let force = batch.request == .manual
         let publication = force ? nil : await batch.publishedRelease()
         let now = Date()
-        if force && showCatalogRetryIfNeeded([.songs, .aliases, .plate, .overseas], now: now, notifySettings: notifySettings) {
-            return
-        }
-        let songMode = catalogMode(.songs, now: now, force: force,
+        let songMode = catalogMode(.songs, now: now, request: batch.request,
                                    backfill: cnSongs.allSatisfy { $0.releaseDate == nil }, publication: publication)
-        let aliasMode = catalogMode(.aliases, now: now, force: force, publication: publication,
+        let aliasMode = catalogMode(.aliases, now: now, request: batch.request, publication: publication,
                                     reapplyAliases: UserDefaults.standard.bool(forKey: Keys.aliasesPending))
-        let replay = !force && songMode != nil && aliasMode == nil
-            ? catalogMode(.aliases, now: now, publication: publication, reapplyAliases: true) : nil
-        let plateMode = catalogMode(.plate, now: now, force: force, publication: publication)
-        let overseasMode = catalogMode(.overseas, now: now, force: force,
+        let replay = songMode != nil && aliasMode == nil
+            ? catalogMode(.aliases, now: now, request: batch.request, publication: publication, reapplyAliases: true) : nil
+        let plateMode = catalogMode(.plate, now: now, request: batch.request, publication: publication)
+        let overseasMode = catalogMode(.overseas, now: now, request: batch.request,
                                        backfill: serverRegion != .cn && dxDataIdMap?.versionConstantsByKey == nil,
                                        publication: publication)
         guard songMode != nil || aliasMode != nil || plateMode != nil || overseasMode != nil else {
@@ -1261,10 +1228,14 @@ final class DataStore {
             rebuildPlateScopeCache()
         }
 
+        // Keep any already-committed projection, but never turn cancellation
+        // into a retry banner or an "up to date" notification.
+        guard !Task.isCancelled, !CatalogPolicy.isCancellation(cnErr), !CatalogPolicy.isCancellation(zErr) else { return }
         if let cnErr { recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: cnErr, since: start, message: "曲库同步失败") }
         if let zErr { recordDiagnosticFailure(operation: "catalog_sync", error: zErr, since: start, message: "外服曲库同步失败") }
         let updated = serverRegion == .cn ? cnResult.primaryUpdated : updatedOverseas
-        if updated && syncNotice?.kind == .songs { syncNotice = nil }
+        // A manual retry may only have refreshed a failed secondary dataset, e.g. aliases.
+        if (updated || (force && cnErr == nil && zErr == nil)) && syncNotice?.kind == .songs { syncNotice = nil }
         let regionError = serverRegion == .cn
             ? (songMode?.allowOrigin == true && !cnResult.primaryUpdated ? cnErr : nil)
             : (overseasMode?.allowOrigin == true ? zErr : nil)
@@ -1295,6 +1266,7 @@ final class DataStore {
            !mode.accepts(publication, for: .zetaraku) { return }
         let start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：\(serverRegion.rawValue)）")
         let err = await performZetarakuSync(batch, mode: mode)
+        guard !Task.isCancelled, !CatalogPolicy.isCancellation(err) else { return }
         if err == nil, let catalog = zetarakuCatalog, serverRegion != .cn {
             await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
         }
@@ -1348,25 +1320,34 @@ final class DataStore {
                 failure = error
             }
         }
-        if let aliases = aliases ?? (addedSongs ? replayAliases : nil), !pending.isEmpty {
+        var aliasResponse: LXNSAliasListResponse?
+        if let mode = aliases ?? (addedSongs ? replayAliases : nil), !pending.isEmpty {
             do {
-                let download = try await batch.aliases(for: pending, mode: aliases)
+                let replay = batch.request.userInitiated && catalogAttempt(.aliases) == nil &&
+                    (aliases == nil || UserDefaults.standard.bool(forKey: Keys.aliasesPending))
+                let download = try await batch.aliases(for: pending, mode: mode, replay: replay ? pendingAliases : nil)
                 pending = download.value
-                receipts.append((.aliases, download.source))
+                aliasResponse = download.response
+                if let source = download.source { receipts.append((.aliases, source)) }
             } catch {
                 recordCatalogFailure(.aliases, error)
                 failure = failure ?? error
             }
         }
-        if !receipts.isEmpty {
+        if !receipts.isEmpty || aliasResponse != nil {
             do {
                 try await CatalogSync.persist(pending, to: cachedSongsURL)
                 persisted = pending
-                // A failed or throttled replay must remain eligible after the songs commit.
-                if receipts.contains(where: { $0.0 == .aliases }) {
+                if let aliasResponse {
+                    // Only the full response still contains names for songs absent from the seed.
+                    let awaitingSongs = !receipts.contains { $0.0 == .songs } && catalogAttempt(.songs) != nil
+                    pendingAliases = awaitingSongs ? aliasResponse : nil
                     UserDefaults.standard.removeObject(forKey: Keys.aliasesPending)
                 } else if addedSongs {
+                    // A failed or throttled replay must remain eligible after the songs commit.
                     UserDefaults.standard.set(true, forKey: Keys.aliasesPending)
+                } else {
+                    pendingAliases = nil
                 }
                 for (target, source) in receipts { commitCatalogSync(target, source: source) }
             } catch {
@@ -1389,17 +1370,17 @@ final class DataStore {
     }
 
     func refreshChartStatsIfStale(force: Bool = false, notifySettings: Bool = false) async {
-        await syncStats(batch: CatalogSync(force: force), force: force, notifySettings: notifySettings)
+        await syncStats(batch: CatalogSync(request: force ? .manual : .automatic), notifySettings: notifySettings)
     }
 
-    private func syncStats(batch: CatalogSync, force: Bool, notifySettings: Bool, silent: Bool = false) async {
-        guard !isLoadingLocalData, catalogSetup.allowsRefresh(manual: force),
+    private func syncStats(batch: CatalogSync, notifySettings: Bool, silent: Bool = false) async {
+        let force = batch.request == .manual
+        guard !isLoadingLocalData, catalogSetup.allowsRefresh(manual: batch.request.userInitiated),
               statsActivity.begin(silent: silent, onBusy: { if notifySettings { catalogSyncToast = $0 } }) else { return }
         defer { statsActivity.finish() }
         let publication = force ? nil : await batch.publishedRelease()
         let now = Date()
-        if force && showCatalogRetryIfNeeded([.stats], now: now, notifySettings: notifySettings) { return }
-        guard let mode = catalogMode(.stats, now: now, force: force, publication: publication) else {
+        guard let mode = catalogMode(.stats, now: now, request: batch.request, publication: publication) else {
             if notifySettings { catalogSyncToast = "当前已是最新数据" }
             return
         }
@@ -1416,6 +1397,7 @@ final class DataStore {
             if notifySettings { catalogSyncToast = "拟合定数已刷新" }
             if syncNotice?.kind == .stats { syncNotice = nil }
         } catch {
+            guard !Task.isCancelled, !CatalogPolicy.isCancellation(error) else { return }
             recordCatalogFailure(.stats, error)
             recordDiagnosticFailure(operation: "stats_sync", error: error, since: start, message: "拟合定数同步失败")
             guard statsActivity.showsProgress, mode.allowOrigin else { return }
@@ -3243,13 +3225,14 @@ final class DataStore {
         guard let scope, !unknownSongIDs.isEmpty, !Task.isCancelled else { return }
         let now = Date()
         guard CatalogSyncTarget.unknownSongDue(attempted: lastUnknownSongCatalogRefreshDate, now: now),
-              let mode = catalogMode(.songs, now: now, force: true, unknownSong: true) else { return }
+              let mode = catalogMode(.songs, now: now, request: .unknownSong) else { return }
         lastUnknownSongCatalogRefreshDate = now
         let start = startDiagnostic("catalog_sync", "开始国服曲库同步（自动，区服：cn）", channel: "lxns")
         isFetchingCNSongs = true
         defer { isFetchingCNSongs = false }
-        let result = await performLXNSCatalogSync(CatalogSync(force: true), songs: mode, unknownSongIDs: unknownSongIDs)
+        let result = await performLXNSCatalogSync(CatalogSync(request: .unknownSong), songs: mode, unknownSongIDs: unknownSongIDs)
         if let error = result.error {
+            guard !Task.isCancelled, !CatalogPolicy.isCancellation(error) else { return }
             recordDiagnosticFailure(operation: "catalog_sync", channel: "lxns", error: error, since: start, message: "国服曲库同步失败")
         } else {
             finishDiagnostic("catalog_sync", "国服曲库同步完成（曲目=\(result.songs?.count ?? 0)）", since: start, channel: "lxns")

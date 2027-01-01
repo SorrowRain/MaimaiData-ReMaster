@@ -5,6 +5,7 @@ import dev.sorrowrain.starfold.services.CatalogImageSource
 import dev.sorrowrain.starfold.services.CatalogAssetFiles
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.services.CatalogAssetIndex
+import dev.sorrowrain.starfold.services.CatalogAssetRetry
 import dev.sorrowrain.starfold.services.CatalogAssetPin
 import dev.sorrowrain.starfold.services.CatalogAssetState
 import dev.sorrowrain.starfold.services.CatalogAssetStore
@@ -199,6 +200,249 @@ class CatalogAssetsTests {
     }
 
     @Test
+    fun oneExportRetriesOnlyPreviousFailuresAndSharesAFailedManifest() = runBlocking {
+        val jacket = Fixture()
+        val thumb = jacket.rows.getValue("8").thumb
+        source.set(1, jacket, unavailable = setOf(thumb))
+        val store = source.store(files)
+        assertNull(store.image("jacket", "8", original = false))
+        source.set(1, jacket, unavailable = setOf(thumb))
+        val render = CatalogAssetRetry()
+        // Two song IDs share a cover. One retry per digest, per tap.
+        for (id in listOf("8", "12")) {
+            assertNull(store.image("jacket", id, original = false, retry = render))
+        }
+        assertEquals(listOf(thumb), source.history)
+        source.set(1, jacket)
+        assertNull(store.image("jacket", "12", original = false))
+        assertArrayEquals("thumb-a".encodeToByteArray(), store.image("jacket", "12", false, retry = CatalogAssetRetry()))
+
+        val offline = Source().apply { offline = true }
+        val cold = offline.store(files)
+        val batch = CatalogAssetRetry()
+        for (id in listOf("1", "2", "3")) cold.image("icon", id, original = false, retry = batch)
+        assertEquals(listOf(true), offline.checks)
+        cold.image("icon", "1", original = false, retry = CatalogAssetRetry())
+        assertEquals(listOf(true, true), offline.checks)
+    }
+
+    @Test
+    fun zoomRefreshesAMissingRowOnlyOncePerTap() = runBlocking {
+        val old = Fixture(labels = listOf("old"))
+        val new = Fixture(labels = listOf("old", "new"))
+        source.set(1, old)
+        val store = source.store(files)
+        for (manual in listOf(true, false, true)) {
+            assertNull(store.originalCover("9", null, userInitiated = manual))
+        }
+        assertEquals(listOf(true, true), source.checks)
+        assertEquals(listOf(old.index), source.history)
+
+        source.set(2, new)
+        assertArrayEquals("orig-new".encodeToByteArray(), store.originalCover("9", null, userInitiated = true))
+        assertArrayEquals("orig-old".encodeToByteArray(), store.originalCover("8", null, userInitiated = true))
+        assertEquals(listOf(true, true, true), source.checks)
+        assertEquals(listOf(new.index, new.rows.getValue("9").original, new.rows.getValue("8").original), source.history)
+    }
+
+    @Test
+    fun zoomRechecksBothIndexesAfterMissingGroupWithoutUsingOldForeignPin() = runBlocking {
+        val old = Fixture("overseas", listOf("old"))
+        val jacket = Fixture(labels = listOf("new"))
+        val extra = Fixture("overseas", listOf("extra"))
+        val foreign = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = extra)
+        val store = source.store(files)
+        source.set(1, jacket, old)
+        assertArrayEquals("orig-old".encodeToByteArray(), store.image("overseas", "JP-0.png", original = true))
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to jacket.index)))
+        source.set(3, jacket, foreign)
+        assertNull(store.originalCover("8", "JP-0.png", userInitiated = false))
+        assertArrayEquals("orig-new".encodeToByteArray(), store.originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(false, true), source.checks)
+        assertEquals(listOf(foreign.index, jacket.index, jacket.rows.getValue("8").original), source.history)
+    }
+
+    @Test
+    fun zoomColdReadRejectsAnOlderJacketThanTheLastVerifiedBinding() = runBlocking {
+        val old = Fixture(labels = listOf("old"))
+        source.set(1, old)
+        assertArrayEquals("orig-old".encodeToByteArray(), source.store(files).image("jacket", "8", original = true))
+        val jacket = Fixture(labels = listOf("new"))
+        val overseas = Fixture("overseas", listOf("foreign"))
+        source.set(2, jacket, overseas)
+        source.store(files).needsOverseasCover("JP-0.png", "8")
+        assertEquals(jacket.index, files.loadState().singleBinding?.jacket)
+        source.offline = true
+        assertNull(source.store(files).originalCover("8", null, userInitiated = true))
+    }
+
+    @Test
+    fun localOnlyReadsDoNotStartManifestRouteOrReplacementRequests() = runBlocking {
+        val jacket = Fixture()
+        val extra = Fixture("overseas", listOf("extra"))
+        val foreign = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = extra)
+        source.set(1, jacket, foreign)
+        val store = source.store(files)
+        assertNull(store.image("jacket", "8", original = false, localOnly = true))
+        assertTrue(store.needsOverseasCover("JP-0.png", "8", localOnly = true))
+        assertTrue(source.checks.isEmpty())
+
+        store.prepareCoversChecked()
+        assertFalse(store.needsOverseasCover("JP-0.png", "8", localOnly = true))
+        assertArrayEquals("thumb-a".encodeToByteArray(),
+            store.image("jacket", "8", original = false, mappedFrom = "JP-0.png", localOnly = true))
+        assertNull(store.image("jacket", "9", original = false, mappedFrom = "JP-0.png", localOnly = true))
+
+        val next = Fixture(labels = listOf("new"))
+        val distinct = Fixture("overseas", listOf("distinct"))
+        source.set(2, next, distinct)
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to next.index, "overseas" to distinct.index)))
+        store.needsOverseasCover("JP-0.png", "8", localOnly = true)
+        assertArrayEquals("thumb-a".encodeToByteArray(), store.image("jacket", "8", original = false, localOnly = true))
+        assertNull(store.image("jacket", "8", original = true, localOnly = true))
+        delay(100)
+        assertTrue(source.history.isEmpty())
+    }
+
+    @Test
+    fun zoomRetriesFailedOriginalImmediatelyWhileAutomaticReadsStayThrottled() = runBlocking {
+        val jacket = Fixture()
+        val original = jacket.rows.getValue("8").original
+        source.setCovers(11, jacket, unavailable = setOf(original))
+        val store = source.store(files)
+        store.prepareCoversChecked()
+        assertNull(store.image("jacket", "8", original = true))
+        source.setCovers(11, jacket)
+        assertNull(store.image("jacket", "8", original = true))
+        assertArrayEquals("thumb-a".encodeToByteArray(), store.image("jacket", "8", original = false))
+        assertTrue(source.history.isEmpty())
+
+        val image = store.originalCover("8", null, userInitiated = true)
+        assertArrayEquals("orig-a".encodeToByteArray(), image)
+        source.offline = true
+        val saved = source.store(files).originalCover("8", null, userInitiated = true)
+        assertArrayEquals(image, saved)
+        assertEquals(listOf(original), source.history)
+        assertEquals(listOf(false, true), source.checks)
+    }
+
+    @Test
+    fun zoomRetriesMissingIndexAndAwaitsOriginalInFlight() = runBlocking {
+        val jacket = Fixture()
+        val original = jacket.rows.getValue("8").original
+        source.setCovers(11, jacket, unavailable = setOf(jacket.index))
+        val store = source.store(files)
+        assertNull(store.image("jacket", "8", original = true))
+        source.setCovers(11, jacket)
+        source.hold = original
+        val zoom = async { store.originalCover("8", null, userInitiated = true) }
+        withTimeout(5_000) { source.started.await() }
+        val second = async { store.originalCover("8", null, userInitiated = true) }
+        source.resume.complete(Unit)
+        val image = zoom.await()
+        assertArrayEquals("orig-a".encodeToByteArray(), image)
+        assertArrayEquals(image, second.await())
+        assertEquals(listOf(jacket.index, original), source.history)
+        assertEquals(listOf(false, true), source.checks)
+    }
+
+    @Test
+    fun zoomRefreshAfterTransferFailureUsesTheNewMappingBeforeRetrying() = runBlocking {
+        val jacket = Fixture(labels = listOf("new"))
+        val old = Fixture("overseas", listOf("old"))
+        val extra = Fixture("overseas", listOf("extra"))
+        val foreign = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = extra)
+        val failed = old.rows.getValue("JP-0.png").original
+        source.set(1, jacket, old, unavailable = setOf(failed))
+        val store = source.store(files)
+        assertNull(store.originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(old.index, failed), source.history)
+
+        source.set(2, jacket, foreign)
+        assertNull(store.originalCover("8", "JP-0.png", userInitiated = false))
+        assertArrayEquals("orig-new".encodeToByteArray(), store.originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(true, true), source.checks)
+        assertEquals(listOf(foreign.index, jacket.index, jacket.rows.getValue("8").original), source.history)
+    }
+
+    @Test
+    fun zoomIgnoresPreviousOriginalAfterSameSongChangesArtwork() = runBlocking {
+        val old = Fixture("jacket", listOf("old", "same"))
+        val new = Fixture("jacket", listOf("new", "same"))
+        source.set(1, old)
+        val initial = source.store(files)
+        for (id in listOf("8", "9")) initial.image("jacket", id, true)
+        val original = new.rows.getValue("8").original
+        source.set(2, new, unavailable = setOf(original))
+        assertArrayEquals("thumb-new".encodeToByteArray(), source.store(files).image("jacket", "8", false))
+        val cold = source.store(files)
+        assertNull(cold.originalCover("8", null, userInitiated = true))
+        assertArrayEquals("orig-same".encodeToByteArray(), cold.originalCover("9", null, userInitiated = true))
+        source.set(2, new)
+        assertArrayEquals("orig-new".encodeToByteArray(), cold.originalCover("8", null, userInitiated = true))
+        assertEquals(listOf(original), source.history)
+    }
+
+    @Test
+    fun zoomRevalidatesExpiredSharedCoverBeforeDownloadButWorksOfflineOnceSaved() = runBlocking {
+        val jacket = Fixture()
+        val extra = Fixture("overseas", listOf("extra"))
+        val foreign = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = extra)
+        source.set(1, jacket, foreign)
+        source.store(files).updateCovers()
+        val saved = files.loadState()
+        val pin = saved.installed.getValue("overseas").copy(bindingExpiresAt = 1L)
+        files.save(saved.copy(installed = saved.installed + ("overseas" to pin)))
+
+        val fresh = Source()
+        fresh.set(2, jacket, foreign)
+        val result = fresh.store(files).originalCover("8", "JP-0.png", userInitiated = true)
+        assertArrayEquals("orig-a".encodeToByteArray(), result)
+        assertEquals(listOf(true), fresh.checks)
+        assertEquals(listOf(jacket.rows.getValue("8").original), fresh.history)
+        val offline = Source().apply { offline = true }
+        assertArrayEquals(result, offline.store(files).originalCover("8", "JP-0.png", userInitiated = true))
+        assertTrue(offline.checks.isEmpty())
+    }
+
+    @Test
+    fun zoomRoutingFailureStopsTheAttemptAndRetapResolvesCorrectSource() = runBlocking {
+        val offline = Source().apply { offline = true }
+        assertNull(offline.store(files).originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(true), offline.checks)
+
+        val jacket = Fixture()
+        val foreign = Fixture("overseas", listOf("jp"))
+        source.set(3, jacket, foreign, unavailable = setOf(foreign.index))
+        val store = source.store(files)
+        assertNull(store.originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(foreign.index), source.history)
+        source.set(3, jacket, foreign)
+        assertNull(store.originalCover("8", "JP-0.png", userInitiated = false))
+        assertArrayEquals("orig-jp".encodeToByteArray(), store.originalCover("8", "JP-0.png", userInitiated = true))
+        assertEquals(listOf(foreign.index, foreign.rows.getValue("JP-0.png").original), source.history)
+    }
+
+    @Test
+    fun zoomSharesInFlightDetailFailureAndNextTapCanRetry() = runBlocking {
+        val jacket = Fixture()
+        val original = jacket.rows.getValue("8").original
+        source.setCovers(1, jacket, unavailable = setOf(original))
+        val store = source.store(files)
+        source.hold = original
+        val owner = async { store.image("jacket", "8", original = true) }
+        withTimeout(5_000) { source.started.await() }
+        val joiner = async { store.originalCover("8", null, userInitiated = true) }
+        delay(100)
+        source.resume.complete(Unit)
+        assertNull(owner.await())
+        assertNull(joiner.await())
+        assertEquals(listOf(jacket.index, original), source.history)
+        source.setCovers(1, jacket)
+        assertArrayEquals("orig-a".encodeToByteArray(), store.originalCover("8", null, userInitiated = true))
+    }
+
+    @Test
     fun regionsSharedOffsetLazyGroupsAndOfflineReopen() = runBlocking {
         val jacket = Fixture()
         val overseas = Fixture("overseas", listOf("e"))
@@ -267,12 +511,12 @@ class CatalogAssetsTests {
             charts = emptyList(), ds = emptyList(), id = "10008", level = emptyList(), title = "Same title",
             type = "DX", remoteCoverName = "JP-1.png"
         )
-        val selected = CatalogImageSource.artwork(song, store::needsOverseasCover)
+        val selected = CatalogImageSource.artwork(song, { file, id, retry -> store.needsOverseasCover(file, id, retry) })
         val sources = CatalogImageSource.covers(selected)
         assertEquals(listOf(CatalogImageSource("overseas", "JP-1.png")), sources)
         assertTrue(selected.coverCandidateUrls.single().endsWith("/JP-1.png"))
         assertEquals(8, song.domesticJacketId)
-        val thumb = CatalogImageSource.resolve(sources, original = false,
+        val thumb = CatalogImageSource.resolve(sources, quality = CatalogImageSource.Quality.THUMBNAIL,
             fetch = { item, full -> store.image(item.kind, item.id, full) }, legacy = { null })
         assertArrayEquals("thumb-variant".encodeToByteArray(), thumb)
         assertFalse(store.needsOverseasCover("JP-0.png", "8"))
@@ -299,10 +543,11 @@ class CatalogAssetsTests {
         assertEquals(listOf(foreign.index), source.history)
         assertEquals(2L, files.loadState().singleBinding?.version)
         assertTrue(files.loadState().singles.isEmpty())
-        val selected = CatalogImageSource.artwork(song, store::needsOverseasCover)
+        val selected = CatalogImageSource.artwork(song, { file, id, retry -> store.needsOverseasCover(file, id, retry) })
         assertNull(selected.domesticJacketId)
         assertArrayEquals("thumb-different".encodeToByteArray(), store.image("overseas", "JP-1.png", false))
-        val shared = CatalogImageSource.artwork(song.copy(remoteCoverName = "JP-0.png"), store::needsOverseasCover)
+        val shared = CatalogImageSource.artwork(song.copy(remoteCoverName = "JP-0.png"),
+            { file, id, retry -> store.needsOverseasCover(file, id, retry) })
         assertEquals(8, shared.domesticJacketId)
         assertArrayEquals("orig-a".encodeToByteArray(), store.image("jacket", "8", true, mappedFrom = shared.coverFileName))
         assertTrue(store.needsOverseasCover("unknown.png", "8"))
@@ -1323,7 +1568,7 @@ class CatalogAssetsTests {
     }
 
     @Test
-    fun cancelledReaderDoesNotThrottleImmediateRetry() = runBlocking {
+    fun cancelledRowLeavesOneVerifiedThumbnailForTheNextReader() = runBlocking {
         val fixture = Fixture()
         val thumb = fixture.rows.getValue("8").thumb
         source.set(1, fixture)
@@ -1339,9 +1584,56 @@ class CatalogAssetsTests {
             source.resume.complete(Unit)
         }
         assertTrue(reader.isCancelled)
-        assertFalse(files.file(thumb).exists())
         assertArrayEquals("thumb-a".encodeToByteArray(), store.image("jacket", "8", false))
-        assertEquals(listOf(fixture.index, thumb, thumb), source.history)
+        assertArrayEquals("thumb-a".encodeToByteArray(), files.looseImage(thumb, original = false))
+        assertEquals(listOf(fixture.index, thumb), source.history)
+    }
+
+    @Test
+    fun cancelledRowCannotCacheAResponseAfterItsReleaseIsSuperseded() = runBlocking {
+        val old = Fixture(labels = listOf("old"))
+        val next = Fixture(labels = listOf("new", "old"))
+        val thumb = old.rows.getValue("8").thumb
+        source.set(1, old)
+        val store = source.store(files)
+        source.hold = thumb
+        val reader = async { store.image("jacket", "8", false) }
+        try {
+            withTimeout(5_000) {
+                source.started.await()
+                reader.cancelAndJoin()
+            }
+            source.set(2, next)
+            store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to next.index)))
+        } finally {
+            source.resume.complete(Unit)
+        }
+        assertTrue(reader.isCancelled)
+        assertArrayEquals("thumb-old".encodeToByteArray(), store.image("jacket", "9", false))
+        assertEquals(listOf(next.index, thumb), source.history)
+        assertEquals(next.index, files.loadState().singles["jacket"]?.index)
+    }
+
+    @Test
+    fun cancelledZoomDoesNotCacheOrThrottleAnImmediateRetry() = runBlocking {
+        val fixture = Fixture()
+        val original = fixture.rows.getValue("8").original
+        source.set(1, fixture)
+        val store = source.store(files)
+        source.hold = original
+        val reader = async { store.originalCover("8", null, userInitiated = true) }
+        try {
+            withTimeout(5_000) {
+                source.started.await()
+                reader.cancelAndJoin()
+            }
+        } finally {
+            source.resume.complete(Unit)
+        }
+        assertTrue(reader.isCancelled)
+        assertNull(files.looseImage(original, original = true))
+        assertArrayEquals("orig-a".encodeToByteArray(), store.originalCover("8", null, userInitiated = false))
+        assertEquals(listOf(fixture.index, original, original), source.history)
     }
 
     @Test

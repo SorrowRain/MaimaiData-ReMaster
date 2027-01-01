@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -92,6 +93,8 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -113,9 +116,7 @@ import dev.sorrowrain.starfold.components.AppPrimaryButton
 import dev.sorrowrain.starfold.components.AppTopBar
 import dev.sorrowrain.starfold.components.StatusToastHost
 import dev.sorrowrain.starfold.components.rememberToastState
-import dev.sorrowrain.starfold.models.SongData
 import dev.sorrowrain.starfold.services.CNDirectSyncEngine
-import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.MaimaiAPIException
 import dev.sorrowrain.starfold.theme.AppTheme
 import com.google.zxing.BarcodeFormat
@@ -470,8 +471,8 @@ internal class PendingPreviewSave<T : Any> {
 fun PhotoPreviewDialog(
     title: String,
     bitmap: Bitmap?,
-    songForCover: SongData? = null,
-    coverRevision: Long = 0,
+    loadingText: String = "正在加载图片…",
+    onRetryCover: (() -> Unit)? = null,
     fileNamePrefix: String? = null,
     onDismiss: () -> Unit,
     onRegenerate: (() -> Unit)? = null,
@@ -485,19 +486,12 @@ fun PhotoPreviewDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val dialogToast = rememberToastState()
-    var fallbackBitmap by remember(songForCover?.id) { mutableStateOf<Bitmap?>(null) }
-    var isLoadingCover by remember(songForCover?.id) { mutableStateOf(bitmap == null && songForCover != null) }
     var isSaving by remember { mutableStateOf(false) }
     var isSharing by remember { mutableStateOf(false) }
 
-    val effectiveBitmap = bitmap ?: fallbackBitmap
     // Gate new actions only. A pending permission request already owns its export target.
-    val exportBitmap = effectiveBitmap?.takeIf { renderProgress == null }
-    val resolvedFilePrefix = fileNamePrefix ?: if (songForCover != null) {
-        "${BuildConfig.APP_NAME}_Cover_${songForCover.id}"
-    } else {
-        "${BuildConfig.APP_NAME}_B50"
-    }
+    val exportBitmap = bitmap?.takeIf { renderProgress == null }
+    val resolvedFilePrefix = fileNamePrefix ?: "${BuildConfig.APP_NAME}_B50"
     LaunchedEffect(bitmap) { notice?.let { dialogToast.show(it, durationMs = 2200L) } }
 
     // Keep large bitmaps out of saved instance state and release them with this dialog.
@@ -540,23 +534,6 @@ fun PhotoPreviewDialog(
             !granted -> saveFailed("请在系统设置中允许存储权限以保存图片")
             target == null || target.image.isRecycled -> saveFailed("待保存的图片已失效，请重新保存")
             else -> performSave(target)
-        }
-    }
-
-    LaunchedEffect(bitmap, songForCover?.id, coverRevision) {
-        if (bitmap == null && songForCover != null && fallbackBitmap == null) {
-            isLoadingCover = true
-            try {
-                fallbackBitmap = CoverImageManager.loadCoverBitmap(
-                    context = context,
-                    song = songForCover,
-                    targetPx = 0
-                )
-            } finally {
-                isLoadingCover = false
-            }
-        } else {
-            isLoadingCover = false
         }
     }
 
@@ -614,14 +591,14 @@ fun PhotoPreviewDialog(
                     .padding(top = AppTheme.Space.l, bottom = AppTheme.Space.m)
             ) {
                 when {
-                    effectiveBitmap != null -> {
+                    bitmap != null -> {
                         ZoomableBitmapPreview(
-                            bitmap = effectiveBitmap,
+                            bitmap = bitmap,
                             contentDescription = "$title，可双击或双指缩放",
                             modifier = Modifier.fillMaxSize()
                         )
                     }
-                    isLoadingCover || songForCover == null -> {
+                    onRetryCover == null -> {
                         Column(
                             modifier = Modifier.align(Alignment.Center),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -633,7 +610,7 @@ fun PhotoPreviewDialog(
                                 modifier = Modifier.size(32.dp)
                             )
                             Text(
-                                text = if (songForCover != null) "正在加载曲绘…" else "正在加载图片…",
+                                text = loadingText,
                                 style = AppTheme.AppTypography.caption,
                                 color = Color.White.copy(alpha = 0.75f)
                             )
@@ -652,9 +629,16 @@ fun PhotoPreviewDialog(
                                 modifier = Modifier.size(40.dp)
                             )
                             Text(
-                                text = "曲绘加载失败，请检查网络连接",
+                                text = "原图加载失败",
                                 style = AppTheme.AppTypography.caption,
                                 color = Color.White.copy(alpha = 0.75f)
+                            )
+                            AppInlineButton(
+                                title = "重试",
+                                icon = Icons.Rounded.Refresh,
+                                tint = Color.White,
+                                modifier = Modifier.semantics { contentDescription = "重试加载原图" },
+                                onClick = onRetryCover
                             )
                         }
                     }

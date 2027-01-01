@@ -22,6 +22,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import java.io.File
 
+/** The intent belongs to this batch, even while an unrelated resource retry is running. */
+internal enum class CatalogRequest {
+    AUTOMATIC, UNKNOWN_SONG, MANUAL, RETRY_INCOMPLETE;
+
+    val userInitiated get() = this == MANUAL || this == RETRY_INCOMPLETE
+}
+
 /** Only a release published after a direct fetch may supersede that data, even on manual refresh. */
 internal data class CatalogSyncMode(
     val allowOrigin: Boolean,
@@ -66,23 +73,30 @@ internal enum class CatalogSyncTarget {
     }
 
     fun mode(
-        lastSync: Long?, attempted: Long?, now: Long, force: Boolean, backfill: Boolean = false,
-        signedVersion: Long = 0, originVersion: Long? = null, unknownSong: Boolean = false,
-        publication: CatalogRelease? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false,
+        lastSync: Long?, attempted: Long?, now: Long, request: CatalogRequest = CatalogRequest.AUTOMATIC, backfill: Boolean = false,
+        signedVersion: Long = 0, originVersion: Long? = null,
+        publication: CatalogRelease? = null, reapplyAliases: Boolean = false,
         overseasMap: DXDataIdMap? = null
     ): CatalogSyncMode? {
+        val force = request == CatalogRequest.MANUAL
+        val retryIncomplete = request == CatalogRequest.RETRY_INCOMPLETE
         // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
         val rebuild = this == OVERSEAS && CatalogSync.Overseas.needsRebuild(overseasMap)
-        // A resource retry keeps completed datasets and uses the manual failure clock.
+        // A manual repair skips completed datasets. Unknown-song refreshes are still automatic.
         if (retryIncomplete && lastSync != null && attempted == null && !reapplyAliases && !rebuild) return null
-        val retry = if ((force || retryIncomplete) && !unknownSong) FAILURE_RETRY_MS else cooldown
-        if (!CatalogPolicy.needsRefresh(attempted, now, retry)) return null
-        if (originVersion != null && !CatalogPolicy.needsRefresh(lastSync, now, cooldown)) return null
-        val refresh = unknownSong || CatalogPolicy.needsRefresh(lastSync, now, if (force || backfill) cooldown else interval)
+        // Successful aliases may only cover the seed. Applying them to new songs is unfinished work.
+        val manualReplay = this == ALIASES && reapplyAliases && request.userInitiated
+        val retryFailure = attempted != null && request.userInitiated
+        if (!retryFailure && !manualReplay) {
+            if (!CatalogPolicy.needsRefresh(attempted, now, cooldown)) return null
+            if (originVersion != null && !CatalogPolicy.needsRefresh(lastSync, now, cooldown)) return null
+        }
+        val refresh = request == CatalogRequest.UNKNOWN_SONG || retryFailure || manualReplay ||
+            CatalogPolicy.needsRefresh(lastSync, now, if (force || backfill) cooldown else interval)
         val publishedVersion = publication?.configVersion
         // A new publication can be applied before the origin refresh interval.
         // A matching version is sufficient only if the local payload survived.
-        if (!force && lastSync != null && signedVersion > 0L && publishedVersion != null && publishedVersion <= signedVersion) {
+        if ((!force || manualReplay) && lastSync != null && signedVersion > 0L && publishedVersion != null && publishedVersion <= signedVersion) {
             // Aliases may have been applied to the seed while the songs request failed.
             val replay = rebuild || (this == ALIASES && reapplyAliases) || (retryIncomplete && attempted != null)
             if (!replay || originVersion != null || publishedVersion != signedVersion) return null
@@ -104,30 +118,48 @@ internal enum class CatalogSyncTarget {
     }
 
     companion object {
-        private const val FAILURE_RETRY_MS = 30_000L
-
         fun unknownSongDue(attempted: Long?, now: Long) =
             CatalogPolicy.needsRefresh(attempted, now, 12L * 3_600_000L)
-
-        fun retrySeconds(attempted: Long?, lastSync: Long?, now: Long): Int {
-            if (attempted == null || (lastSync != null && attempted <= lastSync) ||
-                CatalogPolicy.needsRefresh(attempted, now, FAILURE_RETRY_MS)) return 0
-            return ((FAILURE_RETRY_MS - (now - attempted) + 999L) / 1000L).toInt()
-        }
     }
 }
 
 internal typealias CatalogSyncReader = suspend (CatalogSync.Key) -> ByteArray
 
+/** One operation uses one release, including a failed result. */
+internal class CatalogReleasePin {
+    private val pinLock = Mutex()
+    private var pinned: Result<CatalogRelease>? = null
+
+    suspend fun resolve(fetch: suspend () -> CatalogRelease): CatalogRelease = pinLock.withLock {
+        val result: Result<CatalogRelease> = pinned ?: try {
+            Result.success(fetch())
+        } catch (error: Exception) {
+            CatalogPolicy.rethrowIfCancelled(error)
+            Result.failure(error)
+        }
+        pinned = result
+        result.getOrThrow()
+    }
+}
+
 /** One instance per refresh. Concurrent consumers share one signed manifest, including failures. */
 internal class CatalogSync(
-    private val force: Boolean = false,
-    private val release: suspend (Boolean) -> CatalogRelease = {
-        CatalogCDN.release(force = it).also(CatalogAssets::observe)
+    val request: CatalogRequest = CatalogRequest.AUTOMATIC,
+    private val release: suspend (CatalogRequest) -> CatalogRelease = {
+        CatalogCDN.release(request = it).also(CatalogAssets::observe)
     },
     private val dataset: suspend (String, CatalogRelease) -> ByteArray = { key, pin -> CatalogCDN.dataset(key, pin) },
-    private val direct: CatalogSyncReader = MaimaiAPI::fetchPublicData
+    direct: CatalogSyncReader = MaimaiAPI::fetchPublicData
 ) {
+    private val originReader: CatalogSyncReader = { key ->
+        try {
+            direct(key)
+        } catch (error: Exception) {
+            CatalogPolicy.rethrowIfCancelled(error)
+            throw error
+        }
+    }
+
     enum class Key {
         SONGS, ALIASES, PLATE, ZETARAKU, DXRATING, STATS, MUSIC;
 
@@ -183,20 +215,8 @@ internal class CatalogSync(
         }
     }
 
-    private val pinLock = Mutex()
-    private var pinned: Result<CatalogRelease>? = null
-
-    private suspend fun pin(): CatalogRelease = pinLock.withLock {
-        val result: Result<CatalogRelease> = pinned ?: try {
-            Result.success(release(force))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: Exception) {
-            Result.failure(error)
-        }
-        pinned = result
-        result.getOrThrow()
-    }
+    private val releasePin = CatalogReleasePin()
+    private suspend fun pin() = releasePin.resolve { release(request) }
 
     // The probe and all subsequent dataset reads share the same result, including a failed check.
     suspend fun publishedRelease(): CatalogRelease? = try {
@@ -222,12 +242,11 @@ internal class CatalogSync(
                 dataset(key.name.lowercase(), snapshot)
             }
             Download(value, CatalogSyncSource.Signed(snapshot.configVersion))
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
+            CatalogPolicy.rethrowIfCancelled(error)
             if (!mode.allowOrigin) throw error
-            Download(read(direct), CatalogSyncSource.Origin(observed))
+            Download(read(originReader), CatalogSyncSource.Origin(observed))
         }
     }
 
@@ -260,23 +279,37 @@ internal class CatalogSync(
         // discard a resolved ID, or issue a second origin request after fallback.
         try {
             currentCoroutineContext().ensureActive()
-            val replacement = decodeSongs(direct)
+            val replacement = decodeSongs(originReader)
             val remaining = unknownSongIds - replacement.asSequence().map { it.numericId }
             if (remaining.size < missing.size && missing.containsAll(remaining)) {
                 Download(replacement, CatalogSyncSource.Origin(version))
             } else candidate
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
+            CatalogPolicy.rethrowIfCancelled(error)
             candidate
         }
     }
 
+    data class AliasUpdate(
+        val value: List<SongData>,
+        val response: LXNSAliasListResponse,
+        // A local replay does not advance a download receipt.
+        val source: CatalogSyncSource?
+    )
+
     suspend fun aliases(
-        songs: List<SongData>, mode: CatalogSyncMode = CatalogSyncMode.REFRESH
-    ): Download<List<SongData>> = load(mode) { read ->
-        CatalogPolicy.applying(decode<LXNSAliasListResponse>(read(Key.ALIASES)), songs)
+        songs: List<SongData>, mode: CatalogSyncMode = CatalogSyncMode.REFRESH, replay: LXNSAliasListResponse? = null
+    ): AliasUpdate = withContext(Dispatchers.Default) {
+        if (replay != null) {
+            val value = try { CatalogPolicy.applying(replay, songs) } catch (_: MaimaiAPIException.InvalidPayload) { null }
+            if (value != null) return@withContext AliasUpdate(value, replay, null)
+        }
+        val download = load(mode) { read ->
+            val response = decode<LXNSAliasListResponse>(read(Key.ALIASES))
+            CatalogPolicy.applying(response, songs) to response
+        }
+        AliasUpdate(download.value.first, download.value.second, download.source)
     }
 
     suspend fun plates(

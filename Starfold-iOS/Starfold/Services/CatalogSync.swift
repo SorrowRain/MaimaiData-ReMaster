@@ -1,5 +1,12 @@
 import Foundation
 
+/// The intent belongs to this batch, even while an unrelated resource retry is running.
+enum CatalogRequest: Sendable {
+    case automatic, unknownSong, manual, retryIncomplete
+
+    var userInitiated: Bool { self == .manual || self == .retryIncomplete }
+}
+
 /// An origin download may already contain changes missing from a signed
 /// publication. Only a newer release may supersede it, even on manual refresh.
 struct CatalogSyncMode: Equatable, Sendable {
@@ -33,7 +40,6 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
     var originKey: String { "catalog_origin_version_\(rawValue)" }
     private var cooldown: TimeInterval { self == .stats ? 5 * 60 : 10 * 60 }
     private var interval: TimeInterval { (self == .stats ? 5 : 7) * 24 * 3600 }
-    static let failureRetry: TimeInterval = 30
 
     private var sourceKey: CatalogSync.Key {
         switch self {
@@ -49,30 +55,30 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
         CatalogPolicy.needsRefresh(attempted, now: now, interval: 12 * 3600)
     }
 
-    static func retrySeconds(attempted: Date?, lastSync: Date?, now: Date) -> Int {
-        guard let attempted, lastSync.map({ attempted > $0 }) ?? true,
-              !CatalogPolicy.needsRefresh(attempted, now: now, interval: failureRetry) else { return 0 }
-        return Int(ceil(failureRetry - now.timeIntervalSince(attempted)))
-    }
-
     func mode(lastSync: Date?, signedVersion: Int64 = 0, originVersion: Int64? = nil, attempted: Date?,
-              now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false,
-              publication: CatalogRelease? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false,
+              now: Date, request: CatalogRequest = .automatic, backfill: Bool = false,
+              publication: CatalogRelease? = nil, reapplyAliases: Bool = false,
               overseasMap: DXDataIdMap? = nil) -> CatalogSyncMode? {
+        let force = request == .manual
+        let retryIncomplete = request == .retryIncomplete
         // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
         let rebuild = self == .overseas && CatalogSync.Overseas.needsRebuild(overseasMap)
-        // A resource retry keeps completed datasets and uses the manual failure clock.
+        // A manual repair skips completed datasets. Unknown-song refreshes are still automatic.
         if retryIncomplete, lastSync != nil, attempted == nil, !reapplyAliases, !rebuild { return nil }
-        let retry = (force || retryIncomplete) && !unknownSong ? Self.failureRetry : cooldown
-        guard CatalogPolicy.needsRefresh(attempted, now: now, interval: retry) else { return nil }
-        if originVersion != nil && !CatalogPolicy.needsRefresh(lastSync, now: now, interval: cooldown) { return nil }
-        let refresh = unknownSong || CatalogPolicy.needsRefresh(
+        // Successful aliases may only cover the seed. Applying them to new songs is unfinished work.
+        let manualReplay = self == .aliases && reapplyAliases && request.userInitiated
+        let retryFailure = attempted != nil && request.userInitiated
+        if !retryFailure && !manualReplay {
+            guard CatalogPolicy.needsRefresh(attempted, now: now, interval: cooldown) else { return nil }
+            if originVersion != nil && !CatalogPolicy.needsRefresh(lastSync, now: now, interval: cooldown) { return nil }
+        }
+        let refresh = request == .unknownSong || retryFailure || manualReplay || CatalogPolicy.needsRefresh(
             lastSync, now: now, interval: force || backfill ? cooldown : interval
         )
         let publishedVersion = publication?.configVersion
         // A new publication can be applied before the origin refresh interval.
         // A matching version is sufficient only if the local payload survived.
-        if !force, lastSync != nil, signedVersion > 0, let publishedVersion, publishedVersion <= signedVersion {
+        if !force || manualReplay, lastSync != nil, signedVersion > 0, let publishedVersion, publishedVersion <= signedVersion {
             // Aliases may have been applied to the seed while the songs request failed.
             let replay = rebuild || (self == .aliases && reapplyAliases) || (retryIncomplete && attempted != nil)
             guard replay, originVersion == nil, publishedVersion == signedVersion else { return nil }
@@ -95,6 +101,18 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
             return nil
         }
         return mode
+    }
+}
+
+/// One operation uses one release, including a failed result.
+actor CatalogReleasePin {
+    private var request: Task<CatalogRelease, Error>?
+
+    func resolve(_ fetch: @escaping @Sendable () async throws -> CatalogRelease) async throws -> CatalogRelease {
+        if let request { return try await request.value }
+        let task = Task { try await fetch() }
+        request = task
+        return try await task.value
     }
 }
 
@@ -182,32 +200,23 @@ struct CatalogSync: Sendable {
         }
     }
 
-    private actor Pin {
-        private var request: Task<CatalogRelease, Error>?
-
-        func resolve(_ fetch: @escaping @Sendable () async throws -> CatalogRelease) async throws -> CatalogRelease {
-            if let request { return try await request.value }
-            let task = Task { try await fetch() }
-            request = task
-            return try await task.value
-        }
-    }
-
     typealias Reader = @Sendable (Key) async throws -> Data
-    private let pin = Pin()
+    let request: CatalogRequest
+    private let pin = CatalogReleasePin()
     private let release: @Sendable () async throws -> CatalogRelease
     private let dataset: @Sendable (String, CatalogRelease) async throws -> Data
     private let direct: Reader
 
-    init(force: Bool = false,
-         release: @escaping @Sendable (Bool) async throws -> CatalogRelease = {
-             let value = try await CatalogCDN.shared.release(force: $0)
+    init(request: CatalogRequest = .automatic,
+         release: @escaping @Sendable (CatalogRequest) async throws -> CatalogRelease = {
+             let value = try await CatalogCDN.shared.release(request: $0)
              await CatalogAssets.shared.observe(value)
              return value
          },
          dataset: @escaping @Sendable (String, CatalogRelease) async throws -> Data = { try await CatalogCDN.shared.dataset($0, in: $1) },
          direct: @escaping Reader = { try await MaimaiAPI.fetchPublicData($0) }) {
-        self.release = { try await release(force) }
+        self.request = request
+        self.release = { try await release(request) }
         self.dataset = dataset
         self.direct = direct
     }
@@ -234,10 +243,9 @@ struct CatalogSync: Sendable {
                 return try await dataset(key.rawValue, snapshot)
             }
             return Download(value: value, source: .signed(snapshot.configVersion))
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            if CatalogPolicy.isCancellation(error) { throw CancellationError() }
             guard mode.allowOrigin else { throw error }
             return Download(value: try await read(direct), source: .origin(observedVersion: observed))
         }
@@ -277,19 +285,31 @@ struct CatalogSync: Sendable {
             let remaining = unknownSongIDs.subtracting(replacement.lazy.map(\.numericId))
             guard remaining.isStrictSubset(of: missing) else { return candidate }
             return Download(value: replacement, source: .origin(observedVersion: version))
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
             try Task.checkCancellation()
+            if CatalogPolicy.isCancellation(error) { throw CancellationError() }
             return candidate
         }
     }
 
-    func aliases(for songs: [SongData], mode: CatalogSyncMode = .refresh) async throws -> Download<[SongData]> {
-        try await load(mode) { read in
-            let response = try JSONDecoder().decode(LXNSAliasListResponse.self, from: try await read(.aliases))
-            return try CatalogPolicy.applying(response, to: songs)
+    struct AliasUpdate: Sendable {
+        let value: [SongData]
+        let response: LXNSAliasListResponse
+        // A local replay does not advance a download receipt.
+        let source: CatalogSyncSource?
+    }
+
+    func aliases(for songs: [SongData], mode: CatalogSyncMode = .refresh,
+                 replay: LXNSAliasListResponse? = nil) async throws -> AliasUpdate {
+        try Task.checkCancellation()
+        if let replay, let value = try? CatalogPolicy.applying(replay, to: songs) {
+            return AliasUpdate(value: value, response: replay, source: nil)
         }
+        let download = try await load(mode) { read in
+            let response = try JSONDecoder().decode(LXNSAliasListResponse.self, from: try await read(.aliases))
+            return try (CatalogPolicy.applying(response, to: songs), response)
+        }
+        return AliasUpdate(value: download.value.0, response: download.value.1, source: download.source)
     }
 
     func plates(replacing count: Int, mode: CatalogSyncMode = .refresh) async throws -> Download<CNPlateCatalog> {

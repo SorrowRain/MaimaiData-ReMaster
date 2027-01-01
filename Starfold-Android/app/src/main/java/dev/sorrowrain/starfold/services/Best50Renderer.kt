@@ -85,13 +85,26 @@ object Best50Renderer {
         // Keep progress and completed assets confined to Main; image loaders do their own IO.
         withContext(Dispatchers.Main.immediate) {
             // One budget for queued covers, network fallback, and personal decorations.
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+            val started = System.nanoTime()
+            val deadline = started + TimeUnit.SECONDS.toNanos(12)
+            val cdnBudget = CatalogImageBudget(started + TimeUnit.SECONDS.toNanos(4))
+            val localBudget = CatalogImageBudget(started)
             withTimeoutOrNull(12_000L) {
+                // All artwork in this render shares one retry per failed catalog resource.
+                val retry = CatalogAssetRetry()
                 val icon = async {
-                    decoration.positiveIconId?.let { iconImage = CoverImageManager.loadPlayerIconBitmap(appContext, it, deadline) }
+                    decoration.positiveIconId?.let {
+                        iconImage = CoverImageManager.loadPlayerIconBitmap(
+                            appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                        )
+                    }
                 }
                 val plate = async {
-                    decoration.positiveNameplateId?.let { plateImage = CoverImageManager.loadPlayerPlateBitmap(appContext, it, deadline) }
+                    decoration.positiveNameplateId?.let {
+                        plateImage = CoverImageManager.loadPlayerPlateBitmap(
+                            appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                        )
+                    }
                 }
                 val trophy = async {
                     if (cleaned(decoration.trophyName) == null || validTrophyColorKey(decoration.trophyColor) == null) {
@@ -99,17 +112,33 @@ object Best50Renderer {
                     }
                 }
                 val semaphore = Semaphore(8)
-                coverCounts.map { (id, count) ->
-                    async {
-                        val bitmap = songsById[id]?.let { song ->
-                            semaphore.withPermit {
-                                CoverImageManager.loadCoverBitmap(appContext, song, targetPx = 200, deadlineNanos = deadline)
-                            }
-                        }
-                        if (bitmap != null) covers[id] = bitmap
-                        completed += count
-                        onProgress(completed, records.size)
+                suspend fun fetch(id: Int, allowLegacyNetwork: Boolean): Bitmap? {
+                    val song = songsById[id] ?: return null
+                    return semaphore.withPermit {
+                        CoverImageManager.loadCoverBitmap(
+                            appContext, song, targetPx = 200, deadlineNanos = deadline, retry = retry,
+                            cdnBudget = if (allowLegacyNetwork) localBudget else cdnBudget,
+                            allowLegacyNetwork = allowLegacyNetwork
+                        )
                     }
+                }
+                fun finishCover(id: Int, bitmap: Bitmap?) {
+                    if (bitmap != null) covers[id] = bitmap
+                    completed += coverCounts.getValue(id)
+                    onProgress(completed, records.size)
+                }
+                val misses = coverCounts.keys.map { id ->
+                    async {
+                        val bitmap = fetch(id, allowLegacyNetwork = false)
+                        if (bitmap == null && id in songsById) id else {
+                            finishCover(id, bitmap)
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+                // Protect all queued local reads from a stalled legacy origin.
+                misses.map { id ->
+                    async { finishCover(id, fetch(id, allowLegacyNetwork = true)) }
                 }.awaitAll()
                 icon.await()
                 plate.await()

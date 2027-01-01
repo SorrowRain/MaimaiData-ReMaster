@@ -1012,7 +1012,8 @@ private final class SongCardPreviewModel: Identifiable {
             song: song,
             selectedChartIndex: requestedIndex,
             region: region,
-            fitDiffsByIndex: fitDiffsByIndex
+            fitDiffsByIndex: fitDiffsByIndex,
+            userInitiated: request.retryAfter == nil
         )
         guard !Task.isCancelled, selectedChartIndex == requestedIndex else { return }
         missingRevision = result.usedFallbackCover ? revision : nil

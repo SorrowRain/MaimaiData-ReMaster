@@ -1,8 +1,11 @@
 package dev.sorrowrain.starfold
 
 import dev.sorrowrain.starfold.services.CatalogCDNClient
+import dev.sorrowrain.starfold.services.CatalogAssetFiles
+import dev.sorrowrain.starfold.services.CatalogAssetStore
 import dev.sorrowrain.starfold.services.CatalogObject
 import dev.sorrowrain.starfold.services.CatalogRelease
+import dev.sorrowrain.starfold.services.CatalogRequest
 import dev.sorrowrain.starfold.services.CatalogResponse
 import dev.sorrowrain.starfold.services.readCatalogBytes
 import dev.sorrowrain.starfold.services.readCatalogResponse
@@ -61,7 +64,8 @@ import org.junit.rules.TemporaryFolder
 class CatalogCDNTests {
     @get:Rule val folder = TemporaryFolder()
     private val bytes = "[1]".encodeToByteArray()
-    private val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    private val digest = sha256(bytes)
+    private val manifest = "https://edge.0xsr.dev/v1/catalog/manifest.json"
     private val standard = "https://edge.0xsr.dev/v1/catalog/objects/"
     private val assets = "https://assets.0xsr.dev/v1/catalog/objects/"
     private val signer = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
@@ -72,6 +76,9 @@ class CatalogCDNTests {
     private val startupDelays = mutableListOf<Long>()
     private var time = 1_893_456_000_000L
     private var elapsed = 0L
+
+    private fun sha256(data: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
 
     private fun newClient(
         offlineFor: Long = 0, onWait: suspend (Long) -> Unit = {}, onClockRead: () -> Unit = {},
@@ -105,7 +112,7 @@ class CatalogCDNTests {
         version: Int = 10, base: String? = null, audience: String = "catalog", schema: Int = 1,
         issued: String = "2030-01-01T00:00:00Z", expires: String = "2030-01-15T00:00:00Z",
         length: JsonPrimitive = JsonPrimitive(3), keyId: String = "c1", verifiedAt: JsonElement? = null,
-        datasets: JsonObject? = null, patches: JsonElement? = null
+        datasets: JsonObject? = null, patches: JsonElement? = null, resources: JsonObject? = null
     ): ByteArray {
         val ref = buildJsonObject {
             put("sha256", digest)
@@ -128,7 +135,7 @@ class CatalogCDNTests {
                     put("songs", ref)
                     put("future", ref)
                 })
-                putJsonObject("resources") { put("jacket", ref) }
+                put("resources", resources ?: buildJsonObject { put("jacket", ref) })
             }
         }.toString().encodeToByteArray()
         val signature = Signature.getInstance("SHA256withECDSA").run {
@@ -162,7 +169,7 @@ class CatalogCDNTests {
         val ops = if (replacement.isEmpty()) "$first,$last" else "$first,$literal,$last"
         fun document(operations: String) = """{"schemaVersion":1,"ops":[$operations]}""".encodeToByteArray()
         val patch = document(ops)
-        fun sha(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+        fun sha(data: ByteArray) = sha256(data)
         fun ref(data: ByteArray) = buildJsonObject {
             put("sha256", sha(data))
             put("bytes", data.size)
@@ -528,12 +535,66 @@ class CatalogCDNTests {
     @Test fun offlineStartupBudgetIsNotRenewedAfterFailureCooldown() = runBlocking {
         val client = newClient(offlineFor = 60_000)
         rejects { client.release() }
-        rejects { client.release(force = true) }
         assertEquals(5, requests.size)
-        time += 15_000
+        rejects { client.release(force = true) }
         rejects { client.release() }
         assertEquals(6, requests.size)
+        time += 15_000
+        rejects { client.release() }
+        assertEquals(7, requests.size)
         assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L), startupDelays)
+    }
+
+    @Test fun manualRetryRecoversImmediatelyAfterOfflineManifestFailure() = runBlocking {
+        val client = newClient()
+        repeat(5) { failures.add(UnknownHostException()) }
+        rejects { client.release() }
+        responses.add(CatalogResponse(200, signed()))
+        rejects { client.release() }
+        assertEquals(5, requests.size)
+
+        assertEquals(10L, client.release(force = true).configVersion)
+        client.release(force = true)
+        newClient().release(force = true)
+        assertEquals(6, requests.size)
+    }
+
+    @Test fun unknownSongRevalidatesButHonorsManifestFailureBackoff() = runBlocking {
+        val client = newClient()
+        responses.add(CatalogResponse(200, signed(), "\"v1\""))
+        client.release()
+        time += 15_000
+        responses.add(CatalogResponse(503))
+        rejects { client.release(CatalogRequest.UNKNOWN_SONG) }
+        assertEquals(2, requests.size)
+        assertEquals("\"v1\"", requests.last().second)
+        time += 14_000
+        rejects { client.release(CatalogRequest.UNKNOWN_SONG) }
+        assertEquals(2, requests.size)
+        time += 1_000
+        responses.add(CatalogResponse(200, signed(version = 11)))
+        assertEquals(11L, client.release(CatalogRequest.UNKNOWN_SONG).configVersion)
+        client.release(CatalogRequest.UNKNOWN_SONG)
+        assertEquals(3, requests.size)
+    }
+
+    @Test fun failedRevalidationTakesPrecedenceOverRecentSuccessForManualRetry() = runBlocking {
+        val client = newClient()
+        responses.add(CatalogResponse(200, signed(), "\"v1\""))
+        client.release()
+        time += 15_000
+        // A wall-clock correction during the failed request puts the old check inside the coalescing window.
+        responses.add(CatalogResponse(503))
+        elapsed = -5_000
+        rejects { client.release(force = true) }
+        elapsed = 0
+        assertEquals(10L, client.release().configVersion)
+        assertEquals(2, requests.size)
+
+        responses.add(CatalogResponse(200, signed(version = 11)))
+        assertEquals(11L, client.release(force = true).configVersion)
+        assertEquals("\"v1\"", requests.last().second)
+        assertEquals(3, requests.size)
     }
 
     @Test fun eitherDiskBaselineSkipsStartupWait() = runBlocking {
@@ -666,14 +727,25 @@ class CatalogCDNTests {
         }
     }
 
-    @Test fun concurrentRefreshFailureHasOneRetryWindow() = runBlocking {
-        val client = newClient()
+    @Test fun manualRefreshJoinsPendingRequestAndAutomaticRefreshBacksOff() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val gate = CountDownLatch(1)
+        val client = newClient {
+            if (started.complete(Unit)) assertTrue(gate.await(10, TimeUnit.SECONDS))
+        }
         responses.add(CatalogResponse(503))
-        List(24) { n ->
-            async { rejects { client.release(force = n % 2 == 0) } }
-        }.awaitAll()
+        val first = async { rejects { client.release() } }
+        val manual = try {
+            withTimeout(3_000) { started.await() }
+            // Join the pending request before allowing the failed response to complete.
+            async(start = CoroutineStart.UNDISPATCHED) { rejects { client.release(force = true) } }
+        } finally {
+            gate.countDown()
+        }
+        first.await()
+        manual.await()
         time += 14_000
-        rejects { client.release(force = true) }
+        List(24) { async { rejects { client.release() } } }.awaitAll()
         assertEquals(1, requests.size)
         time += 1_000
         responses.add(CatalogResponse(200, signed()))
@@ -692,7 +764,7 @@ class CatalogCDNTests {
         }
         assertEquals(1, release.datasets["future"]?.count)
         assertEquals(1, requests.size)
-        assertEquals("https://edge.0xsr.dev/v1/catalog/manifest.json", requests.first().first)
+        assertEquals(manifest, requests.first().first)
         time += 16_000
         val restarted = newClient()
         restarted.release()
@@ -717,6 +789,196 @@ class CatalogCDNTests {
         assertEquals(4, newer.datasets.getValue("songs").bytes)
         assertArrayEquals(bytes, restarted.dataset("songs", release))
         assertEquals(4, requests.size)
+    }
+
+    @Test fun signedBaseSwitchReusesOldObjectsAndNeverFallsBackAcrossHosts() = runBlocking {
+        val sample = PatchSample()
+        val first = newClient()
+        // A legacy envelope has no objectBase. Its downloaded bytes can still seed an assets patch.
+        responses.add(CatalogResponse(200, signed(datasets = buildJsonObject { put("songs", sample.ref(sample.base)) }), "\"v10\""))
+        val legacy = first.release()
+        responses.add(CatalogResponse(200, sample.base))
+        assertArrayEquals(sample.base, first.dataset("songs", legacy))
+
+        time += 16_000
+        val client = newClient()
+        assertEquals(10L, client.release().configVersion)
+        val migrated = signed(version = 11, base = assets, datasets = buildJsonObject {
+            put("songs", sample.ref(sample.target))
+            put("aliases", sample.ref(bytes))
+        }, patches = buildJsonObject { put("songs", sample.hint(sample.patch)) })
+        responses.add(CatalogResponse(200, migrated, "\"v11\""))
+        val direct = client.release(force = true)
+        responses.add(CatalogResponse(503))
+        responses.add(CatalogResponse(200, sample.target))
+        assertArrayEquals(sample.target, client.dataset("songs", direct))
+
+        time += 16_000
+        val restarted = newClient()
+        responses.add(CatalogResponse(304))
+        val validated = restarted.release(force = true)
+        responses.add(CatalogResponse(503))
+        rejects { restarted.dataset("aliases", validated) }
+        assertEquals(7, requests.size)
+
+        // Only a higher signed version can send uncached objects back through Edge.
+        time += 16_000
+        responses.add(CatalogResponse(200, signed(version = 12, base = standard), "\"v12\""))
+        val edge = restarted.release(force = true)
+        responses.add(CatalogResponse(200, bytes))
+        val restored = restarted.dataset("songs", edge)
+        time += 16_000
+        responses.add(CatalogResponse(200, signed(version = 13, base = assets)))
+        val latest = restarted.release(force = true)
+        assertArrayEquals(restored, restarted.dataset("songs", latest))
+        assertEquals(listOf(
+            manifest, standard + sample.sha(sample.base) + ".json",
+            manifest, assets + sample.sha(sample.patch) + ".json", assets + sample.sha(sample.target) + ".json",
+            manifest, assets + digest + ".json", manifest, standard + digest + ".json", manifest
+        ), requests.map { it.first })
+        assertEquals(listOf(null, null, "\"v10\"", null, null, "\"v11\"", null, "\"v11\"", null, "\"v12\""), requests.map { it.second })
+    }
+
+    @Test fun userCancellationDoesNotThrottleTheNextAutomaticCheck() = runBlocking {
+        val client = newClient()
+        failures.add(IOException("Canceled"))
+        responses.add(CatalogResponse(200, signed()))
+        rejects { client.release() }
+        assertEquals(10L, client.release().configVersion)
+        assertEquals(2, requests.size)
+    }
+
+    @Test fun assetReleaseSurvives503WithoutRenewingManifestFreshness() = runBlocking {
+        responses.add(CatalogResponse(200, signed(base = assets), "\"v10\""))
+        val original = newClient().release()
+        val checkpoint = File(folder.root, "state/checkpoint.json")
+        val previous = checkpoint.readBytes()
+
+        time += 3 * 3_600_000
+        val client = newClient()
+        responses.add(CatalogResponse(503))
+        val fallback = client.assetRelease()
+        assertEquals(original.configVersion, fallback.configVersion)
+        assertEquals(original.expiresAt, fallback.expiresAt)
+        assertEquals(original.configVersion, client.assetRelease().configVersion)
+        assertEquals(2, requests.size)
+        val jacket = fallback.resources.getValue("jacket")
+        val expires = requireNotNull(fallback.expiresAt)
+        responses.add(CatalogResponse(200, bytes))
+        assertArrayEquals(bytes, client.data(jacket, expires = expires))
+
+        responses.add(CatalogResponse(503))
+        rejects { client.release(force = true) }
+        assertArrayEquals(previous, checkpoint.readBytes())
+        time += 16_000
+        responses.add(CatalogResponse(304))
+        assertEquals(original.configVersion, client.release().configVersion)
+        assertEquals(listOf(
+            manifest, manifest, assets + digest + ".json", manifest, manifest
+        ), requests.map { it.first })
+        assertEquals(listOf(null, "\"v10\"", null, "\"v10\"", "\"v10\""), requests.map { it.second })
+    }
+
+    @Test fun assetReleaseRequiresLiveSignatureAndMatchingCheckpointAfter503() = runBlocking {
+        val expiry = "2030-01-01T03:00:04Z"
+        val good = signed(base = assets, expires = expiry)
+        responses.add(CatalogResponse(200, good, "\"v10\""))
+        newClient().release()
+        time += 3 * 3_600_000
+        val checkpoint = File(folder.root, "state/checkpoint.json")
+        val record = checkpoint.readBytes()
+        assertTrue(checkpoint.delete())
+        responses.add(CatalogResponse(503))
+        rejects { newClient().assetRelease() }
+        assertNull(requests.last().second)
+
+        checkpoint.writeBytes(record)
+        val disk = File(folder.root, "state/manifest.json")
+        val invalid = listOf(
+            signed(version = 9), signed(), signed(version = 11),
+            signed(base = assets, expires = expiry, keyId = "k1"), "corrupt".encodeToByteArray()
+        )
+        for (value in invalid) {
+            disk.writeBytes(value)
+            responses.add(CatalogResponse(503))
+            rejects { newClient().assetRelease() }
+            assertNull(requests.last().second)
+        }
+
+        // The signature expires while the Worker request is outstanding.
+        disk.writeBytes(good)
+        responses.add(CatalogResponse(503))
+        elapsed = 4_000
+        rejects { newClient().assetRelease() }
+        assertEquals("\"v10\"", requests.last().second)
+        assertEquals(invalid.size + 3, requests.size)
+    }
+
+    @Test fun coverStoreUsesAssetsForIndexesPacksAndSinglesUntilManifestExpiry() = runBlocking {
+        val files = CatalogAssetFiles(File(folder.root, "thumbs"), File(folder.root, "originals"))
+        fun store(): CatalogAssetStore {
+            val client = newClient()
+            return CatalogAssetStore(files, release = { client.release(it) }, now = { time },
+                fetch = { ref, cache, expires -> client.data(ref, cache, expires) })
+        }
+        fun ref(data: ByteArray, ext: String) = buildJsonObject {
+            put("sha256", sha256(data))
+            put("bytes", data.size)
+            put("ext", ext)
+        }
+        // The installer verifies the stored byte range in each pack.
+        val prefix = byteArrayOf(0x50, 0x4B, 3, 4)
+        fun index(kind: String, id: String, thumb: ByteArray, original: ByteArray) = buildJsonObject {
+            put("schemaVersion", 1)
+            put("kind", kind)
+            put("pack", ref(prefix + thumb, "zip"))
+            putJsonObject("items") {
+                putJsonObject(id) {
+                    put("thumb", ref(thumb, "webp"))
+                    put("original", ref(original, "png"))
+                    put("offset", prefix.size)
+                }
+            }
+        }.toString().encodeToByteArray()
+        val thumb = "thumb".encodeToByteArray()
+        val foreign = "foreign".encodeToByteArray()
+        val original = "original".encodeToByteArray()
+        val other = "other".encodeToByteArray()
+        val jacket = index("jacket", "8", thumb, original)
+        val overseas = index("overseas", "JP.png", foreign, other)
+        val resources = buildJsonObject {
+            put("jacket", ref(jacket, "json"))
+            put("overseas", ref(overseas, "json"))
+        }
+        val value = signed(base = assets, expires = "2030-01-01T00:00:20Z", resources = resources)
+        responses.add(CatalogResponse(200, value, "\"short\""))
+        for (data in listOf(jacket, thumb, prefix + thumb, overseas, prefix + foreign)) responses.add(CatalogResponse(200, data))
+        val active = store()
+        assertArrayEquals(thumb, active.image("jacket", "8", original = false))
+        active.updateCovers()
+        assertArrayEquals(foreign, active.image("overseas", "JP.png", original = false))
+        responses.add(CatalogResponse(503))
+        assertNull(active.originalCover("8", null, userInitiated = true))
+        assertEquals(7, requests.size)
+        responses.add(CatalogResponse(200, original))
+        assertArrayEquals(original, active.originalCover("8", null, userInitiated = true))
+
+        time += 20_000
+        val cold = store()
+        assertArrayEquals(original, cold.originalCover("8", null, userInitiated = true))
+        assertEquals(8, requests.size)
+        responses.add(CatalogResponse(304))
+        assertNull(cold.originalCover(null, "JP.png", userInitiated = true))
+        assertNull(requests.last().second)
+        responses.add(CatalogResponse(200, signed(version = 11, base = assets, resources = resources)))
+        responses.add(CatalogResponse(200, other))
+        assertArrayEquals(other, cold.originalCover(null, "JP.png", userInitiated = true))
+        fun url(data: ByteArray, ext: String) = assets + sha256(data) + "." + ext
+        assertEquals(listOf(
+            manifest, url(jacket, "json"), url(thumb, "webp"), url(prefix + thumb, "zip"),
+            url(overseas, "json"), url(prefix + foreign, "zip"), url(original, "png"), url(original, "png"),
+            manifest, manifest, url(other, "png")
+        ), requests.map { it.first })
     }
 
     @Test fun verifiedAtPreservesUnixSecondsAcrossCacheAndRevalidation() = runBlocking {
@@ -829,13 +1091,12 @@ class CatalogCDNTests {
         )
         for (body in invalid) {
             responses.add(CatalogResponse(200, body))
-            rejects { client.release() }
             rejects { client.release(force = true) }
-            time += 16_000
+            rejects { client.release() }
         }
         assertEquals(invalid.size, requests.size)
         responses.add(CatalogResponse(200, signed(base = standard)))
-        assertEquals(10L, client.release().configVersion)
+        assertEquals(10L, client.release(force = true).configVersion)
     }
 
     @Test fun diskHashRepairBypassAndObjectBounds() = runBlocking {

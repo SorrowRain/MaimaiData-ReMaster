@@ -33,6 +33,13 @@ final class CatalogAssetChanges: ObservableObject {
     }
 }
 
+/// One tap may render many images. Retry failures from *before* that tap,
+/// but share one manifest and respect new failures across the entire render.
+struct CatalogAssetRetry: Sendable {
+    fileprivate let started = ContinuousClock.now
+    fileprivate let pin = CatalogReleasePin()
+}
+
 struct CatalogAssetStatus: Sendable {
     let thumbnailBytes: Int64
     let originalBytes: Int64
@@ -67,9 +74,13 @@ actor CatalogAssets {
     private var indexes = [CatalogObject: CatalogAssetIndex]()
     private var reading = [CatalogObject: Task<CatalogAssetIndex?, Never>]()
     private var loading = [CatalogObject: Task<CatalogAssetIndex, Error>]()
-    private var writing = [URL: [UUID: AsyncStream<Data>.Continuation]]()
+    private enum WriteOutcome: Sendable {
+        case uncached(Data)
+        case failed
+    }
+    private var writing = [URL: [UUID: AsyncStream<WriteOutcome>.Continuation]]()
     private var running: (job: Job, task: Task<Void, Error>)?
-    private var failures = [String: Date]()
+    private var failures = [String: ContinuousClock.Instant]()
     private var originalEpoch = 0
     private var originalSize: Int64?
     private var readers = 0
@@ -83,7 +94,7 @@ actor CatalogAssets {
          writeThumbnail: @escaping ThumbnailWriter = { files, ref, bytes in
              try files.write(bytes, to: files.url(ref))
          },
-         release: @escaping Release = { try await CatalogCDN.shared.release(force: $0) },
+         release: @escaping Release = { try await CatalogCDN.shared.assetRelease(force: $0) },
          fetch: @escaping Fetch = { try await CatalogCDN.shared.data(for: $0, cache: $1, expires: $2) }) {
         files = CatalogAssetFiles(
             directory: (root ?? URL.applicationSupportDirectory).appending(path: "CatalogAssets-v1"),
@@ -131,23 +142,25 @@ actor CatalogAssets {
         }
     }
 
-    private func resolveRoute() async throws -> CatalogCoverBinding {
+    private func resolveRoute(retry: CatalogAssetRetry? = nil) async throws -> CatalogCoverBinding {
         let value: CatalogRelease
         if let latest, (latest.expiresAt ?? .distantFuture) > now() { value = latest }
-        else { value = try await manifest(force: false) }
+        else { value = try await manifest(force: false, retry: retry) }
         guard let binding = CatalogCoverBinding(value) else { throw URLError(.resourceUnavailable) }
-        _ = try await resolve(binding.overseas, kind: "overseas", release: value)
+        _ = try await resolve(binding.overseas, kind: "overseas", release: value,
+                              recheck: retrying(binding.overseas, in: retry))
         return binding
     }
 
-    func needsOverseasCover(_ filename: String, jacketID: String) async -> Bool {
+    func needsOverseasCover(_ filename: String, jacketID: String, retry: CatalogAssetRetry? = nil,
+                            localOnly: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return true }
         let snapshot = state
         if let binding = localBinding(snapshot),
            let index = await localIndex(binding.overseas, kind: "overseas"),
            binding.sameIndexes(as: localBinding(state)) {
-            if let latest, let desired = latest.resources["overseas"], desired != binding.overseas { refreshRoute() }
-            if let latest, latest.resources["overseas"] == binding.overseas, snapshot.singleBinding != binding {
+            if !localOnly, let latest, let desired = latest.resources["overseas"], desired != binding.overseas { refreshRoute() }
+            if !localOnly, let latest, latest.resources["overseas"] == binding.overseas, snapshot.singleBinding != binding {
                 try? rememberRoute(binding.overseas, kind: "overseas", release: latest)
             }
             guard index.shares(filename, with: jacketID, in: binding) else { return true }
@@ -165,12 +178,13 @@ actor CatalogAssets {
             let base = pin?.physical(await localIndex(pin?.base, kind: "overseas"))
             if files.present(item.thumb, damaged: []) || base?.offsets[item.thumb.sha256] != nil ||
                 FileManager.default.fileExists(atPath: files.url(item.original, original: true).path) {
-                refreshRoute()
+                if !localOnly { refreshRoute() }
                 return true
             }
         }
+        guard !localOnly else { return true }
         do {
-            let binding = try await resolveRoute()
+            let binding = try await resolveRoute(retry: retry)
             guard binding.sameIndexes(as: localBinding(state)), let index = indexes[binding.overseas] else { return true }
             return !index.shares(filename, with: jacketID, in: binding)
         } catch { return true }
@@ -224,8 +238,10 @@ actor CatalogAssets {
         try await task.value
     }
 
-    private func manifest(force: Bool) async throws -> CatalogRelease {
-        let value = try await release(force)
+    private func manifest(force: Bool, retry: CatalogAssetRetry? = nil) async throws -> CatalogRelease {
+        let value: CatalogRelease
+        if let retry { value = try await retry.pin.resolve { [release] in try await release(true) } }
+        else { value = try await release(force) }
         try checkCurrent(value)
         latest = value
         return value
@@ -243,23 +259,28 @@ actor CatalogAssets {
     private func beginWrite(_ file: URL, acceptUncached: Bool = false) async throws -> Data? {
         while writing[file] != nil {
             let id = UUID()
-            let (stream, waiter) = AsyncStream<Data>.makeStream()
+            let (stream, waiter) = AsyncStream<WriteOutcome>.makeStream()
             writing[file]?[id] = waiter
             var iterator = stream.makeAsyncIterator()
-            let uncached = await iterator.next() // Cancellation only releases this waiter.
+            let outcome = await iterator.next() // Cancellation only releases this waiter.
             writing[file]?[id] = nil
             try Task.checkCancellation()
-            if acceptUncached, let uncached { return uncached }
+            if acceptUncached, let outcome {
+                switch outcome {
+                case .uncached(let bytes): return bytes
+                case .failed: throw URLError(.resourceUnavailable)
+                }
+            }
         }
         try Task.checkCancellation()
         writing[file] = [:]
         return nil
     }
 
-    private func endWrite(_ file: URL, uncached: Data? = nil) {
+    private func endWrite(_ file: URL, outcome: WriteOutcome? = nil) {
         guard let waiters = writing.removeValue(forKey: file) else { return }
         for waiter in waiters.values {
-            if let uncached { waiter.yield(uncached) }
+            if let outcome { waiter.yield(outcome) }
             waiter.finish()
         }
     }
@@ -303,7 +324,7 @@ actor CatalogAssets {
                     staged.removeAll()
                 }
             } catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                if CatalogPolicy.isCancellation(error) { throw error }
                 staged.removeAll()
                 failure = failure ?? error // Legacy full packs can still install independently.
             }
@@ -311,7 +332,7 @@ actor CatalogAssets {
         if job == .repair {
             do { try await verifyLegacyPacks(in: value) }
             catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                if CatalogPolicy.isCancellation(error) { throw error }
                 failure = failure ?? error
             }
             do { try await repairSingles(in: value) }
@@ -376,7 +397,7 @@ actor CatalogAssets {
         for (kind, pin) in state.installed where !Self.coverKinds.contains(kind) {
             do { try await verify(pin, kind: kind) }
             catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                if CatalogPolicy.isCancellation(error) { throw error }
                 failure = failure ?? error
             }
         }
@@ -561,7 +582,7 @@ actor CatalogAssets {
         let bytes: Data
         do { bytes = try await download(thumb, release: release, automatic: automatic) }
         catch {
-            guard !automatic, !(error is CancellationError) else { throw error }
+            guard !automatic, !CatalogPolicy.isCancellation(error) else { throw error }
             return false
         }
         return try await cacheSingle(bytes, ref: thumb, original: false, epoch: originalEpoch)
@@ -672,7 +693,7 @@ actor CatalogAssets {
             do {
                 _ = try await resolveIndex(jacket, kind: "jacket", release: release, recheck: false)
             } catch {
-                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                if CatalogPolicy.isCancellation(error) { throw error }
                 // The requested foreign image is still independently verifiable.
             }
             try Task.checkCancellation()
@@ -728,27 +749,32 @@ actor CatalogAssets {
             indexes[ref] = index
             failures[ref.sha256] = nil
             return index
-        } catch is CancellationError {
-            throw CancellationError()
         } catch {
+            if CatalogPolicy.isCancellation(error) { throw CancellationError() }
             try checkCurrent(release)
             recordFailure(ref)
             throw error
         }
     }
 
+    private func retrying(_ ref: CatalogObject, in retry: CatalogAssetRetry?) -> Bool {
+        guard let retry, let failure = failures[ref.sha256] else { return false }
+        return failure < retry.started
+    }
+
     private func checkCooldown(_ ref: CatalogObject, automatic: Bool) throws {
-        if automatic, let stamp = failures[ref.sha256], (0..<15).contains(Date().timeIntervalSince(stamp)) {
+        if automatic, let stamp = failures[ref.sha256], stamp.duration(to: .now) < .seconds(15) {
             throw URLError(.resourceUnavailable)
         }
     }
 
     private func recordFailure(_ ref: CatalogObject) {
         if failures.count >= 256 { failures.removeAll(keepingCapacity: true) }
-        failures[ref.sha256] = Date()
+        failures[ref.sha256] = .now
     }
 
-    private func download(_ ref: CatalogObject, release: CatalogRelease, automatic: Bool) async throws -> Data {
+    private func download(_ ref: CatalogObject, release: CatalogRelease, automatic: Bool,
+                          onFailure: () -> Void = {}) async throws -> Data {
         try checkCooldown(ref, automatic: automatic)
         do {
             try checkCurrent(release)
@@ -765,13 +791,104 @@ actor CatalogAssets {
             // Cancelling a subscriber says nothing about the shared transfer.
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             try checkCurrent(release)
-            recordFailure(ref)
+            if (error as? URLError)?.code != .cancelled {
+                recordFailure(ref)
+                onFailure()
+            }
             throw error
         }
     }
 
-    func image(kind: String, id: String, original: Bool, mappedFrom: String? = nil) async -> Data? {
+    /// Zoom is bound to one verified original. A local pin can serve its exact digest
+    /// offline, but it cannot authorize a download or a fallback to an older index.
+    func originalCover(jacketID: String?, overseasFilename: String?, userInitiated: Bool) async -> Data? {
+        guard !Task.isCancelled, jacketID != nil || overseasFilename != nil else { return nil }
+        let epoch = originalEpoch
+        let retry = userInitiated ? CatalogAssetRetry() : nil
+        return await withReader {
+            // On a cold launch even an expired pair can identify an already verified file.
+            let snapshot = state
+            let known = latest
+            if let target = try? await originalTarget(jacketID, overseasFilename, release: nil),
+               let data = await read(target.object, original: true, base: nil),
+               known?.configVersion == latest?.configVersion, snapshot == state { return data }
+
+            do {
+                try Task.checkCancellation()
+                let current = latest.flatMap { ($0.expiresAt ?? .distantFuture) > now() ? $0 : nil }
+                var value: CatalogRelease
+                if let current { value = current }
+                else { value = try await manifest(force: userInitiated) }
+                // Resolve the route again under this release. Failure to check a mapping
+                // is not evidence that the song uses a distinct overseas cover.
+                var target = try await originalTarget(jacketID, overseasFilename, release: value, retry: retry,
+                                                       checkFailedIndexes: current != nil)
+                let failed = target.map {
+                    retrying($0.object, in: retry) && writing[files.url($0.object, original: true)] == nil
+                } ?? false
+                // A missing row or a previous transfer failure can signal a new
+                // mapping or host. Check once per tap, even if the version is unchanged.
+                if let retry, current != nil, target == nil || failed {
+                    try Task.checkCancellation()
+                    value = try await manifest(force: true)
+                    target = try await originalTarget(jacketID, overseasFilename, release: value, retry: retry)
+                }
+                guard let target else { return nil }
+                return try await transfer(target.object, kind: target.kind, ref: target.index, release: value,
+                                          original: true, epoch: epoch, base: nil, replacing: nil,
+                                          automatic: !userInitiated)
+            } catch { return nil }
+        }
+    }
+
+    private func originalTarget(_ jacketID: String?, _ overseasFilename: String?,
+                                release: CatalogRelease?, retry: CatalogAssetRetry? = nil,
+                                checkFailedIndexes: Bool = false) async throws
+        -> (kind: String, index: CatalogObject, object: CatalogObject)? {
+        let known = release ?? latest
+        let snapshot = state
+        let binding = known.flatMap(CatalogCoverBinding.init) ?? (known == nil ? snapshot.coverBinding() : nil)
+        func reference(_ kind: String) -> CatalogObject? {
+            if let known { return known.resources[kind] }
+            let pin = snapshot.current(kind)
+            if let binding, (binding.version ?? 0) >= (pin?.version ?? 0) {
+                return kind == "jacket" ? binding.jacket : binding.overseas
+            }
+            return pin?.index
+        }
+        func index(_ ref: CatalogObject, _ kind: String) async throws -> CatalogAssetIndex? {
+            try Task.checkCancellation()
+            guard let release else { return await localIndex(ref, kind: kind) }
+            try checkIndex(ref, kind: kind, release: release)
+            if checkFailedIndexes, indexes[ref] == nil, loading[ref] == nil, retrying(ref, in: retry) { return nil }
+            let resolved = try await resolveIndex(ref, kind: kind, release: release,
+                                                  recheck: retry != nil && indexes[ref] == nil)
+            try Task.checkCancellation()
+            try rememberRoute(ref, kind: kind, release: release)
+            return resolved
+        }
+
+        if let overseasFilename {
+            guard let ref = reference("overseas") else { return nil }
+            if jacketID != nil, let binding,
+               binding.overseas != ref || binding.jacket != reference("jacket") { return nil }
+            guard let foreign = try await index(ref, "overseas") else { return nil }
+            if let jacketID, let binding, foreign.shares(overseasFilename, with: jacketID, in: binding) {
+                guard let object = try await index(binding.jacket, "jacket")?.items[jacketID]?.original else { return nil }
+                return ("jacket", binding.jacket, object)
+            }
+            guard let object = foreign.items[overseasFilename]?.original else { return nil }
+            return ("overseas", ref, object)
+        }
+        guard let jacketID, let ref = reference("jacket"),
+              let object = try await index(ref, "jacket")?.items[jacketID]?.original else { return nil }
+        return ("jacket", ref, object)
+    }
+
+    func image(kind: String, id: String, original: Bool, mappedFrom: String? = nil,
+               retry: CatalogAssetRetry? = nil, localOnly: Bool = false) async -> Data? {
         guard !Task.isCancelled, !kind.isEmpty, !id.isEmpty else { return nil }
         let binding = mappedFrom == nil ? nil : localBinding(state)
         if let mappedFrom {
@@ -787,24 +904,31 @@ actor CatalogAssets {
             }
         }
         let result = await request(kind: kind, id: id, original: original, epoch: originalEpoch,
-                                   replacing: nil, binding: binding)
+                                   replacing: nil, binding: binding, retry: retry, localOnly: localOnly)
         if let binding, !binding.sameIndexes(as: localBinding(state)) { return nil }
         return result
     }
 
     private func request(kind: String, id: String, original: Bool, epoch: Int, replacing: String?,
-                         binding: CatalogCoverBinding? = nil) async -> Data? {
+                         binding: CatalogCoverBinding? = nil, retry: CatalogAssetRetry? = nil,
+                         localOnly: Bool = false) async -> Data? {
         if replacing != nil, running != nil || (original && epoch != originalEpoch) { return nil }
+        return await withReader {
+            await loadImage(kind: kind, id: id, original: original, epoch: epoch, replacing: replacing,
+                            binding: binding, retry: retry, localOnly: localOnly)
+        }
+    }
+
+    private func withReader(_ operation: () async -> Data?) async -> Data? {
         readers += 1
-        let result = await loadImage(kind: kind, id: id, original: original, epoch: epoch,
-                                     replacing: replacing, binding: binding)
+        let result = await operation()
         readers -= 1
         if readers == 0, needsCleanup, running == nil { await cleanup() }
         return Task.isCancelled ? nil : result
     }
 
     private func loadImage(kind: String, id: String, original: Bool, epoch: Int, replacing: String?,
-                           binding: CatalogCoverBinding?) async -> Data? {
+                           binding: CatalogCoverBinding?, retry: CatalogAssetRetry?, localOnly: Bool) async -> Data? {
         let snapshot = state
         let installed = snapshot.installed[kind]
         let base = original ? nil : installed?.physical(await localIndex(installed?.base, kind: kind))
@@ -814,7 +938,7 @@ actor CatalogAssets {
                 guard let item = await localIndex(ref, kind: kind)?.items[id] else { continue }
                 let displayed = original ? item.original : item.thumb
                 guard let data = await read(displayed, original: original, base: base) else { continue }
-                if binding == nil, !Task.isCancelled, running == nil, let latest, let desired = latest.resources[kind],
+                if !localOnly, binding == nil, !Task.isCancelled, running == nil, let latest, let desired = latest.resources[kind],
                    desired != ref, (latest.expiresAt ?? .distantFuture) > now(),
                    indexes[desired] == nil || indexes[desired]?.items[id] != nil {
                     Task(priority: .utility) {
@@ -826,56 +950,96 @@ actor CatalogAssets {
             if kind == "overseas", !original, let base,
                let data = await sharedThumbnail(id, snapshot: snapshot, overseasBase: base) { return data }
         }
-        if let binding, (binding.expiresAt ?? .distantFuture) <= now() { return nil }
+        guard !localOnly else { return nil }
+        if retry == nil, let binding, (binding.expiresAt ?? .distantFuture) <= now() { return nil }
         do {
             try Task.checkCancellation()
             let value: CatalogRelease
             if let latest, (latest.expiresAt ?? .distantFuture) > now() { value = latest }
-            else { value = try await manifest(force: false) }
+            else { value = try await manifest(force: false, retry: retry) }
             if let binding, binding.overseas != value.resources["overseas"] || binding.jacket != value.resources["jacket"] {
                 return nil
             }
             guard let ref = value.resources[kind] else { return nil }
-            let index = try await resolve(ref, kind: kind, release: value)
+            let index = try await resolve(ref, kind: kind, release: value, recheck: retrying(ref, in: retry))
             guard let item = index.items[id] else { return nil }
             let object = original ? item.original : item.thumb
-            let file = files.url(object, original: original)
-            if let bytes = try await beginWrite(file, acceptUncached: true) {
-                try checkCurrent(value)
-                return bytes
-            }
-            var uncached: Data?
-            defer { endWrite(file, uncached: uncached) }
+            return try await transfer(object, kind: kind, ref: ref, release: value, original: original, epoch: epoch,
+                                      base: base, replacing: replacing, automatic: !retrying(object, in: retry))
+        } catch { return nil }
+    }
+
+    private func transfer(_ object: CatalogObject, kind: String, ref: CatalogObject, release value: CatalogRelease,
+                          original: Bool, epoch: Int, base: CatalogAssetIndex?, replacing: String?,
+                          automatic: Bool) async throws -> Data? {
+        let file = files.url(object, original: original)
+        if let bytes = try await beginWrite(file, acceptUncached: true) {
             try checkCurrent(value)
-            let data: Data
-            if let local = await read(object, original: original, base: base) {
-                data = local
-            } else {
-                try Task.checkCancellation()
-                data = try await download(object, release: value, automatic: true)
-                try Task.checkCancellation()
-                try checkCurrent(value)
-                do {
-                    guard try await cacheSingle(data, ref: object, original: original, epoch: epoch) else {
-                        uncached = data
-                        return data
-                    }
-                } catch {
-                    try Task.checkCancellation()
-                    try checkCurrent(value)
-                    uncached = data
-                    return data // Share the verified response without rotating the offline pins.
-                }
-            }
-            // A slow transfer cannot publish an old index after the complete pack changed.
-            try checkCurrent(value)
-            if original, epoch != originalEpoch { return data }
-            try? await publishSingle(kind, release: value, ref: ref,
-                                     replaced: replacing != nil && replacing != object.sha256)
-            return data
-        } catch {
-            return nil
+            return bytes
         }
+        let local: Data?
+        do {
+            try checkCurrent(value)
+            local = await read(object, original: original, base: base)
+            try Task.checkCancellation()
+        } catch {
+            endWrite(file)
+            throw error
+        }
+        if original || local != nil {
+            return try await finishTransfer(object, kind: kind, ref: ref, release: value, original: original,
+                                            epoch: epoch, local: local, replacing: replacing, automatic: automatic)
+        }
+        // Only the owner of a confirmed thumbnail miss outlives the row. Keep
+        // the file reserved through verification, atomic storage and publication.
+        let (stream, waiter) = AsyncStream<Data>.makeStream()
+        Task(priority: .utility) {
+            defer { waiter.finish() }
+            let result = await withReader {
+                try? await finishTransfer(object, kind: kind, ref: ref, release: value, original: false,
+                                          epoch: epoch, local: nil, replacing: replacing, automatic: automatic)
+            }
+            if let result { waiter.yield(result) }
+        }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    private func finishTransfer(_ object: CatalogObject, kind: String, ref: CatalogObject, release value: CatalogRelease,
+                                original: Bool, epoch: Int, local: Data?, replacing: String?,
+                                automatic: Bool) async throws -> Data? {
+        let file = files.url(object, original: original)
+        var outcome: WriteOutcome?
+        defer { endWrite(file, outcome: outcome) }
+        try checkCurrent(value)
+        let data: Data
+        if let local {
+            data = local
+        } else {
+            try Task.checkCancellation()
+            // Share a real transfer failure with existing waiters. Cancellation and
+            // a rejected automatic attempt leave a fresh tap free to take over.
+            data = try await download(object, release: value, automatic: automatic) { outcome = .failed }
+            try Task.checkCancellation()
+            try checkCurrent(value)
+            do {
+                guard try await cacheSingle(data, ref: object, original: original, epoch: epoch) else {
+                    outcome = .uncached(data)
+                    return data
+                }
+            } catch {
+                try Task.checkCancellation()
+                try checkCurrent(value)
+                outcome = .uncached(data)
+                return data // Share the verified response without rotating the offline pins.
+            }
+        }
+        // A slow transfer cannot publish an old index after the complete pack changed.
+        try checkCurrent(value)
+        if original, epoch != originalEpoch { return data }
+        try? await publishSingle(kind, release: value, ref: ref,
+                                 replaced: replacing != nil && replacing != object.sha256)
+        return data
     }
 
     // A single from another release only permits the old pair for unchanged

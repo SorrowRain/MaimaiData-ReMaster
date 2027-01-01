@@ -181,6 +181,313 @@ final class CatalogAssetsTests: XCTestCase {
         super.tearDown()
     }
 
+    func testOneExportRetriesOnlyPreviousFailuresAndSharesAFailedManifest() async throws {
+        let jacket = try AssetFixture()
+        let thumb = try XCTUnwrap(jacket.rows["8"]?.thumb)
+        await source.set([jacket], version: 1, unavailable: [thumb])
+        let store = source.store(root)
+        let first = await store.image(kind: "jacket", id: "8", original: false)
+        XCTAssertNil(first)
+        await source.set([jacket], version: 1, unavailable: [thumb])
+        let render = CatalogAssetRetry()
+        // Two song IDs have the same underlying cover. One retry per digest, per tap.
+        for id in ["8", "12"] {
+            let missing = await store.image(kind: "jacket", id: id, original: false, retry: render)
+            XCTAssertNil(missing)
+        }
+        let history = await source.history()
+        XCTAssertEqual(history, [thumb])
+        await source.set([jacket], version: 1)
+        let auto = await store.image(kind: "jacket", id: "12", original: false)
+        let retried = await store.image(kind: "jacket", id: "12", original: false, retry: CatalogAssetRetry())
+        XCTAssertNil(auto)
+        XCTAssertEqual(retried, Data("thumb-a".utf8))
+
+        let offline = AssetSource()
+        await offline.disconnect()
+        let cold = offline.store(root)
+        let batch = CatalogAssetRetry()
+        for id in ["1", "2", "3"] {
+            _ = await cold.image(kind: "icon", id: id, original: false, retry: batch)
+        }
+        let checks = await offline.manifestChecks()
+        XCTAssertEqual(checks, [true])
+        _ = await cold.image(kind: "icon", id: "1", original: false, retry: CatalogAssetRetry())
+        let more = await offline.manifestChecks()
+        XCTAssertEqual(more, [true, true])
+    }
+
+    func testZoomRefreshesAMissingRowOnlyOncePerTap() async throws {
+        let old = try AssetFixture("jacket", ["old"])
+        let new = try AssetFixture("jacket", ["old", "new"])
+        await source.set([old], version: 1)
+        let store = source.store(root)
+        for manual in [true, false, true] {
+            let result = await store.originalCover(jacketID: "9", overseasFilename: nil, userInitiated: manual)
+            XCTAssertNil(result)
+        }
+        let attempts = await source.manifestChecks()
+        let misses = await source.history()
+        XCTAssertEqual(attempts, [true, true])
+        XCTAssertEqual(misses, [old.index])
+
+        await source.set([new], version: 2)
+        let result = await store.originalCover(jacketID: "9", overseasFilename: nil, userInitiated: true)
+        let existing = await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        let checks = await source.manifestChecks()
+        let requests = await source.history()
+        XCTAssertEqual(result, Data("orig-new".utf8))
+        XCTAssertEqual(existing, Data("orig-old".utf8))
+        XCTAssertEqual(checks, [true, true, true])
+        XCTAssertEqual(requests, [new.index, try XCTUnwrap(new.rows["9"]?.original), try XCTUnwrap(new.rows["8"]?.original)])
+    }
+
+    func testZoomRechecksBothIndexesAfterMissingGroupWithoutUsingOldForeignPin() async throws {
+        let old = try AssetFixture("overseas", ["old"])
+        let jacket = try AssetFixture("jacket", ["new"])
+        let extra = try AssetFixture("overseas", ["extra"])
+        let foreign = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: extra)
+        let store = source.store(root)
+        await source.set([jacket, old], version: 1)
+        let saved = await store.image(kind: "overseas", id: "JP-0.png", original: true)
+        XCTAssertEqual(saved, Data("orig-old".utf8))
+        await store.observe(CatalogRelease(configVersion: 2, datasets: [:], resources: ["jacket": jacket.index]))
+        await source.set([jacket, foreign], version: 3)
+        let automatic = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: false)
+        let manual = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let checks = await source.manifestChecks()
+        let history = await source.history()
+        XCTAssertNil(automatic)
+        XCTAssertEqual(manual, Data("orig-new".utf8))
+        XCTAssertEqual(checks, [false, true])
+        XCTAssertEqual(history, [foreign.index, jacket.index, try XCTUnwrap(jacket.rows["8"]?.original)])
+    }
+
+    func testZoomColdReadRejectsAnOlderJacketThanTheLastVerifiedBinding() async throws {
+        let old = try AssetFixture("jacket", ["old"])
+        await source.set([old], version: 1)
+        let saved = await source.store(root).image(kind: "jacket", id: "8", original: true)
+        XCTAssertEqual(saved, Data("orig-old".utf8))
+        let jacket = try AssetFixture("jacket", ["new"])
+        let overseas = try AssetFixture("overseas", ["foreign"])
+        await source.set([jacket, overseas], version: 2)
+        _ = await source.store(root).needsOverseasCover("JP-0.png", jacketID: "8")
+        XCTAssertEqual(files.loadState().singleBinding?.jacket, jacket.index)
+        await source.disconnect()
+        let result = await source.store(root).originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertNil(result)
+    }
+
+    func testLocalOnlyReadsDoNotStartManifestRouteOrReplacementRequests() async throws {
+        let jacket = try AssetFixture()
+        let extra = try AssetFixture("overseas", ["extra"])
+        let foreign = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: extra)
+        await source.set([jacket, foreign], version: 1)
+        let store = source.store(root)
+        let missing = await store.image(kind: "jacket", id: "8", original: false, localOnly: true)
+        let unknown = await store.needsOverseasCover("JP-0.png", jacketID: "8", localOnly: true)
+        let initial = await source.manifestChecks()
+        XCTAssertNil(missing)
+        XCTAssertTrue(unknown)
+        XCTAssertTrue(initial.isEmpty)
+
+        try await store.prepareCoversChecked()
+        let shared = await store.needsOverseasCover("JP-0.png", jacketID: "8", localOnly: true)
+        let mapped = await store.image(kind: "jacket", id: "8", original: false, mappedFrom: "JP-0.png", localOnly: true)
+        let wrong = await store.image(kind: "jacket", id: "9", original: false, mappedFrom: "JP-0.png", localOnly: true)
+        XCTAssertFalse(shared)
+        XCTAssertEqual(mapped, Data("thumb-a".utf8))
+        XCTAssertNil(wrong)
+
+        let next = try AssetFixture("jacket", ["new"])
+        let distinct = try AssetFixture("overseas", ["distinct"])
+        await source.set([next, distinct], version: 2)
+        await store.observe(CatalogRelease(configVersion: 2, datasets: [:],
+                                           resources: ["jacket": next.index, "overseas": distinct.index]))
+        _ = await store.needsOverseasCover("JP-0.png", jacketID: "8", localOnly: true)
+        let cached = await store.image(kind: "jacket", id: "8", original: false, localOnly: true)
+        let absent = await store.image(kind: "jacket", id: "8", original: true, localOnly: true)
+        try await Task.sleep(for: .milliseconds(100))
+        let requests = await source.history()
+        XCTAssertEqual(cached, Data("thumb-a".utf8))
+        XCTAssertNil(absent)
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    func testZoomRetriesFailedOriginalImmediatelyWhileAutomaticReadsStayThrottled() async throws {
+        let jacket = try AssetFixture()
+        let original = try XCTUnwrap(jacket.rows["8"]?.original)
+        try await source.setCovers(jacket, version: 11, unavailable: [original])
+        let store = source.store(root)
+        try await store.prepareCoversChecked()
+        let first = await store.image(kind: "jacket", id: "8", original: true)
+        XCTAssertNil(first)
+        try await source.setCovers(jacket, version: 11)
+        let automatic = await store.image(kind: "jacket", id: "8", original: true)
+        let thumb = await store.image(kind: "jacket", id: "8", original: false)
+        let before = await source.history()
+        XCTAssertNil(automatic)
+        XCTAssertEqual(thumb, Data("thumb-a".utf8))
+        XCTAssertTrue(before.isEmpty)
+
+        let image = await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertEqual(image, Data("orig-a".utf8))
+        await source.disconnect()
+        let saved = await source.store(root).originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        let after = await source.history()
+        let checks = await source.manifestChecks()
+        XCTAssertEqual(saved, image)
+        XCTAssertEqual(after, [original])
+        XCTAssertEqual(checks, [false, true])
+    }
+
+    func testZoomRetriesMissingIndexAndAwaitsOriginalInFlight() async throws {
+        let jacket = try AssetFixture()
+        let original = try XCTUnwrap(jacket.rows["8"]?.original)
+        try await source.setCovers(jacket, version: 11, unavailable: [jacket.index])
+        let store = source.store(root)
+        let first = await store.image(kind: "jacket", id: "8", original: true)
+        XCTAssertNil(first)
+        try await source.setCovers(jacket, version: 11)
+        let started = expectation(description: "Original in progress")
+        await source.hold(original, started: started)
+        let zoom = Task { await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true) }
+        await fulfillment(of: [started], timeout: 5)
+        let second = Task { await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true) }
+        await source.resume()
+        let image = await zoom.value
+        let repeatImage = await second.value
+        let history = await source.history()
+        let checks = await source.manifestChecks()
+        XCTAssertEqual(image, Data("orig-a".utf8))
+        XCTAssertEqual(repeatImage, image)
+        XCTAssertEqual(history, [jacket.index, original])
+        XCTAssertEqual(checks, [false, true])
+    }
+
+    func testZoomRefreshAfterTransferFailureUsesTheNewMappingBeforeRetrying() async throws {
+        let jacket = try AssetFixture("jacket", ["new"])
+        let old = try AssetFixture("overseas", ["old"])
+        let extra = try AssetFixture("overseas", ["extra"])
+        let foreign = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: extra)
+        let failed = try XCTUnwrap(old.rows["JP-0.png"]?.original)
+        await source.set([jacket, old], version: 1, unavailable: [failed])
+        let store = source.store(root)
+        let first = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let attempts = await source.history()
+        XCTAssertNil(first)
+        XCTAssertEqual(attempts, [old.index, failed])
+
+        await source.set([jacket, foreign], version: 2)
+        let auto = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: false)
+        let result = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let checks = await source.manifestChecks()
+        let requests = await source.history()
+        XCTAssertNil(auto)
+        XCTAssertEqual(result, Data("orig-new".utf8))
+        XCTAssertEqual(checks, [true, true])
+        XCTAssertEqual(requests, [foreign.index, jacket.index, try XCTUnwrap(jacket.rows["8"]?.original)])
+    }
+
+    func testZoomIgnoresPreviousOriginalAfterSameSongChangesArtwork() async throws {
+        let old = try AssetFixture("jacket", ["old", "same"])
+        let new = try AssetFixture("jacket", ["new", "same"])
+        await source.set([old], version: 1)
+        let initial = source.store(root)
+        for id in ["8", "9"] {
+            _ = await initial.image(kind: "jacket", id: id, original: true)
+        }
+        let original = try XCTUnwrap(new.rows["8"]?.original)
+        await source.set([new], version: 2, unavailable: [original])
+        let updated = source.store(root)
+        let thumb = await updated.image(kind: "jacket", id: "8", original: false)
+        XCTAssertEqual(thumb, Data("thumb-new".utf8))
+        let cold = source.store(root)
+        let missing = await cold.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertNil(missing)
+        let same = await cold.originalCover(jacketID: "9", overseasFilename: nil, userInitiated: true)
+        XCTAssertEqual(same, Data("orig-same".utf8))
+        await source.set([new], version: 2)
+        let result = await cold.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        let history = await source.history()
+        XCTAssertEqual(result, Data("orig-new".utf8))
+        XCTAssertEqual(history, [original])
+    }
+
+    func testZoomRevalidatesExpiredSharedCoverBeforeDownloadButWorksOfflineOnceSaved() async throws {
+        let jacket = try AssetFixture()
+        let extra = try AssetFixture("overseas", ["extra"])
+        let foreign = try AssetFixture("overseas", ["jp", "extra"], jacket: jacket.index, subset: extra)
+        await source.set([jacket, foreign], version: 1)
+        try await source.store(root).updateCovers()
+        var saved = files.loadState()
+        saved.installed["overseas"]?.bindingExpiresAt = .distantPast
+        try files.save(saved)
+
+        let fresh = AssetSource()
+        await fresh.set([jacket, foreign], version: 2)
+        let result = await fresh.store(root).originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let checks = await fresh.manifestChecks()
+        let history = await fresh.history()
+        XCTAssertEqual(result, Data("orig-a".utf8))
+        XCTAssertEqual(checks, [true])
+        XCTAssertEqual(history, [try XCTUnwrap(jacket.rows["8"]?.original)])
+        let offline = AssetSource()
+        await offline.disconnect()
+        let local = await offline.store(root).originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let reads = await offline.manifestChecks()
+        XCTAssertEqual(local, result)
+        XCTAssertTrue(reads.isEmpty)
+    }
+
+    func testZoomRoutingFailureStopsTheAttemptAndRetapResolvesCorrectSource() async throws {
+        let offline = AssetSource()
+        await offline.disconnect()
+        let missing = await offline.store(root).originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let checks = await offline.manifestChecks()
+        XCTAssertNil(missing)
+        XCTAssertEqual(checks, [true])
+
+        let jacket = try AssetFixture()
+        let foreign = try AssetFixture("overseas", ["jp"])
+        await source.set([jacket, foreign], version: 3, unavailable: [foreign.index])
+        let store = source.store(root)
+        let failed = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let attempts = await source.history()
+        XCTAssertNil(failed)
+        XCTAssertEqual(attempts, [foreign.index])
+        await source.set([jacket, foreign], version: 3)
+        let auto = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: false)
+        XCTAssertNil(auto)
+        let retry = await store.originalCover(jacketID: "8", overseasFilename: "JP-0.png", userInitiated: true)
+        let requests = await source.history()
+        XCTAssertEqual(retry, Data("orig-jp".utf8))
+        XCTAssertEqual(requests, [foreign.index, try XCTUnwrap(foreign.rows["JP-0.png"]?.original)])
+    }
+
+    func testZoomSharesInFlightDetailFailureAndNextTapCanRetry() async throws {
+        let jacket = try AssetFixture()
+        let original = try XCTUnwrap(jacket.rows["8"]?.original)
+        try await source.setCovers(jacket, version: 1, unavailable: [original])
+        let store = source.store(root)
+        let started = expectation(description: "Detail held during zoom")
+        await source.hold(original, started: started)
+        let owner = Task { await store.image(kind: "jacket", id: "8", original: true) }
+        await fulfillment(of: [started], timeout: 5)
+        let joiner = Task { await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true) }
+        try await Task.sleep(for: .milliseconds(100))
+        await source.resume()
+        let first = await owner.value
+        let second = await joiner.value
+        let history = await source.history()
+        XCTAssertNil(first)
+        XCTAssertNil(second)
+        XCTAssertEqual(history, [jacket.index, original])
+        try await source.setCovers(jacket, version: 1)
+        let recovery = await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertEqual(recovery, Data("orig-a".utf8))
+    }
+
     func testRegionsSharedOffsetLazyGroupsAndOfflineReopen() async throws {
         let jacket = try AssetFixture()
         let overseas = try AssetFixture("overseas", ["e"])
@@ -260,7 +567,7 @@ final class CatalogAssetsTests: XCTestCase {
         XCTAssertEqual(sources, [.init(kind: "overseas", id: "JP-1.png")])
         XCTAssertEqual(selected.coverCandidateURLs.map(\.lastPathComponent), ["JP-1.png"])
         XCTAssertEqual(song.domesticJacketId, 8)
-        let thumb = await CatalogImageSource.resolve(sources, original: false, fetch: { source, full in
+        let thumb = await CatalogImageSource.resolve(sources, quality: .thumbnail, fetch: { source, full in
             await store.image(kind: source.kind, id: source.id, original: full)
         }, legacy: { nil })
         XCTAssertEqual(thumb, Data("thumb-variant".utf8))
@@ -1429,24 +1736,71 @@ final class CatalogAssetsTests: XCTestCase {
         XCTAssertEqual(revision, 3)
     }
 
-    func testCancelledReaderDoesNotThrottleImmediateRetry() async throws {
+    func testCancelledRowLeavesOneVerifiedThumbnailForTheNextReader() async throws {
         let fixture = try AssetFixture()
         let thumb = try XCTUnwrap(fixture.rows["8"]?.thumb)
         await source.set([fixture], version: 1)
         let store = source.store(root)
         let started = expectation(description: "Thumbnail reader waiting")
         await source.hold(thumb, started: started)
+        let exited = expectation(description: "Row stops waiting before the transfer completes")
+        let reader = Task {
+            let result = await store.image(kind: "jacket", id: "8", original: false)
+            XCTAssertNil(result)
+            exited.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 5)
+        reader.cancel()
+        await fulfillment(of: [exited], timeout: 5)
+        await source.resume()
+        let retry = await store.image(kind: "jacket", id: "8", original: false)
+        let requests = await source.history()
+        XCTAssertEqual(retry, Data("thumb-a".utf8))
+        XCTAssertEqual(files.looseImage(thumb, original: false), retry)
+        XCTAssertEqual(requests, [fixture.index, thumb])
+    }
+
+    func testCancelledRowCannotCacheAResponseAfterItsReleaseIsSuperseded() async throws {
+        let old = try AssetFixture("jacket", ["old"])
+        let next = try AssetFixture("jacket", ["new", "old"])
+        let thumb = try XCTUnwrap(old.rows["8"]?.thumb)
+        await source.set([old], version: 1)
+        let store = source.store(root)
+        let started = expectation(description: "Old thumbnail in flight")
+        await source.hold(thumb, started: started)
         let reader = Task { await store.image(kind: "jacket", id: "8", original: false) }
+        await fulfillment(of: [started], timeout: 5)
+        reader.cancel()
+        await source.set([next], version: 2)
+        await store.observe(CatalogRelease(configVersion: 2, datasets: [:], resources: ["jacket": next.index]))
+        await source.resume()
+        let cancelled = await reader.value
+        let current = await store.image(kind: "jacket", id: "9", original: false)
+        let history = await source.history()
+        XCTAssertNil(cancelled)
+        XCTAssertEqual(current, Data("thumb-old".utf8))
+        XCTAssertEqual(history, [next.index, thumb])
+        XCTAssertEqual(files.loadState().singles["jacket"]?.index, next.index)
+    }
+
+    func testCancelledZoomDoesNotCacheOrThrottleAnImmediateRetry() async throws {
+        let fixture = try AssetFixture()
+        let original = try XCTUnwrap(fixture.rows["8"]?.original)
+        await source.set([fixture], version: 1)
+        let store = source.store(root)
+        let started = expectation(description: "Original in flight")
+        await source.hold(original, started: started)
+        let reader = Task { await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true) }
         await fulfillment(of: [started], timeout: 5)
         reader.cancel()
         await source.resume()
         let cancelled = await reader.value
         XCTAssertNil(cancelled)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: files.url(thumb).path))
-        let retry = await store.image(kind: "jacket", id: "8", original: false)
+        XCTAssertNil(files.looseImage(original, original: true))
+        let retry = await store.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: false)
         let requests = await source.history()
-        XCTAssertEqual(retry, Data("thumb-a".utf8))
-        XCTAssertEqual(requests, [fixture.index, thumb, thumb])
+        XCTAssertEqual(retry, Data("orig-a".utf8))
+        XCTAssertEqual(requests, [fixture.index, original, original])
     }
 
     func testSparsePatchSkipsNewThumbnailAlreadySavedByVisibleRow() async throws {

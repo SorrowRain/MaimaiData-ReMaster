@@ -691,7 +691,8 @@ private fun SongCardPreviewDialog(
                 song = song,
                 selectedChartIndex = requestedIndex,
                 region = region,
-                fitDiffsByIndex = fitDiffs
+                fitDiffsByIndex = fitDiffs,
+                userInitiated = request.retryAfter == null
             )
             if (requestedIndex != selectedChartIndex) return@LaunchedEffect
             // Published bitmaps can still be in use by Compose or an in-flight share/save.

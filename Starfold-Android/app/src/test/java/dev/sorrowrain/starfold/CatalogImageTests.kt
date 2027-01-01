@@ -1,20 +1,30 @@
 package dev.sorrowrain.starfold
 
+import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.CatalogAssetRetry
+import dev.sorrowrain.starfold.services.CatalogImageBudget
 import dev.sorrowrain.starfold.services.CatalogImageRequest
 import dev.sorrowrain.starfold.services.CatalogImageSource
+import dev.sorrowrain.starfold.services.CoverDisplayIdentity
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LegacyImageLoaders
 import dev.sorrowrain.starfold.services.LegacyImagePlan
+import dev.sorrowrain.starfold.services.OriginalCoverRequest
 import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -51,7 +61,7 @@ class CatalogImageTests {
             assertEquals(listOf(CatalogImageSource("overseas", name)), sources)
             assertTrue(track.coverCandidateUrls.single().endsWith("/$name"))
             val image = CatalogImageSource.resolve(
-                sources, original = true,
+                sources, quality = CatalogImageSource.Quality.PREFER_ORIGINAL,
                 fetch = { source, _ -> if (source.kind == "jacket") "unrelated local cover" else null },
                 legacy = { null }
             )
@@ -63,8 +73,40 @@ class CatalogImageTests {
     }
 
     @Test
-    fun sameManifestRepairInvalidatesVisibleRequest() {
-        assertFalse(CatalogImageRequest(listOf(jacket), 1) == CatalogImageRequest(listOf(jacket), 2))
+    fun revisionRefreshKeepsCurrentArtworkOnlyForTheSameCoverIdentity() {
+        val track = song("10008")
+        fun identity(
+            song: SongData,
+            region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
+            original: Boolean = false
+        ) = CoverDisplayIdentity(OriginalCoverRequest(song), region, original)
+        val old = CatalogImageRequest(identity(track), 1)
+        val refresh = CatalogImageRequest(identity(track), 2)
+        assertFalse(old == refresh)
+        assertEquals(old.identity, refresh.identity)
+        assertFalse(old.identity == identity(song("8")))
+        assertFalse(old.identity == identity(song("10008", remote = "other.webp")))
+        assertFalse(old.identity == identity(song("10008", preferRemote = true)))
+        assertFalse(old.identity == identity(track, region = MaimaiConstants.ServerRegion.JP))
+        assertFalse(old.identity == identity(track, original = true))
+    }
+
+    @Test
+    fun artworkSelectionForwardsTheRenderRetryOnlyWhenProvided() = runTest {
+        val track = song("10008")
+        val retry = CatalogAssetRetry()
+        val selected = CatalogImageSource.artwork(track, preferOverseas = { file, id, received ->
+            assertEquals("alt.v2.webp", file)
+            assertEquals("8", id)
+            assertSame(retry, received)
+            true
+        }, retry = retry)
+        assertEquals(true, selected.preferRemoteCover)
+        val automatic = CatalogImageSource.artwork(track, preferOverseas = { _, _, received ->
+            assertNull(received)
+            false
+        })
+        assertEquals(8, automatic.domesticJacketId)
     }
 
     @Test
@@ -159,7 +201,7 @@ class CatalogImageTests {
     fun thumbnailMissTriesNextCatalogSourceBeforeLegacy() = runTest {
         val requests = mutableListOf<String>()
         val result = CatalogImageSource.resolve(
-            listOf(jacket, overseas), original = false,
+            listOf(jacket, overseas), quality = CatalogImageSource.Quality.THUMBNAIL,
             fetch = { source, full ->
                 assertFalse(full)
                 requests += source.kind
@@ -175,7 +217,7 @@ class CatalogImageTests {
     fun detailPublishesPreviewBeforeUpgrade() = runTest {
         val events = mutableListOf<String>()
         val result = CatalogImageSource.resolve(
-            listOf(jacket), original = true, preview = { events += "show $it" },
+            listOf(jacket), quality = CatalogImageSource.Quality.PREFER_ORIGINAL, preview = { events += "show $it" },
             fetch = { _, full ->
                 val image = if (full) "original" else "thumb"
                 events += image
@@ -188,9 +230,69 @@ class CatalogImageTests {
     }
 
     @Test
+    fun zoomTracksOnlySongAndArtworkMapping() {
+        val request = OriginalCoverRequest(song("10008"))
+        assertEquals(request, OriginalCoverRequest(song("10008").copy(alias = listOf("New alias"))))
+        assertFalse(request == OriginalCoverRequest(song("8")))
+        assertFalse(request == OriginalCoverRequest(song("10008", remote = "other.webp")))
+        assertFalse(request == OriginalCoverRequest(song("10008", preferRemote = true)))
+    }
+
+    @Test
+    fun zoomAsksForOneOriginalAndForwardsOnlyTheRequestedRetryIntent() = runTest {
+        val request = OriginalCoverRequest(song("10008"))
+        val attempts = listOf(true to null, false to null, true to byteArrayOf(8))
+        val intents = mutableListOf<Boolean>()
+        for ((manual, expected) in attempts) {
+            val result = request.read(manual) { id, filename, userInitiated ->
+                assertEquals(jacket.id, id)
+                assertEquals(overseas.id, filename)
+                intents += userInitiated
+                expected
+            }
+            assertArrayEquals(expected, result?.second)
+        }
+        assertEquals(listOf(true, false, true), intents)
+    }
+
+    @Test
+    fun zoomPreservesDomesticAndOverseasOnlyArtwork() = runTest {
+        val domestic = OriginalCoverRequest(song("10008", remote = ""))
+        val remote = OriginalCoverRequest(song("12025", preferRemote = true))
+        val unsafe = OriginalCoverRequest(song("jp-only", remote = "../other.png"))
+        val cn = domestic.read(true) { id, filename, _ ->
+            assertEquals(jacket.id, id)
+            assertNull(filename)
+            byteArrayOf(1)
+        }
+        val jp = remote.read(true) { id, filename, _ ->
+            assertNull(id)
+            assertEquals(overseas.id, filename)
+            byteArrayOf(2)
+        }
+        val missing = unsafe.read(true) { _, _, _ -> error("An empty source list must not access the network") }
+        assertEquals(jacket, cn?.first)
+        assertEquals(overseas, jp?.first)
+        assertNull(missing)
+    }
+
+    @Test
+    fun zoomDiscardsOriginalAfterDismissal() = runTest {
+        val job = launch {
+            OriginalCoverRequest(song("jp-only")).read(true) { _, _, _ ->
+                currentCoroutineContext().cancel()
+                byteArrayOf(8)
+            }
+            error("Late original must be discarded")
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+    }
+
+    @Test
     fun originalHitSkipsPreviewAndOtherSources() = runTest {
         val result = CatalogImageSource.resolve(
-            listOf(jacket, overseas), original = true,
+            listOf(jacket, overseas), quality = CatalogImageSource.Quality.PREFER_ORIGINAL,
             fetch = { source, full ->
                 assertEquals(jacket, source)
                 assertTrue(full)
@@ -205,7 +307,7 @@ class CatalogImageTests {
     fun exportPrefersSameArtworkOfflineAndOnlyThenUsesLegacy() = runTest {
         val variants = mutableListOf<Boolean>()
         val result = CatalogImageSource.resolve(
-            CatalogImageSource.covers(song("12025", preferRemote = true)), original = true,
+            CatalogImageSource.covers(song("12025", preferRemote = true)), quality = CatalogImageSource.Quality.PREFER_ORIGINAL,
             fetch = { source, full ->
                 assertEquals(overseas, source)
                 variants += full
@@ -216,16 +318,45 @@ class CatalogImageTests {
         assertEquals(listOf(true, false), variants)
         assertEquals("thumb", result)
         val fallback = CatalogImageSource.resolve(
-            listOf(jacket), original = true, fetch = { _, _ -> null }, legacy = { "legacy" }
+            listOf(jacket), quality = CatalogImageSource.Quality.PREFER_ORIGINAL, fetch = { _, _ -> null }, legacy = { "legacy" }
         )
         assertEquals("legacy", fallback)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun sharedExportDeadlinePreservesLocalFallbacksAndSkipsQueuedCDNReads() = runTest {
+        val budget = CatalogImageBudget(TimeUnit.MILLISECONDS.toNanos(50)) {
+            TimeUnit.MILLISECONDS.toNanos(testScheduler.currentTime)
+        }
+        val image = budget.resolve(catalog = {
+            delay(2_000)
+            "late original"
+        }, fallback = {
+            CatalogImageSource.resolve(
+                listOf(overseas), quality = CatalogImageSource.Quality.PREFER_ORIGINAL,
+                fetch = { _, original -> if (original) null else "cached thumbnail" },
+                legacy = { error("The local thumbnail should win") }
+            )
+        })
+        assertEquals("cached thumbnail", image)
+        val queued = budget.resolve(
+            catalog = { error("A queued image must keep the same CDN deadline") },
+            fallback = {
+                CatalogImageSource.resolve(
+                    listOf(overseas), quality = CatalogImageSource.Quality.THUMBNAIL,
+                    fetch = { _, _ -> null }, legacy = { "cached legacy artwork" }
+                )
+            }
+        )
+        assertEquals("cached legacy artwork", queued)
     }
 
     @Test
     fun cancellationDiscardsLateImageAndStopsFallback() = runTest {
         val job = launch {
             CatalogImageSource.resolve(
-                listOf(jacket), original = true,
+                listOf(jacket), quality = CatalogImageSource.Quality.PREFER_ORIGINAL,
                 preview = { error("Unexpected preview") },
                 fetch = { _, full ->
                     assertFalse(full)

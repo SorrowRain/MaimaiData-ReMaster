@@ -90,13 +90,14 @@ enum SongCardRenderer {
         selectedChartIndex: Int,
         region: MaimaiConstants.ServerRegion,
         fitDiffsByIndex: [Int: Double],
-        preloadedCover: UIImage? = nil
+        preloadedCover: UIImage? = nil,
+        userInitiated: Bool = true
     ) async -> RenderResult {
         let capturedCover: UIImage?
         if let preloadedCover {
             capturedCover = preloadedCover
         } else {
-            capturedCover = await loadCoverWithTimeout(song: song)
+            capturedCover = await loadCoverWithTimeout(song: song, retry: userInitiated ? CatalogAssetRetry() : nil)
         }
         let image = await Task.detached(priority: .userInitiated) {
             drawSongCard(
@@ -116,24 +117,12 @@ enum SongCardRenderer {
         )
     }
 
-    private static func loadCoverWithTimeout(song: SongData) async -> UIImage? {
-        let deadline = ContinuousClock.now + .seconds(4)
-        return await withTaskGroup(of: UIImage?.self) { group in
-            group.addTask {
-                await CoverImageCache.shared.loadCover(song: song, coalescing: false)
-            }
-            group.addTask {
-                try? await Task.sleep(until: deadline - .milliseconds(500), clock: .continuous)
-                guard !Task.isCancelled else { return nil }
-                return await CoverImageCache.shared.catalogThumbnail(for: song)
-            }
-            group.addTask {
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
+    private static func loadCoverWithTimeout(song: SongData, retry: CatalogAssetRetry?) async -> UIImage? {
+        let started = ContinuousClock.now
+        let budget = CatalogImageBudget(deadline: started + .seconds(4))
+        let cdnBudget = CatalogImageBudget(deadline: started + .milliseconds(1_500))
+        return await budget.read {
+            await CoverImageCache.shared.loadCover(song: song, coalescing: false, retry: retry, cdnBudget: cdnBudget)
         }
     }
 

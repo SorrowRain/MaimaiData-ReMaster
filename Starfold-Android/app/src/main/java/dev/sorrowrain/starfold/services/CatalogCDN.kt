@@ -17,7 +17,6 @@ import java.time.Instant
 import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -183,6 +182,14 @@ object CatalogCDN {
         client.release(force)
     }
 
+    internal suspend fun assetRelease(force: Boolean = false): CatalogRelease = withContext(Dispatchers.IO) {
+        client.assetRelease(force)
+    }
+
+    internal suspend fun release(request: CatalogRequest): CatalogRelease = withContext(Dispatchers.IO) {
+        client.release(request)
+    }
+
     suspend fun data(ref: CatalogObject, cache: Boolean, expires: Long): ByteArray = withContext(Dispatchers.IO) {
         client.data(ref, cache, expires)
     }
@@ -213,6 +220,7 @@ internal class CatalogCDNClient(
     @Volatile private var current: Verified? = null
     private var lastCheck: Long? = null
     private var lastFailure: Long? = null
+    @Volatile private var canReuseForAssets = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val transfers = mutableMapOf<Transfer, Flight>()
     private val writeLock = Mutex()
@@ -284,23 +292,43 @@ internal class CatalogCDNClient(
 
     // Never hold the admission lock during disk, signature or network work.
     // The supervisor owns the job, so cancelling a waiter cannot cancel shared I/O.
-    suspend fun release(force: Boolean = false): CatalogRelease {
+    suspend fun release(force: Boolean = false): CatalogRelease =
+        release(if (force) CatalogRequest.MANUAL else CatalogRequest.AUTOMATIC)
+
+    // Only assets can keep using a signed index when its manifest host is down.
+    // This must not count as a successful metadata check or renew its TTL.
+    suspend fun assetRelease(force: Boolean = false): CatalogRelease = try {
+        release(force)
+    } catch (error: IOException) {
+        currentCoroutineContext().ensureActive()
+        CatalogPolicy.rethrowIfCancelled(error)
+        if (!canReuseForAssets) throw error
+        current?.takeIf { it.valid(now()) }?.release ?: throw error
+    }
+
+    suspend fun release(request: CatalogRequest): CatalogRelease {
+        val force = request != CatalogRequest.AUTOMATIC
         while (true) {
             currentCoroutineContext().ensureActive()
             val flight = refreshLock.withLock {
                 refresh?.let { return@withLock it }
                 val date = now()
-                val freshness = if (force) COALESCE_MS else FRESH_MS
+                // An unknown song needs a recent manifest, but only a user can bypass failure backoff.
+                val freshness = when {
+                    !force -> FRESH_MS
+                    lastFailure == null -> COALESCE_MS
+                    else -> 0L
+                }
                 val value = current
                 if (value != null && value.valid(date) && lastCheck?.let { date - it in 0 until freshness } == true) {
                     return value.release
                 }
-                if (lastFailure?.let { date - it in 0 until COALESCE_MS } == true) {
+                if (!request.userInitiated && lastFailure?.let { date - it in 0 until COALESCE_MS } == true) {
                     throw IOException("Catalog temporarily unavailable")
                 }
                 val task = scope.async(start = CoroutineStart.LAZY) {
                     try {
-                        loadRelease(force)
+                        loadRelease(freshness)
                     } finally {
                         refreshLock.withLock { refresh = null }
                     }
@@ -321,7 +349,7 @@ internal class CatalogCDNClient(
     // resets as a private IOException subtype. Match only known transport errors.
     private fun IOException.interruptedTransfer(): Boolean = when (this) {
         is SocketTimeoutException, is EOFException -> true
-        is SocketException -> message != "Socket closed" && message != "Canceled"
+        is SocketException -> message != "Socket closed"
         is SSLException, is InterruptedIOException -> false
         is ProtocolException -> message == "unexpected end of stream"
         else -> when (message) {
@@ -342,6 +370,7 @@ internal class CatalogCDNClient(
             try {
                 return request(url, tag, limit)
             } catch (e: IOException) {
+                CatalogPolicy.rethrowIfCancelled(e)
                 val elapsed = System.nanoTime() - attempt
                 // Socket permission failures can surface as an IOException wrapping a platform denial.
                 val reason = e.message.orEmpty()
@@ -363,9 +392,8 @@ internal class CatalogCDNClient(
         }
     }
 
-    private suspend fun loadRelease(force: Boolean): CatalogRelease {
+    private suspend fun loadRelease(freshness: Long): CatalogRelease {
         val date = now()
-        val freshness = if (force) COALESCE_MS else FRESH_MS
         val value = current
         val checkpoint = runCatching {
             json.decodeFromString<Checkpoint>(checkpointFile.readBounded(4096).decodeToString())
@@ -382,9 +410,12 @@ internal class CatalogCDNClient(
             tag = safeETag(checkpoint.etag)
         }
 
+        canReuseForAssets = false
+        var receivedEnvelope = false
         try {
             val firstLoad = value == null && lastFailure == null && disk == null && checkpoint == null
             val response = readRemote(MANIFEST, tag, ENVELOPE_LIMIT, firstLoad)
+            receivedEnvelope = response.status == 200 || response.status == 304
             val next = when {
                 response.status == 200 -> verify(response.data)
                 // The cached envelope was reverified immediately before sending its bound validator.
@@ -405,7 +436,17 @@ internal class CatalogCDNClient(
             lastFailure = null
             return next.release
         } catch (error: Exception) {
-            lastFailure = now()
+            CatalogPolicy.rethrowIfCancelled(error)
+            val failed = now()
+            lastFailure = failed
+            // An invalid envelope or mismatched checkpoint is not an outage.
+            if (!receivedEnvelope && error is IOException &&
+                disk != null && checkpoint != null && checkpoint.matches(disk) &&
+                value?.permits(disk) != false && disk.valid(failed)) {
+                current = disk
+                lastCheck = checkpoint.checked
+                canReuseForAssets = true
+            }
             throw error
         }
     }
@@ -477,11 +518,9 @@ internal class CatalogCDNClient(
             val response = request(patchUrl, null, hint.patch.bytes)
             if (response.status != 200) return null
             return hint.apply(response.data, source, ref)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Exception) {
             currentCoroutineContext().ensureActive()
-            if (error is IOException && error.message == "Canceled") throw CancellationException("Canceled")
+            CatalogPolicy.rethrowIfCancelled(error)
             return null
         }
     }
@@ -603,6 +642,8 @@ private object CatalogHTTP {
             .connectionPool(ConnectionPool(1, 2, TimeUnit.MINUTES))
             .protocols(listOf(Protocol.HTTP_1_1))
             .readTimeout(45, TimeUnit.SECONDS)
+            // Allow a large first-install ZIP on a slow but progressing mobile connection.
+            .callTimeout(600, TimeUnit.SECONDS)
             .build()
     }
 

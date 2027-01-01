@@ -60,6 +60,12 @@ object CatalogAssetChanges {
     }
 }
 
+/** One tap may render many images. Share the manifest and only retry failures from before that tap. */
+class CatalogAssetRetry {
+    internal val started = System.nanoTime()
+    internal val pin = CatalogReleasePin()
+}
+
 data class CatalogAssetStatus(
     val thumbnailBytes: Long = 0,
     val originalBytes: Long = 0,
@@ -97,8 +103,12 @@ object CatalogAssets {
 
     suspend fun hasCoverPacks(): Boolean = store()?.hasCoverPacks() ?: false
     suspend fun prepareCoversChecked() = checkNotNull(store()).prepareCoversChecked()
-    suspend fun image(kind: String, id: String, original: Boolean, mappedFrom: String? = null): ByteArray? =
-        store()?.image(kind, id, original, mappedFrom)
+    suspend fun image(
+        kind: String, id: String, original: Boolean, mappedFrom: String? = null, retry: CatalogAssetRetry? = null,
+        localOnly: Boolean = false
+    ): ByteArray? = store()?.image(kind, id, original, mappedFrom, retry, localOnly)
+    suspend fun originalCover(jacketId: String?, overseasFilename: String?, userInitiated: Boolean): ByteArray? =
+        store()?.originalCover(jacketId, overseasFilename, userInitiated)
     suspend fun revision(): Long = store()?.revision() ?: 0L
     @Synchronized
     internal fun observe(release: CatalogRelease) {
@@ -108,13 +118,16 @@ object CatalogAssets {
         else if (release.configVersion > (pendingRelease?.configVersion ?: 0L) &&
             (release.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis()) pendingRelease = release
     }
-    internal suspend fun needsOverseasCover(filename: String, jacketId: String) =
-        store()?.needsOverseasCover(filename, jacketId) ?: true
+    internal suspend fun needsOverseasCover(
+        filename: String, jacketId: String, retry: CatalogAssetRetry? = null, localOnly: Boolean = false
+    ) = store()?.needsOverseasCover(filename, jacketId, retry, localOnly) ?: true
     suspend fun status(): CatalogAssetStatus = store()?.status() ?: CatalogAssetStatus()
     suspend fun updateCovers() = checkNotNull(store()).updateCovers()
     suspend fun repair() = checkNotNull(store()).repair()
     suspend fun clearOriginals() { store()?.clearOriginals() }
 }
+
+private typealias AssetWriter = CompletableDeferred<Result<ByteArray>?>
 
 /** Maintenance is serial. Row loads share index and single-file work without waiting for a ZIP transfer. */
 internal class CatalogAssetStore(
@@ -122,7 +135,7 @@ internal class CatalogAssetStore(
     private val originalLimit: Long = 192L * 1_048_576,
     private val writeThumbnail: suspend (File, ByteArray) -> Unit = { file, data -> writeBytesAtomically(file, data) },
     private val onRangeFailure: suspend () -> Unit = {},
-    private val release: suspend (Boolean) -> CatalogRelease = CatalogCDN::release,
+    private val release: suspend (Boolean) -> CatalogRelease = CatalogCDN::assetRelease,
     private val now: () -> Long = System::currentTimeMillis,
     private val fetch: suspend (CatalogObject, Boolean, Long) -> ByteArray = { ref, cache, expires ->
         CatalogCDN.data(ref, cache, expires)
@@ -136,7 +149,7 @@ internal class CatalogAssetStore(
     private val maintenance = Mutex()
     private val jobs = mutableMapOf<Job, Deferred<Unit>>()
     private val loading = mutableMapOf<CatalogObject, Deferred<CatalogAssetIndex>>()
-    private val writing = ConcurrentHashMap<File, CompletableDeferred<ByteArray?>>()
+    private val writing = ConcurrentHashMap<File, AssetWriter>()
     private val indexes = ConcurrentHashMap<CatalogObject, CatalogAssetIndex>()
     private val failures = ConcurrentHashMap<String, Long>()
     private val publication = Any()
@@ -185,22 +198,24 @@ internal class CatalogAssetStore(
         }
     }
 
-    private suspend fun resolveRoute(): CatalogCoverBinding {
-        val value = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() } ?: manifest(force = false)
+    private suspend fun resolveRoute(retry: CatalogAssetRetry? = null): CatalogCoverBinding {
+        val value = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() } ?: manifest(force = false, retry = retry)
         val binding = CatalogCoverBinding.from(value) ?: throw IOException("Missing cover indexes")
-        resolve(binding.overseas, "overseas", value)
+        resolve(binding.overseas, "overseas", value, recheck = retrying(binding.overseas, retry))
         return binding
     }
 
-    suspend fun needsOverseasCover(filename: String, jacketId: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun needsOverseasCover(
+        filename: String, jacketId: String, retry: CatalogAssetRetry? = null, localOnly: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
         val snapshot = state
         val binding = localBinding(snapshot)
         val index = binding?.let { localIndex(it.overseas, "overseas") }
         if (binding != null && index != null && binding.sameIndexes(localBinding(state))) {
             val current = latest
             val desired = current?.resources?.get("overseas")
-            if (desired != null && desired != binding.overseas) refreshRoute()
-            if (current != null && desired == binding.overseas && snapshot.singleBinding != binding) {
+            if (!localOnly && desired != null && desired != binding.overseas) refreshRoute()
+            if (!localOnly && current != null && desired == binding.overseas && snapshot.singleBinding != binding) {
                 try {
                     rememberRoute(binding.overseas, "overseas", current)
                 } catch (_: IOException) { /* Local reads remain available. */ }
@@ -220,12 +235,13 @@ internal class CatalogAssetStore(
             val base = pin?.physical(localIndex(pin.base, "overseas"))
             if (files.present(item.thumb, emptySet()) || base?.offsets?.get(item.thumb.sha256) != null ||
                 files.file(item.original, true).isFile) {
-                refreshRoute()
+                if (!localOnly) refreshRoute()
                 return@withContext true
             }
         }
+        if (localOnly) return@withContext true
         try {
-            val route = resolveRoute()
+            val route = resolveRoute(retry)
             !route.sameIndexes(localBinding(state)) || indexes[route.overseas]?.shares(filename, jacketId, route) != true
         } catch (e: CancellationException) {
             throw e
@@ -278,8 +294,8 @@ internal class CatalogAssetStore(
         }
     }
 
-    private suspend fun manifest(force: Boolean): CatalogRelease {
-        val value = release(force)
+    private suspend fun manifest(force: Boolean, retry: CatalogAssetRetry? = null): CatalogRelease {
+        val value = retry?.pin?.resolve { release(true) } ?: release(force)
         synchronized(publication) {
             checkCurrent(value)
             latest = value
@@ -295,20 +311,29 @@ internal class CatalogAssetStore(
 
     // The CDN stops sharing as soon as the response arrives. Serialize through
     // the atomic write, then let the next caller recheck the content-addressed file.
-    private suspend inline fun <T> withWriter(
-        file: File, acceptUncached: (ByteArray) -> Unit = {}, operation: (CompletableDeferred<ByteArray?>) -> T
-    ): T {
-        val completed = CompletableDeferred<ByteArray?>()
+    private suspend inline fun beginWrite(file: File, acceptUncached: (Result<ByteArray>) -> Unit = {}): AssetWriter {
+        val completed = CompletableDeferred<Result<ByteArray>?>()
         while (true) {
             currentCoroutineContext().ensureActive()
-            val owner = writing.putIfAbsent(file, completed) ?: break
+            val owner = writing.putIfAbsent(file, completed) ?: return completed
             owner.await()?.let(acceptUncached) // Cancellation only releases this waiter.
         }
+    }
+
+    private fun endWrite(file: File, owner: AssetWriter, outcome: Result<ByteArray>? = null) {
+        writing.remove(file, owner)
+        owner.complete(outcome)
+    }
+
+    private suspend inline fun <T> withWriter(
+        file: File, owner: AssetWriter? = null, operation: ((Result<ByteArray>) -> Unit) -> T
+    ): T {
+        val completed = owner ?: beginWrite(file)
+        var outcome: Result<ByteArray>? = null
         return try {
-            operation(completed)
+            operation { outcome = it }
         } finally {
-            writing.remove(file, completed)
-            completed.complete(null)
+            endWrite(file, completed, outcome)
         }
     }
 
@@ -749,6 +774,11 @@ internal class CatalogAssetStore(
         }.also { require(it.kind == kind) }
     }
 
+    private fun retrying(ref: CatalogObject, retry: CatalogAssetRetry?): Boolean {
+        val failure = failures[ref.sha256] ?: return false
+        return retry != null && retry.started - failure > 0
+    }
+
     private fun checkCooldown(ref: CatalogObject, automatic: Boolean) {
         val stamp = failures[ref.sha256] ?: return
         if (automatic && System.nanoTime() - stamp in 0L until 15_000_000_000L) {
@@ -761,7 +791,9 @@ internal class CatalogAssetStore(
         failures[ref.sha256] = System.nanoTime()
     }
 
-    private suspend fun download(ref: CatalogObject, release: CatalogRelease, automatic: Boolean): ByteArray {
+    private suspend fun download(
+        ref: CatalogObject, release: CatalogRelease, automatic: Boolean, onFailure: (Exception) -> Unit = {}
+    ): ByteArray {
         checkCooldown(ref, automatic)
         return try {
             checkCurrent(release)
@@ -773,14 +805,103 @@ internal class CatalogAssetStore(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             checkCurrent(release)
             recordFailure(ref)
+            onFailure(e)
             throw e
         }
     }
 
+    /** A local pin identifies one verified original. Only a current release authorizes a download. */
+    suspend fun originalCover(jacketId: String?, overseasFilename: String?, userInitiated: Boolean): ByteArray? =
+        withContext(Dispatchers.IO) {
+            if (jacketId == null && overseasFilename == null) return@withContext null
+            val epoch = originalEpoch
+            val retry = if (userInitiated) CatalogAssetRetry() else null
+            withReader { snapshot ->
+                val known = latest
+                val local = originalTarget(jacketId, overseasFilename, release = null)
+                if (local != null) {
+                    val cached = read(local.obj, original = true, base = null)
+                    if (cached != null && known == latest && snapshot == state) return@withReader cached
+                }
+
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val current = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() }
+                    var value = current ?: manifest(force = userInitiated)
+                    // Resolve both candidates under this release. A failed mapping check
+                    // does not mean the song uses a distinct overseas cover.
+                    var target = originalTarget(jacketId, overseasFilename, value, retry, checkFailedIndexes = current != null)
+                    val failed = target?.let {
+                        retrying(it.obj, retry) && !writing.containsKey(files.file(it.obj, original = true))
+                    } == true
+                    // A missing row or a previous transfer failure can signal a new
+                    // mapping or host. Check once per tap, even if the version is unchanged.
+                    if (retry != null && current != null && (target == null || failed)) {
+                        currentCoroutineContext().ensureActive()
+                        value = manifest(force = true)
+                        target = originalTarget(jacketId, overseasFilename, value, retry)
+                    }
+                    if (target == null) return@withReader null
+                    transfer(target.obj, target.kind, target.index, value, original = true, epoch = epoch,
+                        base = null, replacing = null, automatic = !userInitiated)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) { null }
+            }
+        }
+
+    private data class OriginalTarget(val kind: String, val index: CatalogObject, val obj: CatalogObject)
+
+    private suspend fun originalTarget(
+        jacketId: String?, overseasFilename: String?, release: CatalogRelease?, retry: CatalogAssetRetry? = null,
+        checkFailedIndexes: Boolean = false
+    ): OriginalTarget? {
+        val known = release ?: latest
+        val snapshot = state
+        val binding = if (known != null) CatalogCoverBinding.from(known) else snapshot.coverBinding()
+        fun reference(kind: String): CatalogObject? {
+            if (known != null) return known.resources[kind]
+            val pin = snapshot.current(kind)
+            if (binding != null && (binding.version ?: 0L) >= (pin?.version ?: 0L)) {
+                return if (kind == "jacket") binding.jacket else binding.overseas
+            }
+            return pin?.index
+        }
+        suspend fun index(ref: CatalogObject, kind: String): CatalogAssetIndex? {
+            currentCoroutineContext().ensureActive()
+            if (release == null) return localIndex(ref, kind)
+            checkIndex(ref, kind, release)
+            if (checkFailedIndexes && indexes[ref] == null && retrying(ref, retry) &&
+                synchronized(loading) { ref !in loading }) return null
+            val resolved = resolveIndex(ref, kind, release, recheck = retry != null && indexes[ref] == null)
+            currentCoroutineContext().ensureActive()
+            rememberRoute(ref, kind, release)
+            return resolved
+        }
+
+        if (overseasFilename != null) {
+            val ref = reference("overseas") ?: return null
+            if (jacketId != null && binding != null &&
+                (binding.overseas != ref || binding.jacket != reference("jacket"))) return null
+            val foreign = index(ref, "overseas") ?: return null
+            if (jacketId != null && binding != null && foreign.shares(overseasFilename, jacketId, binding)) {
+                val obj = index(binding.jacket, "jacket")?.items?.get(jacketId)?.original ?: return null
+                return OriginalTarget("jacket", binding.jacket, obj)
+            }
+            val obj = foreign.items[overseasFilename]?.original ?: return null
+            return OriginalTarget("overseas", ref, obj)
+        }
+        val ref = reference("jacket") ?: return null
+        val obj = index(ref, "jacket")?.items?.get(jacketId ?: return null)?.original ?: return null
+        return OriginalTarget("jacket", ref, obj)
+    }
+
     suspend fun image(
-        kind: String, id: String, original: Boolean, mappedFrom: String? = null
+        kind: String, id: String, original: Boolean, mappedFrom: String? = null, retry: CatalogAssetRetry? = null,
+        localOnly: Boolean = false
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (kind.isEmpty() || id.isEmpty()) return@withContext null
         val binding = if (mappedFrom == null) null else {
@@ -796,18 +917,25 @@ internal class CatalogAssetStore(
             }
             current
         }
-        val result = request(kind, id, original, originalEpoch, replacing = null, binding = binding)
+        val result = request(
+            kind, id, original, originalEpoch, replacing = null, binding = binding, retry = retry, localOnly = localOnly
+        )
         if (binding != null && !binding.sameIndexes(localBinding(state))) return@withContext null
         result
     }
 
     private suspend fun request(
-        kind: String, id: String, original: Boolean, epoch: Long, replacing: String?, binding: CatalogCoverBinding? = null
+        kind: String, id: String, original: Boolean, epoch: Long, replacing: String?,
+        binding: CatalogCoverBinding? = null, retry: CatalogAssetRetry? = null, localOnly: Boolean = false
     ): ByteArray? {
         if (replacing != null && (maintenance.isLocked || original && epoch != originalEpoch)) return null
+        return withReader { snapshot -> loadImage(snapshot, kind, id, original, epoch, replacing, binding, retry, localOnly) }
+    }
+
+    private suspend inline fun withReader(operation: (CatalogAssetState) -> ByteArray?): ByteArray? {
         val snapshot = synchronized(publication) { readers++; state }
         return try {
-            loadImage(snapshot, kind, id, original, epoch, replacing, binding)
+            operation(snapshot)
         } finally {
             val collect = synchronized(publication) { --readers == 0 && needsCleanup }
             if (collect && maintenance.tryLock()) {
@@ -820,7 +948,7 @@ internal class CatalogAssetStore(
 
     private suspend fun loadImage(
         snapshot: CatalogAssetState, kind: String, id: String, original: Boolean, epoch: Long, replacing: String?,
-        binding: CatalogCoverBinding?
+        binding: CatalogCoverBinding?, retry: CatalogAssetRetry?, localOnly: Boolean
     ): ByteArray? {
         val installed = snapshot.installed[kind]
         val base = if (original) null else installed?.physical(localIndex(installed.base, kind))
@@ -832,7 +960,7 @@ internal class CatalogAssetStore(
                 val data = read(displayed, original, base) ?: continue
                 val current = latest
                 val desired = current?.resources?.get(kind)
-                if (binding == null && !maintenance.isLocked && current != null && desired != null && desired != ref &&
+                if (!localOnly && binding == null && !maintenance.isLocked && current != null && desired != null && desired != ref &&
                     (current.expiresAt ?: Long.MAX_VALUE) > now() &&
                     (indexes[desired] == null || indexes[desired]?.items?.get(id) != null)) {
                     currentCoroutineContext().ensureActive()
@@ -844,24 +972,48 @@ internal class CatalogAssetStore(
                 sharedThumbnail(id, snapshot, base)?.let { return it }
             }
         }
-        if (binding != null && (binding.expiresAt ?: Long.MAX_VALUE) <= now()) return null
+        if (localOnly) return null
+        if (retry == null && binding != null && (binding.expiresAt ?: Long.MAX_VALUE) <= now()) return null
         return try {
             currentCoroutineContext().ensureActive()
             val release = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() }
-                ?: manifest(force = false)
+                ?: manifest(force = false, retry = retry)
             if (binding != null && (binding.overseas != release.resources["overseas"] ||
                     binding.jacket != release.resources["jacket"])) return null
             val ref = release.resources[kind] ?: return null
-            val item = resolve(ref, kind, release).items[id] ?: return null
+            val index = resolve(ref, kind, release, recheck = retrying(ref, retry))
+            val item = index.items[id] ?: return null
             val obj = if (original) item.original else item.thumb
-            val data = withWriter(files.file(obj, original), acceptUncached = {
+            transfer(obj, kind, ref, release, original, epoch, base, replacing, automatic = !retrying(obj, retry))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { null }
+    }
+
+    private suspend fun transfer(
+        obj: CatalogObject, kind: String, ref: CatalogObject, release: CatalogRelease,
+        original: Boolean, epoch: Long, base: CatalogAssetIndex?, replacing: String?, automatic: Boolean
+    ): ByteArray? {
+        val file = files.file(obj, original)
+        val owner = beginWrite(file) {
+            checkCurrent(release)
+            return it.getOrThrow().copyOf()
+        }
+        val local = try {
+            checkCurrent(release)
+            read(obj, original, base).also { currentCoroutineContext().ensureActive() }
+        } catch (error: Throwable) {
+            endWrite(file, owner)
+            throw error
+        }
+        suspend fun finish(): ByteArray {
+            val data = withWriter(file, owner) { complete ->
                 checkCurrent(release)
-                return it.copyOf()
-            }) { owner ->
-                checkCurrent(release)
-                read(obj, original, base)?.let { return@withWriter it }
+                if (local != null) return@withWriter local
                 currentCoroutineContext().ensureActive()
-                val bytes = download(obj, release, automatic = true)
+                // A real transfer failure belongs to this group of waiters. A cancelled
+                // owner or throttled automatic attempt still lets a fresh tap take over.
+                val bytes = download(obj, release, automatic = automatic) { complete(Result.failure(it)) }
                 currentCoroutineContext().ensureActive()
                 checkCurrent(release)
                 val saved = try {
@@ -870,7 +1022,7 @@ internal class CatalogAssetStore(
                 if (!saved) {
                     currentCoroutineContext().ensureActive()
                     checkCurrent(release)
-                    owner.complete(bytes.copyOf())
+                    complete(Result.success(bytes.copyOf()))
                     return bytes // Share the verified response without rotating the offline pins.
                 }
                 bytes
@@ -880,12 +1032,12 @@ internal class CatalogAssetStore(
             try {
                 publishSingle(kind, release, ref, replaced = replacing != null && replacing != obj.sha256)
             } catch (_: IOException) { /* Best effort for singles. */ }
-            data
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
+            return data
         }
+        if (original || local != null) return finish()
+        // Only the owner of a confirmed thumbnail miss outlives the row. Keep
+        // the file reserved through verification and atomic storage.
+        return scope.async { withReader { finish() } }.await()
     }
 
     // A single from another release only permits the old pair for unchanged

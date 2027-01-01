@@ -222,6 +222,7 @@ actor CatalogCDN {
     private var current: Verified?
     private var lastCheck: Date?
     private var lastFailure: Date?
+    private var canReuseForAssets = false
     private var refresh: Flight<CatalogRelease>?
     private var transfers = [Transfer: Flight<Data>]()
 
@@ -367,14 +368,32 @@ actor CatalogCDN {
     }
 
     func release(force: Bool = false) async throws -> CatalogRelease {
+        try await release(request: force ? .manual : .automatic)
+    }
+
+    // An unavailable manifest host must not strand a still-signed image index.
+    // Do not turn an asset read into a successful metadata check or renew its TTL.
+    func assetRelease(force: Bool = false) async throws -> CatalogRelease {
+        do {
+            return try await release(force: force)
+        } catch {
+            try Task.checkCancellation()
+            guard !CatalogPolicy.isCancellation(error), canReuseForAssets, let current, current.valid(at: now()) else { throw error }
+            return current.release
+        }
+    }
+
+    func release(request: CatalogRequest) async throws -> CatalogRelease {
         try Task.checkCancellation()
         if let refresh { return try await wait(refresh) }
         let date = now()
+        // An unknown song needs a recent manifest, but only a user can bypass failure backoff.
+        let freshness: TimeInterval = request == .automatic ? 7200 : (lastFailure == nil ? 15 : 0)
         if let current, current.valid(at: date), let lastCheck,
-           (0..<(force ? 15.0 : 7200.0)).contains(date.timeIntervalSince(lastCheck)) {
+           (0..<freshness).contains(date.timeIntervalSince(lastCheck)) {
             return current.release
         }
-        if let lastFailure, (0..<15).contains(date.timeIntervalSince(lastFailure)) {
+        if !request.userInitiated, let lastFailure, (0..<15).contains(date.timeIntervalSince(lastFailure)) {
             throw URLError(.resourceUnavailable)
         }
 
@@ -385,7 +404,7 @@ actor CatalogCDN {
         var tag: String?
         if let disk, let checkpoint, checkpoint.matches(disk), current?.permits(disk) != false,
            disk.valid(at: date) {
-            if (0..<(force ? 15.0 : 7200.0)).contains(date.timeIntervalSince(checkpoint.checked)) {
+            if (0..<freshness).contains(date.timeIntervalSince(checkpoint.checked)) {
                 current = disk
                 lastCheck = checkpoint.checked
                 return disk.release
@@ -396,11 +415,14 @@ actor CatalogCDN {
         let firstLoad = current == nil && lastFailure == nil && disk == nil && checkpoint == nil
         let flight = Flight<CatalogRelease>()
         refresh = flight
+        canReuseForAssets = false
         Task { [tag] in
             defer { refresh = nil }
+            var receivedEnvelope = false
             do {
                 let response = try await Self.readRemote(Self.manifest, tag: tag, limit: Self.envelopeLimit,
                                                          fetch: fetch, startupWait: firstLoad ? startupWait : nil)
+                receivedEnvelope = response.status == 200 || response.status == 304
                 let next: Verified
                 switch response.status {
                 case 200:
@@ -427,7 +449,19 @@ actor CatalogCDN {
                 lastFailure = nil
                 flight.finish(.success(next.release))
             } catch {
-                lastFailure = now()
+                if CatalogPolicy.isCancellation(error) {
+                    flight.finish(.failure(CancellationError()))
+                    return
+                }
+                let failed = now()
+                lastFailure = failed
+                // An invalid envelope or mismatched checkpoint is not an outage.
+                if !receivedEnvelope, let disk, let checkpoint, checkpoint.matches(disk), current?.permits(disk) != false,
+                   disk.valid(at: failed) {
+                    current = disk
+                    lastCheck = checkpoint.checked
+                    canReuseForAssets = true
+                }
                 flight.finish(.failure(error))
             }
         }
@@ -593,9 +627,10 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
     // Give bulk downloads their own session. Task identifiers are session-local,
     // so each session also owns its delegate queue and pending buffers.
     private static let metadata = makeSession(timeout: 20)
-    private static let packs = makeSession(timeout: 45)
+    // Allow a large first-install ZIP on a slow but progressing mobile connection.
+    private static let packs = makeSession(timeout: 45, resourceTimeout: 600)
 
-    private static func makeSession(timeout: TimeInterval) -> (session: URLSession, delegate: CatalogHTTP) {
+    private static func makeSession(timeout: TimeInterval, resourceTimeout: TimeInterval = 120) -> (session: URLSession, delegate: CatalogHTTP) {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.httpCookieAcceptPolicy = .never
@@ -604,7 +639,7 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = 120
+        config.timeoutIntervalForResource = resourceTimeout
         let delegate = CatalogHTTP()
         return (URLSession(configuration: config, delegate: delegate, delegateQueue: nil), delegate)
     }

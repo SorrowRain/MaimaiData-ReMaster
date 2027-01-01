@@ -37,7 +37,7 @@ final class CatalogSyncTests: XCTestCase {
         let offline: Bool
         let firstVersion: Int64
         let verifiedAt: [String: Int64]
-        var requests: [Bool] = []
+        var requests: [CatalogRequest] = []
         var reads: [String] = []
         var origins: [String] = []
 
@@ -50,13 +50,13 @@ final class CatalogSyncTests: XCTestCase {
             self.verifiedAt = verifiedAt
         }
 
-        nonisolated func batch(force: Bool = false) -> CatalogSync {
-            CatalogSync(force: force, release: { try await self.release($0) },
+        nonisolated func batch(_ request: CatalogRequest = .automatic) -> CatalogSync {
+            CatalogSync(request: request, release: { try await self.release($0) },
                         dataset: { try await self.read($0, $1) }, direct: { try await self.origin($0) })
         }
 
-        func release(_ force: Bool) throws -> CatalogRelease {
-            requests.append(force)
+        func release(_ request: CatalogRequest) throws -> CatalogRelease {
+            requests.append(request)
             if offline { throw URLError(.notConnectedToInternet) }
             return CatalogRelease(configVersion: firstVersion + Int64(requests.count - 1), datasets: [:], resources: [:], verifiedAt: verifiedAt)
         }
@@ -229,9 +229,8 @@ final class CatalogSyncTests: XCTestCase {
     }
 
     @MainActor
-    func testFirstDownloadReportsOnceAndRetriesOnlyIncompleteResources() async throws {
-        var now = Date(timeIntervalSince1970: 100_000)
-        let setup = CatalogSetup(now: { now }) { _ in }
+    func testFirstDownloadReportsOnceAndImmediatelyRetriesOnlyIncompleteResources() async throws {
+        let setup = CatalogSetup { _ in }
         setup.restore(saved: nil, hasCoverPacks: false)
         XCTAssertTrue(setup.choose(true))
         var notice: DataSyncNotice?
@@ -257,19 +256,17 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertEqual(setup.phase, .ready)
         XCTAssertEqual(noticeCount, 1)
         XCTAssertEqual(notice?.kind, .resources)
-        XCTAssertNil(start(retry: true))
-        XCTAssertEqual(notice?.message, "部分资源未下载，请在 30 秒后重试。")
-        now.addTimeInterval(30)
         let partial = try XCTUnwrap(start(retry: true))
         XCTAssertTrue(setup.retrying)
-        _ = start(retry: true)
+        XCTAssertEqual(start(retry: true), partial)
         if case .success = await partial.result { XCTFail("Metadata still missing") }
         XCTAssertFalse(setup.retrying)
+        XCTAssertEqual(noticeCount, 2)
         XCTAssertEqual(notice?.kind, .resources)
-        now.addTimeInterval(30)
         let completed = try XCTUnwrap(start(retry: true))
         try await completed.value
-        XCTAssertEqual(noticeCount, 4)
+        XCTAssertNil(start(retry: true))
+        XCTAssertEqual(noticeCount, 3)
         XCTAssertNil(notice)
         XCTAssertEqual(metadata, 3)
         XCTAssertEqual(covers, 2)
@@ -277,8 +274,7 @@ final class CatalogSyncTests: XCTestCase {
 
     @MainActor
     func testCoverOnlyRetrySkipsMetadataAndLaterLaunchFailureIsSilent() async throws {
-        var now = Date(timeIntervalSince1970: 100_000)
-        let setup = CatalogSetup(now: { now }) { _ in }
+        let setup = CatalogSetup { _ in }
         setup.restore(saved: nil, hasCoverPacks: false)
         XCTAssertTrue(setup.choose(true))
         var notice: DataSyncNotice?
@@ -287,10 +283,11 @@ final class CatalogSyncTests: XCTestCase {
         }, metadata: {}, notice: { notice = $0 }))
         _ = await initial.result
         XCTAssertEqual(notice?.kind, .resources)
-        now.addTimeInterval(30)
-        let retry = try XCTUnwrap(setup.download(manual: true, retry: true, covers: {},
+        var retries = 0
+        let retry = try XCTUnwrap(setup.download(manual: true, retry: true, covers: { retries += 1 },
             metadata: { XCTFail("Already complete") }, notice: { notice = $0 }))
         try await retry.value
+        XCTAssertEqual(retries, 1)
         XCTAssertNil(notice)
         let reopened = CatalogSetup { _ in }
         reopened.restore(saved: true, hasCoverPacks: false)
@@ -300,23 +297,51 @@ final class CatalogSyncTests: XCTestCase {
         _ = await silent.result
     }
 
-    func testResourceRetryHonorsFailuresAndReusesCommittedData() {
+    func testResourceRetryIsImmediateAndReusesCommittedData() {
         let now = Date(timeIntervalSince1970: 100_000)
         for target in CatalogSyncTarget.allCases {
             XCTAssertNil(target.mode(lastSync: now.addingTimeInterval(-900_000), attempted: nil,
-                                     now: now, force: false, publication: Self.stubRelease(2), retryIncomplete: true))
-            XCTAssertNil(target.mode(lastSync: nil, attempted: now.addingTimeInterval(-29),
-                                     now: now, force: false, retryIncomplete: true))
-            XCTAssertEqual(target.mode(lastSync: nil, attempted: now.addingTimeInterval(-30),
-                                       now: now, force: false, retryIncomplete: true), .refresh)
-            let failed = now.addingTimeInterval(-30)
+                                     now: now, request: .retryIncomplete, publication: Self.stubRelease(2)))
+            XCTAssertEqual(target.mode(lastSync: nil, attempted: now, now: now,
+                                       request: .retryIncomplete), .refresh)
+            let failed = now
             let saved = now.addingTimeInterval(-600)
             XCTAssertEqual(target.mode(lastSync: saved, signedVersion: 2, attempted: failed,
-                                       now: now, force: false, publication: Self.stubRelease(2), retryIncomplete: true),
+                                       now: now, request: .retryIncomplete, publication: Self.stubRelease(2)),
                            CatalogSyncMode(allowOrigin: false, signedVersion: 2, originThrough: nil))
             XCTAssertNil(target.mode(lastSync: saved, signedVersion: 2, attempted: failed,
-                                     now: now, force: false, publication: Self.stubRelease(1), retryIncomplete: true))
+                                     now: now, request: .retryIncomplete, publication: Self.stubRelease(1)))
         }
+    }
+
+    @MainActor
+    func testAutomaticBatchDoesNotInheritConcurrentSetupRetry() async throws {
+        let setup = CatalogSetup { _ in }
+        setup.restore(saved: true, hasCoverPacks: true)
+        let automatic = Fixture([:])
+        let repair = Fixture([:])
+        let now = Date(timeIntervalSince1970: 100)
+        var missing = true
+        let task = try XCTUnwrap(setup.download(manual: true, covers: {}, metadata: {
+            let background = automatic.batch()
+            let retry = repair.batch(.retryIncomplete)
+            async let backgroundRelease = background.publishedRelease()
+            async let retryRelease = retry.publishedRelease()
+            let (first, second) = await (backgroundRelease, retryRelease)
+            XCTAssertTrue(setup.retrying)
+            for target in [CatalogSyncTarget.overseas, .stats] {
+                XCTAssertNil(target.mode(lastSync: nil, attempted: now, now: now,
+                                         request: background.request, publication: first))
+                XCTAssertEqual(target.mode(lastSync: nil, attempted: now, now: now,
+                                           request: retry.request, publication: second), .refresh)
+            }
+            missing = false
+        }, missingMetadata: { missing }))
+        try await task.value
+        let backgroundRequests = await automatic.requests
+        let retryRequests = await repair.requests
+        XCTAssertEqual(backgroundRequests, [.automatic])
+        XCTAssertEqual(retryRequests, [.retryIncomplete])
     }
 
     func testSilentCatalogActivityReservesWorkUntilFinished() {
@@ -347,15 +372,16 @@ final class CatalogSyncTests: XCTestCase {
         let recovered = try await batch.songs(replacing: old.value)
         XCTAssertNil(recovered.value.first { $0.numericId == 10009 }?.alias?.first)
 
-        func mode(_ replay: Bool, attempted: Date? = nil, origin: Int64? = nil, force: Bool = false,
+        func mode(_ replay: Bool, attempted: Date? = nil, origin: Int64? = nil, request: CatalogRequest = .automatic,
                   published: Int64 = 1) -> CatalogSyncMode? {
             CatalogSyncTarget.aliases.mode(lastSync: now, signedVersion: 1, originVersion: origin, attempted: attempted,
-                                           now: now, force: force, publication: Self.stubRelease(published), reapplyAliases: replay)
+                                           now: now, request: request, publication: Self.stubRelease(published), reapplyAliases: replay)
         }
         XCTAssertNil(mode(false))
         XCTAssertNil(mode(true, attempted: now))
         XCTAssertNil(mode(true, origin: 1))
-        XCTAssertNil(mode(true, force: true))
+        XCTAssertEqual(mode(true, request: .manual), mode(true))
+        XCTAssertNil(mode(true, request: .retryIncomplete, published: 0))
         XCTAssertNil(mode(true, published: 0))
         let replay = try XCTUnwrap(mode(true))
         XCTAssertFalse(replay.allowOrigin)
@@ -367,6 +393,47 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertTrue(origins.isEmpty)
     }
 
+    func testManualSongRecoveryReusesValidatedOriginAliasesAndProtectsTheirReceipt() async throws {
+        let seed = try await Fixture(["songs": Self.songs]).batch().songs(replacing: []).value
+        let names = #"{"aliases":[{"song_id":8,"aliases":["Old"]},{"song_id":9,"aliases":["Added"]}]}"#
+        let first = Fixture([:], direct: ["aliases": names], offline: true).batch()
+        do {
+            _ = try await first.songs(replacing: seed)
+            XCTFail("Expected song download to fail")
+        } catch { }
+        let initial = try await first.aliases(for: seed)
+        XCTAssertEqual(initial.source, .origin(observedVersion: 0))
+        let newer = Self.songs.replacingOccurrences(of: #""songs":["#, with: #""songs":["# + Self.addedSong + ",")
+        let now = Date(timeIntervalSince1970: 100)
+        for request in [CatalogRequest.retryIncomplete, .manual] {
+            let fixture = Fixture(["songs": newer, "aliases": Self.aliases], direct: ["aliases": names],
+                                  firstVersion: 200, verifiedAt: ["aliases": 100])
+            let batch = fixture.batch(request)
+            let publication = request == .manual ? nil : await batch.publishedRelease()
+            XCTAssertNil(CatalogSyncTarget.aliases.mode(lastSync: now, originVersion: 0,
+                attempted: nil, now: now, request: batch.request, publication: publication))
+            let songMode = try XCTUnwrap(CatalogSyncTarget.songs.mode(lastSync: nil, attempted: now, now: now,
+                request: batch.request, publication: publication))
+            let recovered = try await batch.songs(replacing: initial.value, mode: songMode)
+            let mode = try XCTUnwrap(CatalogSyncTarget.aliases.mode(lastSync: now, originVersion: 0,
+                attempted: nil, now: now, request: batch.request, publication: publication, reapplyAliases: true))
+            XCTAssertEqual(mode.originThrough, 100)
+            let replay = try await batch.aliases(for: recovered.value, mode: mode, replay: initial.response)
+            XCTAssertNil(replay.source, "Replaying a local response must not advance its origin receipt")
+            XCTAssertEqual(replay.value.first { $0.numericId == 10009 }?.alias, ["Added"])
+            let before = await fixture.origins
+            XCTAssertTrue(before.isEmpty)
+            // After a restart the response is gone. Stale signed aliases must still be rejected.
+            let fallback = try await batch.aliases(for: recovered.value, mode: mode)
+            XCTAssertEqual(fallback.source, .origin(observedVersion: 200))
+            XCTAssertEqual(fallback.value.first { $0.numericId == 10009 }?.alias, ["Added"])
+            let origins = await fixture.origins
+            let reads = await fixture.reads
+            XCTAssertEqual(origins, ["aliases"])
+            XCTAssertEqual(reads, ["200/songs"])
+        }
+    }
+
     func testAutomaticProbeUsesOnlyNewerSignedDataAndSharesPin() async throws {
         let now = Date(timeIntervalSince1970: 2_000_000)
         let fixture = Fixture(["songs": Self.songs], direct: ["stats": Self.stats], firstVersion: 42)
@@ -376,7 +443,7 @@ final class CatalogSyncTests: XCTestCase {
         for target in [CatalogSyncTarget.songs, .aliases, .plate, .overseas, .stats] {
             func check(_ signed: Int64, _ lastSync: Date?) -> CatalogSyncMode? {
                 target.mode(lastSync: lastSync, signedVersion: signed, attempted: nil, now: now,
-                            force: false, publication: publication)
+                            publication: publication)
             }
             XCTAssertEqual(check(41, now)?.allowOrigin, false)
             XCTAssertNil(check(42, now))
@@ -385,7 +452,7 @@ final class CatalogSyncTests: XCTestCase {
             XCTAssertEqual(check(42, nil)?.allowOrigin, true)
         }
         let mode = try XCTUnwrap(CatalogSyncTarget.songs.mode(lastSync: now, signedVersion: 41,
-            attempted: nil, now: now, force: false, publication: publication))
+            attempted: nil, now: now, publication: publication))
         let result = try await batch.songs(replacing: [], mode: mode)
         XCTAssertEqual(result.version, 42)
         do {
@@ -394,7 +461,7 @@ final class CatalogSyncTests: XCTestCase {
         } catch { }
         let requests = await fixture.requests
         let origins = await fixture.origins
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
         XCTAssertTrue(origins.isEmpty)
     }
 
@@ -403,44 +470,66 @@ final class CatalogSyncTests: XCTestCase {
         for target in [CatalogSyncTarget.songs, .aliases, .plate, .overseas, .stats] {
             let auto: TimeInterval = target == .stats ? 432_000 : 604_800
             let manual: TimeInterval = target == .stats ? 300 : 600
-            func due(_ age: TimeInterval?, attempt: TimeInterval? = nil, force: Bool = false, backfill: Bool = false) -> Bool {
+            func due(_ age: TimeInterval?, attempt: TimeInterval? = nil, request: CatalogRequest = .automatic, backfill: Bool = false) -> Bool {
                 target.mode(lastSync: age.map { now.addingTimeInterval(-$0) }, signedVersion: 1,
                             attempted: attempt.map { now.addingTimeInterval(-$0) },
-                            now: now, force: force, backfill: backfill) != nil
+                            now: now, request: request, backfill: backfill) != nil
             }
-            XCTAssertEqual(target.mode(lastSync: nil, attempted: nil, now: now, force: false), .refresh)
-            XCTAssertEqual(target.mode(lastSync: now, attempted: nil, now: now, force: false), .signedOnly)
-            XCTAssertNil(target.mode(lastSync: now, attempted: now, now: now, force: false))
-            XCTAssertNil(target.mode(lastSync: now, attempted: nil, now: now, force: true))
-            XCTAssertNil(target.mode(lastSync: now, originVersion: 0, attempted: nil, now: now, force: false))
+            XCTAssertEqual(target.mode(lastSync: nil, attempted: nil, now: now), .refresh)
+            XCTAssertEqual(target.mode(lastSync: now, attempted: nil, now: now), .signedOnly)
+            XCTAssertNil(target.mode(lastSync: now, attempted: now, now: now))
+            XCTAssertNil(target.mode(lastSync: now, attempted: nil, now: now, request: .manual))
+            XCTAssertNil(target.mode(lastSync: now, originVersion: 0, attempted: nil, now: now))
             XCTAssertTrue(due(nil))
             XCTAssertFalse(due(nil, attempt: manual - 1))
             XCTAssertTrue(due(nil, attempt: manual))
-            XCTAssertFalse(due(nil, attempt: 1, force: true))
-            XCTAssertFalse(due(nil, attempt: 29, force: true))
-            XCTAssertTrue(due(nil, attempt: 30, force: true))
+            XCTAssertTrue(due(nil, attempt: 0, request: .manual))
+            XCTAssertTrue(due(1, attempt: 0, request: .manual))
+            XCTAssertFalse(due(1, attempt: 0))
             XCTAssertFalse(due(auto - 1))
             XCTAssertTrue(due(auto))
-            XCTAssertFalse(due(manual - 1, force: true))
-            XCTAssertTrue(due(manual, force: true))
+            XCTAssertFalse(due(manual - 1, request: .manual))
+            XCTAssertTrue(due(manual, request: .manual))
             XCTAssertTrue(due(manual, backfill: true))
             XCTAssertTrue(due(-1, attempt: -1))
         }
     }
 
-    func testFailedAttemptsThrottleManualAndUnknownSongRetries() {
+    func testManualFailureRetryPreservesOriginFloorAndRecoversWithoutWaiting() async throws {
+        let saved = Date(timeIntervalSince1970: 1_000)
+        let now = saved.addingTimeInterval(1)
+        let stale = Self.stubRelease(1_005, verifiedAt: ["songs": 999])
+        let target = CatalogSyncTarget.songs
+        for request in [CatalogRequest.manual, .retryIncomplete] {
+            let mode = try XCTUnwrap(target.mode(
+                lastSync: saved, originVersion: 900, attempted: now, now: now, request: request,
+                publication: stale
+            ))
+            XCTAssertEqual(mode.originThrough, 1_000)
+            XCTAssertFalse(mode.accepts(stale, for: .songs))
+            let fixture = Fixture(["songs": "invalid"], direct: ["songs": Self.songs],
+                                  firstVersion: 1_005, verifiedAt: ["songs": 999])
+            let retry = try await fixture.batch(request).songs(replacing: [], mode: mode)
+            XCTAssertEqual(retry.source, .origin(observedVersion: 1_005))
+            let reads = await fixture.reads
+            let origins = await fixture.origins
+            XCTAssertTrue(reads.isEmpty)
+            XCTAssertEqual(origins, ["songs"])
+        }
+        XCTAssertNil(target.mode(lastSync: saved, originVersion: 900, attempted: now, now: now,
+                                 publication: stale))
+    }
+
+    func testUnknownSongRetriesRemainAutomatic() {
         let now = Date(timeIntervalSince1970: 100_000)
         let failed = now.addingTimeInterval(-1)
-        XCTAssertEqual(CatalogSyncTarget.retrySeconds(attempted: failed, lastSync: nil, now: now), 29)
-        XCTAssertEqual(CatalogSyncTarget.retrySeconds(attempted: failed, lastSync: failed, now: now), 0)
-        XCTAssertEqual(CatalogSyncTarget.retrySeconds(attempted: now.addingTimeInterval(-30), lastSync: nil, now: now), 0)
         XCTAssertFalse(CatalogSyncTarget.unknownSongDue(attempted: now.addingTimeInterval(-43_199), now: now))
         XCTAssertTrue(CatalogSyncTarget.unknownSongDue(attempted: now.addingTimeInterval(-43_200), now: now))
-        XCTAssertNil(CatalogSyncTarget.songs.mode(lastSync: nil, attempted: failed, now: now, force: true, unknownSong: true))
+        XCTAssertNil(CatalogSyncTarget.songs.mode(lastSync: nil, attempted: failed, now: now, request: .unknownSong))
         XCTAssertNil(CatalogSyncTarget.songs.mode(lastSync: nil, attempted: now.addingTimeInterval(-30),
-                                                    now: now, force: true, unknownSong: true))
+                                                    now: now, request: .unknownSong))
         let unknown = CatalogSyncTarget.songs.mode(lastSync: now, signedVersion: 3, attempted: nil,
-                                                   now: now, force: true, unknownSong: true)
+                                                   now: now, request: .unknownSong)
         XCTAssertEqual(unknown?.allowOrigin, true)
         XCTAssertEqual(unknown?.accepts(Self.stubRelease(2), for: .songs), false)
         XCTAssertEqual(unknown?.accepts(Self.stubRelease(3), for: .songs), true)
@@ -456,9 +545,9 @@ final class CatalogSyncTests: XCTestCase {
         let saved = Date(timeIntervalSince1970: 100)
         let now = saved.addingTimeInterval(600)
         let mode = try XCTUnwrap(CatalogSyncTarget.songs.mode(lastSync: saved, originVersion: 1, attempted: nil,
-                                                             now: now, force: false))
+                                                             now: now))
         let statsMode = try XCTUnwrap(CatalogSyncTarget.stats.mode(lastSync: saved, originVersion: 1, attempted: nil,
-                                                                  now: now, force: false))
+                                                                  now: now))
         XCTAssertFalse(mode.allowOrigin)
         XCTAssertFalse(mode.accepts(Self.stubRelease(100, verifiedAt: ["songs": 101]), for: .songs))
         XCTAssertFalse(mode.accepts(Self.stubRelease(101), for: .songs))
@@ -482,19 +571,19 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertEqual(accepted.source, .signed(101))
 
         // No manifest was available during the direct fetch, or its clock ran ahead.
-        let unobserved = CatalogSyncTarget.stats.mode(lastSync: saved, originVersion: 0, attempted: nil, now: now, force: false)
+        let unobserved = CatalogSyncTarget.stats.mode(lastSync: saved, originVersion: 0, attempted: nil, now: now)
         XCTAssertEqual(unobserved?.accepts(Self.stubRelease(99, verifiedAt: ["stats": 99]), for: .stats), false)
-        let ahead = CatalogSyncTarget.songs.mode(lastSync: saved, originVersion: 120, attempted: nil, now: now, force: true)
+        let ahead = CatalogSyncTarget.songs.mode(lastSync: saved, originVersion: 120, attempted: nil, now: now, request: .manual)
         XCTAssertEqual(ahead?.accepts(Self.stubRelease(120, verifiedAt: ["songs": 120]), for: .songs), false)
         XCTAssertEqual(ahead?.accepts(Self.stubRelease(121, verifiedAt: ["songs": 121]), for: .songs), true)
-        let legacy = CatalogSyncTarget.songs.mode(lastSync: now, attempted: nil, now: now, force: false)
+        let legacy = CatalogSyncTarget.songs.mode(lastSync: now, attempted: nil, now: now)
         XCTAssertEqual(legacy?.accepts(Self.stubRelease(1), for: .songs), true)
 
         // A forced retry may use the origin, but must carry forward the signed floor.
         let manual = try XCTUnwrap(CatalogSyncTarget.songs.mode(lastSync: saved, signedVersion: 120, attempted: nil,
-                                                               now: now, force: true))
+                                                               now: now, request: .manual))
         let older = Fixture(data, direct: data, firstVersion: 119)
-        let retried = try await older.batch(force: true).songs(replacing: cn.value, mode: manual)
+        let retried = try await older.batch(.manual).songs(replacing: cn.value, mode: manual)
         XCTAssertEqual(retried.source, .origin(observedVersion: 120))
         let skipped = await older.reads
         XCTAssertTrue(skipped.isEmpty)
@@ -510,9 +599,9 @@ final class CatalogSyncTests: XCTestCase {
         let saved = Date(timeIntervalSince1970: 100)
         let now = saved.addingTimeInterval(6_000)
         XCTAssertNil(CatalogSyncTarget.songs.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                                                 now: now, force: false, publication: publication))
+                                                 now: now, publication: publication))
         XCTAssertEqual(CatalogSyncTarget.stats.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                                                   now: now, force: false, publication: publication), protectedMode)
+                                                   now: now, publication: publication), protectedMode)
         let initial = try await Fixture(data).batch().songs(replacing: []).value
         do {
             _ = try await batch.songs(replacing: initial, mode: protectedMode)
@@ -561,44 +650,44 @@ final class CatalogSyncTests: XCTestCase {
             let publication = await batch.publishedRelease()
             for target in [CatalogSyncTarget.aliases, .plate] {
                 XCTAssertNil(target.mode(lastSync: saved, originVersion: 0, attempted: nil, now: now,
-                                         force: false, publication: publication))
+                                         publication: publication))
                 XCTAssertEqual(target.mode(lastSync: nil, originVersion: 0, attempted: nil, now: now,
-                                           force: false, publication: publication)?.allowOrigin, true)
+                                           publication: publication)?.allowOrigin, true)
                 XCTAssertEqual(target.mode(lastSync: saved, attempted: nil, now: now,
-                                           force: false, publication: publication), .signedOnly)
+                                           publication: publication), .signedOnly)
                 XCTAssertEqual(target.mode(lastSync: saved, originVersion: 0, attempted: nil, now: now,
-                                           force: true, publication: publication)?.allowOrigin, true)
+                                           request: .manual, publication: publication)?.allowOrigin, true)
             }
             XCTAssertNil(CatalogSyncTarget.aliases.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                now: now, force: false, publication: publication, reapplyAliases: true))
+                now: now, publication: publication, reapplyAliases: true))
             let reads = await fixture.reads
             let origins = await fixture.origins
             XCTAssertTrue(reads.isEmpty && origins.isEmpty)
             let due = try XCTUnwrap(CatalogSyncTarget.plate.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                now: saved.addingTimeInterval(7 * 86_400), force: false, publication: publication))
+                now: saved.addingTimeInterval(7 * 86_400), publication: publication))
             XCTAssertTrue(due.allowOrigin)
             let renewed = try await batch.plates(replacing: 1, mode: due)
             XCTAssertEqual(renewed.source, .origin(observedVersion: max(100, version)))
             let requests = await fixture.requests
-            XCTAssertEqual(requests, [false])
+            XCTAssertEqual(requests, [.automatic])
         }
 
         let fresh = Fixture(data, firstVersion: 201, verifiedAt: ["aliases": 101, "plate": 100])
         let batch = fresh.batch()
         let publication = await batch.publishedRelease()
         XCTAssertNil(CatalogSyncTarget.plate.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                                                 now: now, force: false, publication: publication))
+                                                 now: now, publication: publication))
         XCTAssertNil(CatalogSyncTarget.aliases.mode(lastSync: saved, originVersion: 0, attempted: now,
-                                                   now: now, force: false, publication: publication))
+                                                   now: now, publication: publication))
         let mode = try XCTUnwrap(CatalogSyncTarget.aliases.mode(lastSync: saved, originVersion: 0, attempted: nil,
-                                                              now: now, force: false, publication: publication))
+                                                              now: now, publication: publication))
         XCTAssertFalse(mode.allowOrigin)
         let recovered = try await batch.aliases(for: names.value, mode: mode)
         XCTAssertEqual(recovered.source, .signed(201))
         let reads = await fresh.reads
         let requests = await fresh.requests
         XCTAssertEqual(reads, ["201/aliases"])
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
     }
 
     func testBothOverseasSourcesMustBeVerifiedAfterTheOriginFetch() async throws {
@@ -611,7 +700,7 @@ final class CatalogSyncTests: XCTestCase {
             let batch = fixture.batch()
             let publication = await batch.publishedRelease()
             XCTAssertNil(CatalogSyncTarget.overseas.mode(lastSync: Date(timeIntervalSince1970: 100), originVersion: 0,
-                attempted: nil, now: Date(timeIntervalSince1970: 6_100), force: false, publication: publication))
+                attempted: nil, now: Date(timeIntervalSince1970: 6_100), publication: publication))
             do {
                 _ = try await batch.overseas(replacing: nil, previousMap: nil, mode: protectedMode)
                 XCTFail("One verified half is insufficient")
@@ -624,11 +713,11 @@ final class CatalogSyncTests: XCTestCase {
         let batch = fresh.batch()
         let publication = await batch.publishedRelease()
         let scheduled = try XCTUnwrap(CatalogSyncTarget.overseas.mode(lastSync: Date(timeIntervalSince1970: 100),
-            originVersion: 0, attempted: nil, now: Date(timeIntervalSince1970: 6_100), force: false, publication: publication))
+            originVersion: 0, attempted: nil, now: Date(timeIntervalSince1970: 6_100), publication: publication))
         XCTAssertEqual(scheduled, protectedMode)
         let pair = try await batch.overseas(replacing: nil, previousMap: nil, mode: scheduled)
         let requests = await fresh.requests
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
         XCTAssertEqual(pair.source, .signed(200))
     }
 
@@ -661,7 +750,7 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertNil(error)
         XCTAssertEqual(projection, 7)
         let requests = await fixture.requests
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
     }
 
     func testFirstProjectionRequiresSuccessfulOverseasAndNoUsableCurrentSongs() async throws {
@@ -716,21 +805,23 @@ final class CatalogSyncTests: XCTestCase {
         let newer = Self.songs.replacingOccurrences(of: #""songs":["#, with: #""songs":["# + Self.addedSong + ",")
         let initial = try await Fixture(["songs": Self.songs]).batch().songs(replacing: []).value
         let stale = Fixture(["songs": Self.songs], direct: ["songs": newer])
-        let result = try await stale.batch(force: true).songs(replacing: initial, unknownSongIDs: [10009])
+        let result = try await stale.batch(.unknownSong).songs(replacing: initial, unknownSongIDs: [10009])
+        let requests = await stale.requests
+        XCTAssertEqual(requests, [.unknownSong])
         XCTAssertEqual(result.source, .origin(observedVersion: 1))
         XCTAssertEqual(Set(result.value.map(\.numericId)), [10008, 10009])
         let origins = await stale.origins
         XCTAssertEqual(origins, ["songs"])
 
         let current = Fixture(["songs": newer])
-        let signed = try await current.batch(force: true).songs(replacing: initial, unknownSongIDs: [10009])
+        let signed = try await current.batch(.unknownSong).songs(replacing: initial, unknownSongIDs: [10009])
         XCTAssertEqual(signed.source, .signed(1))
         let unnecessary = await current.origins
         XCTAssertTrue(unnecessary.isEmpty)
 
         let unresolved = Fixture(["songs": Self.songs], direct: ["songs": Self.songs])
         do {
-            _ = try await unresolved.batch(force: true).songs(replacing: initial, unknownSongIDs: [10009])
+            _ = try await unresolved.batch(.unknownSong).songs(replacing: initial, unknownSongIDs: [10009])
             XCTFail("An unchanged catalog cannot complete an unknown-song refresh")
         } catch { }
         let attempts = await unresolved.origins
@@ -837,14 +928,15 @@ final class CatalogSyncTests: XCTestCase {
     func testConcurrentBatchPinsOneReleaseAndUsesOnlyRequestedDatasets() async throws {
         let fixture = Fixture(["songs": Self.songs, "aliases": Self.aliases, "plate": Self.plates,
                                "stats": Self.stats, "zetaraku": Self.overseas, "dxrating": Self.mapping])
-        let batch = fixture.batch(force: true)
+        let batch = fixture.batch(.manual)
         async let songs = batch.songs(replacing: [])
         async let stats = batch.stats(replacing: 0)
         async let pair = batch.overseas(replacing: nil, previousMap: nil)
         let (cn, fit, overseas) = try await (songs, stats, pair)
         let aliases = try await batch.aliases(for: cn.value)
         let plate = try await batch.plates(replacing: 0)
-        XCTAssertEqual([cn.version, fit.version, overseas.version, aliases.version, plate.version], [1, 1, 1, 1, 1])
+        XCTAssertEqual([cn.version, fit.version, overseas.version, plate.version], [1, 1, 1, 1])
+        XCTAssertEqual(aliases.source, .signed(1))
         XCTAssertEqual(cn.value.first?.numericId, 10008)
         XCTAssertEqual(aliases.value.first?.alias, ["Name"])
         XCTAssertEqual(plate.value.groups.count, 1)
@@ -855,7 +947,7 @@ final class CatalogSyncTests: XCTestCase {
         let requests = await fixture.requests
         let reads = await fixture.reads
         let origins = await fixture.origins
-        XCTAssertEqual(requests, [true])
+        XCTAssertEqual(requests, [.manual])
         XCTAssertEqual(reads.sorted(), ["1/aliases", "1/dxrating", "1/plate", "1/songs", "1/stats", "1/zetaraku"])
         XCTAssertTrue(origins.isEmpty)
     }
@@ -869,7 +961,7 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertEqual(stats.source, .origin(observedVersion: 0))
         let requests = await fixture.requests
         let reads = await fixture.reads
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
         XCTAssertTrue(reads.isEmpty)
     }
 
@@ -880,14 +972,14 @@ final class CatalogSyncTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 2_000_000)
         XCTAssertNil(publication)
         XCTAssertNil(CatalogSyncTarget.stats.mode(lastSync: now, signedVersion: 1, attempted: nil,
-                                                  now: now, force: false, publication: publication))
+                                                  now: now, publication: publication))
         do {
             _ = try await batch.stats(replacing: 1, mode: .signedOnly)
             XCTFail("A signed-only retry must not return direct data")
         } catch { }
         let requests = await fixture.requests
         let origins = await fixture.origins
-        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(requests, [.automatic])
         XCTAssertTrue(origins.isEmpty)
     }
 
@@ -900,7 +992,7 @@ final class CatalogSyncTests: XCTestCase {
         let songs = try await batch.songs(replacing: initial)
         let aliases = try await batch.aliases(for: songs.value)
         XCTAssertNil(songs.version)
-        XCTAssertNil(aliases.version)
+        XCTAssertEqual(aliases.source, .origin(observedVersion: 1))
         XCTAssertEqual(aliases.value.first?.alias, ["Name"])
         do {
             _ = try await batch.stats(replacing: 100)
@@ -948,20 +1040,23 @@ final class CatalogSyncTests: XCTestCase {
     }
 
     func testCancellationDoesNotStartDirectFallback() async throws {
-        let batch = CatalogSync(release: { _ in throw CancellationError() }, direct: { _ in
-            XCTFail("Cancelled catalog request retried at origin")
-            return Data()
-        })
-        do {
-            _ = try await batch.stats(replacing: 0)
-            XCTFail("Cancelled request returned data")
-        } catch is CancellationError { }
+        let errors: [Error] = [CancellationError(), URLError(.cancelled)]
+        for error in errors {
+            let batch = CatalogSync(release: { _ in throw error }, direct: { _ in
+                XCTFail("Cancelled catalog request retried at origin")
+                return Data()
+            })
+            do {
+                _ = try await batch.stats(replacing: 0)
+                XCTFail("Cancelled request returned data")
+            } catch is CancellationError { }
+        }
     }
 
     @MainActor
     func testDeferredManualDownloadRebuildsOldOverseasMapOnceWithCompleteReceipts() async throws {
         let fixture = Fixture(["zetaraku": Self.overseas, "dxrating": Self.mapping])
-        let batch = fixture.batch(force: true)
+        let batch = fixture.batch(.retryIncomplete)
         let now = Date(timeIntervalSince1970: 1_000)
         let setup = CatalogSetup { _ in }
         setup.restore(saved: false, hasCoverPacks: true)
@@ -974,12 +1069,10 @@ final class CatalogSyncTests: XCTestCase {
                 XCTAssertTrue(setup.retrying)
                 let publication = await batch.publishedRelease()
                 let target = CatalogSyncTarget.overseas
-                XCTAssertNil(target.mode(lastSync: now, signedVersion: 1, attempted: now.addingTimeInterval(-29),
-                                         now: now, force: false, publication: publication,
-                                         retryIncomplete: setup.retrying, overseasMap: map))
+                XCTAssertEqual(target.mode(lastSync: now, signedVersion: 1, attempted: now, now: now,
+                                           request: batch.request, publication: publication, overseasMap: map)?.allowOrigin, false)
                 guard let mode = target.mode(lastSync: now, signedVersion: 1, attempted: nil, now: now,
-                                             force: false, publication: publication,
-                                             retryIncomplete: setup.retrying, overseasMap: map) else {
+                                             request: batch.request, publication: publication, overseasMap: map) else {
                     return XCTFail("Complete receipts must not skip the old index")
                 }
                 XCTAssertFalse(mode.allowOrigin)
@@ -1021,19 +1114,19 @@ final class CatalogSyncTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_000)
         let target = CatalogSyncTarget.overseas
         let replay = try XCTUnwrap(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
-                                               force: false, publication: Self.stubRelease(2), overseasMap: map))
+                                               publication: Self.stubRelease(2), overseasMap: map))
         XCTAssertFalse(replay.allowOrigin)
         XCTAssertFalse(replay.accepts(Self.stubRelease(1), for: .zetaraku))
         XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
-                                 force: false, publication: Self.stubRelease(1), overseasMap: map))
-        XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: now, now: now,
-                                 force: true, overseasMap: map))
+                                 publication: Self.stubRelease(1), overseasMap: map))
+        XCTAssertEqual(target.mode(lastSync: now, signedVersion: 2, attempted: now, now: now,
+                                   request: .manual, overseasMap: map)?.signedVersion, 2)
         XCTAssertEqual(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
-                                   force: true, overseasMap: map), replay)
+                                   request: .manual, overseasMap: map), replay)
         XCTAssertNil(target.mode(lastSync: now, originVersion: 1, attempted: nil, now: now,
-                                 force: true, overseasMap: map))
+                                 request: .manual, overseasMap: map))
         let protected = try XCTUnwrap(target.mode(lastSync: now.addingTimeInterval(-600), originVersion: 1,
-                                                  attempted: nil, now: now, force: false, overseasMap: map))
+                                                  attempted: nil, now: now, overseasMap: map))
         XCTAssertFalse(protected.allowOrigin)
         XCTAssertFalse(protected.accepts(Self.stubRelease(401, verifiedAt: ["zetaraku": 400, "dxrating": 400]), for: .zetaraku))
         XCTAssertTrue(protected.accepts(Self.stubRelease(401, verifiedAt: ["zetaraku": 401, "dxrating": 401]), for: .zetaraku))
@@ -1055,7 +1148,7 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertFalse(fresh.needsRefresh)
         XCTAssertEqual(fresh.idMap?.utageByTitle?.count, 0)
         XCTAssertNil(target.mode(lastSync: now, signedVersion: 2, attempted: nil, now: now,
-                                 force: false, publication: Self.stubRelease(2), overseasMap: fresh.idMap))
+                                 publication: Self.stubRelease(2), overseasMap: fresh.idMap))
     }
 
     func testOverseasSnapshotIsAtomicAndLegacyCacheStaysReadable() async throws {

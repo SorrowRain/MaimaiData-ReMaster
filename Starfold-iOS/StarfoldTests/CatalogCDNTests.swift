@@ -5,9 +5,14 @@ import XCTest
 
 final class CatalogCDNTests: XCTestCase {
     private static let bytes = Data("[1]".utf8)
-    private static let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    private static let digest = sha256(bytes)
+    private static let manifest = "https://edge.0xsr.dev/v1/catalog/manifest.json"
     private static let standard = "https://edge.0xsr.dev/v1/catalog/objects/"
     private static let assets = "https://assets.0xsr.dev/v1/catalog/objects/"
+
+    private static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
 
     private final class Fixture: @unchecked Sendable {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -23,6 +28,7 @@ final class CatalogCDNTests: XCTestCase {
 
         var requests: [(String, String?, Int)] { lock.withLock { calls } }
         var startupDelays: [Duration] { lock.withLock { waits } }
+        var now: Date { lock.withLock { time } }
 
         func failNext(_ errors: Error...) { lock.withLock { failures.append(contentsOf: errors) } }
 
@@ -63,10 +69,11 @@ final class CatalogCDNTests: XCTestCase {
         func signed(version: Int = 10, base: String? = nil, audience: String = "catalog", schema: Int = 1,
                     issued: String = "2030-01-01T00:00:00Z", expires: String = "2030-01-15T00:00:00Z",
                     bytes: Any = 3, keyId: String = "c1", verifiedAt: Any? = nil,
-                    datasets: [String: [String: Any]]? = nil, patches: Any? = nil) throws -> Data {
+                    datasets: [String: [String: Any]]? = nil, patches: Any? = nil,
+                    resources: [String: [String: Any]]? = nil) throws -> Data {
             let ref: [String: Any] = ["sha256": digest, "bytes": bytes, "ext": "json", "count": 1, "extra": true]
             var payload: [String: Any] = ["expiresAt": expires, "datasets": datasets ?? ["songs": ref, "future": ref],
-                                           "resources": ["jacket": ref]]
+                                           "resources": resources ?? ["jacket": ref]]
             payload["patches"] = patches
             payload["objectBase"] = base
             payload["verifiedAt"] = verifiedAt
@@ -102,9 +109,7 @@ final class CatalogCDNTests: XCTestCase {
             Data(#"{"schemaVersion":1,"ops":[\#(operations)]}"#.utf8)
         }
         var patch: Data { document(ops) }
-        func sha(_ data: Data) -> String {
-            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
+        func sha(_ data: Data) -> String { CatalogCDNTests.sha256(data) }
         func ref(_ data: Data) -> [String: Any] { ["sha256": sha(data), "bytes": data.count, "ext": "json"] }
         func hint(_ raw: Data) -> [String: Any] {
             ["schemaVersion": 1, "base": ref(base), "targetSha256": sha(target), "patch": ref(raw)]
@@ -511,12 +516,71 @@ final class CatalogCDNTests: XCTestCase {
         let fixture = Fixture()
         let client = fixture.client(offlineFor: 60)
         await rejects { try await client.release() }
-        await rejects { try await client.release(force: true) }
         XCTAssertEqual(fixture.requests.count, 5)
-        fixture.advance(15)
+        await rejects { try await client.release(force: true) }
         await rejects { try await client.release() }
         XCTAssertEqual(fixture.requests.count, 6)
+        fixture.advance(15)
+        await rejects { try await client.release() }
+        XCTAssertEqual(fixture.requests.count, 7)
         XCTAssertEqual(fixture.startupDelays, [.seconds(2), .seconds(4), .seconds(8), .seconds(16)])
+    }
+
+    func testManualRetryRecoversImmediatelyAfterOfflineManifestFailure() async throws {
+        let fixture = Fixture()
+        let client = fixture.client()
+        for _ in 0..<5 { fixture.failNext(URLError(.notConnectedToInternet)) }
+        await rejects { try await client.release() }
+        fixture.enqueue(.init(200, try fixture.signed()))
+        await rejects { try await client.release() }
+        XCTAssertEqual(fixture.requests.count, 5)
+
+        let recovered = try await client.release(force: true)
+        XCTAssertEqual(recovered.configVersion, 10)
+        _ = try await client.release(force: true)
+        _ = try await fixture.client().release(force: true)
+        XCTAssertEqual(fixture.requests.count, 6)
+    }
+
+    func testUnknownSongRevalidatesButHonorsManifestFailureBackoff() async throws {
+        let fixture = Fixture()
+        let client = fixture.client()
+        fixture.enqueue(.init(200, try fixture.signed(), etag: "\"v1\""))
+        _ = try await client.release()
+        fixture.advance(15)
+        fixture.enqueue(.init(503))
+        await rejects { try await client.release(request: .unknownSong) }
+        XCTAssertEqual(fixture.requests.count, 2)
+        XCTAssertEqual(fixture.requests.last?.1, "\"v1\"")
+        fixture.advance(14)
+        await rejects { try await client.release(request: .unknownSong) }
+        XCTAssertEqual(fixture.requests.count, 2)
+        fixture.advance(1)
+        fixture.enqueue(.init(200, try fixture.signed(version: 11)))
+        let recovered = try await client.release(request: .unknownSong)
+        XCTAssertEqual(recovered.configVersion, 11)
+        _ = try await client.release(request: .unknownSong)
+        XCTAssertEqual(fixture.requests.count, 3)
+    }
+
+    func testFailedRevalidationTakesPrecedenceOverRecentSuccessForManualRetry() async throws {
+        let fixture = Fixture()
+        let client = fixture.client()
+        fixture.enqueue(.init(200, try fixture.signed(), etag: "\"v1\""))
+        _ = try await client.release()
+        fixture.advance(15)
+        // A wall-clock correction during the failed request puts the old check inside the coalescing window.
+        fixture.enqueue(.init(503), elapsed: -5)
+        await rejects { try await client.release(force: true) }
+        let cached = try await client.release()
+        XCTAssertEqual(cached.configVersion, 10)
+        XCTAssertEqual(fixture.requests.count, 2)
+
+        fixture.enqueue(.init(200, try fixture.signed(version: 11)))
+        let recovered = try await client.release(force: true)
+        XCTAssertEqual(recovered.configVersion, 11)
+        XCTAssertEqual(fixture.requests.last?.1, "\"v1\"")
+        XCTAssertEqual(fixture.requests.count, 3)
     }
 
     func testEitherDiskBaselineSkipsStartupWait() async throws {
@@ -637,18 +701,34 @@ final class CatalogCDNTests: XCTestCase {
         }
     }
 
-    func testConcurrentRefreshFailureHasOneRetryWindow() async throws {
+    func testManualRefreshJoinsPendingRequestAndAutomaticRefreshBacksOff() async throws {
         let fixture = Fixture()
-        let client = fixture.client()
+        let started = expectation(description: "Manifest entered transport")
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        let client = fixture.client(beforeResponse: {
+            if fixture.requests.isEmpty {
+                started.fulfill()
+                var iterator = gate.makeAsyncIterator()
+                _ = await iterator.next()
+            }
+        })
         fixture.enqueue(.init(503))
+        let first = Task { try await client.release() }
+        await fulfillment(of: [started], timeout: 3)
+        // Admit the forced caller on the actor before the failed response can be published.
+        func join(_ owner: isolated CatalogCDN) async throws -> CatalogRelease {
+            signal.finish()
+            return try await owner.release(force: true)
+        }
+        await rejects { try await join(client) }
+        await rejects { try await first.value }
+        fixture.advance(14)
         await withTaskGroup(of: Bool.self) { group in
-            for n in 0..<24 {
-                group.addTask { (try? await client.release(force: n.isMultiple(of: 2))) == nil }
+            for _ in 0..<24 {
+                group.addTask { (try? await client.release()) == nil }
             }
             for await rejected in group { XCTAssertTrue(rejected) }
         }
-        fixture.advance(14)
-        await rejects { try await client.release(force: true) }
         XCTAssertEqual(fixture.requests.count, 1)
         fixture.advance(1)
         fixture.enqueue(.init(200, try fixture.signed()))
@@ -666,7 +746,7 @@ final class CatalogCDNTests: XCTestCase {
         XCTAssertEqual(release.configVersion, other.configVersion)
         XCTAssertEqual(release.datasets["future"]?.count, 1)
         XCTAssertEqual(fixture.requests.count, 1)
-        XCTAssertEqual(fixture.requests.first?.0, "https://edge.0xsr.dev/v1/catalog/manifest.json")
+        XCTAssertEqual(fixture.requests.first?.0, Self.manifest)
         fixture.advance(16)
         let restarted = fixture.client()
         _ = try await restarted.release()
@@ -694,6 +774,201 @@ final class CatalogCDNTests: XCTestCase {
         let pinned = try await restarted.dataset("songs", in: release)
         XCTAssertEqual(pinned, Self.bytes)
         XCTAssertEqual(fixture.requests.count, 4)
+    }
+
+    func testSignedBaseSwitchReusesOldObjectsAndNeverFallsBackAcrossHosts() async throws {
+        let fixture = Fixture()
+        let sample = PatchSample()
+        let first = fixture.client()
+        // A legacy envelope has no objectBase. Its downloaded bytes can still seed an assets patch.
+        fixture.enqueue(.init(200, try fixture.signed(datasets: ["songs": sample.ref(sample.base)]), etag: "\"v10\""))
+        let legacy = try await first.release()
+        fixture.enqueue(.init(200, sample.base))
+        let baseline = try await first.dataset("songs", in: legacy)
+        XCTAssertEqual(baseline, sample.base)
+
+        fixture.advance(16)
+        let client = fixture.client()
+        let cached = try await client.release()
+        XCTAssertEqual(cached.configVersion, 10)
+        let migrated = try fixture.signed(version: 11, base: Self.assets,
+            datasets: ["songs": sample.ref(sample.target), "aliases": sample.ref(Self.bytes)],
+            patches: ["songs": sample.hint(sample.patch)])
+        fixture.enqueue(.init(200, migrated, etag: "\"v11\""))
+        let direct = try await client.release(force: true)
+        fixture.enqueue(.init(503))
+        fixture.enqueue(.init(200, sample.target))
+        let full = try await client.dataset("songs", in: direct)
+        XCTAssertEqual(full, sample.target)
+
+        fixture.advance(16)
+        let restarted = fixture.client()
+        fixture.enqueue(.init(304))
+        let validated = try await restarted.release(force: true)
+        fixture.enqueue(.init(503))
+        await rejects { try await restarted.dataset("aliases", in: validated) }
+        XCTAssertEqual(fixture.requests.count, 7)
+
+        // Only a higher signed version can send uncached objects back through Edge.
+        fixture.advance(16)
+        fixture.enqueue(.init(200, try fixture.signed(version: 12, base: Self.standard), etag: "\"v12\""))
+        let edge = try await restarted.release(force: true)
+        fixture.enqueue(.init(200, Self.bytes))
+        let restored = try await restarted.dataset("songs", in: edge)
+        fixture.advance(16)
+        fixture.enqueue(.init(200, try fixture.signed(version: 13, base: Self.assets)))
+        let latest = try await restarted.release(force: true)
+        let reused = try await restarted.dataset("songs", in: latest)
+        XCTAssertEqual(reused, restored)
+        XCTAssertEqual(fixture.requests.map { $0.0 }, [
+            Self.manifest, Self.standard + sample.sha(sample.base) + ".json",
+            Self.manifest, Self.assets + sample.sha(sample.patch) + ".json", Self.assets + sample.sha(sample.target) + ".json",
+            Self.manifest, Self.assets + Self.digest + ".json", Self.manifest, Self.standard + Self.digest + ".json", Self.manifest
+        ])
+        XCTAssertEqual(fixture.requests.map { $0.1 }, [nil, nil, "\"v10\"", nil, nil, "\"v11\"", nil, "\"v11\"", nil, "\"v12\""])
+    }
+
+    func testUserCancellationDoesNotThrottleTheNextAutomaticCheck() async throws {
+        let fixture = Fixture()
+        let client = fixture.client()
+        fixture.failNext(URLError(.cancelled))
+        fixture.enqueue(.init(200, try fixture.signed()))
+        await rejects { try await client.release() }
+        let live = try await client.release()
+        XCTAssertEqual(live.configVersion, 10)
+        XCTAssertEqual(fixture.requests.count, 2)
+    }
+
+    func testAssetReleaseSurvives503WithoutRenewingManifestFreshness() async throws {
+        let fixture = Fixture()
+        fixture.enqueue(.init(200, try fixture.signed(base: Self.assets), etag: "\"v10\""))
+        let original = try await fixture.client().release()
+        let checkpoint = fixture.root.appending(path: "CatalogCDN/checkpoint.json")
+        let previous = try Data(contentsOf: checkpoint)
+
+        fixture.advance(3 * 3600)
+        let client = fixture.client()
+        fixture.enqueue(.init(503))
+        let fallback = try await client.assetRelease()
+        XCTAssertEqual(fallback.configVersion, original.configVersion)
+        XCTAssertEqual(fallback.expiresAt, original.expiresAt)
+        let shared = try await client.assetRelease()
+        XCTAssertEqual(shared.configVersion, original.configVersion)
+        XCTAssertEqual(fixture.requests.count, 2)
+        let jacket = try XCTUnwrap(fallback.resources["jacket"])
+        let expires = try XCTUnwrap(fallback.expiresAt)
+        fixture.enqueue(.init(200, Self.bytes))
+        let index = try await client.data(for: jacket, expires: expires)
+        XCTAssertEqual(index, Self.bytes)
+
+        fixture.enqueue(.init(503))
+        await rejects { try await client.release(force: true) }
+        XCTAssertEqual(try Data(contentsOf: checkpoint), previous)
+        fixture.advance(16)
+        fixture.enqueue(.init(304))
+        let revalidated = try await client.release()
+        XCTAssertEqual(revalidated.configVersion, original.configVersion)
+        XCTAssertEqual(fixture.requests.map { $0.0 }, [
+            Self.manifest, Self.manifest, Self.assets + Self.digest + ".json", Self.manifest, Self.manifest
+        ])
+        XCTAssertEqual(fixture.requests.map { $0.1 }, [nil, "\"v10\"", nil, "\"v10\"", "\"v10\""])
+    }
+
+    func testAssetReleaseRequiresLiveSignatureAndMatchingCheckpointAfter503() async throws {
+        let fixture = Fixture()
+        let expiry = "2030-01-01T03:00:04Z"
+        let good = try fixture.signed(base: Self.assets, expires: expiry)
+        fixture.enqueue(.init(200, good, etag: "\"v10\""))
+        _ = try await fixture.client().release()
+        fixture.advance(3 * 3600)
+        let checkpoint = fixture.root.appending(path: "CatalogCDN/checkpoint.json")
+        let record = try Data(contentsOf: checkpoint)
+        try FileManager.default.removeItem(at: checkpoint)
+        fixture.enqueue(.init(503))
+        await rejects { try await fixture.client().assetRelease() }
+        XCTAssertNil(fixture.requests.last?.1)
+
+        try record.write(to: checkpoint, options: .atomic)
+        let disk = fixture.root.appending(path: "CatalogCDN/manifest.json")
+        let invalid = try [
+            fixture.signed(version: 9), fixture.signed(), fixture.signed(version: 11),
+            fixture.signed(base: Self.assets, expires: expiry, keyId: "k1"), Data("corrupt".utf8)
+        ]
+        for value in invalid {
+            try value.write(to: disk, options: .atomic)
+            fixture.enqueue(.init(503))
+            await rejects { try await fixture.client().assetRelease() }
+            XCTAssertNil(fixture.requests.last?.1)
+        }
+
+        // The signature expires while the Worker request is outstanding.
+        try good.write(to: disk, options: .atomic)
+        fixture.enqueue(.init(503), elapsed: 4)
+        await rejects { try await fixture.client().assetRelease() }
+        XCTAssertEqual(fixture.requests.last?.1, "\"v10\"")
+        XCTAssertEqual(fixture.requests.count, invalid.count + 3)
+    }
+
+    func testCoverStoreUsesAssetsForIndexesPacksAndSinglesUntilManifestExpiry() async throws {
+        let fixture = Fixture()
+        func store() -> CatalogAssets {
+            let client = fixture.client()
+            return CatalogAssets(root: fixture.root, now: { fixture.now },
+                release: { try await client.release(force: $0) },
+                fetch: { try await client.data(for: $0, cache: $1, expires: $2) })
+        }
+        func ref(_ data: Data, _ ext: String) -> [String: Any] {
+            ["sha256": Self.sha256(data), "bytes": data.count, "ext": ext]
+        }
+        // The installer verifies the stored byte range in each pack.
+        let prefix = Data([0x50, 0x4B, 3, 4])
+        func index(_ kind: String, _ id: String, _ thumb: Data, _ original: Data) throws -> Data {
+            let row: [String: Any] = ["thumb": ref(thumb, "webp"), "original": ref(original, "png"), "offset": prefix.count]
+            return try JSONSerialization.data(withJSONObject: [
+                "schemaVersion": 1, "kind": kind, "pack": ref(prefix + thumb, "zip"), "items": [id: row]
+            ], options: .sortedKeys)
+        }
+        let thumb = Data("thumb".utf8), foreign = Data("foreign".utf8)
+        let original = Data("original".utf8), other = Data("other".utf8)
+        let jacket = try index("jacket", "8", thumb, original)
+        let overseas = try index("overseas", "JP.png", foreign, other)
+        let resources = ["jacket": ref(jacket, "json"), "overseas": ref(overseas, "json")]
+        let value = try fixture.signed(base: Self.assets, expires: "2030-01-01T00:00:20Z", resources: resources)
+        fixture.enqueue(.init(200, value, etag: "\"short\""))
+        for data in [jacket, thumb, prefix + thumb, overseas, prefix + foreign] { fixture.enqueue(.init(200, data)) }
+        let active = store()
+        let single = await active.image(kind: "jacket", id: "8", original: false)
+        XCTAssertEqual(single, thumb)
+        try await active.updateCovers()
+        let packed = await active.image(kind: "overseas", id: "JP.png", original: false)
+        XCTAssertEqual(packed, foreign)
+        fixture.enqueue(.init(503))
+        let failed = await active.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertNil(failed)
+        XCTAssertEqual(fixture.requests.count, 7)
+        fixture.enqueue(.init(200, original))
+        let recovered = await active.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertEqual(recovered, original)
+
+        fixture.advance(20)
+        let cold = store()
+        let cached = await cold.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
+        XCTAssertEqual(cached, original)
+        XCTAssertEqual(fixture.requests.count, 8)
+        fixture.enqueue(.init(304))
+        let expired = await cold.originalCover(jacketID: nil, overseasFilename: "JP.png", userInitiated: true)
+        XCTAssertNil(expired)
+        XCTAssertNil(fixture.requests.last?.1)
+        fixture.enqueue(.init(200, try fixture.signed(version: 11, base: Self.assets, resources: resources)))
+        fixture.enqueue(.init(200, other))
+        let refreshed = await cold.originalCover(jacketID: nil, overseasFilename: "JP.png", userInitiated: true)
+        XCTAssertEqual(refreshed, other)
+        func url(_ data: Data, _ ext: String) -> String { Self.assets + Self.sha256(data) + "." + ext }
+        XCTAssertEqual(fixture.requests.map { $0.0 }, [
+            Self.manifest, url(jacket, "json"), url(thumb, "webp"), url(prefix + thumb, "zip"),
+            url(overseas, "json"), url(prefix + foreign, "zip"), url(original, "png"), url(original, "png"),
+            Self.manifest, Self.manifest, url(other, "png")
+        ])
     }
 
     func testVerifiedAtPreservesUnixSecondsAcrossCacheAndRevalidation() async throws {
@@ -803,13 +1078,12 @@ final class CatalogCDNTests: XCTestCase {
         ]
         for body in invalid {
             fixture.enqueue(.init(200, body))
-            await rejects { try await client.release() }
             await rejects { try await client.release(force: true) }
-            fixture.advance(16)
+            await rejects { try await client.release() }
         }
         XCTAssertEqual(fixture.requests.count, invalid.count)
         fixture.enqueue(.init(200, try fixture.signed(base: Self.standard)))
-        _ = try await client.release()
+        _ = try await client.release(force: true)
     }
 
     func testDiskHashRepairBypassAndObjectBounds() async throws {
