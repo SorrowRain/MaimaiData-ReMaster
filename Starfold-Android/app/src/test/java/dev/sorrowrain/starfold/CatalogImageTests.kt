@@ -2,11 +2,13 @@ package dev.sorrowrain.starfold
 
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.Best50Renderer
 import dev.sorrowrain.starfold.services.CatalogAssetRetry
 import dev.sorrowrain.starfold.services.CatalogImageBudget
 import dev.sorrowrain.starfold.services.CatalogImageRequest
 import dev.sorrowrain.starfold.services.CatalogImageSource
 import dev.sorrowrain.starfold.services.CoverDisplayIdentity
+import dev.sorrowrain.starfold.services.CoverDisplayState
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LegacyImageLoaders
 import dev.sorrowrain.starfold.services.LegacyImagePlan
@@ -14,10 +16,12 @@ import dev.sorrowrain.starfold.services.OriginalCoverRequest
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
@@ -110,6 +114,15 @@ class CatalogImageTests {
     }
 
     @Test
+    fun transportCancellationStopsArtworkSelection() = runTest {
+        val result = runCatching {
+            CatalogImageSource.artwork(song("10008"), preferOverseas = { _, _, _ -> throw CancellationException() })
+        }
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertTrue(currentCoroutineContext().isActive)
+    }
+
+    @Test
     fun clearDiscardsLateLegacyResponseAndAllowsFreshRequests() {
         assertEquals(64L * 1_048_576, CoverImageManager.MAX_DISK_CACHE_BYTES)
         val loaders = LegacyImageLoaders<Long>()
@@ -153,6 +166,27 @@ class CatalogImageTests {
         assertEquals("image", offline)
         disk.clear()
         assertNull(plan.resolve<String>(11, read = { key, _ -> disk[key] }, download = { _, _ -> null }))
+    }
+
+    @Test
+    fun legacyCancellationStopsBeforeTheSecondOriginButOfflineFailureCanAdvance() = runTest {
+        val first = "https://one.example/8.png"
+        val second = "https://two.example/8.png"
+        val plan = LegacyImagePlan(jacket, listOf(first, second))
+        val requests = mutableListOf<String>()
+        suspend fun read(failure: IOException) = plan.resolve<String>(
+            1, read = { _, _ -> null }, download = { url, _ ->
+                requests += url
+                if (url == first) CoverImageManager.imageFailure(failure) else "image"
+            }
+        )
+        val result = runCatching { read(IOException("Canceled")) }
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertEquals(listOf(first), requests)
+        assertTrue(currentCoroutineContext().isActive)
+        requests.clear()
+        assertEquals("image", read(IOException("Offline")))
+        assertEquals(listOf(first, second), requests)
     }
 
     @Test
@@ -227,6 +261,62 @@ class CatalogImageTests {
         )
         assertEquals(listOf("thumb", "show thumb", "original"), events)
         assertEquals("original", result)
+    }
+
+    @Test
+    fun detailRefreshKeepsOriginalAndBackgroundUntilAReplacementIsReady() = runTest {
+        val identity = CoverDisplayIdentity(OriginalCoverRequest(song("10008")), MaimaiConstants.ServerRegion.CN, true)
+        val display = CoverDisplayState<String>()
+        val backgrounds = mutableListOf<String?>()
+        val update: (String) -> Unit = { backgrounds += it }
+        val sources = listOf(jacket, overseas)
+        assertEquals(CatalogImageSource.Quality.PREFER_ORIGINAL, display.select(identity, sources) { backgrounds += null })
+        display.show("thumb", false, update)
+        display.show("old", true, update)
+        val requests = mutableListOf<CatalogImageSource>()
+        for (response in listOf(null, "replacement")) {
+            val quality = display.select(identity, sources) { backgrounds += null }
+            assertEquals(CatalogImageSource.Quality.REFRESH_ORIGINAL, quality)
+            val next = CatalogImageSource.resolve(
+                sources, quality = quality,
+                preview = { error("A preview would overwrite the visible original") },
+                fetch = { source, full ->
+                    assertTrue(full)
+                    requests += source
+                    response
+                },
+                legacy = { error("Keep the visible cover") }
+            )
+            display.show(next, true, update)
+            display.show("late thumbnail", false, update)
+            assertEquals(response ?: "old", display.image)
+        }
+        assertEquals(listOf(jacket, jacket), requests)
+        assertEquals(listOf("thumb", "old", "replacement"), backgrounds)
+
+        val remapped = display.select(identity, listOf(overseas)) { backgrounds += null }
+        assertEquals(CatalogImageSource.Quality.PREFER_ORIGINAL, remapped)
+        assertNull(display.image)
+        assertEquals(listOf("thumb", "old", "replacement", null), backgrounds)
+        display.show("new thumb", false, update)
+        val retry = display.select(identity, listOf(overseas)) { error("Same artwork") }
+        assertEquals(CatalogImageSource.Quality.PREFER_ORIGINAL, retry)
+        assertEquals("new thumb", display.image)
+    }
+
+    @Test
+    fun detailPreviewIsNotReportedAsAnOriginalWhenUpgradeFails() = runTest {
+        val shown = mutableListOf<String>()
+        val result = CatalogImageSource.resolve(
+            listOf(jacket, overseas), quality = CatalogImageSource.Quality.PREFER_ORIGINAL, preview = { shown += it },
+            fetch = { source, full ->
+                assertEquals(jacket, source)
+                if (full) null else "thumb"
+            },
+            legacy = { error("A matching preview is already visible") }
+        )
+        assertNull(result)
+        assertEquals(listOf("thumb"), shown)
     }
 
     @Test
@@ -350,6 +440,48 @@ class CatalogImageTests {
             }
         )
         assertEquals("cached legacy artwork", queued)
+    }
+
+    @Test
+    fun cancelledTransportStopsOnlyThatCoverAndSkipsTheOriginQueue() = runTest {
+        val budget = CatalogImageBudget(TimeUnit.SECONDS.toNanos(30)) { 0L }
+        for (quality in listOf(CatalogImageSource.Quality.THUMBNAIL, CatalogImageSource.Quality.PREFER_ORIGINAL)) {
+            val cancelled = Best50Renderer.prefetchImage<String>(allowLegacyNetwork = false) {
+                budget.resolve(catalog = {
+                    CatalogImageSource.resolve<String>(listOf(jacket, overseas), quality, fetch = { source, full ->
+                        assertEquals(jacket, source)
+                        assertEquals(quality == CatalogImageSource.Quality.PREFER_ORIGINAL, full)
+                        throw CancellationException()
+                    }, legacy = { error("Unexpected origin request") })
+                }, fallback = { error("Cancellation is not a deadline") })
+            }
+            assertNull(cancelled.image)
+            assertFalse(cancelled.needsOrigin)
+            assertTrue(currentCoroutineContext().isActive)
+        }
+        val missing = Best50Renderer.prefetchImage<String>(allowLegacyNetwork = false) { null }
+        assertTrue(missing.needsOrigin)
+        val sibling = Best50Renderer.prefetchImage(allowLegacyNetwork = false) {
+            budget.resolve(catalog = { "another cover" }, fallback = { null })
+        }
+        assertEquals("another cover", sibling.image)
+        assertFalse(sibling.needsOrigin)
+    }
+
+    @Test
+    fun cancelledRenderStillStopsItsImageWorkers() = runTest {
+        for (throws in listOf(false, true)) {
+            val job = launch {
+                Best50Renderer.prefetchImage {
+                    currentCoroutineContext().cancel()
+                    if (throws) throw CancellationException()
+                    "late"
+                }
+                error("The cancelled render must stop")
+            }
+            job.join()
+            assertTrue(job.isCancelled)
+        }
     }
 
     @Test

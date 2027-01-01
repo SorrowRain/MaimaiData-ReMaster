@@ -15,28 +15,61 @@ struct CoverDisplayIdentity: Equatable {
     let original: Bool
 }
 
+/// Revisions trigger a fetch, but only a change of artwork can clear a visible cover.
+struct CoverDisplayState<Image> {
+    private(set) var identity: CoverDisplayIdentity?
+    private(set) var image: Image?
+    private var sources: [CatalogImageSource] = []
+    private var showingOriginal = false
+
+    mutating func select(_ identity: CoverDisplayIdentity, sources: [CatalogImageSource],
+                         clear: () -> Void) -> CatalogImageSource.Quality {
+        if self.identity != identity || self.sources != sources {
+            if image != nil { clear() }
+            self.identity = identity
+            self.sources = sources
+            image = nil
+            showingOriginal = false
+        }
+        if !identity.original { return .thumbnail }
+        return showingOriginal ? .refreshOriginal : .preferOriginal
+    }
+
+    mutating func show(_ value: Image?, original: Bool, updateBackground: (Image) -> Void) {
+        guard let value, original || !showingOriginal else { return }
+        image = value
+        showingOriginal = original
+        updateBackground(value)
+    }
+}
+
 /// All catalog attempts in an export share the same cutoff, including queued images.
 struct CatalogImageBudget: Sendable {
     let deadline: ContinuousClock.Instant
 
     func read<Value: Sendable>(_ operation: @escaping @Sendable () async -> Value?) async -> Value? {
-        guard !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-        return await withTaskGroup(of: Value?.self) { group in
-            defer { group.cancelAll() }
-            group.addTask { await operation() }
-            group.addTask {
-                try? await Task.sleep(until: deadline, clock: .continuous)
-                return nil
-            }
-            return await group.next() ?? nil
-        }
+        try? await resolve(catalog: operation, fallback: { nil })
     }
 
     func resolve<Value: Sendable>(
-        catalog: @escaping @Sendable () async -> Value?, fallback: () async -> Value?
-    ) async -> Value? {
-        if let image = await read(catalog), !Task.isCancelled { return image }
-        return Task.isCancelled ? nil : await fallback()
+        catalog: @escaping @Sendable () async throws -> Value?, fallback: () async throws -> Value?
+    ) async throws -> Value? {
+        try Task.checkCancellation()
+        if ContinuousClock.now < deadline {
+            // A deadline permits local reads. A cancelled transport must stop this image.
+            let image = try await withThrowingTaskGroup(of: Value?.self) { group in
+                defer { group.cancelAll() }
+                group.addTask { try await catalog() }
+                group.addTask {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    return nil
+                }
+                return try await group.next() ?? nil
+            }
+            try Task.checkCancellation()
+            if let image { return image }
+        }
+        return try await fallback()
     }
 }
 
@@ -74,9 +107,9 @@ struct CatalogImageSource: Hashable, Sendable {
 
     /// Use the same regional artwork for the list, exports and legacy URLs.
     /// Only the request copy changes. The song and its score identity stay intact.
-    static func artwork(for song: SongData, preferOverseas: (String, String) async -> Bool) async -> SongData {
+    static func artwork(for song: SongData, preferOverseas: (String, String) async throws -> Bool) async rethrows -> SongData {
         guard let id = song.domesticJacketId, let file = song.coverFileName,
-              await preferOverseas(file, String(id)) else { return song }
+              try await preferOverseas(file, String(id)) else { return song }
         var selected = song
         selected.preferRemoteCover = true
         return selected
@@ -91,64 +124,75 @@ struct CatalogImageSource: Hashable, Sendable {
     /// The index lookup and image can each share a transfer with a visible row.
     /// An export deadline must cancel the waiter without cancelling that transfer.
     private static func waitForImage<Value: Sendable>(
-        deadlineBound: Bool, read: @escaping @Sendable () async -> Value?
-    ) async -> Value? {
-        guard deadlineBound else { return await read() }
-        let (stream, continuation) = AsyncStream<Value>.makeStream()
+        deadlineBound: Bool, read: @escaping @Sendable () async throws -> Value?
+    ) async throws -> Value? {
+        try Task.checkCancellation()
+        guard deadlineBound else { return try await read() }
+        let (stream, continuation) = AsyncThrowingStream<Value, Error>.makeStream()
         let reader = Task {
-            defer { continuation.finish() }
-            guard !Task.isCancelled, let value = await read() else { return }
-            continuation.yield(value)
+            do {
+                try Task.checkCancellation()
+                if let value = try await read() { continuation.yield(value) }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
         }
         defer { reader.cancel() }
         var iterator = stream.makeAsyncIterator()
-        return await iterator.next()
+        return try await iterator.next()
     }
 
     static func requestedArtwork(
         for song: SongData, deadlineBound: Bool, retry: CatalogAssetRetry? = nil,
-        preferOverseas: @escaping @Sendable (String, String, CatalogAssetRetry?) async -> Bool = {
-            await CatalogAssets.shared.needsOverseasCover($0, jacketID: $1, retry: $2)
-        }
-    ) async -> SongData? {
+        preferOverseas: @escaping @Sendable (String, String, CatalogAssetRetry?) async throws -> Bool
+    ) async throws -> SongData? {
         guard song.domesticJacketId != nil, song.coverFileName != nil else { return song }
-        return await waitForImage(deadlineBound: deadlineBound) {
-            await artwork(for: song) { await preferOverseas($0, $1, retry) }
+        return try await waitForImage(deadlineBound: deadlineBound) {
+            try await artwork(for: song) { try await preferOverseas($0, $1, retry) }
         }
     }
 
-    func data(original: Bool, deadlineBound: Bool, mappedFrom: String?, retry: CatalogAssetRetry?, localOnly: Bool) async -> Data? {
-        await Self.waitForImage(deadlineBound: deadlineBound) {
-            await CatalogAssets.shared.image(kind: kind, id: id, original: original, mappedFrom: mappedFrom,
-                                             retry: retry, localOnly: localOnly)
+    func data(original: Bool, deadlineBound: Bool, mappedFrom: String?, retry: CatalogAssetRetry?,
+              localOnly: Bool) async throws -> Data? {
+        try await Self.waitForImage(deadlineBound: deadlineBound) {
+            try await CatalogAssets.shared.imageChecked(kind: kind, id: id, original: original, mappedFrom: mappedFrom,
+                                                        retry: retry, localOnly: localOnly)
         }
     }
 
     enum Quality: Sendable {
-        case thumbnail, preferOriginal
+        case thumbnail, preferOriginal, refreshOriginal
     }
 
     /// Prefer the chosen artwork's thumbnail over another region's original when offline.
+    /// With a preview callback the thumbnail is delivered there only. A nil result keeps it visible.
     static func resolve<Image>(
         _ sources: [Self], quality: Quality,
         preview: ((Image) async -> Void)? = nil,
-        fetch: (Self, Bool) async -> Image?,
+        fetch: (Self, Bool) async throws -> Image?,
         legacy: () async -> Image?
-    ) async -> Image? {
+    ) async rethrows -> Image? {
+        if quality == .refreshOriginal {
+            // An unrelated revision must not replace a visible original with a fallback.
+            guard !Task.isCancelled, let source = sources.first else { return nil }
+            let replacement = try await fetch(source, true)
+            return Task.isCancelled ? nil : replacement
+        }
         let original = quality == .preferOriginal
         for source in sources {
             guard !Task.isCancelled else { return nil }
             var thumbnail: Image?
             if original, let preview {
-                thumbnail = await fetch(source, false)
+                thumbnail = try await fetch(source, false)
                 guard !Task.isCancelled else { return nil }
                 if let thumbnail { await preview(thumbnail) }
             }
             guard !Task.isCancelled else { return nil }
-            let result = await fetch(source, original)
+            let result = try await fetch(source, original)
             guard !Task.isCancelled else { return nil }
-            if let image = result ?? thumbnail { return image }
-            if original, preview == nil, let fallback = await fetch(source, false) {
+            if result != nil || thumbnail != nil { return result }
+            if original, preview == nil, let fallback = try await fetch(source, false) {
                 return Task.isCancelled ? nil : fallback
             }
         }
@@ -189,7 +233,7 @@ struct LegacyImagePlan: Sendable {
 
     func resolve<Image>(
         storage: LegacyImageStorage, generation: UInt64,
-        decode: (Data) -> Image?, download: (URL) async -> Data?
+        decode: (Data) -> Image?, download: (URL) async throws -> Data?
     ) async -> Image? {
         func read(_ key: String) -> Image? {
             guard !Task.isCancelled, storage.generation == generation else { return nil }
@@ -210,9 +254,13 @@ struct LegacyImagePlan: Sendable {
         if let previousKey, let image = read(previousKey) { return image }
         for url in urls {
             guard !Task.isCancelled, storage.generation == generation else { return nil }
-            guard let data = await download(url), !Task.isCancelled, let image = decode(data) else { continue }
-            let file = storage.directory.appendingPathComponent(diskKey(for: url) + ".png")
-            return storage.store(data, at: file, generation: generation) ? image : nil
+            do {
+                guard let data = try await download(url), !Task.isCancelled, let image = decode(data) else { continue }
+                let file = storage.directory.appendingPathComponent(diskKey(for: url) + ".png")
+                return storage.store(data, at: file, generation: generation) ? image : nil
+            } catch {
+                if CatalogPolicy.isCancellation(error) { return nil }
+            }
         }
         return nil
     }
@@ -280,25 +328,36 @@ final class CoverImageCache: @unchecked Sendable {
     func loadCover(
         song: SongData, coalescing: Bool = true, maxPixelSize: Int? = nil,
         retry: CatalogAssetRetry? = nil, cdnBudget: CatalogImageBudget? = nil,
-        allowLegacyNetwork: Bool = true,
-        onArtwork: (@MainActor @Sendable ([CatalogImageSource]) -> Void)? = nil,
+        selectQuality: (@MainActor @Sendable ([CatalogImageSource]) -> CatalogImageSource.Quality)? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
     ) async -> UIImage? {
-        let readArtwork: @Sendable (Bool) async -> SongData? = { localOnly in
-            await CatalogImageSource.requestedArtwork(for: song, deadlineBound: !coalescing, retry: retry) {
-                await CatalogAssets.shared.needsOverseasCover($0, jacketID: $1, retry: $2, localOnly: localOnly)
+        try? await loadCoverChecked(song: song, coalescing: coalescing, maxPixelSize: maxPixelSize,
+                                    retry: retry, cdnBudget: cdnBudget, allowLegacyNetwork: true,
+                                    selectQuality: selectQuality, preview: preview)
+    }
+
+    /// The first B50 pass must distinguish a missing image from a cancelled request.
+    func loadCoverChecked(
+        song: SongData, coalescing: Bool, maxPixelSize: Int?,
+        retry: CatalogAssetRetry?, cdnBudget: CatalogImageBudget?, allowLegacyNetwork: Bool,
+        selectQuality: (@MainActor @Sendable ([CatalogImageSource]) -> CatalogImageSource.Quality)? = nil,
+        preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
+    ) async throws -> UIImage? {
+        let readArtwork: @Sendable (Bool) async throws -> SongData? = { localOnly in
+            try await CatalogImageSource.requestedArtwork(for: song, deadlineBound: !coalescing, retry: retry) {
+                try await CatalogAssets.shared.needsOverseasCoverChecked($0, jacketID: $1, retry: $2, localOnly: localOnly)
             }
         }
-        let selected: SongData? = if let cdnBudget, let routed = await cdnBudget.read({ await readArtwork(false) }) {
-            routed
+        let selected: SongData? = if let cdnBudget {
+            try await cdnBudget.resolve(catalog: { try await readArtwork(false) }, fallback: { try await readArtwork(true) })
         } else {
-            await readArtwork(cdnBudget != nil)
+            try await readArtwork(false)
         }
         guard !Task.isCancelled, let selected else { return nil }
         let sources = CatalogImageSource.covers(for: selected)
-        await onArtwork?(sources)
-        return await loadImage(
-            sources: sources, quality: maxPixelSize == nil ? .preferOriginal : .thumbnail,
+        let quality = await selectQuality?(sources) ?? (maxPixelSize == nil ? .preferOriginal : .thumbnail)
+        return try await loadImage(
+            sources: sources, quality: quality,
             coalescing: coalescing, maxPixelSize: maxPixelSize, retry: retry, cdnBudget: cdnBudget,
             allowLegacyNetwork: allowLegacyNetwork, preview: preview,
             legacyURLs: { selected.coverCandidateURLs }
@@ -322,7 +381,7 @@ final class CoverImageCache: @unchecked Sendable {
     func loadPlayerIcon(iconId: Int, coalescing: Bool = true, retry: CatalogAssetRetry? = nil,
                         cdnBudget: CatalogImageBudget? = nil) async -> UIImage? {
         guard iconId > 0 else { return nil }
-        return await loadImage(
+        return try? await loadImage(
             sources: [.init(kind: "icon", id: String(iconId))], quality: .thumbnail,
             coalescing: coalescing, retry: retry, cdnBudget: cdnBudget, legacyURLs: { Self.playerIconURLs(for: iconId) }
         )
@@ -331,7 +390,7 @@ final class CoverImageCache: @unchecked Sendable {
     func loadPlayerPlate(plateId: Int, coalescing: Bool = true, retry: CatalogAssetRetry? = nil,
                          cdnBudget: CatalogImageBudget? = nil) async -> UIImage? {
         guard plateId > 0 else { return nil }
-        return await loadImage(
+        return try? await loadImage(
             sources: [.init(kind: "plate", id: String(plateId))], quality: .thumbnail,
             coalescing: coalescing, retry: retry, cdnBudget: cdnBudget, legacyURLs: { Self.playerPlateURLs(for: plateId) }
         )
@@ -343,15 +402,15 @@ final class CoverImageCache: @unchecked Sendable {
         allowLegacyNetwork: Bool = true,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil,
         legacyURLs: () -> [URL]
-    ) async -> UIImage? {
+    ) async throws -> UIImage? {
         guard !Task.isCancelled, !sources.isEmpty else { return nil }
         let generation = legacy.generation
         let revision = await CatalogAssets.shared.revision()
-        let fetch: @Sendable (CatalogImageSource, Bool, Bool) async -> UIImage? = { [self] source, full, localOnly in
+        let fetch: @Sendable (CatalogImageSource, Bool, Bool) async throws -> UIImage? = { [self] source, full, localOnly in
             let mappedFrom = source.kind == "jacket" ? sources.first(where: { $0.kind == "overseas" })?.id : nil
             guard legacy.generation == generation,
-                  let data = await source.data(original: full, deadlineBound: !coalescing,
-                                               mappedFrom: mappedFrom, retry: retry, localOnly: localOnly)
+                  let data = try await source.data(original: full, deadlineBound: !coalescing,
+                                                   mappedFrom: mappedFrom, retry: retry, localOnly: localOnly)
             else { return nil }
             return await decodeCatalogImage(data, source: source, original: full,
                                             revision: revision, generation: generation)
@@ -367,16 +426,16 @@ final class CoverImageCache: @unchecked Sendable {
             )
         }
         if let cdnBudget {
-            return await cdnBudget.resolve(catalog: {
-                await CatalogImageSource.resolve(sources, quality: quality,
-                                                 fetch: { await fetch($0, $1, false) }, legacy: { nil })
+            return try await cdnBudget.resolve(catalog: {
+                try await CatalogImageSource.resolve(sources, quality: quality,
+                                                     fetch: { try await fetch($0, $1, false) }, legacy: { nil })
             }, fallback: {
-                await CatalogImageSource.resolve(sources, quality: quality,
-                                                 fetch: { await fetch($0, $1, true) }, legacy: fallback)
+                try await CatalogImageSource.resolve(sources, quality: quality,
+                                                     fetch: { try await fetch($0, $1, true) }, legacy: fallback)
             })
         }
-        return await CatalogImageSource.resolve(sources, quality: quality, preview: preview,
-                                                fetch: { await fetch($0, $1, false) }, legacy: fallback)
+        return try await CatalogImageSource.resolve(sources, quality: quality, preview: preview,
+                                                    fetch: { try await fetch($0, $1, false) }, legacy: fallback)
     }
 
     private func decodeCatalogImage(_ data: Data, source: CatalogImageSource, original: Bool,
@@ -403,7 +462,7 @@ final class CoverImageCache: @unchecked Sendable {
             guard let image = await plan.resolve(
                 storage: legacy, generation: generation,
                 decode: { Self.decodeImage($0, maxPixelSize: maxPixelSize) },
-                download: { allowNetwork ? await Self.downloadImageData(url: $0, session: session) : nil }
+                download: { allowNetwork ? try await Self.downloadImageData(url: $0, session: session) : nil }
             ) else { return nil }
             if maxPixelSize != nil { return image }
             return await image.byPreparingForDisplay() ?? image
@@ -439,20 +498,12 @@ final class CoverImageCache: @unchecked Sendable {
         return UIImage(cgImage: image)
     }
 
-    private static func downloadImageData(url: URL, session: URLSession) async -> Data? {
-        do {
-            var req = URLRequest(url: url)
-            req.setValue(MaimaiAPI.appUserAgent, forHTTPHeaderField: "User-Agent")
-            let (data, resp) = try await session.data(for: req)
-            guard let http = resp as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  !data.isEmpty else {
-                return nil
-            }
-            return data
-        } catch {
-            return nil
-        }
+    private static func downloadImageData(url: URL, session: URLSession) async throws -> Data? {
+        var req = URLRequest(url: url)
+        req.setValue(MaimaiAPI.appUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty else { return nil }
+        return data
     }
 }
 
@@ -583,21 +634,20 @@ final class LegacyImageStorage: @unchecked Sendable {
 struct CoverImageView: View {
     let song: SongData?
     var upgradeToOriginal = false
-    var onAmbientCover: ((UIImage) -> Void)? = nil
+    var onAmbientCover: ((UIImage?) -> Void)? = nil
 
     @ObservedObject var assetChanges = CatalogAssetChanges.shared
     @Environment(\.catalogRegion) private var region
 
-    @State private var loaded: (key: CatalogImageRequest<CoverDisplayIdentity>, image: UIImage)?
-    @State private var resolvedArtwork: [CatalogImageSource]?
+    @State private var display = CoverDisplayState<UIImage>()
 
     var body: some View {
         let identity = CoverDisplayIdentity(artwork: song.map { OriginalCoverRequest(song: $0) },
                                             region: region, original: upgradeToOriginal)
         let key = CatalogImageRequest(identity: identity, revision: assetChanges.coverRevision)
         Group {
-            if let loaded, loaded.key.identity == identity {
-                Image(uiImage: loaded.image)
+            if display.identity == identity, let image = display.image {
+                Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
             } else {
@@ -609,32 +659,30 @@ struct CoverImageView: View {
         .task(id: key) { @MainActor in
             guard !Task.isCancelled else { return }
             guard let song else {
-                loaded = nil
-                resolvedArtwork = nil
+                display = CoverDisplayState()
+                onAmbientCover?(nil)
                 return
             }
             let cache = CoverImageCache.shared
-            let updateArtwork: @MainActor @Sendable ([CatalogImageSource]) -> Void = { sources in
-                guard !Task.isCancelled else { return }
-                if resolvedArtwork != sources { loaded = nil }
-                resolvedArtwork = sources
+            let select: @MainActor @Sendable ([CatalogImageSource]) -> CatalogImageSource.Quality = { sources in
+                guard !Task.isCancelled else { return .thumbnail }
+                return display.select(identity, sources: sources) { onAmbientCover?(nil) }
+            }
+            let updateBackground: @MainActor @Sendable (UIImage) -> Void = { image in
+                onAmbientCover?(cache.ambientCover(from: image))
             }
             let fetched: UIImage?
             if upgradeToOriginal {
-                fetched = await cache.loadCover(song: song, onArtwork: updateArtwork) { preview in
+                fetched = await cache.loadCover(song: song, selectQuality: select) { preview in
                     guard !Task.isCancelled else { return }
-                    loaded = (key, preview)
-                    onAmbientCover?(cache.ambientCover(from: preview))
+                    display.show(preview, original: false, updateBackground: updateBackground)
                 }
             } else {
-                fetched = await cache.loadCover(song: song, maxPixelSize: 200, onArtwork: updateArtwork)
+                fetched = await cache.loadCover(song: song, maxPixelSize: 200, selectQuality: select)
             }
-            guard !Task.isCancelled, let fetched else { return }
-            if loaded?.key != key {
-                onAmbientCover?(cache.ambientCover(from: fetched))
-            }
+            guard !Task.isCancelled, let fetched, display.image !== fetched else { return }
             withAnimation(.easeOut(duration: 0.18)) {
-                loaded = (key, fetched)
+                display.show(fetched, original: upgradeToOriginal, updateBackground: updateBackground)
             }
         }
     }

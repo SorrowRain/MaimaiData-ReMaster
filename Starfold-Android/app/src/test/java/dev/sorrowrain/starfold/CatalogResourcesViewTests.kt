@@ -5,6 +5,7 @@ import dev.sorrowrain.starfold.services.DataSyncNotice
 import dev.sorrowrain.starfold.views.CatalogResourceActions
 import dev.sorrowrain.starfold.views.CatalogResourceActions.Action
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -67,6 +68,21 @@ class CatalogResourcesViewTests {
         actions.perform(Action.UPDATE, initial) { throw AssertionError("Repeated tap") }
         assertEquals("曲绘缩略图更新完成" to false, actions.takeNotice(42L))
         assertNull(actions.takeNotice(42L))
+    }
+
+    @Test
+    fun cancellationIsSilentAndDoesNotPreventNextResourceAction() = runTest {
+        val actions = CatalogResourceActions()
+        for (action in listOf(Action.UPDATE, Action.REPAIR)) {
+            for (cause in listOf(CancellationException(), IOException("Canceled"))) {
+                val cancelled = runCatching { actions.perform(action, actions.revision) { throw cause } }
+                assertTrue(cancelled.exceptionOrNull() is CancellationException)
+                assertNull(actions.active)
+                assertNull(actions.takeNotice(0L))
+                actions.perform(action, actions.revision) {}
+                assertEquals(false, actions.takeNotice(0L)?.second)
+            }
+        }
     }
 
     @Test

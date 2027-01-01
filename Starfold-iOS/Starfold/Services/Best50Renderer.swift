@@ -30,11 +30,24 @@ enum Best50Renderer {
     }
 
     private enum PrefetchedAsset: Sendable {
-        case cover(Int, UIImage?, triedOrigin: Bool)
+        case cover(Int, UIImage?, needsOrigin: Bool)
         case icon(UIImage?)
         case plate(UIImage?)
         case trophy((name: String, color: String)?)
         case deadline
+    }
+
+    /// Only an ordinary first-pass miss can enter the origin queue.
+    static func prefetchCover<Image>(
+        allowLegacyNetwork: Bool, load: () async throws -> Image?
+    ) async -> (image: Image?, needsOrigin: Bool) {
+        do {
+            let image = try await load()
+            try Task.checkCancellation()
+            return (image, image == nil && !allowLegacyNetwork)
+        } catch {
+            return (nil, false)
+        }
     }
 
     static func render(
@@ -111,12 +124,14 @@ enum Best50Renderer {
                 }
                 let song = songsById[id]
                 return group.addTaskUnlessCancelled {
-                    guard let song else { return .cover(id, nil, triedOrigin: true) }
-                    let image = await CoverImageCache.shared.loadCover(
-                        song: song, coalescing: false, maxPixelSize: 200, retry: retry,
-                        cdnBudget: tryOrigin ? localBudget : cdnBudget, allowLegacyNetwork: tryOrigin
-                    )
-                    return .cover(id, image, triedOrigin: tryOrigin)
+                    guard let song else { return .cover(id, nil, needsOrigin: false) }
+                    let result = await prefetchCover(allowLegacyNetwork: tryOrigin) {
+                        try await CoverImageCache.shared.loadCoverChecked(
+                            song: song, coalescing: false, maxPixelSize: 200, retry: retry,
+                            cdnBudget: tryOrigin ? localBudget : cdnBudget, allowLegacyNetwork: tryOrigin
+                        )
+                    }
+                    return .cover(id, result.image, needsOrigin: result.needsOrigin)
                 }
             }
             var pending = 3
@@ -124,13 +139,13 @@ enum Best50Renderer {
             while pending > 0, !Task.isCancelled, let asset = await group.next() {
                 pending -= 1
                 switch asset {
-                case let .cover(id, image, triedOrigin):
-                    if image != nil || triedOrigin {
+                case let .cover(id, image, needsOrigin):
+                    if needsOrigin {
+                        misses.append(id)
+                    } else {
                         covers[id] = image
                         completed += coverCounts[id, default: 0]
                         await onProgress(completed, records.count)
-                    } else {
-                        misses.append(id)
                     }
                     if enqueueCover() { pending += 1 }
                 case let .icon(image): iconImage = image

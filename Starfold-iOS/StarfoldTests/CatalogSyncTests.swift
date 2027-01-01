@@ -97,6 +97,11 @@ final class CatalogSyncTests: XCTestCase {
         reopened.restore(saved: saved, hasCoverPacks: true)
         XCTAssertEqual(reopened.phase, .ready)
         XCTAssertFalse(reopened.enabled)
+        XCTAssertNil(reopened.networkChanged(route: nil, retryDate: { nil }, start: { nil }))
+        XCTAssertNil(reopened.networkChanged(route: 1, retryDate: { nil }, start: {
+            XCTFail("Choosing later must suppress foreground and reconnect checks")
+            return nil
+        }))
         var covers = 0
         var metadata = 0
         let first = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 },
@@ -107,6 +112,137 @@ final class CatalogSyncTests: XCTestCase {
         try await next.value
         XCTAssertEqual(covers, 2)
         XCTAssertEqual(metadata, 1)
+    }
+
+    @MainActor
+    func testReconnectDuringOfflineLaunchResumesSilentlyAfterEachCooldown() async throws {
+        let failedAt = Date(timeIntervalSince1970: 1_000)
+        var now = failedAt
+        let setup = CatalogSetup(now: { now }) { _ in XCTFail("Already opted in") }
+        setup.restore(saved: true, hasCoverPacks: false)
+        XCTAssertNil(setup.networkChanged(route: nil, retryDate: { nil }, start: { nil }))
+        let target = CatalogSyncTarget.songs
+        var missing = true
+        var checks: [TimeInterval] = []
+        var recovered: Task<Void, Error>?
+        let launch = try XCTUnwrap(setup.download(manual: false, covers: {
+            throw URLError(.notConnectedToInternet)
+        }, metadata: {}, missingMetadata: { missing }, notice: { _ in XCTFail("Silent launch") }))
+        let resume = try XCTUnwrap(setup.networkChanged(route: 1, retryDate: {
+            target.retryDate(attempted: missing ? failedAt : nil, now: now)
+        }, wait: { now.addTimeInterval($0) }, start: {
+            checks.append(now.timeIntervalSince(failedAt))
+            recovered = setup.download(manual: false, covers: {}, metadata: {
+                if target.mode(lastSync: nil, attempted: failedAt, now: now) != nil { missing = false }
+            }, missingMetadata: { missing }, notice: { _ in XCTFail("Silent recovery") })
+            return recovered
+        }))
+        XCTAssertNil(setup.networkChanged(route: 1, retryDate: { nil }, start: {
+            XCTFail("Duplicate callback")
+            return nil
+        }))
+        _ = await launch.result
+        await resume.value
+        let completed = try XCTUnwrap(recovered)
+        try await completed.value
+        XCTAssertFalse(missing)
+        XCTAssertEqual(checks, [15, 600])
+        XCTAssertEqual(setup.phase, .ready)
+        XCTAssertEqual(CatalogSyncTarget.stats.retryDate(attempted: failedAt, now: now), failedAt.addingTimeInterval(300))
+        XCTAssertNil(target.retryDate(attempted: now.addingTimeInterval(1), now: now))
+    }
+
+    @MainActor
+    func testRouteHandoffRetriesUnavailableManifestEvenWhenCachedResourcesWereComplete() async throws {
+        let launchTime = Date(timeIntervalSince1970: 1_000)
+        var now = launchTime
+        let setup = CatalogSetup(now: { now }) { _ in }
+        setup.restore(saved: true, hasCoverPacks: true)
+        let offline = Fixture([:], offline: true)
+        let batch = offline.batch()
+        var checks: [TimeInterval] = []
+        @MainActor func route(_ id: Int) -> Task<Void, Never>? {
+            setup.networkChanged(route: id, retryDate: { nil }, wait: { now.addTimeInterval($0) }, start: {
+                checks.append(now.timeIntervalSince(launchTime))
+                return nil
+            })
+        }
+        let launch = try XCTUnwrap(setup.download(manual: false, covers: {}, metadata: {
+            _ = await batch.publishedRelease()
+            setup.manifestUnavailable = try await batch.manifestUnavailable()
+        }, missingMetadata: { false }))
+        XCTAssertNil(route(1))
+        let handoff = try XCTUnwrap(route(2))
+        XCTAssertNil(route(2))
+        try await launch.value
+        await handoff.value
+        let requests = await offline.requests
+        XCTAssertEqual(requests, [.automatic])
+        XCTAssertEqual(checks, [15])
+    }
+
+    @MainActor
+    func testBackgroundDiscardsQueuedRetryAndNextForegroundRecoversOnce() async throws {
+        var now = Date(timeIntervalSince1970: 1_000)
+        let setup = CatalogSetup(now: { now }) { _ in }
+        setup.restore(saved: true, hasCoverPacks: false)
+        let offline = try XCTUnwrap(setup.download(manual: false, covers: {
+            throw URLError(.notConnectedToInternet)
+        }, metadata: {}))
+        _ = await offline.result
+        var starts = 0
+        var download: Task<Void, Error>?
+        @MainActor func connection(_ available: Bool) -> Task<Void, Never>? {
+            setup.networkChanged(route: available ? 1 : nil, retryDate: { nil }, wait: { delay in
+                XCTAssertEqual(delay, 15)
+                _ = connection(false)
+            }, start: {
+                starts += 1
+                download = setup.download(manual: false, covers: {}, metadata: {})
+                return download
+            })
+        }
+        _ = connection(false)
+        await connection(true)?.value
+        XCTAssertEqual(starts, 0)
+        now.addTimeInterval(20)
+        await connection(true)?.value
+        let recovered = try XCTUnwrap(download)
+        try await recovered.value
+        _ = connection(false)
+        await connection(true)?.value
+        XCTAssertEqual(starts, 1)
+    }
+
+    @MainActor
+    func testForegroundRecoveryYieldsToManualAndCancelsOnlyTheWaiter() async throws {
+        let now = Date(timeIntervalSince1970: 1_000)
+        let setup = CatalogSetup(now: { now }) { _ in }
+        setup.restore(saved: true, hasCoverPacks: true)
+        var missing = true
+        var starts = 0
+        @MainActor func connection(_ available: Bool) -> Task<Void, Never>? {
+            setup.networkChanged(route: available ? 1 : nil, retryDate: {
+                CatalogSyncTarget.stats.retryDate(attempted: missing ? now : nil, now: now)
+            }, wait: { _ in XCTFail("A manual tap must not wait") }, start: {
+                starts += 1
+                return nil
+            })
+        }
+        _ = connection(false)
+        let pending = try XCTUnwrap(connection(true))
+        let manual = try XCTUnwrap(setup.download(manual: true, covers: {}, metadata: {
+            await Task.yield()
+            XCTAssertFalse(Task.isCancelled)
+            missing = false
+        }, missingMetadata: { missing }))
+        XCTAssertNil(connection(false))
+        let foreground = try XCTUnwrap(connection(true))
+        try await manual.value
+        await pending.value
+        await foreground.value
+        XCTAssertFalse(missing)
+        XCTAssertEqual(starts, 0)
     }
 
     @MainActor
@@ -204,6 +340,40 @@ final class CatalogSyncTests: XCTestCase {
         XCTAssertTrue(finishedMetadata)
         XCTAssertEqual(fresh.phase, .ready)
         XCTAssertTrue(fresh.enabled)
+    }
+
+    @MainActor
+    func testCancelledStatsWaitsForCoversWithoutNoticeOrAutomaticReplay() async throws {
+        for coverFails in [false, true] {
+            let setup = CatalogSetup { _ in }
+            setup.restore(saved: true, hasCoverPacks: true)
+            let actions = CatalogResourceActions()
+            let batch = CatalogSync(request: .retryIncomplete, release: { _ in Self.stubRelease(1) },
+                                    dataset: { _, _ in throw URLError(.cancelled) },
+                                    direct: { _ in XCTFail("No fallback"); return Data() })
+            var finished = false
+            let task = try XCTUnwrap(setup.download(manual: true, covers: {
+                await Task.yield()
+                finished = !Task.isCancelled
+                if coverFails { throw URLError(.badServerResponse) }
+            }, metadata: {
+                // As in syncStats, the dataset handler consumes the transport error.
+                _ = try? await batch.stats(replacing: 0)
+                setup.manifestUnavailable = try await batch.manifestUnavailable()
+            }, missingMetadata: { true }, notice: { _ in XCTFail("Unexpected banner") }))
+            XCTAssertNil(setup.networkChanged(route: 1, retryDate: { nil }, start: { nil }))
+            let pending = try XCTUnwrap(setup.networkChanged(route: 2, retryDate: { nil }, start: {
+                XCTFail("A cancellation must not start another download")
+                return nil
+            }))
+            await actions.perform(.update, revision: actions.revision) { try await task.value }
+            await pending.value
+            XCTAssertNil(actions.takeNotice(originalBytes: 0))
+            XCTAssertTrue(finished)
+            XCTAssertFalse(setup.retrying)
+            let retry = try XCTUnwrap(setup.download(manual: true, covers: {}, metadata: {}))
+            try await retry.value
+        }
     }
 
     @MainActor

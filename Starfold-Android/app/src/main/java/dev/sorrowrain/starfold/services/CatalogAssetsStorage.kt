@@ -356,13 +356,15 @@ internal class CatalogAssetFiles(
     fun patchThumbnails(index: CatalogAssetIndex, base: CatalogAssetIndex): List<CatalogObject> =
         index.items.values.map { it.thumb }.filter { it.sha256 !in base.offsets }.distinctBy { it.sha256 }
 
+    private fun sparseOverlay(index: CatalogAssetIndex, base: CatalogAssetIndex): List<CatalogObject>? =
+        patchThumbnails(index, base).takeIf { it.size <= maxOf(1, index.offsets.size / 4) }
+
     fun plan(index: CatalogAssetIndex, base: CatalogAssetIndex?): Plan {
         if (verifiedPack(index)) return Plan.UsePack
         if (base == null) return Plan.DownloadPack()
         if (base.pack.sha256 == index.pack.sha256 || !verifiedPack(base)) return Plan.DownloadPack(damaged = true)
-        val changed = patchThumbnails(index, base)
         // Bound cumulative overlays as well as requests per refresh. Never fan out on a missing ZIP.
-        if (changed.size > maxOf(1, index.offsets.size / 4)) return Plan.DownloadPack()
+        val changed = sparseOverlay(index, base) ?: return Plan.DownloadPack()
         val missing = changed.filter { looseImage(it, original = false) == null }
         if (missing.size > 32 || missing.sumOf { it.bytes.toLong() } >= index.pack.bytes) return Plan.DownloadPack()
         return Plan.Patch(missing)
@@ -399,7 +401,7 @@ internal class CatalogAssetFiles(
 
     fun obsolete(
         state: CatalogAssetState, indexes: Map<CatalogObject, CatalogAssetIndex>,
-        active: Set<CatalogObject>, verified: Map<String, CatalogAssetPin>
+        active: Set<CatalogObject>, verified: Map<String, CatalogAssetPin>, targets: Map<String, CatalogObject>
     ): List<File> {
         val keep = hashSetOf(stateFile)
         val legacy = mutableSetOf<String>()
@@ -413,6 +415,24 @@ internal class CatalogAssetFiles(
             return true
         }
         for (ref in active) if (ref.isValid && ref.ext == "json") keep.add(file(ref))
+        // A failed pair has no installation pins for its replacement. Derive the
+        // bounded retry set from just the current signed indexes, even after restart.
+        // plan() revalidates every file before it can participate in a publication.
+        val jacket = targets["jacket"]
+        if (state.sharedJacket() != null && jacket != null) {
+            val domestic = indexes[jacket] ?: localIndex(jacket, "jacket")
+            for (kind in listOf("jacket", "overseas")) {
+                val ref = targets[kind] ?: continue
+                val pin = state.installed[kind] ?: continue
+                if (pin.index == ref && (pin.base == ref || verified[kind] == pin)) continue
+                val base = pin.physical(pin.base?.let { indexes[it] }) ?: continue
+                val full = indexes[ref] ?: localIndex(ref, kind) ?: continue
+                if (full.kind != kind) continue
+                val target = full.supplement?.takeIf { domestic != null && it.matches(jacket, domestic) }?.subset ?: full
+                keep.add(file(target.pack))
+                for (thumb in sparseOverlay(target, base).orEmpty()) keep.add(file(thumb))
+            }
+        }
         for ((kind, pin) in state.installed.toList() + state.singles.toList()) {
             val base = pin.base?.let {
                 val previous = pin.physical(indexes[it])?.takeIf { old -> old.kind == kind }

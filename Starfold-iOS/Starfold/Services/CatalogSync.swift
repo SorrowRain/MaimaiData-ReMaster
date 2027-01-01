@@ -41,6 +41,11 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
     private var cooldown: TimeInterval { self == .stats ? 5 * 60 : 10 * 60 }
     private var interval: TimeInterval { (self == .stats ? 5 : 7) * 24 * 3600 }
 
+    func retryDate(attempted: Date?, now: Date = Date()) -> Date? {
+        guard let attempted, attempted <= now else { return nil }
+        return attempted.addingTimeInterval(cooldown)
+    }
+
     private var sourceKey: CatalogSync.Key {
         switch self {
         case .songs: .songs
@@ -107,6 +112,16 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
 /// One operation uses one release, including a failed result.
 actor CatalogReleasePin {
     private var request: Task<CatalogRelease, Error>?
+    private(set) var wasCancelled = false
+
+    func recordCancellation() { wasCancelled = true }
+
+    var unavailable: Bool {
+        get async {
+            guard let request, case .failure = await request.result else { return false }
+            return true
+        }
+    }
 
     func resolve(_ fetch: @escaping @Sendable () async throws -> CatalogRelease) async throws -> CatalogRelease {
         if let request { return try await request.value }
@@ -223,12 +238,36 @@ struct CatalogSync: Sendable {
 
     /// The probe and all subsequent dataset reads share the same result, including a failed check.
     func publishedRelease() async -> CatalogRelease? {
-        try? await pin.resolve(release)
+        try? await observingCancellation { try await pin.resolve(release) }
+    }
+
+    // Individual datasets handle their own errors so other branches can finish.
+    // Remember a transport cancellation even when those handlers return normally.
+    func manifestUnavailable() async throws -> Bool {
+        try Task.checkCancellation()
+        if await pin.wasCancelled { throw CancellationError() }
+        return await pin.unavailable
+    }
+
+    private func observingCancellation<T>(_ operation: () async throws -> T) async throws -> T {
+        do { return try await operation() }
+        catch {
+            if CatalogPolicy.isCancellation(error) {
+                await pin.recordCancellation()
+                throw CancellationError()
+            }
+            throw error
+        }
+    }
+
+    private func load<T: Sendable>(_ mode: CatalogSyncMode, _ read: @Sendable (@escaping Reader) async throws -> T)
+        async throws -> Download<T> {
+        try await observingCancellation { try await fetch(mode, read) }
     }
 
     /// Fall back on transport, decoding or semantic rejection. Persistence
     /// happens outside this scope, so a disk failure never starts more downloads.
-    private func load<T: Sendable>(_ mode: CatalogSyncMode, _ read: @Sendable (@escaping Reader) async throws -> T)
+    private func fetch<T: Sendable>(_ mode: CatalogSyncMode, _ read: @Sendable (@escaping Reader) async throws -> T)
         async throws -> Download<T> {
         try Task.checkCancellation()
         var observed = max(mode.signedVersion, mode.originThrough ?? 0)

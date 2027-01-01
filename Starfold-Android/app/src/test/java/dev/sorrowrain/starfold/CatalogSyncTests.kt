@@ -21,8 +21,10 @@ import dev.sorrowrain.starfold.services.DXDataIdMap
 import dev.sorrowrain.starfold.services.DataStore
 import dev.sorrowrain.starfold.services.DataSyncNotice
 import dev.sorrowrain.starfold.services.TrophyMetadata
+import dev.sorrowrain.starfold.views.CatalogResourceActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.test.runTest
@@ -119,6 +121,10 @@ class CatalogSyncTests {
         reopened.restore(saved, hasCoverPacks = true)
         assertEquals(CatalogSetupPhase.READY, reopened.phase)
         assertFalse(reopened.enabled)
+        assertNull(reopened.networkChanged(null, retryDate = { null }, start = { null }))
+        assertNull(reopened.networkChanged(1L, retryDate = { null }, start = {
+            error("Choosing later must suppress foreground and reconnect checks")
+        }))
         var covers = 0
         var metadata = 0
         val first = requireNotNull(reopened.download(manual = true, covers = { covers++ },
@@ -128,6 +134,129 @@ class CatalogSyncTests {
         requireNotNull(reopened.download(manual = true, covers = { covers++ }, metadata = { metadata++ })).await()
         assertEquals(2, covers)
         assertEquals(1, metadata)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testReconnectDuringOfflineLaunchResumesSilentlyAfterEachCooldown() = runTest {
+        supervisorScope {
+            val failedAt = 1_000_000L
+            fun now() = failedAt + testScheduler.currentTime
+            val setup = CatalogSetup(this, now = ::now) { error("Already opted in") }
+            setup.restore(saved = true, hasCoverPacks = false)
+            assertNull(setup.networkChanged(null, retryDate = { null }, start = { null }))
+            val target = CatalogSyncTarget.SONGS
+            var missing = true
+            val checks = mutableListOf<Long>()
+            var recovered: Deferred<Unit>? = null
+            val launch = requireNotNull(setup.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}, missingMetadata = { missing }, notice = { error("Silent launch") }))
+            val resume = requireNotNull(setup.networkChanged(1L, retryDate = {
+                target.retryDate(if (missing) failedAt else null, now())
+            }, start = {
+                checks += now() - failedAt
+                recovered = setup.download(manual = false, covers = {}, metadata = {
+                    if (target.mode(lastSync = null, attempted = failedAt, now = now()) != null) missing = false
+                }, missingMetadata = { missing }, notice = { error("Silent recovery") })
+                recovered
+            }))
+            assertNull(setup.networkChanged(1L, retryDate = { null }, start = { error("Duplicate callback") }))
+            assertTrue(runCatching { launch.await() }.exceptionOrNull() is IOException)
+            resume.join()
+            requireNotNull(recovered).await()
+            assertFalse(missing)
+            assertEquals(listOf(15_000L, 600_000L), checks)
+            assertEquals(CatalogSetupPhase.READY, setup.phase)
+            assertEquals(failedAt + 300_000L, CatalogSyncTarget.STATS.retryDate(failedAt, now()))
+            assertNull(target.retryDate(now() + 1L, now()))
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testRouteHandoffRetriesUnavailableManifestEvenWhenCachedResourcesWereComplete() = runTest {
+        val setup = CatalogSetup(this, now = { testScheduler.currentTime }) { }
+        setup.restore(saved = true, hasCoverPacks = true)
+        val offline = Fixture(emptyMap(), offline = true)
+        val batch = offline.batch()
+        val checks = mutableListOf<Long>()
+        fun route(id: Long) = setup.networkChanged(id, retryDate = { null }, start = {
+            checks += testScheduler.currentTime
+            null
+        })
+        val launch = requireNotNull(setup.download(manual = false, covers = {}, metadata = {
+            batch.publishedRelease()
+            setup.manifestUnavailable = batch.manifestUnavailable()
+        }, missingMetadata = { false }))
+        assertNull(route(1L))
+        val handoff = requireNotNull(route(2L))
+        assertNull(route(2L))
+        launch.await()
+        handoff.join()
+        assertEquals(listOf(CatalogRequest.AUTOMATIC), offline.requests)
+        assertEquals(listOf(15_000L), checks)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testBackgroundDiscardsQueuedRetryAndNextForegroundRecoversOnce() = runTest {
+        supervisorScope {
+            val setup = CatalogSetup(this, now = { testScheduler.currentTime }) { }
+            setup.restore(saved = true, hasCoverPacks = false)
+            val offline = requireNotNull(setup.download(manual = false, covers = {
+                throw IOException("offline")
+            }, metadata = {}))
+            assertTrue(runCatching { offline.await() }.exceptionOrNull() is IOException)
+            var starts = 0
+            var download: Deferred<Unit>? = null
+            fun connection(available: Boolean) = setup.networkChanged(if (available) 1L else null, retryDate = { null }, start = {
+                starts++
+                download = setup.download(manual = false, covers = {}, metadata = {})
+                download
+            })
+            connection(false)
+            connection(true)
+            testScheduler.advanceTimeBy(1_000L)
+            connection(false)
+            testScheduler.advanceTimeBy(19_000L)
+            assertEquals(0, starts)
+            connection(true)?.join()
+            requireNotNull(download).await()
+            connection(false)
+            connection(true)?.join()
+            assertEquals(1, starts)
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun testForegroundRecoveryYieldsToManualAndCancelsOnlyTheWaiter() = runTest {
+        val now = 1_000_000L
+        val setup = CatalogSetup(this, now = { now }) { }
+        setup.restore(saved = true, hasCoverPacks = true)
+        var missing = true
+        var starts = 0
+        fun connection(available: Boolean) = setup.networkChanged(if (available) 1L else null, retryDate = {
+            CatalogSyncTarget.STATS.retryDate(if (missing) now else null, now)
+        }, start = {
+            starts++
+            null
+        })
+        connection(false)
+        val pending = requireNotNull(connection(true))
+        val manual = requireNotNull(setup.download(manual = true, covers = {}, metadata = {
+            kotlinx.coroutines.yield()
+            missing = false
+        }, missingMetadata = { missing }))
+        assertNull(connection(false))
+        val foreground = requireNotNull(connection(true))
+        manual.await()
+        pending.join()
+        foreground.join()
+        assertFalse(missing)
+        assertEquals(0, starts)
+        assertEquals(0L, testScheduler.currentTime)
     }
 
     @Test
@@ -214,6 +343,39 @@ class CatalogSyncTests {
             assertTrue(finishedMetadata)
             assertEquals(CatalogSetupPhase.READY, fresh.phase)
             assertTrue(fresh.enabled)
+        }
+    }
+
+    @Test
+    fun testCancelledStatsWaitsForCoversWithoutNoticeOrAutomaticReplay() = runTest {
+        for (coverFails in listOf(false, true)) {
+            val setup = CatalogSetup(this) { }
+            setup.restore(saved = true, hasCoverPacks = true)
+            val actions = CatalogResourceActions()
+            val batch = CatalogSync(CatalogRequest.RETRY_INCOMPLETE, release = { stubRelease(1L) },
+                dataset = { _, _ -> throw IOException("Canceled") }, direct = { error("No fallback") })
+            var finished = false
+            val task = requireNotNull(setup.download(manual = true, covers = {
+                kotlinx.coroutines.yield()
+                finished = true
+                if (coverFails) throw IOException("Bad response")
+            }, metadata = {
+                batch.stats(0)
+                setup.manifestUnavailable = batch.manifestUnavailable()
+            }, missingMetadata = { true }, notice = { error("Unexpected banner") }))
+            assertNull(setup.networkChanged(1L, retryDate = { null }, start = { null }))
+            val pending = requireNotNull(setup.networkChanged(2L, retryDate = { null }, start = {
+                error("A cancellation must not start another download")
+            }))
+            val outcome = runCatching {
+                actions.perform(CatalogResourceActions.Action.UPDATE, actions.revision) { task.await() }
+            }
+            pending.join()
+            assertTrue(outcome.exceptionOrNull() is CancellationException)
+            assertNull(actions.takeNotice(0L))
+            assertTrue(finished)
+            assertFalse(setup.retrying)
+            requireNotNull(setup.download(manual = true, covers = {}, metadata = {})).await()
         }
     }
 

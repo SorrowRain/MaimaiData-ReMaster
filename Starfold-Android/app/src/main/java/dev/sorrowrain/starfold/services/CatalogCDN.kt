@@ -11,6 +11,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Instant
@@ -59,6 +60,7 @@ private const val STANDARD_BASE = "https://edge.0xsr.dev/v1/catalog/objects/"
 private const val ASSETS_BASE = "https://assets.0xsr.dev/v1/catalog/objects/"
 private const val CATALOG_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE10FjUIwt8SIyUKMbsG73NHux1deHAtXURV3HJEhSaTDx8xH/TOBj2GCxDyMK0uaGe1kICJLaKh74WoqGr66EaQ=="
 private const val ENVELOPE_LIMIT = 256 * 1024
+private const val CHECKPOINT_LIMIT = 4096
 private const val COALESCE_MS = 15_000L
 private const val FRESH_MS = 7_200_000L
 private val STARTUP_DELAYS_MS = longArrayOf(2_000, 4_000, 8_000, 16_000)
@@ -209,10 +211,12 @@ internal class CatalogCDNClient(
     private val key: String = CATALOG_KEY,
     private val now: () -> Long = System::currentTimeMillis,
     private val startupWait: suspend (Long) -> Unit = { delay(it) },
+    private val commit: (File, ByteArray) -> Unit = File::writeCatalogAtomic,
     private val fetch: CatalogFetch = CatalogHTTP::get
 ) {
-    private val envelopeFile = File(state, "manifest.json")
-    private val checkpointFile = File(state, "checkpoint.json")
+    private val manifestState = File(state, "manifest-state.v1")
+    private val legacyEnvelope = File(state, "manifest.json")
+    private val legacyCheckpoint = File(state, "checkpoint.json")
     private val json = Json { ignoreUnknownKeys = true }
     private val refreshLock = Mutex()
     private class Refresh(val force: Boolean, val task: Deferred<CatalogRelease>)
@@ -240,6 +244,7 @@ internal class CatalogCDNClient(
 
     private data class Verified(
         val release: CatalogRelease,
+        val envelope: ByteArray,
         val issued: Long,
         val expires: Long,
         val digest: String,
@@ -256,6 +261,60 @@ internal class CatalogCDNClient(
     private data class Checkpoint(val version: Long, val digest: String, val checked: Long, val etag: String?) {
         fun matches(value: Verified) = version == value.release.configVersion && digest == value.digest
         fun permits(value: Verified) = value.release.configVersion > version || matches(value)
+    }
+
+    // Only an absent file permits migration. An I/O error must not turn an unreadable
+    // version floor into a first install. Keep a bounded prefix even for oversized files.
+    private fun File.stateBytes(limit: Int): ByteArray? = try {
+        Files.newInputStream(toPath()).source().buffer().use { source ->
+            val count = limit + 1L
+            if (source.request(count)) source.readByteArray(count) else source.readByteArray()
+        }
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    // A fixed-width JSON header lets either side pin the version even if the
+    // separator is damaged. Only a complete, correctly framed pair can authorize use.
+    private fun readManifest(): Triple<Checkpoint?, Verified?, Boolean> {
+        val metadata: ByteArray?
+        val envelope: ByteArray?
+        val intact: Boolean
+        val offset = CHECKPOINT_LIMIT + 1
+        val limit = offset + ENVELOPE_LIMIT
+        val snapshot = manifestState.stateBytes(limit)
+        if (snapshot != null) {
+            metadata = snapshot.copyOf(minOf(snapshot.size, CHECKPOINT_LIMIT))
+            envelope = if (snapshot.size > offset) snapshot.copyOfRange(offset, snapshot.size) else null
+            intact = snapshot.size in (offset + 1)..limit && snapshot[CHECKPOINT_LIMIT] == '\n'.code.toByte()
+        } else {
+            metadata = legacyCheckpoint.stateBytes(CHECKPOINT_LIMIT)
+            envelope = legacyEnvelope.stateBytes(ENVELOPE_LIMIT)
+            intact = true
+        }
+        val checkpoint = metadata?.takeIf { it.size <= CHECKPOINT_LIMIT }?.let {
+            runCatching { json.decodeFromString<Checkpoint>(it.decodeToString(throwOnInvalidSequence = true)) }.getOrNull()
+        }
+        val disk = envelope?.let { runCatching { verify(it) }.getOrNull() }
+        if (!intact || disk == null || checkpoint == null || !checkpoint.matches(disk) || current?.permits(disk) == false) {
+            return Triple(checkpoint, disk, false)
+        }
+        if (snapshot == null) {
+            // Migration is best effort. A failed commit leaves both legacy files usable.
+            runCatching { writeManifest(checkpoint, disk) }
+        }
+        return Triple(checkpoint, disk, true)
+    }
+
+    private fun writeManifest(checkpoint: Checkpoint, value: Verified) {
+        val metadata = json.encodeToString(checkpoint).encodeToByteArray()
+        if (metadata.size > CHECKPOINT_LIMIT) throw IOException("Oversized catalog checkpoint")
+        val header = ByteArray(CHECKPOINT_LIMIT + 1) { ' '.code.toByte() }
+        metadata.copyInto(header)
+        header[CHECKPOINT_LIMIT] = '\n'.code.toByte()
+        commit(manifestState, header + value.envelope)
+        legacyCheckpoint.delete()
+        legacyEnvelope.delete()
     }
 
     private fun timestamp(value: String): Long {
@@ -287,7 +346,7 @@ internal class CatalogCDNClient(
         val release = CatalogRelease(envelope.header.configVersion, references(payload.datasets),
             references(payload.resources), expires, times)
         release.patches = CatalogPatch.hints(payload.patches, release.datasets)
-        return Verified(release, issued, expires, catalogDigest(envelope.rawSignedData), payload.objectBase)
+        return Verified(release, data, issued, expires, catalogDigest(envelope.rawSignedData), payload.objectBase)
     }
 
     // Never hold the admission lock during disk, signature or network work.
@@ -364,13 +423,15 @@ internal class CatalogCDNClient(
     private suspend fun readRemote(
         url: String, tag: String?, limit: Int, firstLoad: Boolean = false, request: CatalogFetch = fetch
     ): CatalogResponse {
-        var retries = 0
+        var startupRetries = 0
+        var retryingTransfer = false
         while (true) {
             val attempt = System.nanoTime()
             try {
                 return request(url, tag, limit)
             } catch (e: IOException) {
                 CatalogPolicy.rethrowIfCancelled(e)
+                if (retryingTransfer) throw e
                 val elapsed = System.nanoTime() - attempt
                 // Socket permission failures can surface as an IOException wrapping a platform denial.
                 val reason = e.message.orEmpty()
@@ -378,16 +439,16 @@ internal class CatalogCDNClient(
                     "Permission denied" in reason || "Operation not permitted" in reason) throw e
                 if (firstLoad && elapsed < TimeUnit.SECONDS.toNanos(1) &&
                     (e is UnknownHostException || e is NoRouteToHostException)) {
-                    if (retries >= STARTUP_DELAYS_MS.size) throw e
+                    if (startupRetries >= STARTUP_DELAYS_MS.size) throw e
                     // A late wake still gets one attempt. Never catch up missed deadlines in a burst.
-                    startupWait(STARTUP_DELAYS_MS[retries++])
+                    startupWait(STARTUP_DELAYS_MS[startupRetries++])
                     currentCoroutineContext().ensureActive()
                     continue
                 }
-                if (retries != 0 || (!url.endsWith(".json") && !url.endsWith(".zip")) ||
+                if (startupRetries != 0 || (!url.endsWith(".json") && !url.endsWith(".zip")) ||
                     !e.interruptedTransfer() || elapsed >= TimeUnit.SECONDS.toNanos(60)) throw e
                 delay(600)
-                return request(url, tag, limit)
+                retryingTransfer = true
             }
         }
     }
@@ -395,13 +456,10 @@ internal class CatalogCDNClient(
     private suspend fun loadRelease(freshness: Long): CatalogRelease {
         val date = now()
         val value = current
-        val checkpoint = runCatching {
-            json.decodeFromString<Checkpoint>(checkpointFile.readBounded(4096).decodeToString())
-        }.getOrNull()
-        val disk = runCatching { verify(envelopeFile.readBounded(ENVELOPE_LIMIT)) }.getOrNull()
+        canReuseForAssets = false
+        val (checkpoint, disk, reusable) = readManifest()
         var tag: String? = null
-        if (disk != null && checkpoint != null && checkpoint.matches(disk) && value?.permits(disk) != false &&
-            disk.valid(date)) {
+        if (reusable && disk != null && checkpoint != null && disk.valid(date)) {
             if (date - checkpoint.checked in 0 until freshness) {
                 current = disk
                 lastCheck = checkpoint.checked
@@ -410,7 +468,6 @@ internal class CatalogCDNClient(
             tag = safeETag(checkpoint.etag)
         }
 
-        canReuseForAssets = false
         var receivedEnvelope = false
         try {
             val firstLoad = value == null && lastFailure == null && disk == null && checkpoint == null
@@ -429,8 +486,7 @@ internal class CatalogCDNClient(
             }
             val etag = safeETag(response.etag) ?: tag.takeIf { response.status == 304 }
             val record = Checkpoint(next.release.configVersion, next.digest, checked, etag)
-            if (response.status == 200) envelopeFile.writeAtomic(response.data)
-            checkpointFile.writeAtomic(json.encodeToString(record).encodeToByteArray())
+            writeManifest(record, next)
             current = next
             lastCheck = checked
             lastFailure = null
@@ -440,9 +496,8 @@ internal class CatalogCDNClient(
             val failed = now()
             lastFailure = failed
             // An invalid envelope or mismatched checkpoint is not an outage.
-            if (!receivedEnvelope && error is IOException &&
-                disk != null && checkpoint != null && checkpoint.matches(disk) &&
-                value?.permits(disk) != false && disk.valid(failed)) {
+            if (!receivedEnvelope && error is IOException && reusable &&
+                disk != null && checkpoint != null && disk.valid(failed)) {
                 current = disk
                 lastCheck = checkpoint.checked
                 canReuseForAssets = true
@@ -553,7 +608,7 @@ internal class CatalogCDNClient(
         if (transfer.cache) {
             try {
                 writeLock.withLock {
-                    file.writeAtomic(bytes)
+                    file.writeCatalogAtomic(bytes)
                     var total = 0L
                     objects.listFiles()?.filter { it.extension == "json" }?.sortedByDescending { it.lastModified() }
                         ?.forEach {
@@ -570,17 +625,17 @@ internal class CatalogCDNClient(
         if (length() > limit || (exact && length() != limit.toLong())) throw IOException("Invalid catalog file size")
         return source().buffer().use { it.readCatalogBytes(limit, exact) }
     }
+}
 
-    private fun File.writeAtomic(data: ByteArray) {
-        val dir = requireNotNull(parentFile)
-        dir.mkdirs()
-        val temporary = File.createTempFile("catalog-", ".tmp", dir)
-        try {
-            temporary.writeBytes(data)
-            Files.move(temporary.toPath(), toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally {
-            temporary.delete()
-        }
+internal fun File.writeCatalogAtomic(data: ByteArray) {
+    val dir = requireNotNull(parentFile)
+    dir.mkdirs()
+    val temporary = File.createTempFile("catalog-", ".tmp", dir)
+    try {
+        temporary.writeBytes(data)
+        Files.move(temporary.toPath(), toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        temporary.delete()
     }
 }
 

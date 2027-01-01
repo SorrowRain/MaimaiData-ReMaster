@@ -26,15 +26,17 @@ import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.services.CatalogAssetStatus
 import dev.sorrowrain.starfold.services.CatalogAssets
 import dev.sorrowrain.starfold.services.CatalogDownloadException
+import dev.sorrowrain.starfold.services.CatalogPolicy
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.SyncDiagnostics
 import dev.sorrowrain.starfold.theme.AppTheme
 import dev.sorrowrain.starfold.views.CatalogResourceActions.Action
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,13 +56,15 @@ internal class CatalogResourceActions {
     suspend fun perform(action: Action, expected: Int, operation: suspend () -> Unit) {
         if (active != null || revision != expected) return
         active = action
+        notice = null
         revision++
         try {
             operation()
+            currentCoroutineContext().ensureActive()
             notice = action to null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (error: Exception) {
+            CatalogPolicy.rethrowIfCancelled(error)
+            currentCoroutineContext().ensureActive()
             notice = action to ((error as? CatalogDownloadException)?.feedback ?: action.label + "未完成，请重试")
         } finally {
             active = null

@@ -101,6 +101,7 @@ import dev.sorrowrain.starfold.components.AppTopBar
 import dev.sorrowrain.starfold.components.CapsuleStyle
 import dev.sorrowrain.starfold.components.DifficultyLevelBadge
 import dev.sorrowrain.starfold.components.GenreCapsuleTag
+import dev.sorrowrain.starfold.components.LocalCatalogRegion
 import dev.sorrowrain.starfold.components.PreviewDifficultyPicker
 import dev.sorrowrain.starfold.components.RatingTierTable
 import dev.sorrowrain.starfold.components.RecordStatusBadges
@@ -119,6 +120,7 @@ import dev.sorrowrain.starfold.models.SongData
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.bridges.PhotoPreviewDialog
 import dev.sorrowrain.starfold.services.LocalDataStore
+import dev.sorrowrain.starfold.services.OriginalCoverRequest
 import dev.sorrowrain.starfold.services.RatingGainTier
 import dev.sorrowrain.starfold.services.RecommendPlanStatus
 import dev.sorrowrain.starfold.services.ScoreRecommender
@@ -418,8 +420,7 @@ private fun SongHeroHeaderCard(
     val bpm = if (song.basicInfo.bpm > 0) song.basicInfo.bpm.toString() else "—"
     val category = MaimaiConstants.shortGenreDisplayName(song.basicInfo.genre)
     val id = song.id.takeIf { song.numericId > 0 }
-    val revision by CatalogAssetChanges.coverRevision.collectAsState()
-    var ambientCover by remember(song.id, song.remoteCoverName, song.preferRemoteCover, revision) { mutableStateOf<Bitmap?>(null) }
+    var ambientCover by remember(OriginalCoverRequest(song), LocalCatalogRegion.current) { mutableStateOf<Bitmap?>(null) }
 
     Box(
         modifier = Modifier

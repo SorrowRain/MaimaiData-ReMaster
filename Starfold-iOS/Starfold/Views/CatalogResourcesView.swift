@@ -19,6 +19,7 @@ final class CatalogResourceActions {
     func perform(_ action: Action, revision expected: Int, operation: () async throws -> Void) async {
         guard active == nil, revision == expected else { return }
         active = action
+        notice = nil
         revision &+= 1
         defer {
             active = nil
@@ -26,8 +27,10 @@ final class CatalogResourceActions {
         }
         do {
             try await operation()
+            try Task.checkCancellation()
             notice = (action, nil)
         } catch {
+            guard !Task.isCancelled, !CatalogPolicy.isCancellation(error) else { return }
             notice = (action, (error as? CatalogDownloadError)?.message ?? action.rawValue + "未完成，请重试")
         }
     }

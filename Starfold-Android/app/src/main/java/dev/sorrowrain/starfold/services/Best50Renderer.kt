@@ -14,6 +14,7 @@ import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerDecoration
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SongData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -59,6 +60,21 @@ object Best50Renderer {
         val trophyBackfill: Pair<String, String>?
     )
 
+    internal data class PrefetchedImage<T>(val image: T?, val needsOrigin: Boolean)
+
+    /** Only an ordinary first-pass miss can enter the origin queue. */
+    internal suspend fun <T : Any> prefetchImage(
+        allowLegacyNetwork: Boolean = true, load: suspend () -> T?
+    ): PrefetchedImage<T> = try {
+        val image = load()
+        currentCoroutineContext().ensureActive()
+        PrefetchedImage(image, image == null && !allowLegacyNetwork)
+    } catch (_: CancellationException) {
+        // A transport cancellation belongs to this image. The render itself can still be cancelled.
+        currentCoroutineContext().ensureActive()
+        PrefetchedImage(null, false)
+    }
+
     suspend fun render(
         context: Context,
         playerName: String,
@@ -94,16 +110,20 @@ object Best50Renderer {
                 val retry = CatalogAssetRetry()
                 val icon = async {
                     decoration.positiveIconId?.let {
-                        iconImage = CoverImageManager.loadPlayerIconBitmap(
-                            appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
-                        )
+                        iconImage = prefetchImage {
+                            CoverImageManager.loadPlayerIconBitmap(
+                                appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                            )
+                        }.image
                     }
                 }
                 val plate = async {
                     decoration.positiveNameplateId?.let {
-                        plateImage = CoverImageManager.loadPlayerPlateBitmap(
-                            appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
-                        )
+                        plateImage = prefetchImage {
+                            CoverImageManager.loadPlayerPlateBitmap(
+                                appContext, it, deadline, retry = retry, cdnBudget = cdnBudget
+                            )
+                        }.image
                     }
                 }
                 val trophy = async {
@@ -112,14 +132,16 @@ object Best50Renderer {
                     }
                 }
                 val semaphore = Semaphore(8)
-                suspend fun fetch(id: Int, allowLegacyNetwork: Boolean): Bitmap? {
-                    val song = songsById[id] ?: return null
+                suspend fun fetch(id: Int, allowLegacyNetwork: Boolean): PrefetchedImage<Bitmap> {
+                    val song = songsById[id] ?: return PrefetchedImage(null, false)
                     return semaphore.withPermit {
-                        CoverImageManager.loadCoverBitmap(
-                            appContext, song, targetPx = 200, deadlineNanos = deadline, retry = retry,
-                            cdnBudget = if (allowLegacyNetwork) localBudget else cdnBudget,
-                            allowLegacyNetwork = allowLegacyNetwork
-                        )
+                        prefetchImage(allowLegacyNetwork) {
+                            CoverImageManager.loadCoverBitmap(
+                                appContext, song, targetPx = 200, deadlineNanos = deadline, retry = retry,
+                                cdnBudget = if (allowLegacyNetwork) localBudget else cdnBudget,
+                                allowLegacyNetwork = allowLegacyNetwork
+                            )
+                        }
                     }
                 }
                 fun finishCover(id: Int, bitmap: Bitmap?) {
@@ -129,16 +151,16 @@ object Best50Renderer {
                 }
                 val misses = coverCounts.keys.map { id ->
                     async {
-                        val bitmap = fetch(id, allowLegacyNetwork = false)
-                        if (bitmap == null && id in songsById) id else {
-                            finishCover(id, bitmap)
+                        val result = fetch(id, allowLegacyNetwork = false)
+                        if (result.needsOrigin) id else {
+                            finishCover(id, result.image)
                             null
                         }
                     }
                 }.awaitAll().filterNotNull()
                 // Protect all queued local reads from a stalled legacy origin.
                 misses.map { id ->
-                    async { finishCover(id, fetch(id, allowLegacyNetwork = true)) }
+                    async { finishCover(id, fetch(id, allowLegacyNetwork = true).image) }
                 }.awaitAll()
                 icon.await()
                 plate.await()

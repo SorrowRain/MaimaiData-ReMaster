@@ -64,6 +64,9 @@ internal enum class CatalogSyncTarget {
     private val cooldown get() = (if (this == STATS) 5L else 10L) * 60_000L
     private val interval get() = (if (this == STATS) 5L else 7L) * 86_400_000L
 
+    fun retryDate(attempted: Long?, now: Long = System.currentTimeMillis()): Long? =
+        attempted?.takeIf { it <= now }?.plus(cooldown)
+
     private val sourceKey: CatalogSync.Key get() = when (this) {
         SONGS -> CatalogSync.Key.SONGS
         ALIASES -> CatalogSync.Key.ALIASES
@@ -130,14 +133,20 @@ internal class CatalogReleasePin {
     private val pinLock = Mutex()
     private var pinned: Result<CatalogRelease>? = null
 
+    suspend fun unavailable() = pinLock.withLock { pinned?.isFailure == true }
+
     suspend fun resolve(fetch: suspend () -> CatalogRelease): CatalogRelease = pinLock.withLock {
+        currentCoroutineContext().ensureActive()
         val result: Result<CatalogRelease> = pinned ?: try {
             Result.success(fetch())
         } catch (error: Exception) {
-            CatalogPolicy.rethrowIfCancelled(error)
+            // A cancelled waiter releases the lock for a sibling. A cancelled
+            // transport is the one manifest result for this whole operation.
+            currentCoroutineContext().ensureActive()
             Result.failure(error)
         }
         pinned = result
+        result.exceptionOrNull()?.let(CatalogPolicy::rethrowIfCancelled)
         result.getOrThrow()
     }
 }
@@ -217,6 +226,8 @@ internal class CatalogSync(
 
     private val releasePin = CatalogReleasePin()
     private suspend fun pin() = releasePin.resolve { release(request) }
+
+    suspend fun manifestUnavailable() = releasePin.unavailable()
 
     // The probe and all subsequent dataset reads share the same result, including a failed check.
     suspend fun publishedRelease(): CatalogRelease? = try {

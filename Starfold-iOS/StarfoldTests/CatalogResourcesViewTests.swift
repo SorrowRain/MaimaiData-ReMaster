@@ -62,6 +62,21 @@ final class CatalogResourcesViewTests: XCTestCase {
     }
 
     @MainActor
+    func testCancellationIsSilentAndDoesNotPreventNextResourceAction() async {
+        let actions = CatalogResourceActions()
+        for action in [CatalogResourceActions.Action.update, .repair] {
+            await actions.perform(action, revision: actions.revision) { throw CancellationError() }
+            XCTAssertNil(actions.active)
+            XCTAssertNil(actions.takeNotice(originalBytes: 0))
+            await actions.perform(action, revision: actions.revision) { throw URLError(.cancelled) }
+            XCTAssertNil(actions.active)
+            XCTAssertNil(actions.takeNotice(originalBytes: 0))
+            await actions.perform(action, revision: actions.revision) {}
+            XCTAssertEqual(actions.takeNotice(originalBytes: 0)?.failed, false)
+        }
+    }
+
+    @MainActor
     func testFailureReleasesControlsAndClearUsesFreshDiskSize() async {
         let actions = CatalogResourceActions()
         await actions.perform(.update, revision: actions.revision) { throw URLError(.notConnectedToInternet) }

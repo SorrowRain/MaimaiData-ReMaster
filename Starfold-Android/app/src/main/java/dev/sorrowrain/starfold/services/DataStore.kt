@@ -60,6 +60,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -171,26 +172,35 @@ internal class CatalogSyncActivity {
 private suspend fun runCatalogBranches(first: suspend () -> Unit, second: suspend () -> Unit) = supervisorScope {
     val left = async { first() }
     val right = async { second() }
-    left.join()
-    right.join()
-    left.await()
-    right.await()
+    val leftError = runCatching { left.await() }.exceptionOrNull()
+    val rightError = runCatching { right.await() }.exceptionOrNull()
+    currentCoroutineContext().ensureActive()
+    leftError?.let(CatalogPolicy::rethrowIfCancelled)
+    rightError?.let(CatalogPolicy::rethrowIfCancelled)
+    (leftError ?: rightError)?.let { throw it }
+    Unit
 }
 
 /** Device-wide decision and the single download that can outlive the launch screen. */
 internal class CatalogSetup(
     private val scope: CoroutineScope,
+    private val now: () -> Long = System::currentTimeMillis,
     private val persist: (Boolean) -> Unit
 ) {
     var phase by mutableStateOf(CatalogSetupPhase.PREPARING)
         private set
-    var enabled = false
+    var enabled by mutableStateOf(false)
         private set
     var retrying by mutableStateOf(false)
         private set
     private var hasFailure = false
     private var needsCovers = true
     private var running: Deferred<Unit>? = null
+    private var foregroundRoute: Long? = null
+    private var observedRoute = false
+    var manifestUnavailable = false
+    private var resumeWork: Job? = null
+    private var checkedAt: Long? = null
 
     fun restore(saved: Boolean?, hasCoverPacks: Boolean) {
         if (phase != CatalogSetupPhase.PREPARING) return
@@ -219,6 +229,49 @@ internal class CatalogSetup(
         if (phase == CatalogSetupPhase.DOWNLOADING) phase = CatalogSetupPhase.READY
     }
 
+    private suspend fun completedOrCancelled(download: Deferred<Unit>): Boolean {
+        val failure = runCatching { download.await() }.exceptionOrNull()
+        currentCoroutineContext().ensureActive()
+        return failure is CancellationException || (failure == null && !manifestUnavailable)
+    }
+
+    /** Only the waiter follows the foreground connection. A download belongs to the store. */
+    fun networkChanged(route: Long?, retryDate: () -> Long?, start: () -> Deferred<Unit>?): Job? {
+        // The first path belongs to the launch (or manual opt-in) already in progress.
+        // An initial null is significant: a later route is a real recovery.
+        val initial = !observedRoute
+        observedRoute = true
+        if (foregroundRoute == route) return null
+        foregroundRoute = route
+        resumeWork?.cancel()
+        resumeWork = null
+        if (initial || route == null || !allowsRefresh(manual = false)) return null
+        val currentDownload = running
+        return scope.launch {
+            // The path can recover while the launch request is still failing.
+            if (currentDownload != null && completedOrCancelled(currentDownload)) return@launch
+            val deadline = retryDate()
+            checkedAt?.let {
+                val elapsed = now() - it
+                if (elapsed in 0L until 15_000L) {
+                    if (!needsCovers && !manifestUnavailable && deadline == null) return@launch
+                    delay(15_000L - elapsed)
+                }
+            }
+            if (deadline != null && deadline > now()) {
+                // Recover covers first. Batch the remaining dataset retries once
+                // their independent cooldowns have expired, without polling.
+                if (needsCovers || manifestUnavailable) {
+                    val download = start()
+                    if (download != null && completedOrCancelled(download)) return@launch
+                }
+                delay(deadline - now())
+                if (retryDate() == null) return@launch
+            }
+            start()
+        }.also { resumeWork = it }
+    }
+
     fun download(
         manual: Boolean, retry: Boolean = false, covers: suspend () -> Unit, metadata: suspend () -> Unit,
         overseasMap: DXDataIdMap? = null, missingMetadata: () -> Boolean = { false }, notice: (DataSyncNotice?) -> Unit = {}
@@ -229,6 +282,8 @@ internal class CatalogSetup(
             return it
         }
         if (retry && !hasFailure) return null
+        if (manual) resumeWork?.cancel()
+        checkedAt = null
         val resuming = manual && hasFailure
         // Opt-in survives a failure. Receipts decide which datasets still need work.
         val report = phase == CatalogSetupPhase.DOWNLOADING || manual
@@ -250,11 +305,11 @@ internal class CatalogSetup(
                 }, { if (includeMetadata) metadata() })
                 // A settings tap can also join a silent launch check.
                 if (missingMetadata()) throw CatalogDownloadException.incompleteMetadata()
-                if (report) {
-                    hasFailure = false
-                    if (resuming) notice(null)
-                }
+                checkedAt = now()
+                if (hasFailure) notice(null)
+                hasFailure = false
             } catch (error: Exception) {
+                if ((needsCovers || manifestUnavailable) && error !is CancellationException) checkedAt = now()
                 if (report && error !is CancellationException) {
                     hasFailure = true
                     notice(DataSyncNotice(DataSyncNotice.Kind.RESOURCES, "部分资源未下载，可先使用本地曲库。"))
@@ -439,6 +494,7 @@ class DataStore(context: Context) {
         prefs.edit().putBoolean(PreferenceKeys.catalogDownloadsEnabled, it).apply()
     }
     val catalogSetupPhase: CatalogSetupPhase get() = catalogSetup.phase
+    val automaticCatalogEnabled: Boolean get() = catalogSetup.enabled
 
     // Sync & Loading Flags
     private var isFetchingCNSongs: Boolean by mutableStateOf(false)
@@ -942,6 +998,15 @@ class DataStore(context: Context) {
         storeScope.launch { checkLaunchUpdates() }
     }
 
+    @MainThread
+    fun catalogNetworkChanged(route: Long?) {
+        catalogSetup.networkChanged(route, retryDate = {
+            CatalogSyncTarget.entries.mapNotNull { target ->
+                target.retryDate(readOptionalEpochMs(target.retryKey))
+            }.maxOrNull()
+        }, start = { startCatalogDownload(manual = false) })
+    }
+
     val isRetryingCatalogResources: Boolean get() = catalogSetup.retrying
 
     @MainThread
@@ -976,6 +1041,8 @@ class DataStore(context: Context) {
             { syncCatalogs(batch, notifySettings = false, silent = true) },
             { syncStats(batch, notifySettings = false, silent = true) }
         )
+        // A cached, still valid image index can mask an unsuccessful release probe.
+        catalogSetup.manifestUnavailable = batch.manifestUnavailable()
     }
 
     private suspend fun checkLaunchUpdates() {

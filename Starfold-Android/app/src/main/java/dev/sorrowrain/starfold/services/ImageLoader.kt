@@ -27,6 +27,7 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.CachePolicy
+import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
@@ -57,6 +58,34 @@ internal data class CatalogImageRequest<T>(val identity: T, val revision: Long)
 internal data class CoverDisplayIdentity(
     val artwork: OriginalCoverRequest?, val region: MaimaiConstants.ServerRegion, val original: Boolean
 )
+
+/** Revisions trigger a fetch, but only a change of artwork can clear a visible cover. */
+internal class CoverDisplayState<T : Any> {
+    var image by mutableStateOf<T?>(null)
+        private set
+    private var identity: CoverDisplayIdentity? = null
+    private var sources: List<CatalogImageSource> = emptyList()
+    private var showingOriginal = false
+
+    fun select(identity: CoverDisplayIdentity, sources: List<CatalogImageSource>, clear: () -> Unit): CatalogImageSource.Quality {
+        if (this.identity != identity || this.sources != sources) {
+            if (image != null) clear()
+            this.identity = identity
+            this.sources = sources
+            image = null
+            showingOriginal = false
+        }
+        if (!identity.original) return CatalogImageSource.Quality.THUMBNAIL
+        return if (showingOriginal) CatalogImageSource.Quality.REFRESH_ORIGINAL else CatalogImageSource.Quality.PREFER_ORIGINAL
+    }
+
+    fun show(value: T?, original: Boolean, updateBackground: (T) -> Unit) {
+        if (value == null || (showingOriginal && !original)) return
+        image = value
+        showingOriginal = original
+        updateBackground(value)
+    }
+}
 
 /** All catalog attempts in an export share the same cutoff, including queued images. */
 internal class CatalogImageBudget(
@@ -106,7 +135,7 @@ internal data class CatalogImageSource(val kind: String, val id: String) {
         return "catalog:$revision:${if (original) "original" else "thumb"}:$kind:$digest:$id"
     }
 
-    enum class Quality { THUMBNAIL, PREFER_ORIGINAL }
+    enum class Quality { THUMBNAIL, PREFER_ORIGINAL, REFRESH_ORIGINAL }
 
     companion object {
         fun covers(song: SongData): List<CatalogImageSource> {
@@ -129,6 +158,7 @@ internal data class CatalogImageSource(val kind: String, val id: String) {
         }
 
         // Keep the preferred artwork even when only its thumbnail is available offline.
+        // The preview callback is the only delivery of a thumbnail. A null result keeps it visible.
         suspend fun <T : Any> resolve(
             sources: List<CatalogImageSource>,
             quality: Quality,
@@ -137,6 +167,12 @@ internal data class CatalogImageSource(val kind: String, val id: String) {
             legacy: suspend () -> T?
         ): T? {
             val context = currentCoroutineContext()
+            if (quality == Quality.REFRESH_ORIGINAL) {
+                // An unrelated revision must not replace a visible original with a fallback.
+                context.ensureActive()
+                val source = sources.firstOrNull() ?: return null
+                return fetch(source, true).also { context.ensureActive() }
+            }
             val original = quality == Quality.PREFER_ORIGINAL
             for (source in sources) {
                 context.ensureActive()
@@ -147,9 +183,9 @@ internal data class CatalogImageSource(val kind: String, val id: String) {
                     if (thumbnail != null) preview(thumbnail)
                 }
                 context.ensureActive()
-                val image = fetch(source, original) ?: thumbnail
+                val image = fetch(source, original)
                 context.ensureActive()
-                if (image != null) return image
+                if (image != null || thumbnail != null) return image
                 if (original && preview == null) {
                     val fallback = fetch(source, false)
                     context.ensureActive()
@@ -341,7 +377,7 @@ object CoverImageManager {
         if (iconId <= 0) return null
         return loadImage(
             context, listOf(CatalogImageSource("icon", iconId.toString())), 200, deadlineNanos,
-            retry = retry, cdnBudget = cdnBudget
+            quality = CatalogImageSource.Quality.THUMBNAIL, retry = retry, cdnBudget = cdnBudget
         ) { playerIconURLs(iconId) }
     }
 
@@ -372,13 +408,19 @@ object CoverImageManager {
         }
     }
 
+    // Coil can either throw or return an ErrorResult. Only ordinary failures permit another candidate.
+    internal fun imageFailure(error: Throwable): Nothing? {
+        CatalogPolicy.rethrowIfCancelled(error)
+        return null
+    }
+
     private suspend fun ImageLoader.executeBitmap(request: ImageRequest): Bitmap? = try {
-        (execute(request) as? SuccessResult)?.image?.toSoftwareBitmap()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        // Decoding can fail even after a successful download. Advance to the next candidate.
-        null
+        when (val result = execute(request)) {
+            is SuccessResult -> result.image.toSoftwareBitmap()
+            is ErrorResult -> imageFailure(result.throwable)
+        }
+    } catch (error: Exception) {
+        imageFailure(error)
     }
 
     // A successful HTTP response may contain an HTML error page. Coil can
@@ -407,7 +449,7 @@ object CoverImageManager {
         retry: CatalogAssetRetry? = null,
         cdnBudget: CatalogImageBudget? = null,
         allowLegacyNetwork: Boolean = true,
-        onArtwork: ((List<CatalogImageSource>) -> Unit)? = null,
+        selectQuality: ((List<CatalogImageSource>) -> CatalogImageSource.Quality)? = null,
         preview: (suspend (Bitmap) -> Unit)? = null
     ): Bitmap? {
         suspend fun readArtwork(localOnly: Boolean) = CatalogImageSource.artwork(
@@ -419,9 +461,10 @@ object CoverImageManager {
             else cdnBudget.read { readArtwork(false) } ?: readArtwork(true)
         currentCoroutineContext().ensureActive()
         val sources = CatalogImageSource.covers(selected)
-        onArtwork?.invoke(sources)
+        val quality = selectQuality?.invoke(sources) ?: if (targetPx > 0) CatalogImageSource.Quality.THUMBNAIL
+            else CatalogImageSource.Quality.PREFER_ORIGINAL
         return loadImage(
-            context, sources, targetPx, deadlineNanos, retry = retry, cdnBudget = cdnBudget,
+            context, sources, targetPx, deadlineNanos, quality = quality, retry = retry, cdnBudget = cdnBudget,
             allowLegacyNetwork = allowLegacyNetwork, preview = preview
         ) { selected.coverCandidateUrls }
     }
@@ -431,8 +474,7 @@ object CoverImageManager {
         sources: List<CatalogImageSource>,
         targetPx: Int,
         deadlineNanos: Long?,
-        quality: CatalogImageSource.Quality = if (targetPx <= 0) CatalogImageSource.Quality.PREFER_ORIGINAL
-            else CatalogImageSource.Quality.THUMBNAIL,
+        quality: CatalogImageSource.Quality,
         retry: CatalogAssetRetry? = null,
         cdnBudget: CatalogImageBudget? = null,
         allowLegacyNetwork: Boolean = true,
@@ -557,39 +599,32 @@ fun CoverImageView(
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
     upgradeToOriginal: Boolean = false,
-    onAmbientCover: ((Bitmap) -> Unit)? = null
+    onAmbientCover: ((Bitmap?) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val revision by CatalogAssetChanges.coverRevision.collectAsState()
     val ambient by rememberUpdatedState(onAmbientCover)
     val identity = CoverDisplayIdentity(song?.let(::OriginalCoverRequest), LocalCatalogRegion.current, upgradeToOriginal)
     val request = CatalogImageRequest(identity, revision)
-    var image by remember(context, identity) { mutableStateOf<Bitmap?>(null) }
-    var resolvedArtwork by remember(context, identity) { mutableStateOf<List<CatalogImageSource>?>(null) }
+    val display = remember(context, identity) { CoverDisplayState<Bitmap>() }
     LaunchedEffect(context, request) {
         if (song == null) return@LaunchedEffect
-        val updateArtwork: (List<CatalogImageSource>) -> Unit = { sources ->
-            if (resolvedArtwork != sources) image = null
-            resolvedArtwork = sources
+        val select: (List<CatalogImageSource>) -> CatalogImageSource.Quality = { sources ->
+            display.select(identity, sources) { ambient?.invoke(null) }
         }
-        var publishedPreview = false
+        val updateBackground: (Bitmap) -> Unit = { ambient?.invoke(CoverImageManager.ambientCover(it)) }
         val fetched = if (upgradeToOriginal) {
-            CoverImageManager.loadCoverBitmap(context, song, targetPx = 0, onArtwork = updateArtwork) { preview ->
-                image = preview
-                publishedPreview = true
-                ambient?.invoke(CoverImageManager.ambientCover(preview))
+            CoverImageManager.loadCoverBitmap(context, song, targetPx = 0, selectQuality = select) { preview ->
+                display.show(preview, false, updateBackground)
             }
         } else {
-            CoverImageManager.loadCoverBitmap(context, song, onArtwork = updateArtwork)
+            CoverImageManager.loadCoverBitmap(context, song, selectQuality = select)
         }
         currentCoroutineContext().ensureActive()
-        if (fetched != null) {
-            if (!publishedPreview) ambient?.invoke(CoverImageManager.ambientCover(fetched))
-            image = fetched
-        }
+        if (fetched !== display.image) display.show(fetched, upgradeToOriginal, updateBackground)
     }
 
-    val displayed = image
+    val displayed = display.image
     if (displayed == null) {
         Image(
             painter = painterResource(R.drawable.song_jacket_placeholder),

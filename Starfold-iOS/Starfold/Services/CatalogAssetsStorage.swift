@@ -384,6 +384,11 @@ struct CatalogAssetFiles: Sendable {
         return Array(changed.values)
     }
 
+    private func sparseOverlay(_ index: CatalogAssetIndex, base: CatalogAssetIndex) -> [CatalogObject]? {
+        let changed = patchThumbnails(index, base: base)
+        return changed.count <= max(1, index.offsets.count / 4) ? changed : nil
+    }
+
     func plan(_ index: CatalogAssetIndex, base: CatalogAssetIndex?) -> Plan {
         if verifiedPack(index) { return .usePack }
         guard let base else { return .downloadPack(damaged: false) }
@@ -391,9 +396,8 @@ struct CatalogAssetFiles: Sendable {
             return .downloadPack(damaged: true)
         }
 
-        let changed = patchThumbnails(index, base: base)
         // Bound both accumulated overlays and requests per refresh. Never fan out on a missing ZIP.
-        guard changed.count <= max(1, index.offsets.count / 4) else { return .downloadPack(damaged: false) }
+        guard let changed = sparseOverlay(index, base: base) else { return .downloadPack(damaged: false) }
         let missing = changed.filter { looseImage($0, original: false) == nil }
         guard missing.count <= 32, missing.reduce(0, { $0 + $1.bytes }) < index.pack.bytes else {
             return .downloadPack(damaged: false)
@@ -449,7 +453,8 @@ struct CatalogAssetFiles: Sendable {
     }
 
     func obsolete(_ state: CatalogAssetState, indexes: [CatalogObject: CatalogAssetIndex],
-                  active: Set<CatalogObject>, verified: [String: CatalogAssetPin]) -> [URL] {
+                  active: Set<CatalogObject>, verified: [String: CatalogAssetPin],
+                  targets: [String: CatalogObject]) -> [URL] {
         var keep: Set<URL> = [stateURL]
         var legacy = Set<String>()
         var keepOriginals = false, keepThumbnails = false
@@ -462,6 +467,24 @@ struct CatalogAssetFiles: Sendable {
             return true
         }
         for ref in active where ref.isValid && ref.ext == "json" { keep.insert(url(ref)) }
+        // A failed pair has no installation pins for its replacement. Derive the
+        // bounded retry set from just the current signed indexes, even after restart.
+        // plan() revalidates every file before it can participate in a publication.
+        if state.sharedJacket() != nil, let jacket = targets["jacket"] {
+            let domestic = indexes[jacket] ?? localIndex(jacket, kind: "jacket")
+            for kind in ["jacket", "overseas"] {
+                guard let ref = targets[kind], let pin = state.installed[kind],
+                      pin.index != ref || (pin.base != ref && verified[kind] != pin),
+                      let base = pin.physical(pin.base.flatMap({ indexes[$0] })),
+                      let full = indexes[ref] ?? localIndex(ref, kind: kind), full.kind == kind else { continue }
+                let target: CatalogAssetIndex
+                if let extra = full.supplement, let domestic, extra.matches(jacket, jacket: domestic) {
+                    target = extra.subset
+                } else { target = full }
+                keep.insert(url(target.pack))
+                for thumb in sparseOverlay(target, base: base) ?? [] { keep.insert(url(thumb)) }
+            }
+        }
         for (kind, pin) in Array(state.installed) + Array(state.singles) {
             let base = pin.physical(pin.base.flatMap { indexes[$0] })
             if let ref = pin.base {

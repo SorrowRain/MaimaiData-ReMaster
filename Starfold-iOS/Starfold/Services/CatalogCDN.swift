@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import os
 
@@ -141,6 +142,7 @@ actor CatalogCDN {
     private static let standardBase = "https://edge.0xsr.dev/v1/catalog/objects/"
     private static let assetsBase = "https://assets.0xsr.dev/v1/catalog/objects/"
     private static let envelopeLimit = 256 * 1024
+    private static let checkpointLimit = 4096
 
     struct Response: Sendable {
         let status: Int
@@ -181,6 +183,8 @@ actor CatalogCDN {
 
     typealias Fetch = @Sendable (URL, String?, Int) async throws -> Response
     typealias StartupWait = @Sendable (Duration) async throws -> Void
+    typealias ManifestCommit = @Sendable (URL, Data) throws -> Void
+    static let atomicCommit: ManifestCommit = { try $1.write(to: $0, options: .atomic) }
     private static let startupDelays: [Duration] = [.seconds(2), .seconds(4), .seconds(8), .seconds(16)]
 
     // Only the first manifest can wait for network permission. Keep that
@@ -214,10 +218,14 @@ actor CatalogCDN {
 
     private let fetch: Fetch
     private let startupWait: StartupWait
+    private let commit: ManifestCommit
     private let now: @Sendable () -> Date
     private let key: String
     private let root: URL?
     private lazy var state = (root ?? URL.applicationSupportDirectory).appending(path: "CatalogCDN")
+    private lazy var manifestState = state.appending(path: "manifest-state.v1")
+    private lazy var legacyCheckpoint = state.appending(path: "checkpoint.json")
+    private lazy var legacyEnvelope = state.appending(path: "manifest.json")
     private lazy var objects = (root ?? URL.cachesDirectory).appending(path: "CatalogCDNObjects")
     private var current: Verified?
     private var lastCheck: Date?
@@ -266,11 +274,13 @@ actor CatalogCDN {
 
     init(root: URL? = nil, key: String = CatalogCDN.key, now: @escaping @Sendable () -> Date = { Date() },
          startupWait: @escaping StartupWait = { try await Task.sleep(for: $0) },
+         commit: @escaping ManifestCommit = CatalogCDN.atomicCommit,
          fetch: @escaping Fetch = { try await CatalogHTTP.get($0, etag: $1, limit: $2) }) {
         self.root = root
         self.key = key
         self.now = now
         self.startupWait = startupWait
+        self.commit = commit
         self.fetch = fetch
     }
 
@@ -297,6 +307,7 @@ actor CatalogCDN {
 
     private struct Verified {
         let release: CatalogRelease
+        let envelope: Data
         let issued: Date
         let expires: Date
         let digest: String
@@ -322,6 +333,73 @@ actor CatalogCDN {
         }
 
         func permits(_ value: Verified) -> Bool { value.release.configVersion > version || matches(value) }
+    }
+
+    // Only an absent file permits migration. An I/O error must not turn an unreadable
+    // version floor into a first install. Keep a bounded prefix even for oversized files.
+    private static func stateBytes(_ url: URL, limit: Int) throws -> Data? {
+        // Foundation can report a directory as a missing file. Check the actual
+        // open error and the descriptor before admitting a legacy record.
+        let descriptor = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return nil }
+            throw CocoaError(.fileReadUnknown)
+        }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 0 else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let bytes = try file.read(upToCount: limit + 1) ?? Data()
+        guard bytes.count == min(info.st_size, off_t(limit + 1)) else { throw CocoaError(.fileReadUnknown) }
+        return bytes
+    }
+
+    // A fixed-width JSON header lets either side pin the version even if the
+    // separator is damaged. Only a complete, correctly framed pair can authorize use.
+    private func readManifest() throws -> (Checkpoint?, Verified?, Bool) {
+        let metadata: Data?
+        let envelope: Data?
+        let intact: Bool
+        let offset = Self.checkpointLimit + 1
+        let limit = offset + Self.envelopeLimit
+        let snapshot = try Self.stateBytes(manifestState, limit: limit)
+        if let snapshot {
+            metadata = snapshot.prefix(Self.checkpointLimit)
+            envelope = Data(snapshot.dropFirst(offset))
+            intact = snapshot.count > offset && snapshot.count <= limit && snapshot[Self.checkpointLimit] == 10
+        } else {
+            metadata = try Self.stateBytes(legacyCheckpoint, limit: Self.checkpointLimit)
+            envelope = try Self.stateBytes(legacyEnvelope, limit: Self.envelopeLimit)
+            intact = true
+        }
+        let checkpoint: Checkpoint? = metadata.flatMap {
+            guard $0.count <= Self.checkpointLimit else { return nil }
+            return try? JSONDecoder().decode(Checkpoint.self, from: $0)
+        }
+        let disk = envelope.flatMap { try? verify($0) }
+        guard intact, let checkpoint, let disk, checkpoint.matches(disk), current?.permits(disk) != false else {
+            return (checkpoint, disk, false)
+        }
+        if snapshot == nil {
+            // Migration is best effort. A failed commit leaves both legacy files usable.
+            try? writeManifest(checkpoint, disk)
+        }
+        return (checkpoint, disk, true)
+    }
+
+    private func writeManifest(_ checkpoint: Checkpoint, _ value: Verified) throws {
+        var bytes = try JSONEncoder().encode(checkpoint)
+        guard bytes.count <= Self.checkpointLimit else { throw URLError(.dataLengthExceedsMaximum) }
+        bytes.append(Data(repeating: 32, count: Self.checkpointLimit - bytes.count))
+        bytes.append(10)
+        bytes.append(value.envelope)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        try commit(manifestState, bytes)
+        try? FileManager.default.removeItem(at: legacyCheckpoint)
+        try? FileManager.default.removeItem(at: legacyEnvelope)
     }
 
     // JSONDecoder accepts integral floating-point literals as Int64. Preserve
@@ -363,7 +441,7 @@ actor CatalogCDN {
         var release = CatalogRelease(configVersion: envelope.header.configVersion, datasets: payload.datasets,
                                      resources: payload.resources, expiresAt: expires, verifiedAt: times)
         release.patches = CatalogPatch.hints(fields["patches"], datasets: payload.datasets)
-        return Verified(release: release, issued: issued, expires: expires,
+        return Verified(release: release, envelope: data, issued: issued, expires: expires,
                         digest: catalogDigest(envelope.rawSignedData), base: base)
     }
 
@@ -397,13 +475,10 @@ actor CatalogCDN {
             throw URLError(.resourceUnavailable)
         }
 
-        let checkpointURL = state.appending(path: "checkpoint.json")
-        let envelopeURL = state.appending(path: "manifest.json")
-        let checkpoint = try? JSONDecoder().decode(Checkpoint.self, from: Self.read(checkpointURL, limit: 4096))
-        let disk = try? verify(Self.read(envelopeURL, limit: Self.envelopeLimit))
+        canReuseForAssets = false
+        let (checkpoint, disk, reusable) = try readManifest()
         var tag: String?
-        if let disk, let checkpoint, checkpoint.matches(disk), current?.permits(disk) != false,
-           disk.valid(at: date) {
+        if reusable, let disk, let checkpoint, disk.valid(at: date) {
             if (0..<freshness).contains(date.timeIntervalSince(checkpoint.checked)) {
                 current = disk
                 lastCheck = checkpoint.checked
@@ -415,7 +490,6 @@ actor CatalogCDN {
         let firstLoad = current == nil && lastFailure == nil && disk == nil && checkpoint == nil
         let flight = Flight<CatalogRelease>()
         refresh = flight
-        canReuseForAssets = false
         Task { [tag] in
             defer { refresh = nil }
             var receivedEnvelope = false
@@ -441,9 +515,7 @@ actor CatalogCDN {
                 let etag = Self.safeETag(response.etag) ?? (response.status == 304 ? tag : nil)
                 let record = Checkpoint(version: next.release.configVersion, digest: next.digest,
                                         checked: checked, etag: etag)
-                try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
-                if response.status == 200 { try response.data.write(to: envelopeURL, options: .atomic) }
-                try JSONEncoder().encode(record).write(to: checkpointURL, options: .atomic)
+                try writeManifest(record, next)
                 current = next
                 lastCheck = checked
                 lastFailure = nil
@@ -456,8 +528,7 @@ actor CatalogCDN {
                 let failed = now()
                 lastFailure = failed
                 // An invalid envelope or mismatched checkpoint is not an outage.
-                if !receivedEnvelope, let disk, let checkpoint, checkpoint.matches(disk), current?.permits(disk) != false,
-                   disk.valid(at: failed) {
+                if !receivedEnvelope, reusable, let disk, let checkpoint, disk.valid(at: failed) {
                     current = disk
                     lastCheck = checkpoint.checked
                     canReuseForAssets = true

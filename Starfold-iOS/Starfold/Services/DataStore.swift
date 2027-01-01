@@ -40,12 +40,19 @@ final class CatalogSetup {
     private(set) var phase = CatalogSetupPhase.preparing
     private(set) var enabled = false
     private let persist: (Bool) -> Void
+    private let now: () -> Date
     private(set) var retrying = false
     @ObservationIgnored private var hasFailure = false
     @ObservationIgnored private var needsCovers = true
     @ObservationIgnored private var running: Task<Void, Error>?
+    @ObservationIgnored private var foregroundRoute: Int?
+    @ObservationIgnored private var observedRoute = false
+    @ObservationIgnored var manifestUnavailable = false
+    @ObservationIgnored private var resumeWork: Task<Void, Never>?
+    @ObservationIgnored private var checkedAt: Date?
 
-    init(persist: @escaping (Bool) -> Void) {
+    init(now: @escaping () -> Date = Date.init, persist: @escaping (Bool) -> Void) {
+        self.now = now
         self.persist = persist
     }
 
@@ -78,10 +85,62 @@ final class CatalogSetup {
         if phase == .downloading { phase = .ready }
     }
 
+    private func completedOrCancelled(_ download: Task<Void, Error>) async -> Bool {
+        switch await download.result {
+        case .success: return !manifestUnavailable
+        case .failure(let error): return CatalogPolicy.isCancellation(error)
+        }
+    }
+
+    /// One opportunity per foreground connection. Only the waiter follows the
+    /// network and scene lifecycle. A download belongs to the store.
+    @discardableResult
+    func networkChanged(route: Int?, retryDate: @escaping @MainActor () -> Date?,
+                        wait: @escaping @MainActor (TimeInterval) async -> Void = {
+                            try? await Task.sleep(for: .seconds($0))
+                        },
+                        start: @escaping @MainActor () -> Task<Void, Error>?) -> Task<Void, Never>? {
+        // The first path belongs to the launch (or manual opt-in) already in progress.
+        // An initial nil is significant: a later non-nil path is a real recovery.
+        let initial = !observedRoute
+        observedRoute = true
+        guard foregroundRoute != route else { return nil }
+        foregroundRoute = route
+        resumeWork?.cancel()
+        resumeWork = nil
+        guard !initial, route != nil, allowsRefresh(manual: false) else { return nil }
+        let currentDownload = running
+        let task = Task {
+            // The path can recover while the launch request is still failing.
+            if let currentDownload, await completedOrCancelled(currentDownload) { return }
+            guard !Task.isCancelled else { return }
+            let deadline = retryDate()
+            let current = now()
+            if let checkedAt, (0..<15).contains(current.timeIntervalSince(checkedAt)) {
+                guard needsCovers || manifestUnavailable || deadline != nil else { return }
+                await wait(checkedAt.addingTimeInterval(15).timeIntervalSince(current))
+                guard !Task.isCancelled else { return }
+            }
+            if let deadline, deadline > now() {
+                // Recover covers first. Batch the remaining dataset retries once
+                // their independent cooldowns have expired, without polling.
+                if needsCovers || manifestUnavailable, let download = start(),
+                   await completedOrCancelled(download) { return }
+                guard !Task.isCancelled else { return }
+                let delay = deadline.timeIntervalSince(now())
+                if delay > 0 { await wait(delay) }
+                guard !Task.isCancelled, retryDate() != nil else { return }
+            }
+            _ = start()
+        }
+        resumeWork = task
+        return task
+    }
+
     @discardableResult
     func download(manual: Bool, retry: Bool = false,
                   covers: @escaping @MainActor () async throws -> Void,
-                  metadata: @escaping @MainActor () async -> Void,
+                  metadata: @escaping @MainActor () async throws -> Void,
                   overseasMap: DXDataIdMap? = nil,
                   missingMetadata: @escaping @MainActor () -> Bool = { false },
                   notice: @escaping @MainActor (DataSyncNotice?) -> Void = { _ in }) -> Task<Void, Error>? {
@@ -91,6 +150,8 @@ final class CatalogSetup {
             return running
         }
         if retry && !hasFailure { return nil }
+        if manual { resumeWork?.cancel() }
+        checkedAt = nil
         let resuming = manual && hasFailure
         // Opt-in survives a failure. Receipts decide which datasets still need work.
         let report = phase == .downloading || manual
@@ -107,26 +168,35 @@ final class CatalogSetup {
                 retrying = false
                 continueInBackground()
             }
-            // Await metadata before rethrowing a cover error so neither branch cancels the other.
+            // Resolve both branches before reporting an error, including transport cancellation.
             async let images: Void = includeCovers ? try await covers() : ()
-            if includeMetadata { await metadata() }
+            var failure: Error?
+            if includeMetadata {
+                do { try await metadata() }
+                catch { failure = error }
+            }
             do {
                 try await images
                 needsCovers = false
             } catch {
                 needsCovers = true
-                if report && !(error is CancellationError) { reportIncomplete(notice) }
-                throw error
+                if !CatalogPolicy.isCancellation(failure) { failure = error }
+            }
+            guard !Task.isCancelled, !CatalogPolicy.isCancellation(failure) else { throw CancellationError() }
+            if let failure {
+                if needsCovers || manifestUnavailable { checkedAt = now() }
+                if report { reportIncomplete(notice) }
+                throw failure
             }
             // A settings tap can also join a silent launch check.
             if missingMetadata() {
+                if manifestUnavailable { checkedAt = now() }
                 if report { reportIncomplete(notice) }
                 throw CatalogDownloadError.incompleteMetadata
             }
-            if report {
-                hasFailure = false
-                if resuming { notice(nil) }
-            }
+            checkedAt = now()
+            if hasFailure { notice(nil) }
+            hasFailure = false
         }
         running = task
         return task
@@ -570,6 +640,7 @@ final class DataStore {
     private var bootstrapPhase = AppBootstrapPhase.idle
     private let catalogSetup = CatalogSetup { UserDefaults.standard.set($0, forKey: Keys.catalogDownloadsEnabled) }
     var catalogSetupPhase: CatalogSetupPhase { catalogSetup.phase }
+    var automaticCatalogEnabled: Bool { catalogSetup.enabled }
 
     private var appSupportDir: URL {
         Self.resolveAppSupportDir()
@@ -792,6 +863,14 @@ final class DataStore {
         Task { await checkLaunchUpdates() }
     }
 
+    func catalogNetworkChanged(route: Int?) {
+        catalogSetup.networkChanged(route: route, retryDate: {
+            CatalogSyncTarget.allCases.compactMap { target in
+                target.retryDate(attempted: self.catalogAttempt(target))
+            }.max()
+        }, start: { self.startCatalogDownload(manual: false) })
+    }
+
     var isRetryingCatalogResources: Bool { catalogSetup.retrying }
 
     func retryCatalogResources() {
@@ -808,7 +887,7 @@ final class DataStore {
         catalogSetup.download(manual: manual, retry: retry, covers: {
             if manual { try await CatalogAssets.shared.updateCovers() }
             else { try await CatalogAssets.shared.prepareCoversChecked() }
-        }, metadata: { await self.refreshCatalogMetadata(manual: manual) }, overseasMap: dxDataIdMap, missingMetadata: {
+        }, metadata: { try await self.refreshCatalogMetadata(manual: manual) }, overseasMap: dxDataIdMap, missingMetadata: {
             UserDefaults.standard.bool(forKey: Keys.aliasesPending) || CatalogSyncTarget.allCases.contains {
                 self.catalogLastSync($0) == nil || self.catalogAttempt($0) != nil
             }
@@ -821,11 +900,13 @@ final class DataStore {
         try await startCatalogDownload(manual: true)?.value
     }
 
-    private func refreshCatalogMetadata(manual: Bool) async {
+    private func refreshCatalogMetadata(manual: Bool) async throws {
         let batch = CatalogSync(request: manual ? .retryIncomplete : .automatic)
         async let catalogs: Void = syncCatalogs(batch: batch, notifySettings: false, silent: true)
         async let stats: Void = syncStats(batch: batch, notifySettings: false, silent: true)
         _ = await (catalogs, stats)
+        // A cached, still valid image index can mask an unsuccessful release probe.
+        catalogSetup.manifestUnavailable = try await batch.manifestUnavailable()
     }
 
     private func checkLaunchUpdates() async {

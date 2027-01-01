@@ -29,6 +29,29 @@ final class CatalogCDNTests: XCTestCase {
         var requests: [(String, String?, Int)] { lock.withLock { calls } }
         var startupDelays: [Duration] { lock.withLock { waits } }
         var now: Date { lock.withLock { time } }
+        var state: URL { root.appending(path: "CatalogCDN") }
+        var snapshot: URL { state.appending(path: "manifest-state.v1") }
+
+        func seedLegacy(version: Int = 10) throws {
+            let envelope = try signed(version: version, base: assets)
+            let fields = try JSONDecoder().decode([String: String].self, from: envelope)
+            let body = try XCTUnwrap(Data(base64Encoded: fields["signed"] ?? ""))
+            let record = try JSONSerialization.data(withJSONObject: [
+                "version": version, "digest": sha256(body), "checked": now.timeIntervalSinceReferenceDate,
+                "etag": "\"v\(version)\""
+            ])
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+            try envelope.write(to: state.appending(path: "manifest.json"))
+            try record.write(to: state.appending(path: "checkpoint.json"))
+        }
+
+        // A nonempty directory cannot be replaced by an atomic file rename, even as root.
+        static let blockedCommit: CatalogCDN.ManifestCommit = { target, bytes in
+            let blocked = target.deletingLastPathComponent().appending(path: "blocked")
+            try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
+            try Data([1]).write(to: blocked.appending(path: "marker"))
+            try CatalogCDN.atomicCommit(blocked, bytes)
+        }
 
         func failNext(_ errors: Error...) { lock.withLock { failures.append(contentsOf: errors) } }
 
@@ -40,6 +63,7 @@ final class CatalogCDNTests: XCTestCase {
 
         func client(offlineFor: TimeInterval = 0, onWait: @escaping CatalogCDN.StartupWait = { _ in },
                     onClockRead: @escaping @Sendable () -> Void = {},
+                    commit: @escaping CatalogCDN.ManifestCommit = CatalogCDN.atomicCommit,
                     beforeResponse: @escaping @Sendable () async throws -> Void = {}) -> CatalogCDN {
             let onlineAt = lock.withLock { time.addingTimeInterval(offlineFor) }
             return CatalogCDN(root: root, key: signer.publicKey.derRepresentation.base64EncodedString(),
@@ -52,7 +76,7 @@ final class CatalogCDNTests: XCTestCase {
                     self.time.addTimeInterval(TimeInterval(delay.components.seconds))
                 }
                 try await onWait(delay)
-            }) { url, tag, limit in
+            }, commit: commit) { url, tag, limit in
                 try await beforeResponse()
                 return try self.lock.withLock {
                     self.calls.append((url.absoluteString, tag, limit))
@@ -584,15 +608,20 @@ final class CatalogCDNTests: XCTestCase {
     }
 
     func testEitherDiskBaselineSkipsStartupWait() async throws {
-        for removed in ["manifest.json", "checkpoint.json"] {
+        for name in ["manifest.json", "checkpoint.json"] {
             let fixture = Fixture()
-            fixture.enqueue(.init(200, try fixture.signed()))
-            _ = try await fixture.client().release()
-            try FileManager.default.removeItem(at: fixture.root.appending(path: "CatalogCDN/" + removed))
+            try fixture.seedLegacy()
+            let damaged = fixture.state.appending(path: name)
+            try FileManager.default.removeItem(at: damaged)
             fixture.failNext(URLError(.notConnectedToInternet))
             await rejects { try await fixture.client().release() }
-            XCTAssertEqual(fixture.requests.count, 2)
+            XCTAssertEqual(fixture.requests.count, 1)
             XCTAssertTrue(fixture.startupDelays.isEmpty)
+            try Data("corrupt".utf8).write(to: damaged)
+            fixture.enqueue(.init(200, try fixture.signed(version: 9)))
+            await rejects { try await fixture.client().release() }
+            XCTAssertNil(fixture.requests.last?.1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.snapshot.path))
         }
     }
 
@@ -839,12 +868,150 @@ final class CatalogCDNTests: XCTestCase {
         XCTAssertEqual(fixture.requests.count, 2)
     }
 
+    func testLegacyPairMigratesWithoutNetworkAndRetriesFailedMigration() async throws {
+        let fixture = Fixture()
+        try fixture.seedLegacy()
+        let envelope = fixture.state.appending(path: "manifest.json")
+        let checkpoint = fixture.state.appending(path: "checkpoint.json")
+        let original = try Data(contentsOf: envelope)
+        let record = try Data(contentsOf: checkpoint)
+        let cached = try await fixture.client(commit: Fixture.blockedCommit).release()
+        XCTAssertEqual(cached.configVersion, 10)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.snapshot.path))
+        XCTAssertEqual(try Data(contentsOf: envelope), original)
+        XCTAssertEqual(try Data(contentsOf: checkpoint), record)
+
+        fixture.advance(14)
+        let migrated = try await fixture.client().release()
+        XCTAssertEqual(migrated.configVersion, 10)
+        XCTAssertTrue(fixture.requests.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: envelope.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path))
+        XCTAssertTrue(try Data(contentsOf: fixture.snapshot).suffix(original.count) == original)
+
+        // Migration must not renew freshness. A 304 must preserve the original signed bytes.
+        fixture.advance(1)
+        fixture.enqueue(.init(304, etag: "\"rechecked\""))
+        _ = try await fixture.client().release(force: true)
+        XCTAssertEqual(fixture.requests.last?.1, "\"v10\"")
+        XCTAssertTrue(try Data(contentsOf: fixture.snapshot).suffix(original.count) == original)
+        try fixture.seedLegacy(version: 9) // Leftover files after a crash during cleanup.
+        fixture.advance(3 * 3600)
+        fixture.enqueue(.init(503))
+        let offline = try await fixture.client().assetRelease()
+        XCTAssertEqual(offline.configVersion, 10)
+        XCTAssertEqual(fixture.requests.last?.1, "\"rechecked\"")
+    }
+
+    func testInterruptedLegacyPairCannotAuthorizeAssetsOrLowerEitherFloor() async throws {
+        let fixture = Fixture()
+        let disk = fixture.state.appending(path: "manifest.json")
+        let newer = try fixture.signed(version: 11, base: Self.assets)
+        for checkpointVersion in [10, 12] {
+            try fixture.seedLegacy(version: checkpointVersion)
+            try newer.write(to: disk, options: .atomic)
+            fixture.enqueue(.init(503))
+            await rejects { try await fixture.client().assetRelease() }
+            fixture.enqueue(.init(304))
+            await rejects { try await fixture.client().release() }
+            fixture.enqueue(.init(200, try fixture.signed(version: min(11, checkpointVersion), base: Self.assets)))
+            await rejects { try await fixture.client().release() }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.snapshot.path))
+        }
+        XCTAssertTrue(fixture.requests.allSatisfy { $0.1 == nil })
+        fixture.enqueue(.init(200, try fixture.signed(version: 12, base: Self.assets)))
+        let repaired = try await fixture.client().release()
+        XCTAssertEqual(repaired.configVersion, 12)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disk.path))
+    }
+
+    func testFailedManifestCommitPreservesOfflinePairAcrossRestart() async throws {
+        let fixture = Fixture()
+        fixture.enqueue(.init(200, try fixture.signed(base: Self.assets), etag: "\"v10\""))
+        _ = try await fixture.client().release()
+        let original = try Data(contentsOf: fixture.snapshot)
+        fixture.advance(3 * 3600)
+        let newer = try fixture.signed(version: 11)
+        let client = fixture.client(commit: Fixture.blockedCommit)
+        fixture.enqueue(.init(200, newer, etag: "\"v11\""))
+        await rejects { try await client.release() }
+        XCTAssertEqual(try Data(contentsOf: fixture.snapshot), original)
+        fixture.enqueue(.init(304, etag: "\"rechecked\""))
+        await rejects { try await client.release(force: true) }
+        XCTAssertEqual(try Data(contentsOf: fixture.snapshot), original)
+        fixture.enqueue(.init(503))
+        let offline = try await fixture.client().assetRelease()
+        XCTAssertEqual(offline.configVersion, 10)
+        XCTAssertEqual(fixture.requests.map { $0.1 }, [nil, "\"v10\"", "\"v10\"", "\"v10\""])
+        fixture.enqueue(.init(200, newer, etag: "\"v11\""))
+        let repaired = try await fixture.client().release()
+        XCTAssertEqual(repaired.configVersion, 11)
+        let restarted = try await fixture.client().release()
+        XCTAssertEqual(restarted.configVersion, 11)
+        XCTAssertEqual(fixture.requests.count, 5)
+    }
+
+    func testDamagedSnapshotPinsVersionUntilSignedRepair() async throws {
+        let fixture = Fixture()
+        let good = try fixture.signed()
+        fixture.enqueue(.init(200, good, etag: "\"v10\""))
+        _ = try await fixture.client().release()
+        let saved = try Data(contentsOf: fixture.snapshot)
+        let separator = saved.count - good.count - 1
+        var broken = saved
+        broken[separator] = 0
+        var onlyEnvelope = broken
+        onlyEnvelope[0] = 0
+        let header = Data(saved.prefix(separator))
+        let oversized = saved + Data(count: 4096 + 1 + 256 * 1024 + 1 - saved.count)
+        for damaged in [oversized, broken, onlyEnvelope, header + good, header] {
+            try damaged.write(to: fixture.snapshot, options: .atomic)
+            fixture.enqueue(.init(503))
+            await rejects { try await fixture.client().assetRelease() }
+            fixture.enqueue(.init(304))
+            await rejects { try await fixture.client().release() }
+            for rejected in [try fixture.signed(version: 9), try fixture.signed(base: Self.assets)] {
+                fixture.enqueue(.init(200, rejected))
+                await rejects { try await fixture.client().release() }
+            }
+            XCTAssertEqual(try Data(contentsOf: fixture.snapshot), damaged)
+        }
+        XCTAssertEqual(fixture.requests.count, 21)
+        XCTAssertTrue(fixture.requests.allSatisfy { $0.1 == nil })
+        fixture.enqueue(.init(200, try fixture.signed(version: 11)))
+        _ = try await fixture.client().release()
+        let repaired = try await fixture.client().release()
+        XCTAssertEqual(repaired.configVersion, 11)
+        XCTAssertEqual(fixture.requests.count, 22)
+    }
+
+    func testUnreadableSnapshotCannotBeOverwrittenOrBypassedByLegacyFiles() async throws {
+        let fixture = Fixture()
+        fixture.enqueue(.init(200, try fixture.signed(), etag: "\"v10\""))
+        _ = try await fixture.client().release()
+        try fixture.seedLegacy(version: 9)
+        fixture.advance(16)
+        let manager = FileManager.default
+        let saved = fixture.state.appending(path: "saved")
+        try manager.moveItem(at: fixture.snapshot, to: saved)
+        try manager.createDirectory(at: fixture.snapshot, withIntermediateDirectories: false)
+        let client = fixture.client()
+        fixture.enqueue(.init(200, try fixture.signed(version: 9, base: Self.assets)))
+        await rejects { try await client.assetRelease(force: true) }
+        XCTAssertEqual(fixture.requests.count, 1)
+        try manager.removeItem(at: fixture.snapshot)
+        try manager.moveItem(at: saved, to: fixture.snapshot)
+        await rejects { try await client.release(force: true) }
+        XCTAssertEqual(fixture.requests.last?.1, "\"v10\"")
+        let cached = try await fixture.client().release()
+        XCTAssertEqual(cached.configVersion, 10)
+    }
+
     func testAssetReleaseSurvives503WithoutRenewingManifestFreshness() async throws {
         let fixture = Fixture()
         fixture.enqueue(.init(200, try fixture.signed(base: Self.assets), etag: "\"v10\""))
         let original = try await fixture.client().release()
-        let checkpoint = fixture.root.appending(path: "CatalogCDN/checkpoint.json")
-        let previous = try Data(contentsOf: checkpoint)
+        let previous = try Data(contentsOf: fixture.snapshot)
 
         fixture.advance(3 * 3600)
         let client = fixture.client()
@@ -863,7 +1030,7 @@ final class CatalogCDNTests: XCTestCase {
 
         fixture.enqueue(.init(503))
         await rejects { try await client.release(force: true) }
-        XCTAssertEqual(try Data(contentsOf: checkpoint), previous)
+        XCTAssertEqual(try Data(contentsOf: fixture.snapshot), previous)
         fixture.advance(16)
         fixture.enqueue(.init(304))
         let revalidated = try await client.release()
@@ -881,28 +1048,27 @@ final class CatalogCDNTests: XCTestCase {
         fixture.enqueue(.init(200, good, etag: "\"v10\""))
         _ = try await fixture.client().release()
         fixture.advance(3 * 3600)
-        let checkpoint = fixture.root.appending(path: "CatalogCDN/checkpoint.json")
-        let record = try Data(contentsOf: checkpoint)
-        try FileManager.default.removeItem(at: checkpoint)
+        let disk = fixture.snapshot
+        let record = try Data(contentsOf: disk)
+        let header = Data(record.dropLast(good.count))
+        try (Data(count: header.count - 1) + Data([10]) + good).write(to: disk, options: .atomic)
         fixture.enqueue(.init(503))
         await rejects { try await fixture.client().assetRelease() }
         XCTAssertNil(fixture.requests.last?.1)
 
-        try record.write(to: checkpoint, options: .atomic)
-        let disk = fixture.root.appending(path: "CatalogCDN/manifest.json")
         let invalid = try [
             fixture.signed(version: 9), fixture.signed(), fixture.signed(version: 11),
             fixture.signed(base: Self.assets, expires: expiry, keyId: "k1"), Data("corrupt".utf8)
         ]
         for value in invalid {
-            try value.write(to: disk, options: .atomic)
+            try (header + value).write(to: disk, options: .atomic)
             fixture.enqueue(.init(503))
             await rejects { try await fixture.client().assetRelease() }
             XCTAssertNil(fixture.requests.last?.1)
         }
 
         // The signature expires while the Worker request is outstanding.
-        try good.write(to: disk, options: .atomic)
+        try record.write(to: disk, options: .atomic)
         fixture.enqueue(.init(503), elapsed: 4)
         await rejects { try await fixture.client().assetRelease() }
         XCTAssertEqual(fixture.requests.last?.1, "\"v10\"")
@@ -937,10 +1103,10 @@ final class CatalogCDNTests: XCTestCase {
         fixture.enqueue(.init(200, value, etag: "\"short\""))
         for data in [jacket, thumb, prefix + thumb, overseas, prefix + foreign] { fixture.enqueue(.init(200, data)) }
         let active = store()
-        let single = await active.image(kind: "jacket", id: "8", original: false)
+        let single = try await active.imageChecked(kind: "jacket", id: "8", original: false)
         XCTAssertEqual(single, thumb)
         try await active.updateCovers()
-        let packed = await active.image(kind: "overseas", id: "JP.png", original: false)
+        let packed = try await active.imageChecked(kind: "overseas", id: "JP.png", original: false)
         XCTAssertEqual(packed, foreign)
         fixture.enqueue(.init(503))
         let failed = await active.originalCover(jacketID: "8", overseasFilename: nil, userInitiated: true)
@@ -1002,7 +1168,7 @@ final class CatalogCDNTests: XCTestCase {
         let good = try fixture.signed(verifiedAt: ["songs": 1_893_456_000])
         fixture.enqueue(.init(200, good))
         _ = try await client.release()
-        let disk = fixture.root.appending(path: "CatalogCDN/manifest.json")
+        let saved = try Data(contentsOf: fixture.snapshot)
         let invalid: [Any] = [
             NSNull(), [1], ["songs": NSNull()], ["songs": true], ["songs": "1"], ["songs": 1.5],
             ["songs": 0], ["songs": -1], ["songs": 1_893_456_001], ["songs": 1_893_456_000_000],
@@ -1012,7 +1178,7 @@ final class CatalogCDNTests: XCTestCase {
             fixture.advance(16)
             fixture.enqueue(.init(200, try fixture.signed(version: 11, verifiedAt: value)))
             await rejects { try await client.release(force: true) }
-            XCTAssertEqual(try Data(contentsOf: disk), good)
+            XCTAssertEqual(try Data(contentsOf: fixture.snapshot), saved)
         }
         XCTAssertEqual(fixture.requests.count, invalid.count + 1)
     }
@@ -1022,20 +1188,26 @@ final class CatalogCDNTests: XCTestCase {
         let good = try fixture.signed()
         fixture.enqueue(.init(200, good, etag: "\"ok\""))
         _ = try await fixture.client().release()
-        let disk = fixture.root.appending(path: "CatalogCDN/manifest.json")
+        let disk = fixture.snapshot
+        let saved = try Data(contentsOf: disk)
         for invalid in [try fixture.signed(version: 9), try fixture.signed(base: Self.assets),
                         try fixture.signed(version: 11, issued: "2029-01-01T00:00:00Z", expires: "2030-01-01T00:00:00Z")] {
             fixture.advance(16)
             fixture.enqueue(.init(200, invalid))
             await rejects { try await fixture.client().release(force: true) }
-            XCTAssertEqual(try Data(contentsOf: disk), good)
+            XCTAssertEqual(try Data(contentsOf: disk), saved)
         }
-        try Data("corrupt".utf8).write(to: disk, options: .atomic)
-        fixture.enqueue(.init(304))
-        await rejects { try await fixture.client().release(force: true) }
-        XCTAssertNil(fixture.requests.last?.1)
-        fixture.enqueue(.init(200, try fixture.signed(version: 9)))
-        await rejects { try await fixture.client().release(force: true) }
+        let header = Data(saved.dropLast(good.count))
+        var badHeader = header
+        badHeader[0] = 0
+        for damaged in [header + Data("corrupt".utf8), badHeader + good] {
+            try damaged.write(to: disk, options: .atomic)
+            fixture.enqueue(.init(304))
+            await rejects { try await fixture.client().release(force: true) }
+            XCTAssertNil(fixture.requests.last?.1)
+            fixture.enqueue(.init(200, try fixture.signed(version: 9)))
+            await rejects { try await fixture.client().release(force: true) }
+        }
         fixture.enqueue(.init(200, try fixture.signed(), etag: "\"ok\""))
         let repaired = try await fixture.client().release()
         fixture.advance(14 * 86400)
