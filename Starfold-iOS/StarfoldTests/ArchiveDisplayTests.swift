@@ -19,14 +19,51 @@ final class ArchiveDisplayTests: XCTestCase {
     }
 
     func testAchievementAndSignedDeltaUseFourDecimals() {
-        func change(_ after: Double) -> ArchiveScoreDelta {
-            ArchiveScoreDelta(songId: 1, levelIndex: 3, title: "Song", before: 99.5, after: after)
-        }
         XCTAssertEqual(ArchiveDisplay.achievement(100.5), "100.5000%")
         XCTAssertEqual(ArchiveDisplay.achievement(99.12346), "99.1235%")
-        XCTAssertEqual(ArchiveDisplay.delta(change(99.5001)), "+0.0001")
-        XCTAssertEqual(ArchiveDisplay.delta(change(99.25)), "-0.2500")
-        XCTAssertEqual(ArchiveDisplay.delta(change(99.5)), "+0.0000")
+        XCTAssertEqual(ArchiveDisplay.delta(99.5, 99.5001), "+0.0001")
+        XCTAssertEqual(ArchiveDisplay.delta(99.5, 99.25), "-0.2500")
+        XCTAssertEqual(ArchiveDisplay.delta(99.5, 99.5), "+0.0000")
+    }
+
+    func testChangeRowsShowGradesGainsBadgesAndCorrections() {
+        let plain = ArchiveScoreValue(achievements: 99.5, dxScore: 700, fc: "", fs: "")
+        let sameGrade = ArchiveScoreValue(achievements: 99.75, dxScore: 700, fc: "", fs: "")
+        let higher = ArchiveScoreValue(achievements: 100, dxScore: 700, fc: "", fs: "")
+        let dx = ArchiveScoreValue(achievements: 99.5, dxScore: 712, fc: "", fs: "")
+        let badges = ArchiveScoreValue(achievements: 99.5, dxScore: 700, fc: "fcp", fs: "fsp")
+        let upgraded = ArchiveScoreValue(achievements: 99.5, dxScore: 700, fc: "app", fs: "fsdp")
+        func check(_ kind: ArchiveChangeKind, _ before: ArchiveScoreValue?, _ after: ArchiveScoreValue,
+                   _ detail: String, _ tag: String, grade: String? = nil, line: UInt = #line) {
+            let change = ArchiveChange(songId: 1, levelIndex: 3, title: "Song", before: before, after: after, kind: kind, type: "SD")
+            XCTAssertEqual(change.rowText.detail, detail, line: line)
+            XCTAssertEqual(change.rowText.tag, tag, line: line)
+            XCTAssertEqual(change.earnedGrade, grade, line: line)
+        }
+        XCTAssertEqual(ArchiveDisplay.scoreLine(plain), "DX 700")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(badges), "DX 700 · FC+ · FS+")
+        check(.achievement, plain, sameGrade, "99.5000% → 99.7500%", "+0.2500")
+        check(.achievement, plain, higher, "99.5000% → 100.0000%", "+0.5000", grade: "sss")
+        check(.dx, plain, dx, "DX 700 → 712", "+12")
+        check(.badge, plain, badges, "FC+ · FS+", "FC / FS 提升")
+        check(.badge, badges, upgraded, "FC+ · FS+ → AP+ · FSD+", "FC / FS 提升")
+        check(.newChart, nil, higher, "100.0000%", "新收录")
+        check(.restored, nil, higher, "100.0000%", "重新收录")
+        check(.correction, higher, plain, "100.0000% → 99.5000%", "成绩修正")
+        check(.correction, dx, plain, "DX 712 → 700", "成绩修正")
+        check(.correction, badges, plain, "FC+ · FS+ → 未记录", "成绩修正")
+    }
+
+    func testProfileOverridesBindingWithoutFillingMissingEquipment() {
+        let player = PlayerIdentity(selfHosted: SelfHostedBinding(
+            externalUserId: 1, displayName: "A", playerRating: nil, boundAtEpochMs: 1, iconId: 8, frameId: 9))
+        let snapshot = PlayerArchiveSnapshot(batches: [], currentCharts: 0, currentSongs: 0,
+                                             profile: profile(first: "2024/02/29", plate: 2))
+        XCTAssertEqual(PlayerArchiveSnapshot.empty.equipment(for: player).map(\.number), [8, 9])
+        XCTAssertEqual(snapshot.equipment(for: player).map(\.number), [2])
+        XCTAssertEqual(snapshot.subtitle(for: player), "2024.02.29 开始游玩")
+        XCTAssertEqual(ArchiveDisplay.mode(.lxns), "落雪咖啡屋")
+        XCTAssertEqual(ArchiveDisplay.mode(.divingFish), "水鱼查分器")
     }
 
     func testLevelUsesRecordIndexAndOmitsUnavailableLevel() {

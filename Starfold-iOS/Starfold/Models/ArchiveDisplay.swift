@@ -1,11 +1,5 @@
 import Foundation
 
-enum ArchiveSection: String, CaseIterable {
-    case overview = "总览"
-    case plays = "常玩谱面"
-    case changes = "成绩变化"
-}
-
 enum ArchiveDisplay {
     private static let clock: DateFormatter = {
         let f = DateFormatter()
@@ -44,8 +38,89 @@ enum ArchiveDisplay {
         String(format: "%.4f%%", locale: Locale(identifier: "en_US_POSIX"), value)
     }
 
-    static func delta(_ change: ArchiveScoreDelta) -> String {
-        String(format: "%+.4f", locale: Locale(identifier: "en_US_POSIX"), change.after - change.before)
+    static func delta(_ before: Double, _ after: Double) -> String {
+        String(format: "%+.4f", locale: Locale(identifier: "en_US_POSIX"), after - before)
+    }
+
+    static func mode(_ mode: SyncMode) -> String {
+        switch mode {
+        case .lxns: return SyncChannelKind.lxns.displayName
+        case .divingFish: return SyncChannelKind.divingFish.displayName
+        default: return mode.displayName
+        }
+    }
+
+    static func badges(_ score: ArchiveScoreValue) -> String {
+        [score.fc, score.fs].filter { !$0.isEmpty }.map { code in
+            switch code {
+            case "fcp", "app", "fsp", "fsdp": return code.dropLast().uppercased() + "+"
+            default: return code.uppercased()
+            }
+        }.joined(separator: " · ")
+    }
+
+    static func scoreLine(_ score: ArchiveScoreValue) -> String {
+        ["DX \(score.dxScore)", badges(score)].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+extension ArchiveChangeKind {
+    var heading: String {
+        switch self {
+        case .achievement: return "达成率提升"
+        case .dx: return "DX 分提升"
+        case .badge: return "FC / FS 提升"
+        case .newChart: return "新收录"
+        case .restored: return "重新收录"
+        case .correction: return "成绩修正"
+        }
+    }
+}
+
+extension ArchiveChange {
+    var earnedGrade: String? {
+        guard kind == .achievement, let before else { return nil }
+        let grade = LXNSCatalogConverter.fallbackRateString(for: after.achievements)
+        return LXNSCatalogConverter.fallbackRateString(for: before.achievements) == grade ? nil : grade
+    }
+
+    var rowText: (detail: String, tag: String) {
+        let current = ArchiveDisplay.achievement(after.achievements)
+        guard let before else { return (current, kind.heading) }
+        if before.achievements != after.achievements {
+            return (ArchiveDisplay.achievement(before.achievements) + " → " + current,
+                    kind == .correction ? kind.heading : ArchiveDisplay.delta(before.achievements, after.achievements))
+        }
+        if before.dxScore != after.dxScore {
+            return ("DX \(before.dxScore) → \(after.dxScore)",
+                    kind == .correction ? kind.heading : "+\(after.dxScore - before.dxScore)")
+        }
+        let from = ArchiveDisplay.badges(before)
+        let to = ArchiveDisplay.badges(after)
+        return (from.isEmpty ? to : from + " → " + (to.isEmpty ? "未记录" : to), kind.heading)
+    }
+}
+
+extension PlayerArchiveSnapshot {
+    func subtitle(for player: PlayerIdentity) -> String {
+        if let day = ArchiveDisplay.gameDay(profile?.firstPlayDate) {
+            return day.replacingOccurrences(of: "-", with: ".") + " 开始游玩"
+        }
+        if case .singleProber(let channel) = player.syncPlan { return channel.displayName }
+        return player.lastSyncText() ?? player.boundChannelsSummary
+    }
+
+    func equipment(for player: PlayerIdentity) -> [ArchiveEquippedItem] {
+        if let profile { return profile.equipped }
+        let decoration = player.resolvedDecoration
+        return ArchiveEquippedItem.items(icon: decoration.iconId, plate: decoration.nameplateId,
+                                         frame: decoration.frameId, partner: decoration.partnerId)
+    }
+
+    // Only offer jumps to batches the user can also pick on the graph.
+    func earlierBatches(than seq: Int64) -> [Int64] {
+        batches.reversed().lazy.filter { $0.rating != nil }.prefix(12)
+            .filter { $0.seq < seq && !$0.isLegacy }.map(\.seq)
     }
 }
 
@@ -53,6 +128,14 @@ struct ArchiveEquippedItem: Identifiable, Equatable {
     let id: String
     let name: String
     let number: Int
+
+    static func items(icon: Int?, plate: Int?, frame: Int?, partner: Int?) -> [Self] {
+        [("icon", "头像", icon), ("plate", "姓名框", plate),
+         ("frame", "底板", frame), ("partner", "搭档", partner)].compactMap { kind, name, number in
+            guard let number, number >= 0 else { return nil }
+            return Self(id: kind, name: name, number: number)
+        }
+    }
 }
 
 extension ArchiveGameProfile {
@@ -66,10 +149,6 @@ extension ArchiveGameProfile {
     }
 
     var equipped: [ArchiveEquippedItem] {
-        [("icon", "头像", iconId), ("plate", "姓名框", nameplateId),
-         ("frame", "底板", frameId), ("partner", "搭档", partnerId)].compactMap { kind, name, number in
-            guard let number, number >= 0 else { return nil }
-            return ArchiveEquippedItem(id: kind, name: name, number: number)
-        }
+        ArchiveEquippedItem.items(icon: iconId, plate: nameplateId, frame: frameId, partner: partnerId)
     }
 }

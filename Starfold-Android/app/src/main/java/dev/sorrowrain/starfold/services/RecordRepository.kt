@@ -115,12 +115,34 @@ internal class RecordRepository private constructor(private val storage: Archive
         }.orEmpty()
     }
 
-    fun loadPlayerArchive(identity: PlayerIdentity): PlayerArchiveSnapshot = serialized {
-        storage.openPublished(identity.id)?.use { db ->
-            validate(db, identity)
-            PlayerArchiveReader.read(db, identity)
-        } ?: PlayerArchiveSnapshot.empty
+    /** Display requests never trigger migration, cleanup or writes to the archive. */
+    private fun <T> readArchive(identity: PlayerIdentity, empty: T, read: (ArchiveDatabase) -> T): T = serialized {
+        val db = storage.openPublished(identity.id) ?: return@serialized empty
+        db.use {
+            validate(it, identity)
+            read(it)
+        }
     }
+
+    fun loadPlayerArchive(identity: PlayerIdentity): PlayerArchiveSnapshot =
+        readArchive(identity, PlayerArchiveSnapshot.empty) { PlayerArchiveReader.read(it, identity) }
+
+    fun loadArchiveReview(identity: PlayerIdentity, seq: Long, earlier: List<Long> = emptyList()): ArchiveReview =
+        readArchive(identity, ArchiveReview(seq, null, null, emptyList(), null)) {
+            PlayerArchiveReader.review(it, identity, seq, earlier)
+        }
+
+    fun loadArchivePlays(identity: PlayerIdentity, seq: Long? = null): ArchivePlayTable? =
+        readArchive(identity, null) { db ->
+            identity.selfHosted?.let {
+                ArchivePlaysReader.read(db, identity.archiveLink(SyncChannelKind.SELF_HOSTED), seq)
+            }
+        }
+
+    fun loadArchiveChart(identity: PlayerIdentity, songId: Int, levelIndex: Int, seq: Long? = null, type: String? = null): ArchiveChartHistory =
+        readArchive(identity, ArchiveChartHistory(emptyList(), null)) {
+            PlayerArchiveReader.chart(it, identity, songId, levelIndex, seq, type)
+        }
 
     fun prepare(identity: PlayerIdentity, songs: Map<Int, SongData>) {
         serialized {

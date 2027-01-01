@@ -397,9 +397,7 @@ struct SongDetailView: View {
                     let hasCharter = !chart.charter.isEmpty && chart.charter != "-"
                     if currentSong.isUtage && !hasCharter {
                         AppInsetGroup {
-                            detailRow("我的成绩") {
-                                recordSummary(record)
-                            }
+                            recordRow(record)
                         }
                     } else {
                         let displayCharter = hasCharter ? chart.charter : "—"
@@ -421,9 +419,7 @@ struct SongDetailView: View {
 
                                 AppInsetDivider()
 
-                                detailRow("我的成绩") {
-                                    recordSummary(record)
-                                }
+                                recordRow(record)
                             }
                         }
                     }
@@ -684,6 +680,25 @@ struct SongDetailView: View {
         .padding(.vertical, AppTheme.itemSpacing)
         .frame(maxWidth: .infinity, minHeight: 42)
         .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func recordRow(_ record: ProberRecord?) -> some View {
+        if let record, let id = store.activeIdentity?.id {
+            NavigationLink {
+                ArchiveChartView(identityId: id, songId: record.songId, levelIndex: record.levelIndex, through: nil, type: record.type)
+            } label: {
+                detailRow("我的成绩") {
+                    recordSummary(record)
+                    Image(systemName: "chevron.right").font(AppTheme.Typography.captionBold)
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("查看单谱记录")
+        } else {
+            detailRow("我的成绩") { recordSummary(record) }
+        }
     }
 
     @ViewBuilder

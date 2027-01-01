@@ -111,11 +111,39 @@ final class RecordRepository: @unchecked Sendable {
         }
     }
 
-    func loadPlayerArchive(_ identity: PlayerIdentity) throws -> PlayerArchiveSnapshot {
+    /// A display request must never trigger migration, cleanup or writes to this archive.
+    private func readArchive<Value>(_ identity: PlayerIdentity, empty: Value,
+                                    _ body: (ArchiveDatabase) throws -> Value) throws -> Value {
         try serialized {
-            guard let db = try storage.openPublished(identity.id) else { return .empty }
+            try Task.checkCancellation()
+            guard let db = try storage.openPublished(identity.id) else { return empty }
             try validate(db, identity: identity)
-            return try PlayerArchiveReader.read(db, identity: identity)
+            return try body(db)
+        }
+    }
+
+    func loadPlayerArchive(_ identity: PlayerIdentity) throws -> PlayerArchiveSnapshot {
+        try readArchive(identity, empty: .empty) { try PlayerArchiveReader.read($0, identity: identity) }
+    }
+
+    func loadArchiveReview(_ identity: PlayerIdentity, seq: Int64, earlier: [Int64] = []) throws -> ArchiveReview {
+        let empty = ArchiveReview(seq: seq, comparison: nil, playsAtMs: nil, preview: [], earlierChange: nil)
+        return try readArchive(identity, empty: empty) {
+            try PlayerArchiveReader.review($0, identity: identity, seq: seq, earlier: earlier)
+        }
+    }
+
+    func loadArchivePlays(_ identity: PlayerIdentity, through seq: Int64? = nil) throws -> ArchivePlayTable? {
+        try readArchive(identity, empty: nil) { db in
+            guard identity.selfHosted != nil else { return nil }
+            return try ArchivePlaysReader.read(db, link: identity.archiveLink(for: .selfHosted), through: seq)
+        }
+    }
+
+    func loadArchiveChart(_ identity: PlayerIdentity, songId: Int, levelIndex: Int,
+                          through seq: Int64? = nil, type: String? = nil) throws -> ArchiveChartHistory {
+        try readArchive(identity, empty: ArchiveChartHistory(points: [], count: nil)) {
+            try PlayerArchiveReader.chart($0, identity: identity, songId: songId, levelIndex: levelIndex, through: seq, type: type)
         }
     }
 

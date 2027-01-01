@@ -17,6 +17,7 @@ import dev.sorrowrain.starfold.models.LXNSUploadScoresRequest
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerIdentity
 import dev.sorrowrain.starfold.models.archiveLink
+import dev.sorrowrain.starfold.models.earlierBatches
 import dev.sorrowrain.starfold.models.confirmingLXNSPlayer
 import dev.sorrowrain.starfold.models.recordBindingChange
 import dev.sorrowrain.starfold.models.ProberRecord
@@ -1453,24 +1454,36 @@ class SyncEngineAndIdentityTests {
             val songsById = bundle.songs.associateBy { it.numericId }
             val store = RecordRepository(tempDir, ::TestArchiveDatabase)
             val id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            val player = PlayerIdentity(id = id)
             val sample = ArchiveObservation("cn.full", id, 0, "complete")
             val records = bundle.cnRatingSnapshot.records
             val reduced = records.take(1)
-            store.save(records, PlayerIdentity(id = id), SyncGenerations().capture(id), SyncMode.FULL, 500, listOf(sample), emptyMap())
-            store.save(reduced, PlayerIdentity(id = id), SyncGenerations().capture(id), SyncMode.FULL, 600, listOf(sample), emptyMap())
-            assertTrue(store.loadHistory(PlayerIdentity(id = id)).isEmpty())
-            val pending = store.loadPlayerArchive(PlayerIdentity(id = id))
-            assertTrue(pending.history.isEmpty())
-            store.prepare(PlayerIdentity(id = id), songsById)
-            store.prepare(PlayerIdentity(id = id), songsById)
-            val entries = store.loadHistory(PlayerIdentity(id = id))
+            store.save(records, player, SyncGenerations().capture(id), SyncMode.FULL, 500, listOf(sample), emptyMap())
+            store.save(reduced, player, SyncGenerations().capture(id), SyncMode.FULL, 600, listOf(sample), emptyMap())
+            assertTrue(store.loadHistory(player).isEmpty())
+            val pending = store.loadPlayerArchive(player)
+            val selected = pending.batches.single()
+            assertEquals(600L, selected.observedAtMs)
+            assertNull(selected.rating)
+            assertFalse(selected.isLegacy)
+            val review = store.loadArchiveReview(player, selected.seq)
+            val comparison = requireNotNull(review.comparison)
+            assertEquals(500L, comparison.previousAtMs)
+            assertTrue(comparison.changes.isEmpty())
+            store.prepare(player, songsById)
+            store.prepare(player, songsById)
+            val entries = store.loadHistory(player)
             assertEquals(listOf(500L, 600L), entries.map { it.timestampEpochMs })
             assertEquals(listOf(true, false), entries.map { it.isBadgeBaseline })
             assertEquals(listOf(914, 280), entries.map { it.cnRating })
-            val prepared = store.loadPlayerArchive(PlayerIdentity(id = id))
-            assertEquals(entries, prepared.history)
-            assertEquals(pending.changes, prepared.changes)
-            assertEquals(reduced, store.load(PlayerIdentity(id = id)))
+            val prepared = store.loadPlayerArchive(player)
+            assertEquals(listOf(comparison.previousSeq, selected.seq), prepared.batches.map { it.seq })
+            assertEquals(listOf(500L, 600L), prepared.batches.map { it.observedAtMs })
+            assertEquals(entries, prepared.batches.mapNotNull { it.rating })
+            assertEquals(listOf(comparison.previousSeq), prepared.earlierBatches(selected.seq))
+            assertNull(store.loadArchiveReview(player, comparison.previousSeq).comparison)
+            assertEquals(review, store.loadArchiveReview(player, selected.seq))
+            assertEquals(reduced, store.load(player))
         } finally {
             tempDir.deleteRecursively()
         }

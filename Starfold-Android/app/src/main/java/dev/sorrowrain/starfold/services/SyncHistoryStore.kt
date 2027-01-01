@@ -16,17 +16,14 @@ internal object SyncHistoryStore {
     private val json = Json { ignoreUnknownKeys = true }
     private val modes = SyncMode.entries.associateBy { json.encodeToString(it).trim('"') }
 
-    fun read(db: ArchiveDatabase, owner: String, validRatingsOnly: Boolean = false): List<SyncHistoryEntry> {
-        val condition = if (validRatingsOnly) "cn>=0 AND b35>=0 AND b15>=0" else "cn IS NOT NULL"
-        return db.rows(
-            """SELECT observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline FROM batches
-                WHERE $condition ORDER BY seq DESC LIMIT ?""", LIMIT.toString()
-        ).asReversed().map { row ->
-            SyncHistoryEntry(
-                owner, row[0]!!.toLong(), modes.getValue(row[1]!!), row[2]!!.toInt(), row[3]!!.toInt(),
-                row[4]!!.toInt(), row[5]!!.toInt(), row[6]!!.toInt(), row[7] == "1"
-            )
-        }
+    fun read(db: ArchiveDatabase, owner: String): List<SyncHistoryEntry> = db.rows(
+        """SELECT observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline FROM batches
+            WHERE cn IS NOT NULL ORDER BY seq DESC LIMIT ?""", LIMIT.toString()
+    ).asReversed().map { row ->
+        SyncHistoryEntry(
+            owner, row[0]!!.toLong(), modes.getValue(row[1]!!), row[2]!!.toInt(), row[3]!!.toInt(),
+            row[4]!!.toInt(), row[5]!!.toInt(), row[6]!!.toInt(), row[7] == "1"
+        )
     }
 
     fun insert(db: ArchiveDatabase, batch: String, mode: SyncMode, time: Long, records: List<ProberRecord>): Long {

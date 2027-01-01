@@ -20,6 +20,13 @@ class PlayerArchiveTests {
     private fun score(song: Int, value: Double = 99.0, level: Int = 3, ds: Double = 12.0) =
         ProberRecord(achievements = value, ds = ds, levelIndex = level, songId = song, title = "Track $song", type = "SD")
 
+    private fun change(song: Int, level: Int, before: Double?, after: Double, kind: ArchiveChangeKind): ArchiveChange {
+        fun value(achievement: Double) = ArchiveScoreValue(achievement, 0, "", "")
+        return ArchiveChange(song, level, "Track $song", before?.let(::value), value(after), kind, "SD")
+    }
+
+    private fun comparison(seq: Long) = requireNotNull(store.loadArchiveReview(player, seq).comparison)
+
     private fun chart(song: Int, count: Int, level: Int = 3) =
         ArchiveChart("$song:$level", song, level, playCount = count)
 
@@ -48,7 +55,7 @@ class PlayerArchiveTests {
         writeLegacyHistory(validCount = 13)
         save(200, listOf(score(1)), sample("cn.quick", 201))
         val preview = store.loadPlayerArchive(player)
-        assertEquals((1..13).toList(), preview.history.map { it.cnRating })
+        assertEquals((1..13).toList(), preview.batches.mapNotNull { it.rating?.cnRating })
         val stored = store.loadHistory(player)
         assertEquals(100, stored.size)
         assertEquals(-1, stored.last().cnRating)
@@ -63,7 +70,7 @@ class PlayerArchiveTests {
         assertEquals("0", TestArchiveDatabase(file, false).use { it.scalar(index) })
         save(1, listOf(score(1, 100.0)), sample("cn.quick", 1))
         assertEquals("1", TestArchiveDatabase(file, false).use { it.scalar(index) })
-        assertEquals(listOf(100.0), store.loadPlayerArchive(player).changes.map { it.after })
+        assertEquals(listOf(change(1, 3, 99.0, 100.0, ArchiveChangeKind.ACHIEVEMENT)), comparison(2).changes)
     }
 
     @Test fun optionalIndexFailureCannotRejectAValidScoreCommit() {
@@ -75,12 +82,12 @@ class PlayerArchiveTests {
             it.run("CREATE VIEW score_end_sequence AS SELECT 1")
         }
         save(20, listOf(score(1, 100.0)), sample("cn.quick", 20))
-        assertEquals(listOf(100.0), store.loadPlayerArchive(player).changes.map { it.after })
+        assertEquals(listOf(change(1, 3, 99.0, 100.0, ArchiveChangeKind.ACHIEVEMENT)), comparison(2).changes)
         TestArchiveDatabase(file, false).use { it.run("DROP VIEW score_end_sequence") }
         save(30, listOf(score(1, 100.0)), sample("cn.quick", 30))
         val index = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='score_end_sequence'"
         assertEquals("1", TestArchiveDatabase(file, false).use { it.scalar(index) })
-        assertTrue(store.loadPlayerArchive(player).changes.isEmpty())
+        assertTrue(comparison(3).changes.isEmpty())
     }
 
     @Test fun pendingSavesCompareAdjacentChartsButNeverLegacyHistory() {
@@ -90,29 +97,49 @@ class PlayerArchiveTests {
             RecordRepository.json.encodeToString(listOf(score(1, 50.0))))
         save(200, listOf(score(1), score(4)), sample("lxns", 201))
         val first = store.loadPlayerArchive(player)
-        assertNull(first.comparedAtMs)
-        assertTrue(first.changes.isEmpty())
+        val initial = first.batches.last()
+        assertEquals(200L, initial.observedAtMs)
+        assertFalse(initial.isLegacy)
+        assertNull(initial.rating)
+        assertNull(store.loadArchiveReview(player, initial.seq).comparison)
         assertNull(first.profile)
-        assertNull(first.plays)
+        assertNull(store.loadArchivePlays(player))
         save(300, listOf(score(1), score(1, 97.0, level = 2), score(2, 100.0), score(3)), sample("divingFish", 301))
+        val second = store.loadPlayerArchive(player).batches.last()
         val current = listOf(score(4, 100.0), score(5), score(3, ds = 13.0), score(2, 98.0),
             score(1, 100.1234), score(1, 99.0, level = 2))
         save(250, current, sample("cn.quick", 333))
         val result = store.loadPlayerArchive(player)
-        assertEquals((3..102).toList(), result.history.map { it.cnRating })
-        assertEquals(store.loadHistory(player), result.history)
+        val history = result.batches.mapNotNull { it.rating }
+        assertEquals((3..102).toList(), history.map { it.cnRating })
+        assertEquals(store.loadHistory(player), history)
         assertEquals(6, result.currentCharts)
         assertEquals(5, result.currentSongs)
-        assertEquals(250L, result.comparedAtMs)
-        assertEquals(listOf(
-            ArchiveScoreDelta(1, 2, "Track 1", 97.0, 99.0),
-            ArchiveScoreDelta(1, 3, "Track 1", 99.0, 100.1234),
-            ArchiveScoreDelta(2, 3, "Track 2", 100.0, 98.0)
-        ), result.changes)
+        val selected = result.batches.last()
+        assertEquals(250L, selected.observedAtMs)
+        assertNull(selected.rating)
+        assertEquals(listOf(selected), result.batches.filterNot { it.isLegacy })
+        assertTrue(result.earlierBatches(selected.seq).isEmpty())
+        assertEquals(initial.seq, comparison(second.seq).previousSeq)
+        assertEquals(ArchiveComparison(second.seq, 300, listOf(
+            change(1, 2, 97.0, 99.0, ArchiveChangeKind.ACHIEVEMENT),
+            change(1, 3, 99.0, 100.1234, ArchiveChangeKind.ACHIEVEMENT),
+            change(5, 3, null, 99.0, ArchiveChangeKind.NEW_CHART),
+            change(4, 3, null, 100.0, ArchiveChangeKind.RESTORED),
+            change(2, 3, 100.0, 98.0, ArchiveChangeKind.CORRECTION)
+        )), comparison(selected.seq))
+        val earlier = store.loadArchiveChart(player, 4, 3, second.seq)
+        assertEquals(listOf(200L), earlier.points.map { it.observedAtMs })
+        val restored = store.loadArchiveChart(player, 4, 3, selected.seq)
+        assertEquals(listOf(250L, 200L), restored.points.map { it.observedAtMs })
+        assertEquals(listOf(true, false), restored.points.map { it.isRestored })
+
         save(400, current, sample("cn.quick", 401))
-        val unchanged = store.loadPlayerArchive(player)
-        assertEquals(400L, unchanged.comparedAtMs)
-        assertTrue(unchanged.changes.isEmpty())
+        val unchanged = store.loadPlayerArchive(player).batches.last()
+        assertEquals(400L, unchanged.observedAtMs)
+        val review = store.loadArchiveReview(player, unchanged.seq, listOf(selected.seq, second.seq))
+        assertEquals(ArchiveComparison(selected.seq, 250, emptyList()), review.comparison)
+        assertEquals(selected.seq, review.earlierChange)
     }
 
     @Test fun profileIsOneObservationIncludingMissingAndUnchangedFields() {
@@ -172,11 +199,11 @@ class PlayerArchiveTests {
             ArchivePlayEntry(3, 3, 10, "ID 3"),
             ArchivePlayEntry(1, 2, 9, "Track 1"),
             ArchivePlayEntry(1, 3, 9, "Track 1")
-        )), store.loadPlayerArchive(player).plays)
+        ), previousAtMs = 11), store.loadArchivePlays(player))
         save(40, rows, sample("cn.full", 41, charts = listOf(chart(1, 0))))
-        assertEquals(ArchivePlayTable(41, emptyList()), store.loadPlayerArchive(player).plays)
+        assertEquals(ArchivePlayTable(41, emptyList()), store.loadArchivePlays(player))
         save(50, rows, sample("cn.full", 51))
-        assertEquals(ArchivePlayTable(51, emptyList()), store.loadPlayerArchive(player).plays)
+        assertEquals(ArchivePlayTable(51, emptyList()), store.loadArchivePlays(player))
     }
 
     @Test fun utageUsesRawScopeThenRanksCanonicalChartsAcrossChunks() {
@@ -185,7 +212,7 @@ class PlayerArchiveTests {
         val charts = listOf(chart(100_000, 7, level = 4), chart(100_000, 9, level = 1)) +
             (1..510).map { chart(it, 1) } + listOf(chart(100_000, 9, level = 0), chart(100_001, 12, level = 4))
         save(20, rows, sample("cn.full", 21, charts = charts))
-        val entries = requireNotNull(store.loadPlayerArchive(player).plays).entries
+        val entries = requireNotNull(store.loadArchivePlays(player)).entries
         assertEquals(50, entries.size)
         assertEquals(listOf(
             ArchivePlayEntry(100_001, 10, 12, "ID 100001"),
@@ -195,16 +222,16 @@ class PlayerArchiveTests {
         assertEquals((1..47).toList(), entries.drop(3).map { it.songId })
     }
 
-    @Test fun deltasFilterAndRankAtFourDecimalPlacesBeforeLimit() {
+    @Test fun deltasFilterAndRankAtFourDecimalPlaces() {
         val before = (1..31).map { score(it) } + listOf(score(32, 99.000049), score(33, 99.123351), score(34, 98.99999))
         val after = (1..31).map { score(it, 99.000001) } + listOf(score(32, 99.000051), score(33, 99.123549), score(34, 98.99989))
         save(10, before, sample("cn.quick", 11))
         save(20, after, sample("cn.quick", 21))
         assertEquals(listOf(
-            ArchiveScoreDelta(32, 3, "Track 32", 99.0, 99.0001),
-            ArchiveScoreDelta(33, 3, "Track 33", 99.1234, 99.1235),
-            ArchiveScoreDelta(34, 3, "Track 34", 99.0, 98.9999)
-        ), store.loadPlayerArchive(player).changes)
+            change(32, 3, 99.0, 99.0001, ArchiveChangeKind.ACHIEVEMENT),
+            change(33, 3, 99.1234, 99.1235, ArchiveChangeKind.ACHIEVEMENT),
+            change(34, 3, 99.0, 98.9999, ArchiveChangeKind.CORRECTION)
+        ), comparison(2).changes)
     }
 
     @Test fun matchingUsesSongAndDifficultyAcrossSources() {
@@ -215,24 +242,25 @@ class PlayerArchiveTests {
         assertEquals(3, result.currentCharts)
         assertEquals(3, result.currentSongs)
         assertEquals(listOf(
-            ArchiveScoreDelta(1, 3, "Track 1", 99.0, 100.0),
-            ArchiveScoreDelta(2, 3, "Track 2", 99.9, 99.8)
-        ), result.changes)
+            change(1, 3, 99.0, 100.0, ArchiveChangeKind.ACHIEVEMENT),
+            change(3, 2, null, 100.0, ArchiveChangeKind.NEW_CHART),
+            change(2, 3, 99.9, 99.8, ArchiveChangeKind.CORRECTION)
+        ), comparison(2).changes)
     }
 
     @Test fun largeAndSmallScopesRankTheSameCharts() {
-        // The cutoff is by distinct song, but all five difficulties can still reach the top.
+        // Each difficulty contributes independently to the top 50.
         val charts = (95 downTo 1).flatMap { song ->
             (0..4).map { level -> chart(song, 100 - song, level = level) }
         }
         save(10, listOf(score(1)), sample("cn.full", 11, charts = charts))
-        val expected = requireNotNull(store.loadPlayerArchive(player).plays).entries
+        val expected = requireNotNull(store.loadArchivePlays(player)).entries
         assertEquals(50, expected.size)
         assertEquals(10, expected.last().songId)
         assertEquals(4, expected.last().levelIndex)
         val extra = (100..800).map { chart(it, 0) }
         save(20, listOf(score(1)), sample("cn.full", 21, charts = extra + charts))
-        assertEquals(expected, store.loadPlayerArchive(player).plays?.entries)
+        assertEquals(expected, store.loadArchivePlays(player)?.entries)
 
         var portableQueries = 0
         val oldSQLite = RecordRepository(directory.root) { file, create ->
@@ -243,13 +271,42 @@ class PlayerArchiveTests {
                     return connection.scalar(sql, *args)
                 }
                 override fun rows(sql: String, vararg args: String): List<List<String?>> {
+                    if ("json_each" in sql) throw java.sql.SQLException("no such table: json_each")
                     if ("VALUES (?)" in sql) portableQueries++
                     return connection.rows(sql, *args)
                 }
             }
         }
-        assertEquals(expected, oldSQLite.loadPlayerArchive(player).plays?.entries)
-        assertEquals(3, portableQueries)
+        assertEquals(expected, oldSQLite.loadArchivePlays(player)?.entries)
+        // Bound round trips across both complete scopes, allowing different chunk sizes.
+        assertTrue("Scope queries: $portableQueries", portableQueries in 1..8)
+    }
+
+    @Test fun reviewAndChartUseSelectedSaveAndRetainQuickSyncBadges() {
+        fun record(id: Int, dx: Int, fc: String, fs: String) = score(id).copy(dxScore = dx, fc = fc, fs = fs)
+        val first = 1_700_000_000_000L
+        val next = first + 86_400_000
+        save(first, listOf(record(1, 500, "FC", "FS"), record(2, 500, "FC", "FS")),
+            sample("cn.full", first - 500, charts = listOf(chart(2, 4))))
+        save(next, listOf(record(1, 500, "fcp", "fsp"), record(2, 510, "", "")), sample("cn.quick", next - 500))
+        val file = File(directory.root, "ScoreArchives/" + player.id + ".sqlite")
+        val original = file.readBytes()
+        val initial = ArchiveScoreValue(99.0, 500, "fc", "fs")
+        val dx = initial.copy(dxScore = 510)
+        val badges = initial.copy(fc = "fcp", fs = "fsp")
+        val review = store.loadArchiveReview(player, 2)
+        assertEquals(first - 500, review.playsAtMs)
+        assertTrue(review.preview.isEmpty())
+        assertEquals(ArchiveComparison(1, first, listOf(
+            ArchiveChange(2, 3, "Track 2", initial, dx, ArchiveChangeKind.DX, "SD"),
+            ArchiveChange(1, 3, "Track 1", initial, badges, ArchiveChangeKind.BADGE, "SD")
+        )), review.comparison)
+        val history = store.loadArchiveChart(player, 2, 3, review.seq)
+        assertEquals(listOf(dx, initial), history.points.map { it.value })
+        assertEquals(listOf(next, first), history.points.map { it.observedAtMs })
+        assertEquals(ArchivePlayCount(first - 500, 4), history.count)
+        assertEquals(first - 500, store.loadArchivePlays(player, review.seq)?.observedAtMs)
+        assertArrayEquals(original, file.readBytes())
     }
 
     @Test fun bindingAndVersionBoundaries() {
@@ -262,23 +319,37 @@ class PlayerArchiveTests {
             val result = store.loadPlayerArchive(identity)
             assertEquals(1, result.currentCharts)
             assertNull(result.profile)
-            assertNull(result.plays)
+            assertNull(store.loadArchivePlays(identity))
+            val review = store.loadArchiveReview(identity, 1)
+            assertNull(review.playsAtMs)
+            assertTrue(review.preview.isEmpty())
+            val history = store.loadArchiveChart(identity, 1, 3)
+            assertNull(history.count)
+            assertEquals(listOf(10L), history.points.map { it.observedAtMs })
         }
         val stale = player
         player = renewed
         save(20, listOf(score(1)), sample("cn.quick", 21))
         val foreign = renewed.recordBindingChange(channel, null)
         for (identity in listOf(stale, foreign)) {
-            assertThrows(RecordRepository.Failure.BindingMismatch::class.java) { store.loadPlayerArchive(identity) }
+            val mismatch = RecordRepository.Failure.BindingMismatch::class.java
+            assertThrows(mismatch) { store.loadArchiveReview(identity, 1) }
+            assertThrows(mismatch) { store.loadArchivePlays(identity, 1) }
+            assertThrows(mismatch) { store.loadArchiveChart(identity, 1, 3, 1) }
+            assertThrows(mismatch) { store.loadPlayerArchive(identity) }
         }
     }
 
-    @Test fun limitsUseSongOrderForEqualCountsAndGains() {
+    @Test fun onlyPlaysAreLimitedWhenCountsAndGainsTie() {
         val ids = 60 downTo 1
         save(10, ids.map { score(it) }, sample("cn.full", 11, charts = ids.map { chart(it, 8) }))
         save(20, ids.map { score(it, 100.0) }, sample("cn.quick", 21))
-        val result = store.loadPlayerArchive(player)
-        assertEquals((1..50).toList(), result.plays?.entries?.map { it.songId })
-        assertEquals((1..30).toList(), result.changes.map { it.songId })
+        val plays = requireNotNull(store.loadArchivePlays(player, 2))
+        assertEquals((1..50).toList(), plays.entries.map { it.songId })
+        val first = store.loadArchiveReview(player, 1)
+        assertNull(first.comparison)
+        assertEquals(11L, first.playsAtMs)
+        assertEquals(plays.entries.take(3), first.preview)
+        assertEquals((1..60).toList(), comparison(2).changes.map { it.songId })
     }
 }

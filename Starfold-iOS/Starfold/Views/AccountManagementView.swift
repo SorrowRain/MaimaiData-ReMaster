@@ -105,7 +105,7 @@ struct AccountManagementView: View {
         let isCurrent = isMultiProfile && (identity.id == store.activeIdentityId)
         let showSwitchButton = isMultiProfile && (identity.id != store.activeIdentityId)
 
-        return NavigationLink(value: IdentityDetailRoute(identityId: identity.id)) {
+        return NavigationLink(value: PlayerArchiveRoute(identityId: identity.id)) {
             AppInsetRow(
                 title: identity.primaryDisplayName,
                 showsChevron: true

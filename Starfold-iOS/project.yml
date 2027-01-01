@@ -47,7 +47,7 @@ targets:
     sources:
       - path: ../shared_archive/player_fields_v1.json
         buildPhase: resources
-      - path: Starfold # Includes CN direct sync, SyncCoordinator, RecordRepository, ArchiveDatabase, ArchiveMigration and CatalogPolicy.
+      - path: Starfold # Includes CN direct sync, SyncCoordinator, RecordRepository, ArchiveDatabase, ArchiveMigration, ArchiveTimeline, ArchivePlays and CatalogPolicy.
         excludes:
           - "Resources/AppIcon.icon"
           - "Resources/B50Assets"
@@ -108,7 +108,7 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: StarfoldTests # Includes SyncSafetyTests alongside the shared vectors.
+      - path: StarfoldTests # Includes SyncSafetyTests and the player archive regression suites alongside the shared vectors.
       - path: ../shared_test_vectors
         type: folder
         buildPhase: resources

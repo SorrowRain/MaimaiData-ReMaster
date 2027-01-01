@@ -37,6 +37,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -153,6 +154,7 @@ private enum class DetailTab(val title: String) {
 fun SongDetailScreen(
     songId: String,
     initialDifficultyIndex: Int?,
+    onOpenChart: (String, Int, Int, String) -> Unit,
     onBack: () -> Unit
 ) {
     val store = LocalDataStore.current
@@ -307,6 +309,7 @@ fun SongDetailScreen(
                                     OverviewSection(
                                         song = song,
                                         chart = activeChart,
+                                        onOpenChart = onOpenChart,
                                         onCopyText = copyToClipboard
                                     )
                                 }
@@ -323,6 +326,7 @@ fun SongDetailScreen(
                                         DetailTab.OVERVIEW -> OverviewSection(
                                             song = song,
                                             chart = activeChart,
+                                            onOpenChart = onOpenChart,
                                             onCopyText = copyToClipboard
                                         )
                                         DetailTab.RATING -> RatingSection(
@@ -744,6 +748,7 @@ private fun SongCardPreviewDialog(
 private fun OverviewSection(
     song: SongData,
     chart: ResolvedChart,
+    onOpenChart: (String, Int, Int, String) -> Unit,
     onCopyText: (String, String) -> Unit
 ) {
     val store = LocalDataStore.current
@@ -845,9 +850,7 @@ private fun OverviewSection(
 
                 if (song.isUtage && !hasCharter) {
                     AppInsetGroup {
-                        DetailRow(title = "我的成绩") {
-                            RecordSummarySlot(record = record, region = store.serverRegion)
-                        }
+                        RecordRow(record, onOpenChart)
                     }
                 } else {
                     val displayCharter = if (hasCharter) chart.charter else "—"
@@ -870,9 +873,7 @@ private fun OverviewSection(
 
                         AppInsetDivider()
 
-                        DetailRow(title = "我的成绩") {
-                            RecordSummarySlot(record = record, region = store.serverRegion)
-                        }
+                        RecordRow(record, onOpenChart)
                     }
                 }
             }
@@ -934,8 +935,25 @@ private fun OverviewSection(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun RecordRow(record: ProberRecord?, onOpenChart: (String, Int, Int, String) -> Unit) {
+    val store = LocalDataStore.current
+    val id = store.activeIdentity?.id
+    val open = if (record != null && id != null) {
+        { onOpenChart(id, record.songId, record.levelIndex, record.type) }
+    } else null
+    DetailRow(title = "我的成绩", onClick = open) {
+        RecordSummarySlot(record = record, region = store.serverRegion)
+        if (open != null) {
+            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
 private fun DetailRow(
     title: String,
+    onClick: (() -> Unit)? = null,
     onLongPress: (() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
@@ -943,6 +961,8 @@ private fun DetailRow(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 42.dp)
+            .then(if (onClick == null) Modifier else Modifier.clickable(
+                role = Role.Button, onClickLabel = "查看单谱记录", onClick = onClick))
             .let { base ->
                 if (onLongPress != null) {
                     base.copyOnLongPress(title, onLongPress)

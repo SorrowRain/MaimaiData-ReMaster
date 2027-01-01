@@ -133,6 +133,9 @@ struct RatingToolsView: View {
             .navigationDestination(for: ScoreRecommendDiscoveryRoute.self) { _ in
                 ScoreRecommendDiscoveryView(session: scoreRecommendSession)
             }
+            .navigationDestination(for: PlayerArchiveRoute.self) { route in
+                PlayerArchiveView(identityId: route.identityId)
+            }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
                 IdentityDetailView(identityId: route.identityId)
             }
@@ -206,7 +209,7 @@ struct RatingToolsView: View {
     /// Always opens the active profile; switching and managing profiles live in Settings.
     private func profileButton(identity: PlayerIdentity) -> some View {
         Button {
-            path.append(IdentityDetailRoute(identityId: identity.id))
+            path.append(PlayerArchiveRoute(identityId: identity.id))
         } label: {
             HStack(spacing: AppTheme.Space.xs) {
                 Text(identity.primaryDisplayName)
@@ -221,7 +224,7 @@ struct RatingToolsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("查看 \(identity.primaryDisplayName) 档案详情")
+        .accessibilityLabel("查看 \(identity.primaryDisplayName) 玩家档案")
     }
 
     private func syncHealthLine(identity: PlayerIdentity?) -> some View {

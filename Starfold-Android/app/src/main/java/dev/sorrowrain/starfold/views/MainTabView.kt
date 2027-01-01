@@ -143,6 +143,20 @@ data class RouteIdentityDetail(
 private data class RoutePlayerArchive(val identityId: String)
 
 @Serializable
+private data class RouteArchiveProfile(val identityId: String)
+
+@Serializable
+private data class RouteArchiveChanges(val identityId: String, val seq: Long, val time: Long)
+
+@Serializable
+private data class RouteArchivePlays(val identityId: String, val seq: Long, val time: Long)
+
+@Serializable
+private data class RouteArchiveChart(
+    val identityId: String, val songId: Int, val levelIndex: Int, val through: Long? = null, val type: String? = null
+)
+
+@Serializable
 data object RouteCatalogDataSettings
 
 @Serializable
@@ -309,7 +323,13 @@ fun MainTabView() {
     val navController = rememberNavController()
     val detailController = rememberNavController()
     val detailEntry by detailController.currentBackStackEntryAsState()
-    val showingSong = detailEntry?.destination?.hasRoute<RouteSongDetail>() == true
+    val showingDetail = detailEntry?.destination?.hasRoute<RouteSongDetail>() == true ||
+        detailEntry?.destination?.hasRoute<RouteArchiveChart>() == true
+    fun openChart(id: String): OpenArchiveChart = { songId, levelIndex, seq, type ->
+        if (detailController.currentDestination?.hasRoute<NoSongDetail>() == true) {
+            detailController.navigate(RouteArchiveChart(id, songId, levelIndex, seq, type))
+        }
+    }
     val navigateToSong: (String, Int?) -> Unit = remember(detailController) {
         { songId, initialDifficultyIndex ->
             if (detailController.currentDestination?.hasRoute<NoSongDetail>() == true) {
@@ -350,7 +370,7 @@ fun MainTabView() {
                     fadeOut(animationSpec = tween(160))
             },
             modifier = Modifier.fillMaxSize()
-                .then(if (showingSong) Modifier.clearAndSetSemantics { } else Modifier)
+                .then(if (showingDetail) Modifier.clearAndSetSemantics { } else Modifier)
         ) {
             rootTab<RouteSongList>(navController) {
                 SongListScreen(session = songListSession, onOpenSong = navigateToSong)
@@ -370,6 +390,7 @@ fun MainTabView() {
                     onNavigateScoreRecommend = { navController.navigate(RouteScoreRecommend) },
                     onNavigateAccountManagement = { navController.navigate(RouteAccounts) },
                     onNavigateIdentityDetail = { id -> navController.navigate(RouteIdentityDetail(id)) },
+                    onNavigatePlayerArchive = { id -> navController.navigate(RoutePlayerArchive(id)) },
                     onOpenSong = navigateToSong
                 )
             }
@@ -428,7 +449,7 @@ fun MainTabView() {
             composable<RouteAccounts> {
                 AccountManagementScreen(
                     onBack = navigateBack,
-                    onOpenIdentityDetail = { id -> navController.navigate(RouteIdentityDetail(id)) }
+                    onOpenPlayerArchive = { id -> navController.navigate(RoutePlayerArchive(id)) }
                 )
             }
 
@@ -436,13 +457,34 @@ fun MainTabView() {
                 val route = backStackEntry.toRoute<RouteIdentityDetail>()
                 IdentityDetailScreen(
                     identityId = route.identityId,
-                    onOpenArchive = { navController.navigate(RoutePlayerArchive(route.identityId)) },
                     onBack = navigateBack
                 )
             }
 
             composable<RoutePlayerArchive> { entry ->
-                PlayerArchiveScreen(entry.toRoute<RoutePlayerArchive>().identityId, onBack = navigateBack)
+                val id = entry.toRoute<RoutePlayerArchive>().identityId
+                PlayerArchiveScreen(
+                    identityId = id, onBack = navigateBack,
+                    onManage = { navController.navigate(RouteIdentityDetail(id)) },
+                    onProfile = { navController.navigate(RouteArchiveProfile(id)) },
+                    onChanges = { seq, time -> navController.navigate(RouteArchiveChanges(id, seq, time)) },
+                    onPlays = { seq, time -> navController.navigate(RouteArchivePlays(id, seq, time)) },
+                    onChart = openChart(id)
+                )
+            }
+
+            composable<RouteArchiveProfile> { entry ->
+                ArchiveProfileScreen(entry.toRoute<RouteArchiveProfile>().identityId, navigateBack)
+            }
+
+            composable<RouteArchiveChanges> { entry ->
+                val route = entry.toRoute<RouteArchiveChanges>()
+                ArchiveChangesScreen(route.identityId, route.seq, route.time, navigateBack, openChart(route.identityId))
+            }
+
+            composable<RouteArchivePlays> { entry ->
+                val route = entry.toRoute<RouteArchivePlays>()
+                ArchivePlaysScreen(route.identityId, route.seq, route.time, navigateBack, openChart(route.identityId))
             }
 
             composable<RouteCatalogDataSettings> {
@@ -483,6 +525,13 @@ fun MainTabView() {
             popExitTransition = { slideOutHorizontally(tween(200)) { it / 8 } + fadeOut(tween(160)) }
         ) {
             composable<NoSongDetail> { }
+            composable<RouteArchiveChart> { entry ->
+                val route = entry.toRoute<RouteArchiveChart>()
+                Box(Modifier.fillMaxSize().pointerInput(Unit) { }) {
+                    ArchiveChartScreen(route.identityId, route.songId, route.levelIndex, route.through, route.type,
+                        onBack = { detailController.popBackIfResumed() })
+                }
+            }
             composable<RouteSongDetail> { entry ->
                 val route = entry.toRoute<RouteSongDetail>()
                 // Hit-test the whole page, including gaps between cards.
@@ -490,6 +539,11 @@ fun MainTabView() {
                     SongDetailScreen(
                         songId = route.songId,
                         initialDifficultyIndex = route.initialDifficultyIndex.takeIf { it >= 0 },
+                        onOpenChart = { id, songId, levelIndex, type ->
+                            if (detailController.currentBackStackEntry == entry) {
+                                detailController.navigate(RouteArchiveChart(id, songId, levelIndex, type = type))
+                            }
+                        },
                         onBack = { detailController.popBackIfResumed() }
                     )
                 }

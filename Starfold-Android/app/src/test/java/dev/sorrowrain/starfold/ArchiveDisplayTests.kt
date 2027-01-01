@@ -3,11 +3,21 @@ package dev.sorrowrain.starfold
 import dev.sorrowrain.starfold.models.ArchiveDisplay
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
+import dev.sorrowrain.starfold.models.PlayerIdentity
+import dev.sorrowrain.starfold.models.SelfHostedBinding
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.models.SyncMode
 import dev.sorrowrain.starfold.models.details
+import dev.sorrowrain.starfold.models.earnedGrade
+import dev.sorrowrain.starfold.models.equipment
 import dev.sorrowrain.starfold.models.equipped
+import dev.sorrowrain.starfold.models.rowText
+import dev.sorrowrain.starfold.models.subtitle
+import dev.sorrowrain.starfold.services.ArchiveChange
+import dev.sorrowrain.starfold.services.ArchiveChangeKind
 import dev.sorrowrain.starfold.services.ArchiveGameProfile
-import dev.sorrowrain.starfold.services.ArchiveScoreDelta
+import dev.sorrowrain.starfold.services.ArchiveScoreValue
+import dev.sorrowrain.starfold.services.PlayerArchiveSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -34,14 +44,51 @@ class ArchiveDisplayTests {
 
     @Test
     fun achievementAndSignedDeltaUseFourDecimals() {
-        fun change(after: Double) = ArchiveScoreDelta(
-            songId = 1, levelIndex = 3, title = "Song", before = 99.5, after = after
-        )
         assertEquals("100.5000%", ArchiveDisplay.achievement(100.5))
         assertEquals("99.1235%", ArchiveDisplay.achievement(99.12346))
-        assertEquals("+0.0001", ArchiveDisplay.delta(change(99.5001)))
-        assertEquals("-0.2500", ArchiveDisplay.delta(change(99.25)))
-        assertEquals("+0.0000", ArchiveDisplay.delta(change(99.5)))
+        assertEquals("+0.0001", ArchiveDisplay.delta(99.5, 99.5001))
+        assertEquals("-0.2500", ArchiveDisplay.delta(99.5, 99.25))
+        assertEquals("+0.0000", ArchiveDisplay.delta(99.5, 99.5))
+    }
+
+    @Test
+    fun changeRowsShowGradesGainsBadgesAndCorrections() {
+        val plain = ArchiveScoreValue(99.5, 700, "", "")
+        val sameGrade = plain.copy(achievements = 99.75)
+        val higher = plain.copy(achievements = 100.0)
+        val dx = plain.copy(dxScore = 712)
+        val badges = plain.copy(fc = "fcp", fs = "fsp")
+        val upgraded = plain.copy(fc = "app", fs = "fsdp")
+        fun check(kind: ArchiveChangeKind, before: ArchiveScoreValue?, after: ArchiveScoreValue,
+                  detail: String, tag: String, grade: String? = null) {
+            val change = ArchiveChange(1, 3, "Song", before, after, kind, "SD")
+            assertEquals(detail to tag, change.rowText)
+            assertEquals(grade, change.earnedGrade)
+        }
+        assertEquals("DX 700", ArchiveDisplay.scoreLine(plain))
+        assertEquals("DX 700 · FC+ · FS+", ArchiveDisplay.scoreLine(badges))
+        check(ArchiveChangeKind.ACHIEVEMENT, plain, sameGrade, "99.5000% → 99.7500%", "+0.2500")
+        check(ArchiveChangeKind.ACHIEVEMENT, plain, higher, "99.5000% → 100.0000%", "+0.5000", grade = "sss")
+        check(ArchiveChangeKind.DX, plain, dx, "DX 700 → 712", "+12")
+        check(ArchiveChangeKind.BADGE, plain, badges, "FC+ · FS+", "FC / FS 提升")
+        check(ArchiveChangeKind.BADGE, badges, upgraded, "FC+ · FS+ → AP+ · FSD+", "FC / FS 提升")
+        check(ArchiveChangeKind.NEW_CHART, null, higher, "100.0000%", "新收录")
+        check(ArchiveChangeKind.RESTORED, null, higher, "100.0000%", "重新收录")
+        check(ArchiveChangeKind.CORRECTION, higher, plain, "100.0000% → 99.5000%", "成绩修正")
+        check(ArchiveChangeKind.CORRECTION, dx, plain, "DX 712 → 700", "成绩修正")
+        check(ArchiveChangeKind.CORRECTION, badges, plain, "FC+ · FS+ → 未记录", "成绩修正")
+    }
+
+    @Test
+    fun profileOverridesBindingWithoutFillingMissingEquipment() {
+        val player = PlayerIdentity(selfHosted = SelfHostedBinding(
+            externalUserId = 1, displayName = "A", boundAtEpochMs = 1, iconId = 8, frameId = 9))
+        val snapshot = PlayerArchiveSnapshot.empty.copy(profile = profile(first = "2024/02/29", plate = 2))
+        assertEquals(listOf(8, 9), PlayerArchiveSnapshot.empty.equipment(player).map { it.number })
+        assertEquals(listOf(2), snapshot.equipment(player).map { it.number })
+        assertEquals("2024.02.29 开始游玩", snapshot.subtitle(player))
+        assertEquals("落雪咖啡屋", ArchiveDisplay.mode(SyncMode.LXNS))
+        assertEquals("水鱼查分器", ArchiveDisplay.mode(SyncMode.DIVING_FISH))
     }
 
     @Test

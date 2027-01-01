@@ -11,8 +11,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -65,7 +63,6 @@ import kotlinx.coroutines.launch
 @Composable
 fun IdentityDetailScreen(
     identityId: String,
-    onOpenArchive: () -> Unit,
     onBack: () -> Unit
 ) {
     val store = LocalDataStore.current
@@ -120,7 +117,7 @@ fun IdentityDetailScreen(
     AppPageBackground {
         Scaffold(
             topBar = {
-                AppTopBar(title = "档案详情", onBack = onBack)
+                AppTopBar(title = "档案管理", onBack = onBack)
             },
             containerColor = Color.Transparent
         ) { innerPadding ->
@@ -174,13 +171,6 @@ fun IdentityDetailScreen(
                                         toastState.show("已切换至 ${identity.primaryDisplayName}")
                                     }
                                 }
-                            }
-                        }
-
-                        AppCard {
-                            AppInsetGroup {
-                                AppInsetRow(title = "游玩档案", subtitle = "Rating 走势、常玩谱面与成绩变化",
-                                    icon = Icons.Rounded.BarChart, showsChevron = true, onClick = onOpenArchive)
                             }
                         }
 

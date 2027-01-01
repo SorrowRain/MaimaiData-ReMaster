@@ -1377,26 +1377,38 @@ final class SyncEngineAndIdentityTests: XCTestCase {
         let songsById = Dictionary(uniqueKeysWithValues: bundle.songs.map { ($0.numericId, $0) })
         let store = RecordRepository(directoryURL: tempDir)
         let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let player = PlayerIdentity(id: id)
         let sample = ArchiveObservation(source: "cn.full", bindingId: id, bindingVersion: 0, coverage: "complete")
         let records = bundle.cnRatingSnapshot.records
         let reduced = Array(records.prefix(1))
-        try store.save(records, for: PlayerIdentity(id: id), ticket: SyncGenerations().capture(id), mode: .full, time: 500,
+        try store.save(records, for: player, ticket: SyncGenerations().capture(id), mode: .full, time: 500,
                        observations: [sample], songs: [:])
-        try store.save(reduced, for: PlayerIdentity(id: id), ticket: SyncGenerations().capture(id), mode: .full, time: 600,
+        try store.save(reduced, for: player, ticket: SyncGenerations().capture(id), mode: .full, time: 600,
                        observations: [sample], songs: [:])
-        XCTAssertTrue(try store.loadHistory(for: PlayerIdentity(id: id)).isEmpty)
-        let pending = try store.loadPlayerArchive(PlayerIdentity(id: id))
-        XCTAssertTrue(pending.history.isEmpty)
-        try store.prepare(PlayerIdentity(id: id), songs: songsById)
-        try store.prepare(PlayerIdentity(id: id), songs: songsById)
-        let entries = try store.loadHistory(for: PlayerIdentity(id: id))
+        XCTAssertTrue(try store.loadHistory(for: player).isEmpty)
+        let pending = try store.loadPlayerArchive(player)
+        XCTAssertEqual(pending.batches.map(\.observedAtMs), [600])
+        let selected = try XCTUnwrap(pending.batches.last)
+        XCTAssertNil(selected.rating)
+        XCTAssertFalse(selected.isLegacy)
+        let review = try store.loadArchiveReview(player, seq: selected.seq)
+        let comparison = try XCTUnwrap(review.comparison)
+        XCTAssertEqual(comparison.previousAtMs, 500)
+        XCTAssertTrue(comparison.changes.isEmpty)
+        try store.prepare(player, songs: songsById)
+        try store.prepare(player, songs: songsById)
+        let entries = try store.loadHistory(for: player)
         XCTAssertEqual(entries.map(\.timestampEpochMs), [500, 600])
         XCTAssertEqual(entries.map(\.isBadgeBaseline), [true, false])
         XCTAssertEqual(entries.map(\.cnRating), [914, 280])
-        let prepared = try store.loadPlayerArchive(PlayerIdentity(id: id))
-        XCTAssertEqual(prepared.history, entries)
-        XCTAssertEqual(prepared.changes, pending.changes)
-        XCTAssertEqual(try store.load(PlayerIdentity(id: id)), reduced)
+        let prepared = try store.loadPlayerArchive(player)
+        XCTAssertEqual(prepared.batches.map(\.seq), [comparison.previousSeq, selected.seq])
+        XCTAssertEqual(prepared.batches.map(\.observedAtMs), [500, 600])
+        XCTAssertEqual(prepared.batches.compactMap(\.rating), entries)
+        XCTAssertEqual(prepared.earlierBatches(than: selected.seq), [comparison.previousSeq])
+        XCTAssertNil(try store.loadArchiveReview(player, seq: comparison.previousSeq).comparison)
+        XCTAssertEqual(try store.loadArchiveReview(player, seq: selected.seq), review)
+        XCTAssertEqual(try store.load(player), reduced)
     }
 
     func testSyncDiagnosticsRedactsSensitiveTokens() {

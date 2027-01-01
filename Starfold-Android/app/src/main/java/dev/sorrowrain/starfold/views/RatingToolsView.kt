@@ -98,6 +98,7 @@ fun RatingToolsScreen(
     onNavigateScoreRecommend: () -> Unit,
     onNavigateAccountManagement: () -> Unit,
     onNavigateIdentityDetail: (String) -> Unit,
+    onNavigatePlayerArchive: (String) -> Unit,
     onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
 ) {
     val store = LocalDataStore.current
@@ -234,7 +235,8 @@ fun RatingToolsScreen(
                                     RatingSummaryCard(
                                         identity = identity,
                                         summary = summary,
-                                        onOpenProfile = { onNavigateIdentityDetail(identity.id) },
+                                        onOpenProfile = { onNavigatePlayerArchive(identity.id) },
+                                        onManageIdentity = { onNavigateIdentityDetail(identity.id) },
                                         onManageProfiles = onNavigateAccountManagement,
                                         onSync = { scope.launch { syncRecords() } },
                                         onB35 = if (summary.b35.isEmpty()) null else ({ scope.launch { listState.animateScrollToItem(b35Index) } }),
@@ -397,6 +399,7 @@ private fun RatingSummaryCard(
     identity: PlayerIdentity,
     summary: Best50Summary,
     onOpenProfile: () -> Unit,
+    onManageIdentity: () -> Unit,
     onManageProfiles: () -> Unit,
     onSync: () -> Unit,
     onB35: (() -> Unit)?,
@@ -423,7 +426,7 @@ private fun RatingSummaryCard(
                         val hasFailure = store.lastSyncFailure?.identityId == identity.id
                         Box(Modifier.weight(1f, fill = false)) {
                             SyncHealthLine(identity, store.credentialStoreLoadFailed, store.isSyncingRecords, hasFailure,
-                                onOpenIdentity = onOpenProfile, onOpenAccounts = onManageProfiles,
+                                onOpenIdentity = onManageIdentity, onOpenAccounts = onManageProfiles,
                                 onRetry = onSync.takeIf { hasFailure && identity.hasAnyChannel },
                                 showsProgress = false)
                         }
@@ -446,7 +449,7 @@ private fun RatingSummaryCard(
                         onClick = onSync
                     )
                 } else {
-                    AppInlineButton(title = "绑定账号", onClick = onOpenProfile)
+                    AppInlineButton(title = "绑定账号", onClick = onManageIdentity)
                 }
             }
             Row(
@@ -476,7 +479,7 @@ private fun ProfileButton(identity: PlayerIdentity, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .clickable(role = Role.Button, onClick = onClick)
-            .semantics { contentDescription = "查看 ${identity.primaryDisplayName} 档案详情" },
+            .semantics { contentDescription = "查看 ${identity.primaryDisplayName} 玩家档案" },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
     ) {

@@ -3241,21 +3241,48 @@ final class DataStore {
     // the current player's in-memory scores or the selected overseas catalog.
     var archiveSongs: [Int: SongData] { cnSongsById }
 
-    func playerArchive(for identityId: String) async throws -> PlayerArchiveSnapshot {
+    private func readArchive<Value: Sendable>(
+        _ identityId: String, read: @escaping @Sendable (RecordRepository, PlayerIdentity) throws -> Value
+    ) async throws -> Value {
         let id = identityId.lowercased()
         guard !credentialStoreLoadFailed, let identity = identities.first(where: { $0.id == id }) else {
             throw RecordRepository.Failure.unreadable
         }
         let permit = coordinator.generations.capture(id)
+        let revision = archiveRevisions[id]
         let repository = recordRepository
-        let snapshot = try await Task.detached(priority: .userInitiated) {
+        let request = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             try permit.check(id)
-            return try repository.loadPlayerArchive(identity)
-        }.value
+            return try read(repository, identity)
+        }
+        let result = try await withTaskCancellationHandler {
+            try await request.value
+        } onCancel: {
+            request.cancel()
+        }
         try Task.checkCancellation()
         try permit.check(id)
-        guard !credentialStoreLoadFailed, identities.contains(identity) else { throw CancellationError() }
-        return snapshot
+        guard !credentialStoreLoadFailed, identities.contains(identity), archiveRevisions[id] == revision else {
+            throw CancellationError()
+        }
+        return result
+    }
+
+    func playerArchive(for id: String) async throws -> PlayerArchiveSnapshot {
+        try await readArchive(id) { try $0.loadPlayerArchive($1) }
+    }
+
+    func archiveReview(for id: String, seq: Int64, earlier: [Int64]) async throws -> ArchiveReview {
+        try await readArchive(id) { try $0.loadArchiveReview($1, seq: seq, earlier: earlier) }
+    }
+
+    func archivePlays(for id: String, through seq: Int64) async throws -> ArchivePlayTable? {
+        try await readArchive(id) { try $0.loadArchivePlays($1, through: seq) }
+    }
+
+    func archiveChart(for id: String, songId: Int, levelIndex: Int, through seq: Int64?, type: String?) async throws -> ArchiveChartHistory {
+        try await readArchive(id) { try $0.loadArchiveChart($1, songId: songId, levelIndex: levelIndex, through: seq, type: type) }
     }
 
     private func scoreImportSongLookup() -> [Int: SongData] {

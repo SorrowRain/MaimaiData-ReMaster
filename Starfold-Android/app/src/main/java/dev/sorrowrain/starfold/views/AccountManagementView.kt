@@ -42,7 +42,7 @@ import dev.sorrowrain.starfold.theme.AppTheme
 @Composable
 fun AccountManagementScreen(
     onBack: () -> Unit,
-    onOpenIdentityDetail: (String) -> Unit
+    onOpenPlayerArchive: (String) -> Unit
 ) {
     val store = LocalDataStore.current
     val toastState = rememberToastState()
@@ -130,7 +130,7 @@ fun AccountManagementScreen(
                                                 selected = true
                                             }
                                         },
-                                        onClick = { onOpenIdentityDetail(identity.id) },
+                                        onClick = { onOpenPlayerArchive(identity.id) },
                                         trailing = if (isMultiProfile) {
                                             {
                                                 ProfileSelectionPill(

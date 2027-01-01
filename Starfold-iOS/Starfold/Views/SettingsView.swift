@@ -53,6 +53,9 @@ struct SettingsView: View {
                 case .privacyPolicy: PrivacyPolicyView()
                 }
             }
+            .navigationDestination(for: PlayerArchiveRoute.self) { route in
+                PlayerArchiveView(identityId: route.identityId)
+            }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
                 IdentityDetailView(identityId: route.identityId)
             }

@@ -1,16 +1,25 @@
 import Foundation
 
 struct PlayerArchiveSnapshot: Sendable, Equatable {
-    let history: [SyncHistoryEntry]
+    let batches: [ArchiveBatch]
     let currentCharts: Int
     let currentSongs: Int
     let profile: ArchiveGameProfile?
-    let plays: ArchivePlayTable?
-    let comparedAtMs: Int64?
-    let changes: [ArchiveScoreDelta]
 
-    static let empty = Self(history: [], currentCharts: 0, currentSongs: 0, profile: nil,
-                            plays: nil, comparedAtMs: nil, changes: [])
+    static let empty = Self(batches: [], currentCharts: 0, currentSongs: 0, profile: nil)
+}
+
+struct ArchiveReview: Sendable, Equatable {
+    let seq: Int64
+    let comparison: ArchiveComparison?
+    let playsAtMs: Int64?
+    let preview: [ArchivePlayEntry]
+    let earlierChange: Int64?
+}
+
+struct ArchiveChartHistory: Sendable, Equatable {
+    let points: [ArchiveChartPoint]
+    let count: ArchivePlayCount?
 }
 
 struct ArchiveGameProfile: Sendable, Equatable {
@@ -31,6 +40,8 @@ struct ArchiveGameProfile: Sendable, Equatable {
 struct ArchivePlayTable: Sendable, Equatable {
     let observedAtMs: Int64
     let entries: [ArchivePlayEntry]
+    var previousAtMs: Int64?
+    var increases: [ArchivePlayEntry] = []
 }
 
 struct ArchivePlayEntry: Sendable, Equatable {
@@ -38,14 +49,9 @@ struct ArchivePlayEntry: Sendable, Equatable {
     let levelIndex: Int
     let playCount: Int64
     let title: String
-}
+    var previousCount: Int64?
 
-struct ArchiveScoreDelta: Sendable, Equatable {
-    let songId: Int
-    let levelIndex: Int
-    let title: String
-    let before: Double
-    let after: Double
+    var increase: Int64? { previousCount.map { playCount - $0 } }
 }
 
 /// Called under RecordRepository's lock after the normal ownership and binding checks.
@@ -63,15 +69,48 @@ enum PlayerArchiveReader {
         guard let row = counts.first, let charts = row[0].flatMap(Int.init),
               let songs = row[1].flatMap(Int.init), row[2] == row[3] else { throw Failure.unreadable }
 
-        let link = identity.selfHosted == nil ? nil : identity.archiveLink(for: .selfHosted)
-        let comparison = try compare(db)
+        let profile: ArchiveGameProfile?
+        if identity.selfHosted != nil {
+            profile = try self.profile(db, link: identity.archiveLink(for: .selfHosted))
+        } else {
+            profile = nil
+        }
         return try PlayerArchiveSnapshot(
-            history: SyncHistoryStore.read(db, owner: identity.id.lowercased(), validRatingsOnly: true),
-            currentCharts: charts, currentSongs: songs,
-            profile: link.flatMap { try profile(db, link: $0) },
-            plays: link.flatMap { try plays(db, link: $0) },
-            comparedAtMs: comparison.time, changes: comparison.changes
+            batches: ArchiveTimelineReader.batches(db, owner: identity.id.lowercased()),
+            currentCharts: charts, currentSongs: songs, profile: profile
         )
+    }
+
+    static func review(_ db: ArchiveDatabase, identity: PlayerIdentity, seq: Int64,
+                       earlier: [Int64]) throws -> ArchiveReview {
+        let comparison = try ArchiveTimelineReader.compare(db, through: seq)
+        let link = identity.selfHosted == nil ? nil : identity.archiveLink(for: .selfHosted)
+        let time = try link.flatMap { try ArchivePlaysReader.stamp(db, link: $0, through: seq) }
+        var preview: [ArchivePlayEntry] = []
+        if comparison == nil, time != nil, let link {
+            let table = try ArchivePlaysReader.read(db, link: link, through: seq)
+            preview = Array((table?.entries ?? []).prefix(3))
+        }
+        var previous: Int64?
+        if comparison?.changes.isEmpty == true {
+            for candidate in earlier where candidate < seq {
+                try Task.checkCancellation()
+                if try ArchiveTimelineReader.compare(db, through: candidate)?.changes.isEmpty == false {
+                    previous = candidate
+                    break
+                }
+            }
+        }
+        return ArchiveReview(seq: seq, comparison: comparison, playsAtMs: time,
+                             preview: preview, earlierChange: previous)
+    }
+
+    static func chart(_ db: ArchiveDatabase, identity: PlayerIdentity, songId: Int,
+                      levelIndex: Int, through seq: Int64?, type: String?) throws -> ArchiveChartHistory {
+        let points = try ArchiveTimelineReader.history(db, songId: songId, levelIndex: levelIndex, through: seq, type: type)
+        let count = identity.selfHosted == nil ? nil : try ArchivePlaysReader.count(
+            db, link: identity.archiveLink(for: .selfHosted), songId: songId, levelIndex: levelIndex, through: seq, type: type)
+        return ArchiveChartHistory(points: points, count: count)
     }
 
     // An unchanged observation has no new profile row. Resolve its entire field set
@@ -114,122 +153,5 @@ enum PlayerArchiveReader {
             lastDataVersion: strings["lastDataVersion"], iconId: integer("iconId"), nameplateId: decoration("plateId", "nameplateId"),
             frameId: integer("frameId"), partnerId: integer("partnerId"), trophyId: decoration("titleId", "trophyId")
         )
-    }
-
-    private static func plays(_ db: ArchiveDatabase, link: ArchiveLink) throws -> ArchivePlayTable? {
-        guard let row = try db.rows("""
-            SELECT o.seq, o.observed_ms, o.binding, s.ordered_keys
-            FROM observations o LEFT JOIN scopes s ON s.digest=o.scope
-            WHERE o.source='cn.full' AND o.binding=? COLLATE NOCASE AND o.version=? AND o.coverage='complete'
-            ORDER BY o.seq DESC LIMIT 1
-            """, [link.id, link.version]).first else { return nil }
-        guard let seq = row[0].flatMap(Int64.init), let time = row[1].flatMap(Int64.init),
-              let binding = row[2], let raw = row[3] else { throw Failure.unreadable }
-        let keys = try JSONDecoder().decode([String].self, from: Data(raw.utf8))
-        var top: [(chart: PlayChart, count: Int64)] = []
-
-        // A chart below the 50th best distinct song cannot reach the top 50,
-        // even if several raw difficulties collapse onto one canonical chart.
-        // Older SQLite builds without json_each can bind up to 500 keys per query.
-        let useJSON = keys.count > 500 && (try? db.scalar("SELECT value FROM json_each('[1]')")) == "1"
-        let chunkSize = useJSON ? keys.count : 500
-        for start in stride(from: 0, to: keys.count, by: chunkSize) {
-            let chunk = keys[start..<min(start + chunkSize, keys.count)]
-            let scope = useJSON ? "SELECT value FROM json_each(?)"
-                : "VALUES " + Array(repeating: "(?)", count: chunk.count).joined(separator: ",")
-            var args: [ArchiveValue] = useJSON ? [raw] : chunk.map { $0 }
-            args += [binding, link.version, seq]
-            let rows = try db.rows("""
-                WITH scope(chart_key) AS (\(scope)), eligible AS (
-                    SELECT c.song_id,c.level_index,c.play_count
-                    FROM scope s JOIN chart_versions c ON c.rowid=(
-                        SELECT v.rowid FROM chart_versions v
-                        WHERE v.source='cn.full' AND v.binding=? AND v.version=? AND v.chart_key=s.chart_key AND v.seq<=?
-                        ORDER BY v.seq DESC LIMIT 1
-                    )
-                    WHERE c.play_count>0
-                ), cutoff AS (
-                    SELECT song_id, MAX(play_count) AS peak FROM eligible
-                    GROUP BY song_id ORDER BY peak DESC, song_id LIMIT 1 OFFSET 49
-                )
-                SELECT e.song_id,e.level_index,e.play_count FROM eligible e LEFT JOIN cutoff b ON 1
-                WHERE b.song_id IS NULL OR e.play_count>b.peak OR (e.play_count=b.peak AND e.song_id<=b.song_id)
-                """, args)
-            var counts = [PlayChart: Int64]()
-            for item in top { counts[item.chart] = item.count }
-            for result in rows {
-                guard let song = result[0].flatMap(Int.init), let rawLevel = result[1].flatMap(Int.init),
-                      let count = result[2].flatMap(Int64.init) else { throw Failure.unreadable }
-                let chart = PlayChart(song: song, level: CNDirectSyncEngine.canonicalizeLevelIndex(song, rawLevel))
-                counts[chart] = max(counts[chart] ?? 0, count)
-            }
-            top = counts.sorted {
-                if $0.value != $1.value { return $0.value > $1.value }
-                return ($0.key.song, $0.key.level) < ($1.key.song, $1.key.level)
-            }.prefix(50).map { ($0.key, $0.value) }
-        }
-
-        guard !top.isEmpty else { return ArchivePlayTable(observedAtMs: time, entries: []) }
-        let songs = Array(repeating: "?", count: top.count).joined(separator: ",")
-        let rows = try db.rows("""
-            SELECT song_id,level_index,MIN(NULLIF(title,'')) FROM display_scores
-            WHERE end_seq IS NULL AND song_id IN (\(songs))
-            GROUP BY song_id,level_index
-            """, top.map { $0.chart.song })
-        var titles = [PlayChart: String]()
-        for result in rows {
-            guard let song = result[0].flatMap(Int.init), let level = result[1].flatMap(Int.init)
-            else { throw Failure.unreadable }
-            titles[PlayChart(song: song, level: level)] = result[2]
-        }
-        let entries = top.map { chart, count in
-            ArchivePlayEntry(songId: chart.song, levelIndex: chart.level, playCount: count,
-                             title: title(titles[chart], song: chart.song))
-        }
-        return ArchivePlayTable(observedAtMs: time, entries: entries)
-    }
-
-    private struct PlayChart: Hashable {
-        let song: Int
-        let level: Int
-    }
-
-    private static func title(_ text: String?, song: Int) -> String {
-        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "ID \(song)" }
-        return text
-    }
-
-    // Match the sync merge key (song + difficulty). A source can spell "SD" as
-    // "sd", or supply more than one spelling. Keep the best score in each batch.
-    private static func compare(_ db: ArchiveDatabase) throws -> (time: Int64?, changes: [ArchiveScoreDelta]) {
-        let batches = try db.rows("""
-            SELECT seq, observed_ms FROM batches WHERE catalog IS NOT 'legacy' ORDER BY seq DESC LIMIT 2
-            """)
-        guard batches.count == 2 else { return (nil, []) }
-        guard let latest = batches[0][0].flatMap(Int64.init), let time = batches[0][1].flatMap(Int64.init),
-              let previous = batches[1][0].flatMap(Int64.init) else { throw Failure.unreadable }
-        let rows = try db.rows("""
-            WITH scores AS (
-                SELECT song_id,level_index,
-                       MIN(CASE WHEN end_seq IS NULL THEN NULLIF(title,'') END) AS title,
-                       ROUND(MAX(CASE WHEN first_seq<=? THEN achievements END),4) AS old_score,
-                       ROUND(MAX(CASE WHEN end_seq IS NULL THEN achievements END),4) AS new_score
-                FROM display_scores
-                WHERE end_seq IS NULL OR end_seq=?
-                GROUP BY song_id,level_index
-            )
-            SELECT song_id,level_index,title,old_score,new_score FROM scores
-            WHERE old_score<>new_score
-            ORDER BY ROUND(new_score-old_score,4) DESC,song_id,level_index
-            LIMIT 30
-            """, [previous, latest])
-        let changes = try rows.map { row -> ArchiveScoreDelta in
-            guard let song = row[0].flatMap(Int.init), let index = row[1].flatMap(Int.init),
-                  let before = row[3].flatMap(Double.init), before.isFinite,
-                  let after = row[4].flatMap(Double.init), after.isFinite else { throw Failure.unreadable }
-            return ArchiveScoreDelta(songId: song, levelIndex: index, title: title(row[2], song: song),
-                                     before: before, after: after)
-        }
-        return (time, changes)
     }
 }

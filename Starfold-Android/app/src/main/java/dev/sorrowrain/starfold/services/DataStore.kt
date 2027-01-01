@@ -3550,19 +3550,36 @@ class DataStore(context: Context) {
     // A profile can be opened without switching the active player or catalog.
     internal val archiveSongs: Map<Int, SongData> get() = cnSongsById
 
-    internal suspend fun playerArchive(identityId: String): PlayerArchiveSnapshot = withContext(Dispatchers.Main.immediate) {
+    private suspend fun <T> readArchive(
+        identityId: String, read: (RecordRepository, PlayerIdentity) -> T
+    ): T = withContext(Dispatchers.Main.immediate) {
         val id = identityId.lowercase(Locale.ROOT)
         if (credentialStoreLoadFailed) throw RecordRepository.Failure.Unreadable()
         val identity = identities.firstOrNull { it.id == id } ?: throw RecordRepository.Failure.Unreadable()
         val permit = coordinator.generations.capture(id)
-        val snapshot = withContext(Dispatchers.IO) {
+        val revision = archiveRevisions[id]
+        val result = withContext(Dispatchers.IO) {
             permit.check(id)
-            recordRepository.loadPlayerArchive(identity)
+            read(recordRepository, identity)
         }
         permit.check(id)
-        if (credentialStoreLoadFailed || identity !in identities) throw CancellationException("档案已变更")
-        snapshot
+        if (credentialStoreLoadFailed || identity !in identities || archiveRevisions[id] != revision) {
+            throw CancellationException("档案已变更")
+        }
+        result
     }
+
+    internal suspend fun playerArchive(identityId: String): PlayerArchiveSnapshot =
+        readArchive(identityId) { repo, player -> repo.loadPlayerArchive(player) }
+
+    internal suspend fun archiveReview(identityId: String, seq: Long, earlier: List<Long>): ArchiveReview =
+        readArchive(identityId) { repo, player -> repo.loadArchiveReview(player, seq, earlier) }
+
+    internal suspend fun archivePlays(identityId: String, seq: Long): ArchivePlayTable? =
+        readArchive(identityId) { repo, player -> repo.loadArchivePlays(player, seq) }
+
+    internal suspend fun archiveChart(identityId: String, songId: Int, levelIndex: Int, seq: Long?, type: String?): ArchiveChartHistory =
+        readArchive(identityId) { repo, player -> repo.loadArchiveChart(player, songId, levelIndex, seq, type) }
 
     private fun scoreImportSongLookup(): Map<Int, SongData> {
         val merged = HashMap<Int, SongData>(songsById.size + cnSongsById.size)

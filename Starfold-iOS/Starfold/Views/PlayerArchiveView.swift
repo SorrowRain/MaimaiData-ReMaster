@@ -1,40 +1,46 @@
 import SwiftUI
 
-struct PlayerArchiveView: View {
+struct PlayerArchiveRoute: Hashable {
     let identityId: String
-    @State private var section = ArchiveSection.overview
+}
+
+/// Keep the profile being viewed independent from the active player on the rating tab.
+struct ArchivePage<Content: View>: View {
+    let identityId: String
+    let title: String
+    @ViewBuilder let content: (PlayerIdentity) -> Content
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Group {
             if let player = store.identities.first(where: { $0.id == identityId }) {
-                ArchiveReaderView(identity: player, section: $section)
+                content(player)
                     .id(player)
                     .id(store.credentialStoreLoadFailed)
+                    .id(store.archiveRevisions[identityId])
             } else {
                 Color.clear.onAppear { dismiss() }
             }
         }
         .environment(\.catalogRegion, .cn)
         .appPageBackground()
-        .navigationTitle("游玩档案")
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-private struct ArchiveReaderView: View {
-    let identity: PlayerIdentity
-    @Binding var section: ArchiveSection
-    @Environment(DataStore.self) private var store
-    @State private var snapshot: PlayerArchiveSnapshot?
+struct ArchiveRead<Value: Sendable, Content: View>: View {
+    let load: () async throws -> Value
+    @ViewBuilder let content: (Value) -> Content
+    @State private var value: Value?
     @State private var failed = false
     @State private var retry = 0
 
     var body: some View {
         Group {
-            if let snapshot {
-                ArchiveContent(identity: identity, archive: snapshot, songs: store.archiveSongs, section: $section)
+            if let value {
+                content(value)
             } else if failed {
                 AppEmptyState(icon: "exclamationmark.circle", title: "暂时无法读取档案",
                               description: "本地成绩已保留") {
@@ -44,152 +50,191 @@ private struct ArchiveReaderView: View {
                 AppLoadingState(message: "正在读取档案")
             }
         }
-        .task(id: [retry, store.archiveRevisions[identity.id] ?? 0]) {
+        .task(id: retry) {
+            guard value == nil else { return }
             failed = false
             do {
-                let result = try await store.playerArchive(for: identity.id)
-                if !Task.isCancelled { snapshot = result }
+                let result = try await load()
+                if !Task.isCancelled { value = result }
             } catch {
-                if !Task.isCancelled {
-                    snapshot = nil
-                    failed = true
+                if !Task.isCancelled { failed = true }
+            }
+        }
+    }
+}
+
+struct PlayerArchiveView: View {
+    let identityId: String
+    @Environment(DataStore.self) private var store
+    @State private var selectedSeq: Int64?
+    @State private var showFullSync = false
+    @State private var toast = ToastState()
+
+    var body: some View {
+        ArchivePage(identityId: identityId, title: "玩家档案") { player in
+            ArchiveRead(load: { try await store.playerArchive(for: identityId) }) { archive in
+                ScrollView {
+                    VStack(spacing: AppTheme.cardSpacing) {
+                        header(player, archive)
+                        if let latest = archive.batches.last {
+                            let batch = archive.batches.first(where: { $0.seq == selectedSeq }) ?? latest
+                            ArchiveRatingCard(batches: archive.batches, selectedSeq: batch.seq) { seq in
+                                selectedSeq = seq == latest.seq ? nil : seq
+                            }
+                            if batch.isLegacy {
+                                ArchiveNote("旧版记录仅保留 Rating 摘要")
+                            } else {
+                                ArchiveRead(load: {
+                                    // Coalesce intermediate points while the user drags across the graph.
+                                    try await Task.sleep(for: .milliseconds(65))
+                                    return try await store.archiveReview(for: identityId, seq: batch.seq,
+                                                                         earlier: archive.earlierBatches(than: batch.seq))
+                                }) { review in
+                                    recap(archive, batch, review)
+                                }
+                                .id(batch.seq)
+                            }
+                        } else if archive.currentCharts == 0 {
+                            AppEmptyState(icon: "chart.bar", title: "还没有成绩",
+                                          description: "同步成绩后，这里会显示你的游玩记录。") { EmptyView() }
+                        } else {
+                            ArchiveNote("下次同步后即可查看成绩变化")
+                        }
+                    }
+                    .padding(.horizontal, AppTheme.pagePadding)
+                    .padding(.vertical, AppTheme.Space.m)
+                }
+            }
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                NavigationLink("管理", value: IdentityDetailRoute(identityId: identityId))
+            }
+        }
+        .sheet(isPresented: $showFullSync) {
+            if let player = store.identities.first(where: { $0.id == identityId }) {
+                FullSyncSheet(identity: player) { toast.show($0, duration: 2.2) }
+            }
+        }
+        .statusToast(toast)
+    }
+
+    private func header(_ player: PlayerIdentity, _ archive: PlayerArchiveSnapshot) -> some View {
+        AppCard {
+            VStack(spacing: AppTheme.Space.m) {
+                HStack(spacing: AppTheme.Space.m) {
+                    NavigationLink {
+                        ArchiveProfileView(identityId: identityId)
+                    } label: {
+                        ArchiveNameplate(player: player, archive: archive, showsChevron: true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("查看玩家资料")
+                    if player.syncPlan == .cnDirectQuick {
+                        AppInlineButton(
+                            title: "完整同步",
+                            isLoading: store.isSyncing(identityId: identityId, operation: .fullSync),
+                            isDisabled: store.isSyncingRecords || store.isLoadingLocalData || !store.isCNDirectAvailable
+                        ) { showFullSync = true }
+                    }
+                }
+                if archive.batches.count <= 1 && archive.currentCharts > 0 {
+                    AppMetricStrip(metrics: archive.metrics)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func recap(_ archive: PlayerArchiveSnapshot, _ batch: ArchiveBatch, _ review: ArchiveReview) -> some View {
+        if let comparison = review.comparison {
+            if comparison.changes.isEmpty {
+                AppCard {
+                    VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                        Text("本次成绩没有变化").font(AppTheme.Typography.cardTitle)
+                        if let earlier = review.earlierChange {
+                            Button("查看上次有变化的记录") { selectedSeq = earlier }
+                                .font(AppTheme.Typography.rowTitle).foregroundStyle(AppTheme.accentText)
+                        }
+                    }
+                }
+            } else {
+                AppSectionCard(title: "本次变化", trailing: {
+                    NavigationLink {
+                        ArchiveChangesView(identityId: identityId, seq: batch.seq, time: batch.observedAtMs)
+                    } label: {
+                        ArchiveMoreLabel(title: "全部 \(comparison.changes.count) 张")
+                    }
+                }) {
+                    AppInsetGroup {
+                        VStack(spacing: 0) {
+                            ForEach(comparison.changes.prefix(2).indices, id: \.self) { index in
+                                if index > 0 { AppInsetDivider() }
+                                ArchiveRowLink(identityId: identityId, through: batch.seq,
+                                               value: .change(comparison.changes[index]))
+                            }
+                        }
+                    }
+                }
+            }
+        } else if archive.batches.count > 1 {
+            ArchiveNote("这是本机首次收录的成绩")
+        }
+        if let date = review.playsAtMs {
+            let subtitle = ArchiveDisplay.time(date) + " 完整同步"
+            if let first = review.preview.first {
+                AppSectionCard(title: "常玩谱面", subtitle: subtitle, trailing: {
+                    NavigationLink {
+                        ArchivePlaysView(identityId: identityId, seq: batch.seq, time: batch.observedAtMs)
+                    } label: {
+                        ArchiveMoreLabel(title: "查看全部")
+                    }
+                }) {
+                    AppInsetGroup {
+                        VStack(spacing: 0) {
+                            ForEach(review.preview.indices, id: \.self) { index in
+                                if index > 0 { AppInsetDivider() }
+                                ArchiveRowLink(identityId: identityId, through: batch.seq,
+                                    value: .plays(rank: index + 1, entry: review.preview[index], peak: first.playCount))
+                            }
+                        }
+                    }
+                }
+            } else {
+                AppCard {
+                    AppInsetGroup {
+                        NavigationLink {
+                            ArchivePlaysView(identityId: identityId, seq: batch.seq, time: batch.observedAtMs)
+                        } label: {
+                            AppInsetRow(icon: "chart.bar.fill", title: "常玩谱面", subtitle: subtitle)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
         }
     }
 }
 
-struct ArchiveContent: View {
-    let identity: PlayerIdentity
-    let archive: PlayerArchiveSnapshot
-    let songs: [Int: SongData]
-    @Binding var section: ArchiveSection
+struct ArchiveRowLink: View {
+    let identityId: String
+    let through: Int64
+    let value: ArchiveChartValue
+    @Environment(DataStore.self) private var store
 
     var body: some View {
-        VStack(spacing: 0) {
-            let sections = ArchiveSection.allCases
-            AppSegmentedControl(options: sections.map(\.rawValue), selectedIndex: sections.firstIndex(of: section) ?? 0) {
-                section = sections[$0]
-            }
-            .padding(.horizontal, AppTheme.pagePadding)
-            .padding(.vertical, AppTheme.Space.m)
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
-                    switch section {
-                    case .overview: overview
-                    case .plays: plays
-                    case .changes: changes
-                    }
-                }
-                .padding(.horizontal, AppTheme.pagePadding)
-                .padding(.bottom, AppTheme.Space.xl)
-            }
-            .id(section)
+        switch value {
+        case let .change(change): row(change.songId, change.levelIndex, change.title, type: change.type)
+        case let .plays(_, entry, _): row(entry.songId, entry.levelIndex, entry.title, type: nil)
         }
     }
 
-    private var metrics: [AppMetric] {
-        var values = [
-            AppMetric(title: "收录曲目", value: String(archive.currentSongs)),
-            AppMetric(title: "收录谱面", value: String(archive.currentCharts))
-        ]
-        if let count = archive.profile?.playCount {
-            values.append(AppMetric(title: "游玩次数", value: String(count)))
+    private func row(_ songId: Int, _ levelIndex: Int, _ title: String, type: String?) -> some View {
+        NavigationLink {
+            ArchiveChartView(identityId: identityId, songId: songId, levelIndex: levelIndex, through: through, type: type)
+        } label: {
+            ArchiveChartRow(song: store.archiveSongs[songId], title: title, index: levelIndex, value: value)
         }
-        return values
-    }
-
-    @ViewBuilder private var overview: some View {
-        AppCard {
-            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                HStack(spacing: AppTheme.Space.m) {
-                    PlayerAvatarView(identity: identity)
-                    VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-                        Text(identity.primaryDisplayName)
-                            .font(AppTheme.Typography.cardTitle)
-                            .lineLimit(1)
-                        Text(identity.lastSyncText() ?? "尚未同步")
-                            .font(AppTheme.Typography.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                AppMetricStrip(metrics: metrics)
-            }
-        }
-        if archive.history.isEmpty && archive.currentCharts == 0 {
-            empty("还没有成绩", "同步成绩后，这里会显示你的游玩记录。")
-        } else {
-            ArchiveRatingCard(history: archive.history)
-        }
-        if let profile = archive.profile {
-            let details = profile.details
-            if !details.isEmpty {
-                AppSectionCard(title: "机台资料", trailing: {
-                    Text(ArchiveDisplay.time(profile.observedAtMs) + " 同步")
-                        .font(AppTheme.Typography.captionMono).foregroundStyle(.secondary)
-                }) {
-                    AppInsetGroup {
-                        VStack(spacing: 0) {
-                            ForEach(details.indices, id: \.self) { i in
-                                if i > 0 { AppInsetDivider() }
-                                AppInsetRow(title: details[i].title) {
-                                    Text(details[i].value)
-                                        .font(AppTheme.Typography.input)
-                                        .lineLimit(2).minimumScaleFactor(0.8)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !profile.equipped.isEmpty {
-                ArchiveEquipmentCard(items: profile.equipped)
-            }
-        }
-    }
-
-    @ViewBuilder private var plays: some View {
-        if let table = archive.plays {
-            if let top = table.entries.first {
-                listHeader(date: table.observedAtMs, detail: "完整同步 · 按累计次数排序")
-                ForEach(table.entries.indices, id: \.self) { index in
-                    let entry = table.entries[index]
-                    ArchiveChartRow(song: songs[entry.songId], title: entry.title, index: entry.levelIndex,
-                                    value: .plays(rank: index + 1, count: entry.playCount, peak: top.playCount))
-                }
-            } else {
-                empty("暂无游玩次数", "最近一次完整同步中没有已游玩的谱面。")
-            }
-        } else {
-            empty("还没有谱面次数", "通过国服直连完成一次完整同步后，即可查看常玩谱面。")
-        }
-    }
-
-    @ViewBuilder private var changes: some View {
-        if let date = archive.comparedAtMs {
-            if archive.changes.isEmpty {
-                empty("暂无可展示的变化", "仅对比最近两次同步中都有的谱面。")
-            } else {
-                listHeader(date: date, detail: "与上次同步相比 · 按达成率变化排序")
-                ForEach(archive.changes.indices, id: \.self) { index in
-                    let change = archive.changes[index]
-                    ArchiveChartRow(song: songs[change.songId], title: change.title,
-                                    index: change.levelIndex, value: .change(change))
-                }
-            }
-        } else {
-            empty("还没有对比记录", "同步两次成绩后，即可查看已有谱面的达成率变化。")
-        }
-    }
-
-    private func listHeader(date: Int64, detail: String) -> some View {
-        AppSectionHeader(title: identity.primaryDisplayName,
-                         subtitle: ArchiveDisplay.time(date) + "  " + detail) { EmptyView() }
-    }
-
-    private func empty(_ title: String, _ description: String) -> some View {
-        AppEmptyState(icon: "chart.bar", title: title, description: description) { EmptyView() }
-            .padding(.top, AppTheme.Space.xl)
+        .buttonStyle(.plain)
+        .accessibilityHint("查看单谱记录")
     }
 }

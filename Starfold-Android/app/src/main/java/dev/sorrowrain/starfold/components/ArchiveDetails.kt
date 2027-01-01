@@ -1,7 +1,15 @@
 package dev.sorrowrain.starfold.components
 
 import android.graphics.BitmapFactory
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material3.Icon
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,58 +43,149 @@ import androidx.compose.ui.unit.dp
 import dev.sorrowrain.starfold.models.ArchiveDisplay
 import dev.sorrowrain.starfold.models.ArchiveEquippedItem
 import dev.sorrowrain.starfold.models.SongData
-import dev.sorrowrain.starfold.services.ArchiveScoreDelta
+import dev.sorrowrain.starfold.models.PlayerIdentity
+import dev.sorrowrain.starfold.models.subtitle
+import dev.sorrowrain.starfold.services.ArchiveChartPoint
+import dev.sorrowrain.starfold.services.PlayerArchiveSnapshot
+import dev.sorrowrain.starfold.models.MaimaiConstants
+import dev.sorrowrain.starfold.models.earnedGrade
+import dev.sorrowrain.starfold.models.rowText
+import dev.sorrowrain.starfold.services.ArchiveChange
+import dev.sorrowrain.starfold.services.ArchiveChangeKind
+import dev.sorrowrain.starfold.services.ArchivePlayEntry
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.services.CatalogAssets
 import dev.sorrowrain.starfold.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal sealed interface ArchiveChartValue {
-    data class Plays(val rank: Int, val count: Long, val peak: Long) : ArchiveChartValue
-    data class Change(val score: ArchiveScoreDelta) : ArchiveChartValue
+internal val PlayerArchiveSnapshot.metrics: List<AppMetric> get() = buildList {
+    add(AppMetric("收录曲目", currentSongs.toString()))
+    add(AppMetric("收录谱面", currentCharts.toString()))
+    profile?.playCount?.let { add(AppMetric("游玩次数", it.toString())) }
 }
 
 @Composable
-internal fun ArchiveChartRow(song: SongData?, title: String, index: Int, value: ArchiveChartValue) {
-    val (difficulty, level) = ArchiveDisplay.level(song, index)
-    AppCard(padding = AppTheme.Space.m) {
-        Row(
-            modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
-            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (value is ArchiveChartValue.Plays) {
-                Text(value.rank.toString().padStart(2, '0'), style = AppTheme.AppTypography.captionMetaBold,
-                    color = if (value.rank <= 3) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant)
+internal fun ArchiveNameplate(
+    player: PlayerIdentity, archive: PlayerArchiveSnapshot,
+    modifier: Modifier = Modifier, onClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier.then(if (onClick == null) Modifier else Modifier.clickable(
+            role = Role.Button, onClickLabel = "查看玩家资料", onClick = onClick)),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+    ) {
+        PlayerAvatarView(player)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(player.primaryDisplayName, style = AppTheme.AppTypography.cardTitle,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (onClick != null) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                }
             }
-            SongCoverBadgeView(song, size = SongCoverSize.Compact, showCornerTypeBadge = true)
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
-                Row(
+            Text(archive.subtitle(player), style = AppTheme.AppTypography.caption,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+internal fun ArchiveMoreLabel(title: String, onClick: () -> Unit) {
+    Row(Modifier.clickable(role = Role.Button, onClick = onClick).padding(vertical = AppTheme.Space.s),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(title, style = AppTheme.AppTypography.inlineAction, color = AppTheme.accentText)
+        Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null,
+            tint = AppTheme.accentText, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+internal fun ArchiveNote(message: String) {
+    Text(message, modifier = Modifier.fillMaxWidth(), style = AppTheme.AppTypography.bodySecondary,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ArchiveRecordRow(point: ArchiveChartPoint, first: Boolean) {
+    Column(Modifier.fillMaxWidth().padding(vertical = AppTheme.itemSpacing).semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(ArchiveDisplay.time(point.observedAtMs), style = AppTheme.AppTypography.captionMeta,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(ArchiveDisplay.mode(point.mode), style = AppTheme.AppTypography.captionMeta,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(ArchiveDisplay.achievement(point.value.achievements), style = AppTheme.AppTypography.sectionMetric)
+            Text(ArchiveDisplay.scoreLine(point.value), modifier = Modifier.align(Alignment.CenterVertically),
+                style = AppTheme.AppTypography.cellMetric)
+        }
+        if (point.isRestored || first) {
+            Text(if (point.isRestored) "重新收录" else "本机首次记录",
+                style = AppTheme.AppTypography.captionMeta, color = AppTheme.accentText)
+        }
+    }
+}
+
+internal sealed interface ArchiveChartValue {
+    data class Plays(val rank: Int, val entry: ArchivePlayEntry, val peak: Long) : ArchiveChartValue
+    data class Change(val score: ArchiveChange) : ArchiveChartValue
+}
+
+@Composable
+internal fun ArchiveChartRow(
+    song: SongData?, title: String, index: Int, value: ArchiveChartValue, onClick: () -> Unit
+) {
+    val (difficulty, level) = ArchiveDisplay.level(song, index)
+    Row(
+        modifier = Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = AppTheme.itemSpacing).semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (value is ArchiveChartValue.Plays) {
+            Text(value.rank.toString().padStart(2, '0'), style = AppTheme.AppTypography.captionMetaBold,
+                color = if (value.rank <= 3) AppTheme.accentText else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        SongCoverBadgeView(song, size = SongCoverSize.Compact, showCornerTypeBadge = true)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+            Row(
+                Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(song?.title ?: title, modifier = Modifier.weight(1f), style = AppTheme.AppTypography.songTitle,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                when (value) {
+                    is ArchiveChartValue.Plays -> {
+                        val increase = value.entry.increase
+                        Text((increase?.let { "+$it" } ?: value.entry.playCount.toString()) + " 次",
+                            style = AppTheme.AppTypography.rowMetric,
+                            color = if (increase == null) MaterialTheme.colorScheme.onSurface else AppTheme.accentText)
+                    }
+                    is ArchiveChartValue.Change -> DifficultyLevelBadge(difficulty, level)
+                }
+            }
+            when (value) {
+                is ArchiveChartValue.Plays -> Row(
                     Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(song?.title ?: title, modifier = Modifier.weight(1f), style = AppTheme.AppTypography.songTitle,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    when (value) {
-                        is ArchiveChartValue.Plays -> Text(value.count.toString() + " 次", style = AppTheme.AppTypography.rowMetric)
-                        is ArchiveChartValue.Change -> DifficultyLevelBadge(difficulty, level)
+                    DifficultyLevelBadge(difficulty, level)
+                    val ratio = ((value.entry.increase ?: value.entry.playCount).toFloat() / value.peak.coerceAtLeast(1)).coerceIn(0f, 1f)
+                    val shape = RoundedCornerShape(50)
+                    Box(Modifier.weight(1f).height(5.dp).background(AppTheme.accent.copy(alpha = 0.12f), shape)) {
+                        Box(Modifier.fillMaxWidth(ratio).fillMaxHeight().background(AppTheme.accent, shape))
+                    }
+                    value.entry.previousCount?.let { previous ->
+                        Text("$previous → ${value.entry.playCount}", style = AppTheme.AppTypography.captionMeta,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                when (value) {
-                    is ArchiveChartValue.Plays -> Row(
-                        Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        DifficultyLevelBadge(difficulty, level)
-                        val ratio = (value.count.toFloat() / value.peak.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        val shape = RoundedCornerShape(50)
-                        Box(Modifier.weight(1f).height(5.dp).background(AppTheme.accent.copy(alpha = 0.12f), shape)) {
-                            Box(Modifier.fillMaxWidth(ratio).fillMaxHeight().background(AppTheme.accent, shape))
-                        }
-                    }
-                    is ArchiveChartValue.Change -> AchievementChange(value.score)
-                }
+                is ArchiveChartValue.Change -> AchievementChange(value.score)
             }
         }
     }
@@ -94,20 +193,25 @@ internal fun ArchiveChartRow(song: SongData?, title: String, index: Int, value: 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AchievementChange(change: ArchiveScoreDelta) {
+private fun AchievementChange(change: ArchiveChange) {
+    val (detail, tag) = change.rowText
+    val grade = change.earnedGrade
+    val sprite = grade?.let { MaimaiConstants.drawableResId(MaimaiConstants.rankAssetName(it, MaimaiConstants.ServerRegion.CN)) }
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
     ) {
-        Text(ArchiveDisplay.achievement(change.before) + " → " + ArchiveDisplay.achievement(change.after),
-            modifier = Modifier.align(Alignment.CenterVertically),
+        Text(detail, modifier = Modifier.align(Alignment.CenterVertically),
             style = AppTheme.AppTypography.captionMeta, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        AppCapsuleLabel(
-            text = ArchiveDisplay.delta(change),
-            tint = if (change.after > change.before) AppTheme.Palette.deltaUp else AppTheme.Palette.deltaDown,
-            style = CapsuleStyle.Compact
-        )
+        if (sprite != null) {
+            Image(painterResource(sprite), contentDescription = "升至" + grade.uppercase().replace("P", "+"),
+                modifier = Modifier.size(44.dp, 18.dp), contentScale = ContentScale.Fit)
+        } else {
+            AppCapsuleLabel(text = tag,
+                tint = if (change.kind == ArchiveChangeKind.CORRECTION) MaterialTheme.colorScheme.onSurfaceVariant else AppTheme.accentText,
+                style = CapsuleStyle.Compact)
+        }
     }
 }
 
