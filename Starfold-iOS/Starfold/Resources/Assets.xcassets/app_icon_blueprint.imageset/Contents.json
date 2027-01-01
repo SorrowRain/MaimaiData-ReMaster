@@ -4,17 +4,6 @@
       "filename": "blueprint.png",
       "idiom": "universal",
       "scale": "3x"
-    },
-    {
-      "filename": "blueprint_dark.png",
-      "idiom": "universal",
-      "scale": "3x",
-      "appearances": [
-        {
-          "appearance": "luminosity",
-          "value": "dark"
-        }
-      ]
     }
   ],
   "info": {

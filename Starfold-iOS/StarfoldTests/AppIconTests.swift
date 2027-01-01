@@ -23,13 +23,14 @@ final class AppIconTests: XCTestCase {
         }
     }
 
-    func testPreviewsIncludeLightAndDarkArtwork() throws {
+    func testInAppPreviewsKeepTheSameArtworkAcrossAppearances() throws {
         for icon in AppIconChoice.allCases {
-            let images = try [UIUserInterfaceStyle.light, .dark].map { style in
-                try XCTUnwrap(UIImage(named: icon.previewName, in: .main,
-                                      compatibleWith: UITraitCollection(userInterfaceStyle: style)), icon.rawValue)
+            let artwork = try [UIUserInterfaceStyle.light, .dark].map { style in
+                let traits = UITraitCollection(userInterfaceStyle: style)
+                let image = UIImage(named: icon.previewName, in: .main, compatibleWith: traits)
+                return try XCTUnwrap(image?.pngData(), icon.rawValue)
             }
-            XCTAssertNotEqual(images[0].pngData(), images[1].pngData(), icon.rawValue)
+            XCTAssertEqual(artwork[0], artwork[1], icon.rawValue)
         }
     }
 }
