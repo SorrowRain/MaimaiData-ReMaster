@@ -4,10 +4,12 @@ import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.RatingCalculator
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.models.SongFilterCriteria
 import dev.sorrowrain.starfold.services.Best50Renderer
 import dev.sorrowrain.starfold.services.DXDataIdMap
 import dev.sorrowrain.starfold.services.DXDataRawCatalog
 import dev.sorrowrain.starfold.services.MaimaiAPI
+import dev.sorrowrain.starfold.services.SongFilter
 import dev.sorrowrain.starfold.services.ZetarakuCatalog
 import dev.sorrowrain.starfold.services.ZetarakuCatalogConverter
 import org.junit.Assert.assertEquals
@@ -326,10 +328,189 @@ class MultiRegionTests {
     fun testUtageNeverUsesTeamOrOnePlayerAsAnUnverifiedSide() {
         val wrongSplit = utageDX.replace("\"tap\":7,\"hold\":9", "\"tap\":8,\"hold\":8")
         for (dx in listOf(wrongSplit, utageDX.replace("123", "124"), "")) {
-            val song = convertUtage(dx, listOf(buddyCN)).songs.single()
-            assertEquals(listOf(0), song.resolvedCharts.map { it.totalNotes })
+            val result = convertUtage(dx, listOf(buddyCN))
+            assertTrue(result.migratedIdPairs.isEmpty())
+            assertEquals(listOf(0), result.songs.single().resolvedCharts.map { it.totalNotes })
         }
         assertEquals(listOf(0), convertUtage(utageDX).songs.single().resolvedCharts.map { it.totalNotes })
+    }
+
+    @Test
+    fun testUtageConflictHidesTeamTotalAndOnlyVerifiedRecoveryMovesFavorite() {
+        val aggregate = utageZeta.replace(
+            "\"regions\"", "\"noteCounts\":{\"tap\":7,\"hold\":9,\"slide\":11,\"touch\":13,\"break\":15,\"total\":55},\"regions\""
+        )
+        val mismatch = utageDX.replace("cover", "other")
+        for (cn in listOf(listOf(buddyCN), emptyList())) {
+            val conflict = convertUtage(mismatch, cn, aggregate)
+            assertEquals(listOf("zeta_utage_one"), conflict.songs.map { it.id })
+            assertEquals(listOf(0), conflict.songs.single().resolvedCharts.map { it.totalNotes })
+            assertTrue(conflict.migratedIdPairs.isEmpty())
+        }
+        // The extra INTL sheet prevents a verified split, but JP still sees only the aggregate.
+        val extra = """{"type":"utage","difficulty":"【X】","level":"13?","regions":{"jp":false,"intl":true}}"""
+        val multiple = aggregate.replace("]}", ",$extra]}")
+        val filtered = convertUtage(utageDX, listOf(buddyCN), multiple)
+        assertEquals(listOf(0), filtered.songs.single().resolvedCharts.map { it.totalNotes })
+        assertTrue(filtered.migratedIdPairs.isEmpty())
+        val international = convertUtage(utageDX, listOf(buddyCN), multiple, MaimaiConstants.ServerRegion.INTL)
+        assertEquals(listOf(0, 0), international.songs.single().resolvedCharts.map { it.totalNotes })
+        assertTrue(international.migratedIdPairs.isEmpty())
+
+        val sides = multiple.replace(
+            """"tap":7,"hold":9,"slide":11,"touch":13,"break":15,"total":55""",
+            """"tap":1,"hold":2,"slide":3,"touch":4,"break":5,"total":15"""
+        ).replace(
+            """"regions":{"jp":false""",
+            """"noteCounts":{"tap":6,"hold":7,"slide":8,"touch":9,"break":10,"total":40},"regions":{"jp":false"""
+        )
+        val explicit = convertUtage(utageDX, listOf(buddyCN), sides, MaimaiConstants.ServerRegion.INTL)
+        assertEquals(listOf(15, 40), explicit.songs.single().resolvedCharts.map { it.totalNotes })
+
+        val restored = convertUtage(utageDX, listOf(buddyCN), aggregate)
+        assertEquals(listOf(15, 40), restored.songs.single().resolvedCharts.map { it.totalNotes })
+        assertEquals(listOf("zeta_utage_one"), restored.migratedIdPairs.map { it.legacyId })
+        assertEquals(listOf("100123"), restored.migratedIdPairs.map { it.resolvedId })
+
+        // A second title reusing the temporary key must not migrate that favorite.
+        val reused = utageZeta.replace("Test", "Other")
+        val collision = convertUtage(utageDX, listOf(buddyCN), "$aggregate,$reused")
+        assertTrue(collision.migratedIdPairs.isEmpty())
+        val retired = reused.replace("\"jp\":true,\"intl\":true", "\"jp\":false,\"intl\":false")
+        val current = convertUtage(utageDX, listOf(buddyCN), "$aggregate,$retired")
+        assertEquals(listOf("100123"), current.songs.map { it.id })
+        assertTrue(current.migratedIdPairs.isEmpty())
+    }
+
+    @Test
+    fun testUtageFavoriteDoesNotMergeWithDerivedSibling() {
+        val base = SongData(
+            basicInfo = SongData.BasicInfo("Band", 120, "CN", "舞萌", false, "Test", "25000"),
+            charts = emptyList(), ds = emptyList(), id = "123", level = emptyList(), title = "Test", type = "SD"
+        )
+        val sibling = utageZeta.replace("one", "two").replace("X", "Y")
+        val result = convertUtage(utageDX, listOf(buddyCN, base), "$utageZeta,$sibling")
+        assertEquals(listOf("zeta_utage_one", "zeta_utage_two"), result.songs.map { it.id })
+        assertTrue(result.migratedIdPairs.isEmpty())
+        assertEquals(listOf(15, 40), result.songs.first().resolvedCharts.map { it.totalNotes })
+        assertEquals("cover.png", result.songs.first().remoteCoverName)
+        assertTrue(result.songs.first().preferRemoteCover == true)
+        val criteria = SongFilterCriteria(selectedGenres = setOf("宴会場"), onlyFavorites = true)
+        fun favorites(songs: List<SongData>, id: String) =
+            SongFilter.apply(songs = songs, criteria = criteria, favoriteIds = setOf(id)).map { it.title }
+        val first = result.songs.first()
+        val second = result.songs.last()
+        assertEquals(listOf("[X]Test"), favorites(result.songs, first.id))
+        assertEquals(listOf("[Y]Test"), favorites(result.songs, second.id))
+        assertTrue(favorites(result.songs, "100123").isEmpty())
+
+        val jpOnly = utageZeta.replace("\"intl\":true", "\"intl\":false")
+        val intlOnly = sibling.replace("\"jp\":true", "\"jp\":false")
+        // The active sibling must not inherit a number that the reference catalogs still own.
+        val inactive = jpOnly.replace("\"jp\":true", "\"jp\":false")
+        val other = sibling.replace("Band", "Other Artist")
+        for ((knownDX, refs) in listOf(utageDX to listOf(buddyCN, base), "" to listOf(buddyCN, base), utageDX to listOf(base))) {
+            val remaining = convertUtage(knownDX, refs, "$inactive,$other")
+            assertEquals(listOf(second.id), remaining.songs.map { it.id })
+            assertTrue(favorites(remaining.songs, "100123").isEmpty())
+            assertTrue(remaining.migratedIdPairs.isEmpty())
+        }
+        val unique = convertUtage(utageDX, listOf(buddyCN, base), jpOnly)
+        assertEquals(listOf("100123"), unique.songs.map { it.id })
+        assertTrue(unique.songs.single().preferRemoteCover == null)
+        assertEquals(listOf("100123"), unique.migratedIdPairs.map { it.resolvedId })
+        val mismatch = utageDX.replace("cover", "other")
+        val duplicateDX = utageDX + "," + utageDX.replace("Test", "Other")
+        for (dx in listOf(utageDX, mismatch, duplicateDX)) {
+            for (cn in listOf(listOf(buddyCN, base), listOf(base))) {
+                val both = convertUtage(dx, cn, "$utageZeta,$sibling")
+                assertEquals(listOf(first.id, second.id), both.songs.map { it.id })
+                assertTrue(favorites(both.songs, "100123").isEmpty())
+                assertTrue(both.migratedIdPairs.isEmpty())
+                for (catalog in listOf("$jpOnly,$intlOnly", "$intlOnly,$jpOnly")) {
+                    val jp = convertUtage(dx, cn, catalog, MaimaiConstants.ServerRegion.JP)
+                    val intl = convertUtage(dx, cn, catalog, MaimaiConstants.ServerRegion.INTL)
+                    assertEquals(listOf(first.id), jp.songs.map { it.id })
+                    assertEquals(listOf(second.id), intl.songs.map { it.id })
+                    assertTrue(favorites(intl.songs, first.id).isEmpty())
+                    assertTrue(favorites(jp.songs, second.id).isEmpty())
+                    assertTrue(favorites(intl.songs, "100123").isEmpty())
+                    assertTrue(jp.migratedIdPairs.isEmpty() && intl.migratedIdPairs.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun testRetiredUtageDoesNotClaimCurrentNumericId() {
+        for ((title, marker, number) in listOf(Triple("Love You", "協", 18), Triple("CYCLES", "宴", 230))) {
+            val base = SongData(
+                basicInfo = SongData.BasicInfo("Band", 120, "CN", "舞萌", false, title, "25000"),
+                charts = emptyList(), ds = emptyList(), id = number.toString(), level = emptyList(), title = title, type = "SD"
+            )
+            val active = utageZeta.replace("[X]Test", "[$marker]$title").replace("【X】", "【$marker】")
+            val old = utageZeta.replace("one", "old").replace("[X]Test", "$title (宴)")
+            val retired = old.replace("\"jp\":true,\"intl\":true", "\"cn\":false,\"intl\":false,\"jp\":false,\"usa\":false")
+            val id = (100_000 + number).toString()
+            for (region in listOf(MaimaiConstants.ServerRegion.JP, MaimaiConstants.ServerRegion.INTL)) {
+                val current = convertUtage("", listOf(base), "$retired,$active", region)
+                assertEquals(listOf(id), current.songs.map { it.id })
+                val intlOnly = old.replace("\"jp\":true,", "")
+                val contested = convertUtage("", listOf(base), "$intlOnly,$active", region)
+                assertTrue(contested.songs.none { it.id == id })
+                assertEquals(if (region == MaimaiConstants.ServerRegion.JP) 1 else 2, contested.songs.size)
+            }
+        }
+    }
+
+    @Test
+    fun testUtageReusedSourceIdCannotClaimLegacyFavorite() {
+        val other = utageZeta.replace("X", "Y")
+        val result = convertUtage("", zeta = "$utageZeta,$other")
+        val reversed = convertUtage("", zeta = "$other,$utageZeta")
+        val ids = result.songs.map { it.id }
+        assertEquals(2, ids.toSet().size)
+        assertEquals(ids, reversed.songs.reversed().map { it.id })
+        assertTrue("zeta_utage_one" !in ids)
+        assertTrue(result.migratedIdPairs.isEmpty())
+
+        val jpOnly = utageZeta.replace("\"intl\":true", "\"intl\":false")
+        val intlOnly = utageZeta.replace("\"jp\":true", "\"jp\":false")
+        val catalog = "$jpOnly,$intlOnly"
+        val jp = convertUtage("", zeta = catalog, region = MaimaiConstants.ServerRegion.JP)
+        val intl = convertUtage("", zeta = catalog, region = MaimaiConstants.ServerRegion.INTL)
+        assertNotEquals(jp.songs.single().id, intl.songs.single().id)
+    }
+
+    @Test
+    fun testUtageVariantKeysOnlyRefineActualSourceCollisions() {
+        val variants = listOf(
+            utageZeta,
+            utageZeta.replace("12+?", "13?"),
+            utageZeta.replace("12.8", "12.9"),
+            utageZeta.replace("12.8", "12.8,\"levelValue\":12.0"),
+            utageZeta.replace("CiRCLE PLUS", "CiRCLE"),
+            utageZeta.replace("13.4", "13.5"),
+            utageZeta.replace("13.4", "13.4,\"levelValue\":13.0")
+        )
+        val jp = convertUtage("", zeta = variants.joinToString(","))
+        val intl = convertUtage("", zeta = variants.reversed().joinToString(","), region = MaimaiConstants.ServerRegion.INTL)
+        val ids = jp.songs.map { it.id }
+        assertEquals(variants.size, ids.toSet().size)
+        assertEquals(ids, intl.songs.reversed().map { it.id })
+        assertTrue("zeta_utage_one" !in ids)
+        assertTrue(jp.migratedIdPairs.isEmpty() && intl.migratedIdPairs.isEmpty())
+        val decimal = variants.joinToString(",").replace("12.8", "12.80")
+        assertEquals(ids, convertUtage("", zeta = decimal).songs.map { it.id })
+        val zero = variants.joinToString(",").replace("12.8", "0.0")
+        val negativeZero = zero.replace("0.0", "-0.0")
+        assertEquals(convertUtage("", zeta = zero).songs.map { it.id },
+            convertUtage("", zeta = negativeZero).songs.map { it.id })
+
+        // A different title already disambiguates the source. An override update must not change its key.
+        val other = utageZeta.replace("X", "Y")
+        assertEquals(convertUtage("", zeta = "$utageZeta,$other").songs.map { it.id },
+            convertUtage("", zeta = variants[1] + "," + other).songs.map { it.id })
     }
 
     @Test
@@ -341,7 +522,9 @@ class MultiRegionTests {
             ds = listOf(13.0), id = "100123", level = listOf("13?"), title = "[宴]Test", type = "DX",
             alias = listOf("CN only")
         )
-        val song = convertUtage(single, listOf(renamed)).songs.single()
+        val renamedResult = convertUtage(single, listOf(renamed))
+        assertEquals("100123", renamedResult.migratedIdPairs.single().resolvedId)
+        val song = renamedResult.songs.single()
         assertTrue(song.alias == null)
         assertEquals("-", song.charts.first().charter)
         assertEquals(listOf(listOf(7, 9, 11, 13, 15)), song.charts.map { it.notes })
@@ -357,6 +540,7 @@ class MultiRegionTests {
         )) {
             val result = convertUtage(single.replace(old, new))
             assertEquals(old, listOf(0), result.songs.single().resolvedCharts.map { it.totalNotes })
+            assertTrue(old, result.migratedIdPairs.isEmpty())
         }
     }
 

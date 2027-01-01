@@ -90,6 +90,7 @@ final class CatalogSetup {
     func download(manual: Bool, retry: Bool = false,
                   covers: @escaping @MainActor () async throws -> Void,
                   metadata: @escaping @MainActor () async -> Void,
+                  overseasMap: DXDataIdMap? = nil,
                   missingMetadata: @escaping @MainActor () -> Bool = { false },
                   notice: @escaping @MainActor (DataSyncNotice?) -> Void = { _ in }) -> Task<Void, Error>? {
         guard allowsRefresh(manual: manual) else { return nil }
@@ -110,7 +111,7 @@ final class CatalogSetup {
         }
         // Opt-in survives a failure. Receipts decide which datasets still need work.
         let report = phase == .downloading || manual
-        let includeMetadata = !manual || missingMetadata()
+        let includeMetadata = !manual || missingMetadata() || CatalogSync.Overseas.needsRebuild(overseasMap)
         let includeCovers = !resuming || needsCovers || (!retry && !includeMetadata)
         if !enabled {
             enabled = true
@@ -823,7 +824,7 @@ final class DataStore {
         catalogSetup.download(manual: manual, retry: retry, covers: {
             if manual { try await CatalogAssets.shared.updateCovers() }
             else { try await CatalogAssets.shared.prepareCoversChecked() }
-        }, metadata: { await self.refreshCatalogMetadata(manual: manual) }, missingMetadata: {
+        }, metadata: { await self.refreshCatalogMetadata(manual: manual) }, overseasMap: dxDataIdMap, missingMetadata: {
             UserDefaults.standard.bool(forKey: Keys.aliasesPending) || CatalogSyncTarget.allCases.contains {
                 self.catalogLastSync($0) == nil || self.catalogAttempt($0) != nil
             }
@@ -1129,14 +1130,14 @@ final class DataStore {
     }
 
     private func catalogMode(_ target: CatalogSyncTarget, now: Date, force: Bool = false,
-                             backfill: Bool = false, unknownSong: Bool = false, publishedVersion: Int64? = nil,
+                             backfill: Bool = false, unknownSong: Bool = false, publication: CatalogRelease? = nil,
                              reapplyAliases: Bool = false) -> CatalogSyncMode? {
         let defaults = UserDefaults.standard
         return target.mode(lastSync: catalogLastSync(target),
                            signedVersion: Int64(defaults.integer(forKey: target.versionKey)),
                            originVersion: (defaults.object(forKey: target.originKey) as? NSNumber)?.int64Value,
                            attempted: catalogAttempt(target), now: now, force: force,
-                           backfill: backfill, unknownSong: unknownSong, publishedVersion: publishedVersion,
+                           backfill: backfill, unknownSong: unknownSong, publication: publication,
                            reapplyAliases: reapplyAliases, retryIncomplete: catalogSetup.retrying && !force,
                            overseasMap: dxDataIdMap)
     }
@@ -1205,21 +1206,21 @@ final class DataStore {
     }
 
     private func performCatalogBatch(_ batch: CatalogSync, force: Bool, notifySettings: Bool) async {
-        let version = force ? nil : await batch.publishedVersion()
+        let publication = force ? nil : await batch.publishedRelease()
         let now = Date()
         if force && showCatalogRetryIfNeeded([.songs, .aliases, .plate, .overseas], now: now, notifySettings: notifySettings) {
             return
         }
         let songMode = catalogMode(.songs, now: now, force: force,
-                                   backfill: cnSongs.allSatisfy { $0.releaseDate == nil }, publishedVersion: version)
-        let aliasMode = catalogMode(.aliases, now: now, force: force, publishedVersion: version,
+                                   backfill: cnSongs.allSatisfy { $0.releaseDate == nil }, publication: publication)
+        let aliasMode = catalogMode(.aliases, now: now, force: force, publication: publication,
                                     reapplyAliases: UserDefaults.standard.bool(forKey: Keys.aliasesPending))
         let replay = !force && songMode != nil && aliasMode == nil
-            ? catalogMode(.aliases, now: now, publishedVersion: version, reapplyAliases: true) : nil
-        let plateMode = catalogMode(.plate, now: now, force: force, publishedVersion: version)
+            ? catalogMode(.aliases, now: now, publication: publication, reapplyAliases: true) : nil
+        let plateMode = catalogMode(.plate, now: now, force: force, publication: publication)
         let overseasMode = catalogMode(.overseas, now: now, force: force,
                                        backfill: serverRegion != .cn && dxDataIdMap?.versionConstantsByKey == nil,
-                                       publishedVersion: version)
+                                       publication: publication)
         guard songMode != nil || aliasMode != nil || plateMode != nil || overseasMode != nil else {
             if notifySettings { catalogSyncToast = "当前已是最新数据" }
             return
@@ -1289,8 +1290,11 @@ final class DataStore {
               let mode = catalogMode(.overseas, now: Date(), backfill: dxDataIdMap?.versionConstantsByKey == nil) else { return }
         isFetchingZetaraku = true
         defer { isFetchingZetaraku = false }
+        let batch = CatalogSync()
+        if !mode.allowOrigin, let publication = await batch.publishedRelease(),
+           !mode.accepts(publication, for: .zetaraku) { return }
         let start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：\(serverRegion.rawValue)）")
-        let err = await performZetarakuSync(CatalogSync(), mode: mode)
+        let err = await performZetarakuSync(batch, mode: mode)
         if err == nil, let catalog = zetarakuCatalog, serverRegion != .cn {
             await applyZetarakuCatalog(catalog, for: serverRegion, epoch: regionEpoch)
         }
@@ -1392,10 +1396,10 @@ final class DataStore {
         guard !isLoadingLocalData, catalogSetup.allowsRefresh(manual: force),
               statsActivity.begin(silent: silent, onBusy: { if notifySettings { catalogSyncToast = $0 } }) else { return }
         defer { statsActivity.finish() }
-        let version = force ? nil : await batch.publishedVersion()
+        let publication = force ? nil : await batch.publishedRelease()
         let now = Date()
         if force && showCatalogRetryIfNeeded([.stats], now: now, notifySettings: notifySettings) { return }
-        guard let mode = catalogMode(.stats, now: now, force: force, publishedVersion: version) else {
+        guard let mode = catalogMode(.stats, now: now, force: force, publication: publication) else {
             if notifySettings { catalogSyncToast = "当前已是最新数据" }
             return
         }

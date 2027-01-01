@@ -28,11 +28,13 @@ internal data class CatalogSyncMode(
     val signedVersion: Long = 0,
     val originThrough: Long? = null
 ) {
-    fun accepts(version: Long, verifiedAt: Long? = null): Boolean {
+    fun accepts(release: CatalogRelease, key: CatalogSync.Key): Boolean {
+        val version = release.configVersion
         if (version <= 0L || version < signedVersion) return false
         // A newer manifest can reuse a stale object when its source was unavailable.
         if (originThrough == null) return true
-        return version > originThrough && verifiedAt != null && verifiedAt > originThrough
+        val verifiedAt = key.verifiedAt(release) ?: return false
+        return version > originThrough && verifiedAt > originThrough
     }
 
     companion object {
@@ -55,20 +57,29 @@ internal enum class CatalogSyncTarget {
     private val cooldown get() = (if (this == STATS) 5L else 10L) * 60_000L
     private val interval get() = (if (this == STATS) 5L else 7L) * 86_400_000L
 
+    private val sourceKey: CatalogSync.Key get() = when (this) {
+        SONGS -> CatalogSync.Key.SONGS
+        ALIASES -> CatalogSync.Key.ALIASES
+        PLATE -> CatalogSync.Key.PLATE
+        OVERSEAS -> CatalogSync.Key.ZETARAKU // Both overseas keys check the earlier verification.
+        STATS -> CatalogSync.Key.STATS
+    }
+
     fun mode(
         lastSync: Long?, attempted: Long?, now: Long, force: Boolean, backfill: Boolean = false,
         signedVersion: Long = 0, originVersion: Long? = null, unknownSong: Boolean = false,
-        publishedVersion: Long? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false,
+        publication: CatalogRelease? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false,
         overseasMap: DXDataIdMap? = null
     ): CatalogSyncMode? {
         // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
-        val rebuild = this == OVERSEAS && overseasMap != null && overseasMap.utageByTitle == null
+        val rebuild = this == OVERSEAS && CatalogSync.Overseas.needsRebuild(overseasMap)
         // A resource retry keeps completed datasets and uses the manual failure clock.
         if (retryIncomplete && lastSync != null && attempted == null && !reapplyAliases && !rebuild) return null
         val retry = if ((force || retryIncomplete) && !unknownSong) FAILURE_RETRY_MS else cooldown
         if (!CatalogPolicy.needsRefresh(attempted, now, retry)) return null
         if (originVersion != null && !CatalogPolicy.needsRefresh(lastSync, now, cooldown)) return null
         val refresh = unknownSong || CatalogPolicy.needsRefresh(lastSync, now, if (force || backfill) cooldown else interval)
+        val publishedVersion = publication?.configVersion
         // A new publication can be applied before the origin refresh interval.
         // A matching version is sufficient only if the local payload survived.
         if (!force && lastSync != null && signedVersion > 0L && publishedVersion != null && publishedVersion <= signedVersion) {
@@ -84,7 +95,12 @@ internal enum class CatalogSyncTarget {
         val through = if (originVersion != null && lastSync != null && lastSync in 1L..now) {
             maxOf(originVersion, lastSync / 1000L)
         } else originVersion
-        return CatalogSyncMode(refresh, signedVersion, through)
+        val mode = CatalogSyncMode(refresh, signedVersion, through)
+        // Skip a known stale signed-only probe before starting a download or recording a failure.
+        if (!force && lastSync != null && !mode.allowOrigin && publication != null && !mode.accepts(publication, sourceKey)) {
+            return null
+        }
+        return mode
     }
 
     companion object {
@@ -131,6 +147,8 @@ internal class CatalogSync(
     @Serializable
     data class Overseas(val catalog: ZetarakuCatalog, val idMap: DXDataIdMap) {
         companion object {
+            fun needsRebuild(map: DXDataIdMap?) = map != null && map.utageByTitle == null
+
             fun needsFirstProjection(
                 region: MaimaiConstants.ServerRegion, displayedRegion: MaimaiConstants.ServerRegion?, songs: List<SongData>
             ) = region != MaimaiConstants.ServerRegion.CN && (region != displayedRegion || songs.none { it.isDisabled != true })
@@ -181,8 +199,8 @@ internal class CatalogSync(
     }
 
     // The probe and all subsequent dataset reads share the same result, including a failed check.
-    suspend fun publishedVersion(): Long? = try {
-        pin().configVersion
+    suspend fun publishedRelease(): CatalogRelease? = try {
+        pin()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -198,7 +216,7 @@ internal class CatalogSync(
             val snapshot = pin()
             observed = maxOf(observed, snapshot.configVersion)
             val value = read { key ->
-                if (!mode.accepts(snapshot.configVersion, key.verifiedAt(snapshot))) {
+                if (!mode.accepts(snapshot, key)) {
                     throw MaimaiAPIException.InvalidPayload("镜像尚未核验更新的数据，已保留本地数据")
                 }
                 dataset(key.name.lowercase(), snapshot)

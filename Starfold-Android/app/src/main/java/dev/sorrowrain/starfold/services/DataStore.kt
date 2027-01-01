@@ -223,7 +223,7 @@ internal class CatalogSetup(
 
     fun download(
         manual: Boolean, retry: Boolean = false, covers: suspend () -> Unit, metadata: suspend () -> Unit,
-        missingMetadata: () -> Boolean = { false }, notice: (DataSyncNotice?) -> Unit = {}
+        overseasMap: DXDataIdMap? = null, missingMetadata: () -> Boolean = { false }, notice: (DataSyncNotice?) -> Unit = {}
     ): Deferred<Unit>? {
         if (!allowsRefresh(manual)) return null
         running?.let {
@@ -243,7 +243,7 @@ internal class CatalogSetup(
         }
         // Opt-in survives a failure. Receipts decide which datasets still need work.
         val report = phase == CatalogSetupPhase.DOWNLOADING || manual
-        val includeMetadata = !manual || missingMetadata()
+        val includeMetadata = !manual || missingMetadata() || CatalogSync.Overseas.needsRebuild(overseasMap)
         val includeCovers = !resuming || needsCovers || (!retry && !includeMetadata)
         if (!enabled) {
             enabled = true
@@ -967,7 +967,7 @@ class DataStore(context: Context) {
     private fun startCatalogDownload(manual: Boolean, retry: Boolean = false): Deferred<Unit>? =
         catalogSetup.download(manual = manual, retry = retry, covers = {
             if (manual) CatalogAssets.updateCovers() else CatalogAssets.prepareCoversChecked()
-        }, metadata = { refreshCatalogMetadata(manual = manual) }, missingMetadata = {
+        }, metadata = { refreshCatalogMetadata(manual = manual) }, overseasMap = dxDataIdMap, missingMetadata = {
             prefs.getBoolean(PreferenceKeys.aliasesPending, false) || CatalogSyncTarget.entries.any {
                 catalogLastSync(it) == null || readOptionalEpochMs(it.retryKey) != null
             }
@@ -1344,13 +1344,13 @@ class DataStore(context: Context) {
 
     private fun catalogMode(
         target: CatalogSyncTarget, now: Long, force: Boolean = false,
-        backfill: Boolean = false, unknownSong: Boolean = false, publishedVersion: Long? = null,
+        backfill: Boolean = false, unknownSong: Boolean = false, publication: CatalogRelease? = null,
         reapplyAliases: Boolean = false
     ) = target.mode(
         lastSync = catalogLastSync(target), attempted = readOptionalEpochMs(target.retryKey), now = now,
         force = force, backfill = backfill, signedVersion = prefs.getLong(target.versionKey, 0L),
         originVersion = prefs.getLong(target.originKey, -1L).takeIf { it >= 0L }, unknownSong = unknownSong,
-        publishedVersion = publishedVersion, reapplyAliases = reapplyAliases,
+        publication = publication, reapplyAliases = reapplyAliases,
         retryIncomplete = catalogSetup.retrying && !force, overseasMap = dxDataIdMap
     )
 
@@ -1408,23 +1408,23 @@ class DataStore(context: Context) {
         }
         if (!catalogActivity.begin(silent) { if (notifySettings) catalogSyncToast = it }) return
         try {
-            val version = if (force) null else batch.publishedVersion()
+            val publication = if (force) null else batch.publishedRelease()
             val now = System.currentTimeMillis()
             if (force && showCatalogRetryIfNeeded(
                     listOf(CatalogSyncTarget.SONGS, CatalogSyncTarget.ALIASES, CatalogSyncTarget.PLATE, CatalogSyncTarget.OVERSEAS),
                     now, notifySettings
                 )) return
             val songMode = catalogMode(CatalogSyncTarget.SONGS, now, force,
-                backfill = cnSongs.all { it.releaseDate == null }, publishedVersion = version)
-            val aliasMode = catalogMode(CatalogSyncTarget.ALIASES, now, force, publishedVersion = version,
+                backfill = cnSongs.all { it.releaseDate == null }, publication = publication)
+            val aliasMode = catalogMode(CatalogSyncTarget.ALIASES, now, force, publication = publication,
                 reapplyAliases = prefs.getBoolean(PreferenceKeys.aliasesPending, false))
             val replay = if (!force && songMode != null && aliasMode == null) {
-                catalogMode(CatalogSyncTarget.ALIASES, now, publishedVersion = version, reapplyAliases = true)
+                catalogMode(CatalogSyncTarget.ALIASES, now, publication = publication, reapplyAliases = true)
             } else null
-            val plateMode = catalogMode(CatalogSyncTarget.PLATE, now, force, publishedVersion = version)
+            val plateMode = catalogMode(CatalogSyncTarget.PLATE, now, force, publication = publication)
             val overseasMode = catalogMode(CatalogSyncTarget.OVERSEAS, now, force,
                 backfill = serverRegion != MaimaiConstants.ServerRegion.CN && dxDataIdMap?.versionConstantsByKey == null,
-                publishedVersion = version)
+                publication = publication)
             if (songMode == null && aliasMode == null && plateMode == null && overseasMode == null) {
                 if (notifySettings) catalogSyncToast = "当前已是最新数据"
                 return
@@ -1506,8 +1506,13 @@ class DataStore(context: Context) {
         val mode = catalogMode(CatalogSyncTarget.OVERSEAS, System.currentTimeMillis(), backfill = dxDataIdMap?.versionConstantsByKey == null) ?: return
         isFetchingZetaraku = true
         try {
+            val batch = CatalogSync()
+            if (!mode.allowOrigin) {
+                val publication = batch.publishedRelease()
+                if (publication != null && !mode.accepts(publication, CatalogSync.Key.ZETARAKU)) return
+            }
             val start = startDiagnostic("catalog_sync", "开始外服曲库同步（自动，区服：${serverRegion.rawValue}）")
-            val err = try { performZetarakuSync(CatalogSync(), mode) } catch (error: Throwable) {
+            val err = try { performZetarakuSync(batch, mode) } catch (error: Throwable) {
                 recordDiagnosticFailure(operation = "catalog_sync", error = error, start = start, message = "外服曲库同步失败")
                 throw error
             }
@@ -1615,10 +1620,10 @@ class DataStore(context: Context) {
         if (isLoadingLocalData || !catalogSetup.allowsRefresh(manual = force)) return
         if (!statsActivity.begin(silent) { if (notifySettings) catalogSyncToast = it }) return
         try {
-            val version = if (force) null else batch.publishedVersion()
+            val publication = if (force) null else batch.publishedRelease()
             val now = System.currentTimeMillis()
             if (force && showCatalogRetryIfNeeded(listOf(CatalogSyncTarget.STATS), now, notifySettings)) return
-            val mode = catalogMode(CatalogSyncTarget.STATS, now, force, publishedVersion = version)
+            val mode = catalogMode(CatalogSyncTarget.STATS, now, force, publication = publication)
             if (mode == null) {
                 if (notifySettings) catalogSyncToast = "当前已是最新数据"
                 return

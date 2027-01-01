@@ -10,11 +10,12 @@ struct CatalogSyncMode: Equatable, Sendable {
     static let refresh = Self(allowOrigin: true, signedVersion: 0, originThrough: nil)
     static let signedOnly = Self(allowOrigin: false, signedVersion: 0, originThrough: nil)
 
-    func accepts(_ version: Int64, verifiedAt: Int64? = nil) -> Bool {
+    func accepts(_ release: CatalogRelease, for key: CatalogSync.Key) -> Bool {
+        let version = release.configVersion
         guard version > 0, version >= signedVersion else { return false }
         // A newer manifest can reuse a stale object when its source was unavailable.
         guard let originThrough else { return true }
-        guard let verifiedAt else { return false }
+        guard let verifiedAt = key.verifiedAt(in: release) else { return false }
         return version > originThrough && verifiedAt > originThrough
     }
 }
@@ -34,6 +35,16 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
     private var interval: TimeInterval { (self == .stats ? 5 : 7) * 24 * 3600 }
     static let failureRetry: TimeInterval = 30
 
+    private var sourceKey: CatalogSync.Key {
+        switch self {
+        case .songs: .songs
+        case .aliases: .aliases
+        case .plate: .plate
+        case .overseas: .zetaraku  // Both overseas keys check the earlier verification.
+        case .stats: .stats
+        }
+    }
+
     static func unknownSongDue(attempted: Date?, now: Date) -> Bool {
         CatalogPolicy.needsRefresh(attempted, now: now, interval: 12 * 3600)
     }
@@ -46,10 +57,10 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
 
     func mode(lastSync: Date?, signedVersion: Int64 = 0, originVersion: Int64? = nil, attempted: Date?,
               now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false,
-              publishedVersion: Int64? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false,
+              publication: CatalogRelease? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false,
               overseasMap: DXDataIdMap? = nil) -> CatalogSyncMode? {
         // A valid old pair stays usable and keeps its origin timestamp. An empty index is already rebuilt.
-        let rebuild = self == .overseas && overseasMap != nil && overseasMap?.utageByTitle == nil
+        let rebuild = self == .overseas && CatalogSync.Overseas.needsRebuild(overseasMap)
         // A resource retry keeps completed datasets and uses the manual failure clock.
         if retryIncomplete, lastSync != nil, attempted == nil, !reapplyAliases, !rebuild { return nil }
         let retry = (force || retryIncomplete) && !unknownSong ? Self.failureRetry : cooldown
@@ -58,6 +69,7 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
         let refresh = unknownSong || CatalogPolicy.needsRefresh(
             lastSync, now: now, interval: force || backfill ? cooldown : interval
         )
+        let publishedVersion = publication?.configVersion
         // A new publication can be applied before the origin refresh interval.
         // A matching version is sufficient only if the local payload survived.
         if !force, lastSync != nil, signedVersion > 0, let publishedVersion, publishedVersion <= signedVersion {
@@ -77,7 +89,12 @@ enum CatalogSyncTarget: String, CaseIterable, Sendable {
         if let originVersion, let lastSync, lastSync <= now, lastSync.timeIntervalSince1970 > 0 {
             through = max(originVersion, Int64(lastSync.timeIntervalSince1970))
         }
-        return CatalogSyncMode(allowOrigin: refresh, signedVersion: signedVersion, originThrough: through)
+        let mode = CatalogSyncMode(allowOrigin: refresh, signedVersion: signedVersion, originThrough: through)
+        // Skip a known stale signed-only probe before starting a download or recording a failure.
+        if !force, lastSync != nil, !mode.allowOrigin, let publication, !mode.accepts(publication, for: sourceKey) {
+            return nil
+        }
+        return mode
     }
 }
 
@@ -112,6 +129,10 @@ struct CatalogSync: Sendable {
     struct Overseas: Codable, Sendable {
         let catalog: ZetarakuCatalog
         let idMap: DXDataIdMap
+
+        static func needsRebuild(_ map: DXDataIdMap?) -> Bool {
+            map != nil && map?.utageByTitle == nil
+        }
 
         static func needsFirstProjection(region: MaimaiConstants.ServerRegion,
                                          displayedRegion: MaimaiConstants.ServerRegion?, songs: [SongData]) -> Bool {
@@ -192,8 +213,8 @@ struct CatalogSync: Sendable {
     }
 
     /// The probe and all subsequent dataset reads share the same result, including a failed check.
-    func publishedVersion() async -> Int64? {
-        try? await pin.resolve(release).configVersion
+    func publishedRelease() async -> CatalogRelease? {
+        try? await pin.resolve(release)
     }
 
     /// Fall back on transport, decoding or semantic rejection. Persistence
@@ -207,7 +228,7 @@ struct CatalogSync: Sendable {
             try Task.checkCancellation()
             observed = max(observed, snapshot.configVersion)
             let value = try await read { key in
-                guard mode.accepts(snapshot.configVersion, verifiedAt: key.verifiedAt(in: snapshot)) else {
+                guard mode.accepts(snapshot, for: key) else {
                     throw MaimaiAPIError.invalidPayload("镜像尚未核验更新的数据，已保留本地数据")
                 }
                 return try await dataset(key.rawValue, snapshot)
