@@ -14,23 +14,30 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -82,7 +89,78 @@ data class CatalogRelease(
     val expiresAt: Long? = null,
     /** Last successful source checks in Unix seconds. No entry means unknown. */
     val verifiedAt: Map<String, Long> = emptyMap()
-)
+) {
+    // Transport hints are rebuilt from the verified envelope, never from an exported release.
+    @Transient internal var patches: Map<String, CatalogPatch> = emptyMap()
+}
+
+internal class CatalogPatch private constructor(val base: CatalogObject, val patch: CatalogObject) {
+    companion object {
+        private fun JsonElement?.integer(): Int? {
+            if (this !is JsonPrimitive || isString) return null
+            return content.toIntOrNull()?.takeIf { it.toString() == content }
+        }
+
+        private fun JsonElement?.text(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        private fun reference(value: JsonElement?): CatalogObject? {
+            if (value !is JsonObject || value.size != 3 || value["ext"].text() != "json") return null
+            val sha = value["sha256"].text() ?: return null
+            val size = value["bytes"].integer() ?: return null
+            return CatalogObject(sha, size, "json").takeIf { it.isValid }
+        }
+
+        fun hints(value: JsonElement?, datasets: Map<String, CatalogObject>): Map<String, CatalogPatch> {
+            if (value !is JsonObject) return emptyMap()
+            val result = mutableMapOf<String, CatalogPatch>()
+            for (key in listOf("songs", "aliases", "plate", "zetaraku", "dxrating")) {
+                val target = datasets[key] ?: continue
+                val fields = value[key] as? JsonObject ?: continue
+                if (fields.size != 4 || fields["schemaVersion"].integer() != 1 ||
+                    fields["targetSha256"].text() != target.sha256) continue
+                val base = reference(fields["base"]) ?: continue
+                val patch = reference(fields["patch"]) ?: continue
+                if (patch.bytes > 131_072 || patch.bytes >= target.bytes || base.sha256 == target.sha256 ||
+                    patch.sha256 == target.sha256 || base.sha256 == patch.sha256) continue
+                result[key] = CatalogPatch(base, patch)
+            }
+            return result
+        }
+    }
+
+    fun apply(raw: ByteArray, source: ByteArray, target: CatalogObject): ByteArray? {
+        if (!patch.matches(raw) || target.bytes > source.size + raw.size) return null
+        val document = Json.parseToJsonElement(raw.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+            ?: return null
+        if (document.size != 2 || document["schemaVersion"].integer() != 1) return null
+        val ops = document["ops"] as? JsonArray ?: return null
+        if (ops.size !in 1..64) return null
+        val output = ByteArray(target.bytes)
+        var offset = 0
+        var end = 0
+        for (op in ops) {
+            if (op !is JsonObject) return null
+            val remaining = output.size - offset
+            val text = op["data"].text()
+            if (text != null) {
+                if (op.size != 1 || text.isEmpty()) return null
+                val literal = Base64.getDecoder().decode(text)
+                if (literal.size > remaining || Base64.getEncoder().encodeToString(literal) != text) return null
+                literal.copyInto(output, offset)
+                offset += literal.size
+            } else {
+                val start = op["start"].integer() ?: return null
+                val length = op["length"].integer() ?: return null
+                if (op.size != 2 || start < end || start > source.size || length <= 0 ||
+                    length > source.size - start || length > remaining) return null
+                end = start + length
+                source.copyInto(output, offset, start, end)
+                offset += length
+            }
+        }
+        return output.takeIf { end > 0 && offset == it.size && target.matches(it) }
+    }
+}
 
 private fun catalogDigest(data: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(data).toByteString().hex()
@@ -105,8 +183,8 @@ object CatalogCDN {
         client.release(force)
     }
 
-    suspend fun data(ref: CatalogObject, cache: Boolean = true): ByteArray = withContext(Dispatchers.IO) {
-        client.data(ref, cache)
+    suspend fun data(ref: CatalogObject, cache: Boolean, expires: Long): ByteArray = withContext(Dispatchers.IO) {
+        client.data(ref, cache, expires)
     }
 
     suspend fun dataset(key: String, release: CatalogRelease): ByteArray = withContext(Dispatchers.IO) {
@@ -116,13 +194,15 @@ object CatalogCDN {
 
 internal data class CatalogResponse(val status: Int, val data: ByteArray = byteArrayOf(), val etag: String? = null)
 
+private typealias CatalogFetch = (String, String?, Int) -> CatalogResponse
+
 internal class CatalogCDNClient(
     state: File,
     private val objects: File,
     private val key: String = CATALOG_KEY,
     private val now: () -> Long = System::currentTimeMillis,
     private val startupWait: suspend (Long) -> Unit = { delay(it) },
-    private val fetch: (String, String?, Int) -> CatalogResponse = CatalogHTTP::get
+    private val fetch: CatalogFetch = CatalogHTTP::get
 ) {
     private val envelopeFile = File(state, "manifest.json")
     private val checkpointFile = File(state, "checkpoint.json")
@@ -146,7 +226,8 @@ internal class CatalogCDNClient(
         val datasets: JsonObject,
         val resources: JsonObject,
         val objectBase: String = STANDARD_BASE,
-        val verifiedAt: JsonObject = JsonObject(emptyMap())
+        val verifiedAt: JsonObject = JsonObject(emptyMap()),
+        val patches: JsonElement? = null
     )
 
     private data class Verified(
@@ -197,6 +278,7 @@ internal class CatalogCDNClient(
         }
         val release = CatalogRelease(envelope.header.configVersion, references(payload.datasets),
             references(payload.resources), expires, times)
+        release.patches = CatalogPatch.hints(payload.patches, release.datasets)
         return Verified(release, issued, expires, catalogDigest(envelope.rawSignedData), payload.objectBase)
     }
 
@@ -251,12 +333,14 @@ internal class CatalogCDNClient(
 
     // Only the first manifest can wait for network access. Keep that recovery
     // and the ordinary interrupted-transfer retry mutually exclusive.
-    private suspend fun readRemote(url: String, tag: String?, limit: Int, firstLoad: Boolean = false): CatalogResponse {
+    private suspend fun readRemote(
+        url: String, tag: String?, limit: Int, firstLoad: Boolean = false, request: CatalogFetch = fetch
+    ): CatalogResponse {
         var retries = 0
         while (true) {
             val attempt = System.nanoTime()
             try {
-                return fetch(url, tag, limit)
+                return request(url, tag, limit)
             } catch (e: IOException) {
                 val elapsed = System.nanoTime() - attempt
                 // Socket permission failures can surface as an IOException wrapping a platform denial.
@@ -274,7 +358,7 @@ internal class CatalogCDNClient(
                 if (retries != 0 || (!url.endsWith(".json") && !url.endsWith(".zip")) ||
                     !e.interruptedTransfer() || elapsed >= TimeUnit.SECONDS.toNanos(60)) throw e
                 delay(600)
-                return fetch(url, tag, limit)
+                return request(url, tag, limit)
             }
         }
     }
@@ -331,57 +415,106 @@ internal class CatalogCDNClient(
     suspend fun dataset(key: String, release: CatalogRelease): ByteArray {
         val ref = release.datasets[key]
         val expires = release.expiresAt
-        if (ref == null || ref.ext != "json" || expires == null || expires <= now()) {
+        if (ref == null || ref.ext != "json" || expires == null) {
             throw IOException("Dataset unavailable")
         }
-        val bytes = data(ref)
-        if (expires <= now()) throw IOException("Catalog expired during transfer")
-        return bytes
+        return data(ref, cache = true, hint = release.patches[key], expires = expires)
     }
 
     private data class Transfer(val url: String, val bytes: Int, val cache: Boolean)
 
-    private class Flight(val task: Deferred<ByteArray>) {
+    private class Flight(subscriber: Job, expires: Long) {
+        val subscribers = mutableMapOf(subscriber to expires)
+        lateinit var task: Deferred<ByteArray>
         @Volatile var shared = false
     }
 
-    suspend fun data(ref: CatalogObject, cache: Boolean = true): ByteArray = withContext(Dispatchers.IO) {
+    suspend fun data(ref: CatalogObject, cache: Boolean = true, expires: Long = Long.MAX_VALUE): ByteArray =
+        data(ref, cache, null, expires)
+
+    private suspend fun data(
+        ref: CatalogObject, cache: Boolean, hint: CatalogPatch?, expires: Long
+    ): ByteArray = withContext(Dispatchers.IO) {
         require(ref.isValid)
+        if (expires <= now()) throw IOException("Catalog expired before transfer")
         val name = ref.sha256 + "." + ref.ext
         val transfer = Transfer((current?.base ?: STANDARD_BASE) + name, ref.bytes, cache && ref.ext == "json")
+        val subscriber = currentCoroutineContext().job
         val flight = synchronized(transfers) {
             transfers[transfer]?.let {
+                it.subscribers[subscriber] = expires
                 it.shared = true
                 return@synchronized it
             }
-            val task = scope.async(start = CoroutineStart.LAZY) {
+            val created = Flight(subscriber, expires)
+            created.task = scope.async(start = CoroutineStart.LAZY) {
                 try {
-                    load(transfer, ref, File(objects, name))
+                    load(transfer, ref, File(objects, name), hint, created)
                 } finally {
-                    // Close admission before publishing the mutable buffer to any caller.
-                    synchronized(transfers) { transfers.remove(transfer) }
+                    // A request can close admission early. Leave any replacement flight intact.
+                    synchronized(transfers) { transfers.remove(transfer, created) }
                 }
             }
-            Flight(task).also {
-                transfers[transfer] = it
-                task.start()
-            }
+            transfers[transfer] = created
+            created.task.start()
+            created
         }
-        val bytes = flight.task.await()
+        val bytes = try {
+            flight.task.await()
+        } finally {
+            synchronized(transfers) { flight.subscribers.remove(subscriber) }
+        }
+        if (expires <= now()) throw IOException("Catalog expired during transfer")
         return@withContext if (flight.shared) bytes.copyOf() else bytes
     }
 
-    private suspend fun load(transfer: Transfer, ref: CatalogObject, file: File): ByteArray {
+    // Stay inside the target flight. Never fetch a missing base or retry/cache a patch.
+    private suspend fun patched(hint: CatalogPatch, ref: CatalogObject, url: String, request: CatalogFetch): ByteArray? {
+        try {
+            val source = File(objects, hint.base.sha256 + ".json").readBounded(hint.base.bytes, exact = true)
+            if (!hint.base.matches(source)) return null
+            val patchUrl = url.substringBeforeLast('/') + "/" + hint.patch.sha256 + ".json"
+            val response = request(patchUrl, null, hint.patch.bytes)
+            if (response.status != 200) return null
+            return hint.apply(response.data, source, ref)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (error is IOException && error.message == "Canceled") throw CancellationException("Canceled")
+            return null
+        }
+    }
+
+    private suspend fun load(
+        transfer: Transfer, ref: CatalogObject, file: File, hint: CatalogPatch?, flight: Flight
+    ): ByteArray {
         if (transfer.cache) {
             val local = runCatching { file.readBounded(ref.bytes, exact = true) }.getOrNull()
             if (local != null && ref.matches(local)) return local
         }
-        val response = readRemote(transfer.url, null, ref.bytes)
-        if (response.status != 200 || !ref.matches(response.data)) throw IOException("Invalid catalog object")
+        // A cancelled job can still be waiting to run its finally block. Only
+        // live subscriptions authorize another request, including a retry.
+        val request: CatalogFetch = { url, tag, limit ->
+            synchronized(transfers) {
+                val date = now()
+                val live = flight.subscribers.any { (job, expires) -> job.isActive && expires > date }
+                if (transfers[transfer] !== flight || !live) {
+                    transfers.remove(transfer, flight)
+                    throw IOException("No live catalog subscriber")
+                }
+            }
+            fetch(url, tag, limit)
+        }
+        val bytes = hint?.let { patched(it, ref, transfer.url, request) } ?: run {
+            val response = readRemote(transfer.url, null, ref.bytes, request = request)
+            if (response.status != 200 || !ref.matches(response.data)) throw IOException("Invalid catalog object")
+            response.data
+        }
         if (transfer.cache) {
             try {
                 writeLock.withLock {
-                    file.writeAtomic(response.data)
+                    file.writeAtomic(bytes)
                     var total = 0L
                     objects.listFiles()?.filter { it.extension == "json" }?.sortedByDescending { it.lastModified() }
                         ?.forEach {
@@ -391,7 +524,7 @@ internal class CatalogCDNClient(
                 }
             } catch (_: IOException) { /* Object caching is optional. */ }
         }
-        return response.data
+        return bytes
     }
 
     private fun File.readBounded(limit: Int, exact: Boolean = false): ByteArray {

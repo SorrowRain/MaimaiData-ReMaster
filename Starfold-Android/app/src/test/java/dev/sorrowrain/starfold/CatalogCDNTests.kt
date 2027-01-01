@@ -2,6 +2,7 @@ package dev.sorrowrain.starfold
 
 import dev.sorrowrain.starfold.services.CatalogCDNClient
 import dev.sorrowrain.starfold.services.CatalogObject
+import dev.sorrowrain.starfold.services.CatalogRelease
 import dev.sorrowrain.starfold.services.CatalogResponse
 import dev.sorrowrain.starfold.services.readCatalogBytes
 import dev.sorrowrain.starfold.services.readCatalogResponse
@@ -24,6 +25,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -72,12 +74,16 @@ class CatalogCDNTests {
     private var elapsed = 0L
 
     private fun newClient(
-        offlineFor: Long = 0, onWait: suspend (Long) -> Unit = {}, beforeResponse: () -> Unit = {}
+        offlineFor: Long = 0, onWait: suspend (Long) -> Unit = {}, onClockRead: () -> Unit = {},
+        beforeResponse: () -> Unit = {}
     ): CatalogCDNClient {
         val onlineAt = time + offlineFor
         return CatalogCDNClient(
             File(folder.root, "state"), File(folder.root, "objects"),
-            key = Base64.getEncoder().encodeToString(signer.public.encoded), now = { time },
+            key = Base64.getEncoder().encodeToString(signer.public.encoded), now = {
+                onClockRead()
+                time
+            },
             startupWait = {
                 startupDelays.add(it)
                 time += it
@@ -98,7 +104,8 @@ class CatalogCDNTests {
     private fun signed(
         version: Int = 10, base: String? = null, audience: String = "catalog", schema: Int = 1,
         issued: String = "2030-01-01T00:00:00Z", expires: String = "2030-01-15T00:00:00Z",
-        length: JsonPrimitive = JsonPrimitive(3), keyId: String = "c1", verifiedAt: JsonElement? = null
+        length: JsonPrimitive = JsonPrimitive(3), keyId: String = "c1", verifiedAt: JsonElement? = null,
+        datasets: JsonObject? = null, patches: JsonElement? = null
     ): ByteArray {
         val ref = buildJsonObject {
             put("sha256", digest)
@@ -116,10 +123,11 @@ class CatalogCDNTests {
                 put("expiresAt", expires)
                 if (base != null) put("objectBase", base)
                 if (verifiedAt != null) put("verifiedAt", verifiedAt)
-                putJsonObject("datasets") {
+                if (patches != null) put("patches", patches)
+                put("datasets", datasets ?: buildJsonObject {
                     put("songs", ref)
                     put("future", ref)
-                }
+                })
                 putJsonObject("resources") { put("jacket", ref) }
             }
         }.toString().encodeToByteArray()
@@ -141,6 +149,315 @@ class CatalogCDNTests {
             block()
             fail("Expected rejection")
         } catch (_: Exception) {}
+    }
+
+    private inner class PatchSample(old: String = "", replacement: String = "新🌟") {
+        val prefix = ("[\"" + "星".repeat(900)).encodeToByteArray()
+        val suffix = "曲\"]".encodeToByteArray()
+        val base = prefix + old.encodeToByteArray() + suffix
+        val target = prefix + replacement.encodeToByteArray() + suffix
+        val first = """{"start":0,"length":${prefix.size}}"""
+        val last = """{"start":${base.size - suffix.size},"length":${suffix.size}}"""
+        val literal = """{"data":"${Base64.getEncoder().encodeToString(replacement.encodeToByteArray())}"}"""
+        val ops = if (replacement.isEmpty()) "$first,$last" else "$first,$literal,$last"
+        fun document(operations: String) = """{"schemaVersion":1,"ops":[$operations]}""".encodeToByteArray()
+        val patch = document(ops)
+        fun sha(data: ByteArray) = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+        fun ref(data: ByteArray) = buildJsonObject {
+            put("sha256", sha(data))
+            put("bytes", data.size)
+            put("ext", "json")
+        }
+        fun hint(raw: ByteArray) = buildJsonObject {
+            put("schemaVersion", 1)
+            put("base", ref(base))
+            put("targetSha256", sha(target))
+            put("patch", ref(raw))
+        }
+        fun file(data: ByteArray) = File(folder.root, "objects/" + sha(data) + ".json")
+        fun seed(contents: ByteArray = base) {
+            file(base).parentFile!!.mkdirs()
+            file(base).writeBytes(contents)
+        }
+        fun manifest(raw: ByteArray = patch, hints: JsonElement? = null): ByteArray {
+            val keys = listOf("songs", "aliases", "plate", "zetaraku", "dxrating", "stats", "music")
+            val datasets = JsonObject(keys.associateWith { ref(target) })
+            return signed(version = ++patchVersion, base = assets, datasets = datasets,
+                patches = hints ?: buildJsonObject {
+                    put("songs", hint(raw))
+                    put("plate", false)
+                })
+        }
+
+        suspend fun prepare(client: CatalogCDNClient, raw: ByteArray = patch, hints: JsonElement? = null): CatalogRelease {
+            time += 16_000
+            requests.clear()
+            file(target).delete()
+            responses.add(CatalogResponse(200, manifest(raw, hints)))
+            return client.release(force = true)
+        }
+    }
+
+    private var patchVersion = 10
+
+    @Test fun patchInsertsReplacesDeletesAndCachesOnlyVerifiedTarget() = runBlocking {
+        for (sample in listOf(PatchSample(), PatchSample("旧", "新"), PatchSample("旧", ""))) {
+            sample.seed()
+            sample.prepare(newClient())
+            val client = newClient()
+            val release = client.release()
+            responses.add(CatalogResponse(200, sample.patch))
+            assertArrayEquals(sample.target, client.dataset("songs", release))
+            assertArrayEquals(sample.target, sample.file(sample.target).readBytes())
+            assertTrue(!sample.file(sample.patch).exists())
+            assertArrayEquals(sample.target, newClient().dataset("songs", release))
+            assertEquals(2, requests.size)
+            assertEquals(Triple(assets + sample.sha(sample.patch) + ".json", null, sample.patch.size), requests.last())
+        }
+    }
+
+    @Test fun patchNeedsAnExactLocalBaseAndToleratesTargetWriteFailure() = runBlocking {
+        val sample = PatchSample()
+        for (scenario in listOf("missing", "corrupt", "unwritable")) {
+            val client = newClient()
+            val release = sample.prepare(client)
+            val blocked = scenario == "unwritable"
+            if (blocked) {
+                sample.seed()
+                val path = sample.file(sample.target)
+                path.mkdirs()
+                File(path, "marker").writeBytes(byteArrayOf(1))
+            } else if (scenario == "corrupt") {
+                sample.seed(ByteArray(sample.base.size))
+            }
+            val expected = if (blocked) sample.patch else sample.target
+            responses.add(CatalogResponse(200, expected))
+            assertArrayEquals(sample.target, client.dataset("songs", release))
+            assertEquals(2, requests.size)
+            assertEquals(assets + sample.sha(expected) + ".json", requests.last().first)
+        }
+    }
+
+    @Test fun invalidPatchHintsLeaveFullDatasetUsable() = runBlocking {
+        val sample = PatchSample()
+        sample.seed()
+        val good = sample.hint(sample.patch)
+        val invalid = listOf(
+            "schemaVersion" to JsonPrimitive(true), "targetSha256" to JsonPrimitive(sample.sha(sample.base)),
+            "base" to sample.ref(sample.target), "base" to sample.ref(sample.patch),
+            "patch" to sample.ref(sample.target),
+            "patch" to JsonObject(sample.ref(sample.patch) + ("count" to JsonPrimitive(1))),
+            "patch" to JsonObject(sample.ref(sample.patch) + ("bytes" to JsonPrimitive(sample.target.size))),
+            "patch" to JsonObject(sample.ref(sample.patch) + ("sha256" to JsonPrimitive("../bad")))
+        )
+        val cases = listOf(
+            "songs" to JsonPrimitive(false), "stats" to JsonObject(mapOf("stats" to good)),
+            "music" to JsonObject(mapOf("music" to good))
+        ) + invalid.map { "songs" to JsonObject(mapOf("songs" to JsonObject(good + it))) }
+        for ((key, hints) in cases) {
+            val client = newClient()
+            val release = sample.prepare(client, hints = hints)
+            responses.add(CatalogResponse(200, sample.target))
+            assertArrayEquals(sample.target, client.dataset(key, release))
+            assertEquals(2, requests.size)
+            assertEquals(assets + sample.sha(sample.target) + ".json", requests.last().first)
+        }
+    }
+
+    @Test fun badPatchBytesAndInstructionsFallBackToSignedTarget() = runBlocking {
+        val sample = PatchSample()
+        sample.seed()
+        val split = (0 until 64).joinToString(",") { """{"start":$it,"length":1}""" }
+        val bad = with(sample) {
+            listOf(
+                "", first, "$ops,$last",
+                """{"start":0,"length":9223372036854775807}""",
+                """{"start":9223372036854775807,"length":1}""",
+                """{"start":-1,"length":1}""",
+                """{"start":0.0,"length":${prefix.size}},$literal,$last""",
+                """{"start":"0","length":${prefix.size}},$literal,$last""",
+                """{"start":0,"length":0},$ops""",
+                """{"start":0,"length":${prefix.size},"data":""},$literal,$last""",
+                // Repeating a star and accepting noncanonical Base64 could still reproduce the exact target.
+                """{"start":0,"length":5},{"start":2,"length":${prefix.size - 5}},$literal,$last""",
+                """$first,{"data":"5paw8J+Mnw"},$last""",
+                """$first,{"data":"5paw8J+Mnx=="},$last""",
+                """$first,{"data":""},$literal,$last""",
+                """$first,{"data":"MTIzNDU2Nw=="},$last""",
+                """$split,{"start":64,"length":${prefix.size - 64}},$literal,$last"""
+            )
+        }
+        for (raw in bad.map(sample::document) + listOf(byteArrayOf(-1), sample.patch)) {
+            val client = newClient()
+            val release = sample.prepare(client, raw)
+            responses.add(CatalogResponse(200, if (raw.contentEquals(sample.patch)) ByteArray(raw.size) else raw))
+            responses.add(CatalogResponse(200, sample.target))
+            assertArrayEquals(sample.target, client.dataset("songs", release))
+            assertEquals(listOf(raw, sample.target).map { assets + sample.sha(it) + ".json" },
+                requests.drop(1).map { it.first })
+            assertArrayEquals(sample.target, sample.file(sample.target).readBytes())
+        }
+    }
+
+    @Test fun patchDoesNotRetryOrBypassCancellationExpiryOrFullHash() = runBlocking {
+        val sample = PatchSample()
+        sample.seed()
+        for (scenario in listOf("timeout", "cancel", "badFull", "expired")) {
+            val client = newClient()
+            val release = sample.prepare(client)
+            when (scenario) {
+                "timeout" -> {
+                    failures.add(java.net.SocketTimeoutException())
+                    responses.add(CatalogResponse(200, sample.target))
+                    assertArrayEquals(sample.target, client.dataset("songs", release))
+                }
+                "cancel" -> {
+                    failures.add(java.util.concurrent.CancellationException())
+                    val failure = runCatching { client.dataset("songs", release) }.exceptionOrNull()
+                    assertTrue(failure is java.util.concurrent.CancellationException)
+                }
+                "expired" -> {
+                    responses.add(CatalogResponse(200, sample.patch))
+                    elapsed = 14L * 86_400_000
+                    rejects { client.dataset("songs", release) }
+                }
+                else -> {
+                    responses.add(CatalogResponse(404))
+                    responses.add(CatalogResponse(200, ByteArray(sample.target.size)))
+                    rejects { client.dataset("songs", release) }
+                    assertTrue(!sample.file(sample.target).exists())
+                }
+            }
+            val expected = if (scenario == "timeout" || scenario == "badFull") listOf(sample.patch, sample.target)
+                else listOf(sample.patch)
+            assertEquals(expected.map { assets + sample.sha(it) + ".json" }, requests.drop(1).map { it.first })
+        }
+    }
+
+    @Test fun expiredPatchFailureSkipsFullRequest() = checkPatchExpiry(shared = false)
+
+    @Test fun expiredPatchFailureStillServesValidSharedPin() = checkPatchExpiry(shared = true)
+
+    @Test fun expiredFallbackSkipsRetry() = checkPatchExpiry(shared = false, interrupted = true)
+
+    @Test fun expiredFallbackRetryCanServeFreshPin() = checkPatchExpiry(shared = true, interrupted = true)
+
+    private fun checkPatchExpiry(shared: Boolean, interrupted: Boolean = false) = runBlocking(Dispatchers.IO) {
+        val sample = PatchSample()
+        sample.seed()
+        val loader = newClient()
+        val datasets = JsonObject(mapOf("songs" to sample.ref(sample.target)))
+        val hints = JsonObject(mapOf("songs" to sample.hint(sample.patch)))
+        responses.add(CatalogResponse(200, signed(base = assets, expires = "2030-01-01T00:00:20Z",
+            datasets = datasets, patches = hints)))
+        val old = loader.release()
+        time += 16_000
+        responses.add(CatalogResponse(200, signed(version = 11, base = assets, datasets = datasets, patches = hints)))
+        val fresh = loader.release(force = true)
+
+        // A newer manifest alone must not extend the old request. Only an actual join can.
+        val started = CompletableDeferred<Unit>()
+        val gate = CountDownLatch(1)
+        val client = newClient {
+            if (started.complete(Unit)) assertTrue(gate.await(10, TimeUnit.SECONDS))
+            if (interrupted && requests.size == 3) {
+                time += 4_000
+                failures.add(SocketException())
+            }
+        }
+        client.release()
+        responses.add(CatalogResponse(404))
+        responses.add(CatalogResponse(200, sample.target))
+        elapsed = if (interrupted) 0 else 4_000
+        val first = async { rejects { client.dataset("songs", old) } }
+        val second = try {
+            withTimeout(3_000) { started.await() }
+            // On the same IO dispatcher this enters the existing flight before releasing the patch.
+            if (shared) async(start = CoroutineStart.UNDISPATCHED) { client.dataset("songs", fresh) } else null
+        } finally {
+            gate.countDown()
+        }
+        if (second != null) assertArrayEquals(sample.target, second.await())
+        first.await()
+        val expected = mutableListOf(sample.patch)
+        if (interrupted) expected.add(sample.target)
+        if (shared) expected.add(sample.target)
+        assertEquals(expected.map { assets + sample.sha(it) + ".json" }, requests.drop(2).map { it.first })
+        assertEquals(shared, sample.file(sample.target).exists())
+    }
+
+    @Test fun expiredPackNeverStartsOrRetriesAnObjectRequest() = runBlocking {
+        val limit = time + 2_000
+        val pack = CatalogObject(digest, bytes.size, "zip")
+        val client = newClient { time += 2_000 }
+        failures.add(SocketException())
+        responses.add(CatalogResponse(200, bytes))
+        repeat(2) { rejects { client.data(pack, cache = false, expires = limit) } }
+        assertEquals(1, requests.size)
+    }
+
+    @Test fun cancelledPatchMissSkipsFullAndAllowsNewPatch() = checkCancelledPatchMiss(joined = false)
+
+    @Test fun cancelledPatchMissStillServesReplacementSubscriber() = checkCancelledPatchMiss(joined = true)
+
+    private fun checkCancelledPatchMiss(joined: Boolean) = runBlocking(Dispatchers.IO) {
+        val sample = PatchSample()
+        sample.seed()
+        val release = sample.prepare(newClient())
+        val started = CompletableDeferred<Unit>()
+        val checked = CompletableDeferred<Unit>()
+        val gate = CountDownLatch(1)
+        val client = newClient(onClockRead = {
+            if (synchronized(requests) { requests.size == 2 }) checked.complete(Unit)
+        }) {
+            if (started.complete(Unit)) assertTrue(gate.await(10, TimeUnit.SECONDS))
+        }
+        client.release()
+        responses.add(CatalogResponse(404))
+        responses.add(CatalogResponse(200, if (joined) sample.target else sample.patch))
+        val first = async { client.dataset("songs", release) }
+        val second = try {
+            withTimeout(3_000) { started.await() }
+            first.cancel()
+            // Enter the existing flight on the same IO dispatcher before releasing the 404.
+            if (joined) async(start = CoroutineStart.UNDISPATCHED) { client.dataset("songs", release) } else null
+        } finally {
+            gate.countDown()
+        }
+        // The clock is read inside admission. A later caller must start a new patch.
+        withTimeout(3_000) { checked.await() }
+        val result = second?.await() ?: client.dataset("songs", release)
+        withTimeout(2_000) { first.join() }
+        assertTrue(first.isCancelled)
+        assertArrayEquals(sample.target, result)
+        val expected = listOf(sample.patch, if (joined) sample.target else sample.patch)
+        assertEquals(expected.map { assets + sample.sha(it) + ".json" }, requests.drop(1).map { it.first })
+    }
+
+    @Test fun patchSharesTargetFlightAcrossCancelledWaiter() = runBlocking {
+        val sample = PatchSample()
+        sample.seed()
+        val release = sample.prepare(newClient())
+        val started = CompletableDeferred<Unit>()
+        val gate = CountDownLatch(1)
+        val client = newClient {
+            started.complete(Unit)
+            assertTrue(gate.await(10, TimeUnit.SECONDS))
+        }
+        client.release()
+        responses.add(CatalogResponse(200, sample.patch))
+        val first = async(Dispatchers.Default) { client.dataset("songs", release) }
+        val second = try {
+            withTimeout(3_000) { started.await() }
+            withTimeout(2_000) { first.cancelAndJoin() }
+            assertTrue(first.isCancelled)
+            async(Dispatchers.Default) { client.dataset("songs", release) }
+        } finally {
+            gate.countDown()
+        }
+        assertArrayEquals(sample.target, second.await())
+        assertEquals(2, requests.size)
+        assertEquals(assets + sample.sha(sample.patch) + ".json", requests.last().first)
     }
 
     @Test fun cancellationLeavesSharedManifestAndObjectAlive() = runBlocking {

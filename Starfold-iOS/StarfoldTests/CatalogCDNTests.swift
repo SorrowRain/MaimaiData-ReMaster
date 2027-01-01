@@ -33,10 +33,14 @@ final class CatalogCDNTests: XCTestCase {
         }
 
         func client(offlineFor: TimeInterval = 0, onWait: @escaping CatalogCDN.StartupWait = { _ in },
+                    onClockRead: @escaping @Sendable () -> Void = {},
                     beforeResponse: @escaping @Sendable () async throws -> Void = {}) -> CatalogCDN {
             let onlineAt = lock.withLock { time.addingTimeInterval(offlineFor) }
             return CatalogCDN(root: root, key: signer.publicKey.derRepresentation.base64EncodedString(),
-                              now: { self.lock.withLock { self.time } }, startupWait: { delay in
+                              now: {
+                onClockRead()
+                return self.lock.withLock { self.time }
+            }, startupWait: { delay in
                 self.lock.withLock {
                     self.waits.append(delay)
                     self.time.addTimeInterval(TimeInterval(delay.components.seconds))
@@ -58,10 +62,12 @@ final class CatalogCDNTests: XCTestCase {
 
         func signed(version: Int = 10, base: String? = nil, audience: String = "catalog", schema: Int = 1,
                     issued: String = "2030-01-01T00:00:00Z", expires: String = "2030-01-15T00:00:00Z",
-                    bytes: Any = 3, keyId: String = "c1", verifiedAt: Any? = nil) throws -> Data {
+                    bytes: Any = 3, keyId: String = "c1", verifiedAt: Any? = nil,
+                    datasets: [String: [String: Any]]? = nil, patches: Any? = nil) throws -> Data {
             let ref: [String: Any] = ["sha256": digest, "bytes": bytes, "ext": "json", "count": 1, "extra": true]
-            var payload: [String: Any] = ["expiresAt": expires, "datasets": ["songs": ref, "future": ref],
+            var payload: [String: Any] = ["expiresAt": expires, "datasets": datasets ?? ["songs": ref, "future": ref],
                                            "resources": ["jacket": ref]]
+            payload["patches"] = patches
             payload["objectBase"] = base
             payload["verifiedAt"] = verifiedAt
             let body = try JSONSerialization.data(withJSONObject: [
@@ -79,6 +85,340 @@ final class CatalogCDNTests: XCTestCase {
             _ = try await operation()
             XCTFail("Expected rejection", file: file, line: line)
         } catch {}
+    }
+
+    private struct PatchSample: Sendable {
+        let prefix = Data(("[\"" + String(repeating: "星", count: 900)).utf8)
+        let suffix = Data("曲\"]".utf8)
+        var old = ""
+        var replacement = "新🌟"
+        var base: Data { prefix + Data(old.utf8) + suffix }
+        var target: Data { prefix + Data(replacement.utf8) + suffix }
+        var first: String { #"{"start":0,"length":\#(prefix.count)}"# }
+        var last: String { #"{"start":\#(base.count - suffix.count),"length":\#(suffix.count)}"# }
+        var literal: String { #"{"data":"\#(Data(replacement.utf8).base64EncodedString())"}"# }
+        var ops: String { ([first] + (replacement.isEmpty ? [] : [literal]) + [last]).joined(separator: ",") }
+        func document(_ operations: String) -> Data {
+            Data(#"{"schemaVersion":1,"ops":[\#(operations)]}"#.utf8)
+        }
+        var patch: Data { document(ops) }
+        func sha(_ data: Data) -> String {
+            SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        }
+        func ref(_ data: Data) -> [String: Any] { ["sha256": sha(data), "bytes": data.count, "ext": "json"] }
+        func hint(_ raw: Data) -> [String: Any] {
+            ["schemaVersion": 1, "base": ref(base), "targetSha256": sha(target), "patch": ref(raw)]
+        }
+        func file(_ data: Data, in fixture: Fixture) -> URL {
+            fixture.root.appending(path: "CatalogCDNObjects/" + sha(data) + ".json")
+        }
+        func seed(_ fixture: Fixture, contents: Data? = nil) throws {
+            let path = file(base, in: fixture)
+            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (contents ?? base).write(to: path)
+        }
+        func manifest(_ fixture: Fixture, raw: Data? = nil, hints: Any? = nil) throws -> Data {
+            let keys = ["songs", "aliases", "plate", "zetaraku", "dxrating", "stats", "music"]
+            let datasets = Dictionary(uniqueKeysWithValues: keys.map { ($0, ref(target)) })
+            let defaults: [String: Any] = ["songs": hint(raw ?? patch), "plate": false]
+            return try fixture.signed(base: assets, datasets: datasets, patches: hints ?? defaults)
+        }
+    }
+
+    func testPatchInsertsReplacesDeletesAndCachesOnlyVerifiedTarget() async throws {
+        for sample in [PatchSample(), PatchSample(old: "旧", replacement: "新"), PatchSample(old: "旧", replacement: "")] {
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            fixture.enqueue(.init(200, try sample.manifest(fixture)))
+            _ = try await fixture.client().release()
+            let client = fixture.client()
+            let release = try await client.release()
+            fixture.enqueue(.init(200, sample.patch))
+            let result = try await client.dataset("songs", in: release)
+            XCTAssertEqual(result, sample.target)
+            XCTAssertEqual(try Data(contentsOf: sample.file(sample.target, in: fixture)), sample.target)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sample.file(sample.patch, in: fixture).path))
+            let cached = try await fixture.client().dataset("songs", in: release)
+            XCTAssertEqual(cached, sample.target)
+            XCTAssertEqual(fixture.requests.count, 2)
+            XCTAssertEqual(fixture.requests.last?.0, Self.assets + sample.sha(sample.patch) + ".json")
+            XCTAssertEqual(fixture.requests.last?.2, sample.patch.count)
+        }
+    }
+
+    func testPatchNeedsAnExactLocalBaseAndToleratesTargetWriteFailure() async throws {
+        let sample = PatchSample()
+        for scenario in ["missing", "corrupt", "unwritable"] {
+            let fixture = Fixture()
+            let client = fixture.client()
+            fixture.enqueue(.init(200, try sample.manifest(fixture)))
+            let release = try await client.release()
+            let blocked = scenario == "unwritable"
+            if blocked {
+                try sample.seed(fixture)
+                let path = sample.file(sample.target, in: fixture)
+                try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+                try Data([1]).write(to: path.appending(path: "marker"))
+            } else if scenario == "corrupt" {
+                try sample.seed(fixture, contents: Data(count: sample.base.count))
+            }
+            let expected = blocked ? sample.patch : sample.target
+            fixture.enqueue(.init(200, expected))
+            let result = try await client.dataset("songs", in: release)
+            XCTAssertEqual(result, sample.target)
+            XCTAssertEqual(fixture.requests.count, 2)
+            XCTAssertEqual(fixture.requests.last?.0, Self.assets + sample.sha(expected) + ".json")
+        }
+    }
+
+    func testInvalidPatchHintsLeaveFullDatasetUsable() async throws {
+        let sample = PatchSample()
+        let good = sample.hint(sample.patch)
+        let invalid: [[String: Any]] = [
+            ["schemaVersion": true], ["targetSha256": sample.sha(sample.base)],
+            ["base": sample.ref(sample.target)], ["base": sample.ref(sample.patch)],
+            ["patch": sample.ref(sample.target)], ["patch": sample.ref(sample.patch).merging(["count": 1]) { _, b in b }],
+            ["patch": ["sha256": sample.sha(sample.patch), "bytes": sample.target.count, "ext": "json"]],
+            ["patch": ["sha256": "../bad", "bytes": 1, "ext": "json"]]
+        ]
+        var cases: [(String, Any)] = [("songs", false), ("stats", ["stats": good]), ("music", ["music": good])]
+        for change in invalid {
+            cases.append(("songs", ["songs": good.merging(change) { _, new in new }]))
+        }
+        for (key, hints) in cases {
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            let client = fixture.client()
+            fixture.enqueue(.init(200, try sample.manifest(fixture, hints: hints)))
+            let release = try await client.release()
+            fixture.enqueue(.init(200, sample.target))
+            let result = try await client.dataset(key, in: release)
+            XCTAssertEqual(result, sample.target)
+            XCTAssertEqual(fixture.requests.count, 2)
+            XCTAssertEqual(fixture.requests.last?.0, Self.assets + sample.sha(sample.target) + ".json")
+        }
+    }
+
+    func testBadPatchBytesAndInstructionsFallBackToSignedTarget() async throws {
+        let sample = PatchSample()
+        let split = (0..<64).map { #"{"start":\#($0),"length":1}"# }.joined(separator: ",")
+        let bad = [
+            "", sample.first, sample.ops + "," + sample.last,
+            #"{"start":0,"length":9223372036854775807}"#,
+            #"{"start":9223372036854775807,"length":1}"#,
+            #"{"start":-1,"length":1}"#,
+            #"{"start":0.0,"length":\#(sample.prefix.count)},\#(sample.literal),\#(sample.last)"#,
+            #"{"start":"0","length":\#(sample.prefix.count)},\#(sample.literal),\#(sample.last)"#,
+            #"{"start":0,"length":0},\#(sample.ops)"#,
+            #"{"start":0,"length":\#(sample.prefix.count),"data":""},\#(sample.literal),\#(sample.last)"#,
+            // Repeating a star and accepting noncanonical Base64 could still reproduce the exact target.
+            #"{"start":0,"length":5},{"start":2,"length":\#(sample.prefix.count - 5)},\#(sample.literal),\#(sample.last)"#,
+            #"\#(sample.first),{"data":"5paw8J+Mnw"},\#(sample.last)"#,
+            #"\#(sample.first),{"data":"5paw8J+Mnx=="},\#(sample.last)"#,
+            #"\#(sample.first),{"data":""},\#(sample.literal),\#(sample.last)"#,
+            #"\#(sample.first),{"data":"MTIzNDU2Nw=="},\#(sample.last)"#,
+            #"\#(split),{"start":64,"length":\#(sample.prefix.count - 64)},\#(sample.literal),\#(sample.last)"#
+        ]
+        for raw in bad.map({ sample.document($0) }) + [Data([0xFF]), sample.patch] {
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            let client = fixture.client()
+            fixture.enqueue(.init(200, try sample.manifest(fixture, raw: raw)))
+            let release = try await client.release()
+            fixture.enqueue(.init(200, raw == sample.patch ? Data(count: raw.count) : raw))
+            fixture.enqueue(.init(200, sample.target))
+            let result = try await client.dataset("songs", in: release)
+            XCTAssertEqual(result, sample.target)
+            XCTAssertEqual(fixture.requests.dropFirst().map { $0.0 },
+                           [raw, sample.target].map { Self.assets + sample.sha($0) + ".json" })
+            XCTAssertEqual(try Data(contentsOf: sample.file(sample.target, in: fixture)), sample.target)
+        }
+    }
+
+    func testPatchDoesNotRetryOrBypassCancellationExpiryOrFullHash() async throws {
+        let sample = PatchSample()
+        for scenario in ["timeout", "cancel", "expired", "badFull"] {
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            let client = fixture.client()
+            fixture.enqueue(.init(200, try sample.manifest(fixture)))
+            let release = try await client.release()
+            switch scenario {
+            case "timeout":
+                fixture.failNext(URLError(.timedOut))
+                fixture.enqueue(.init(200, sample.target))
+                let result = try await client.dataset("songs", in: release)
+                XCTAssertEqual(result, sample.target)
+            case "cancel":
+                fixture.failNext(CancellationError())
+                do {
+                    _ = try await client.dataset("songs", in: release)
+                    XCTFail("Expected cancellation")
+                } catch is CancellationError {}
+            case "expired":
+                fixture.enqueue(.init(200, sample.patch), elapsed: 14 * 86_400)
+                await rejects { try await client.dataset("songs", in: release) }
+            default:
+                fixture.enqueue(.init(404))
+                fixture.enqueue(.init(200, Data(count: sample.target.count)))
+                await rejects { try await client.dataset("songs", in: release) }
+                XCTAssertFalse(FileManager.default.fileExists(atPath: sample.file(sample.target, in: fixture).path))
+            }
+            let expected = scenario == "timeout" || scenario == "badFull" ? [sample.patch, sample.target] : [sample.patch]
+            XCTAssertEqual(fixture.requests.dropFirst().map { $0.0 }, expected.map { Self.assets + sample.sha($0) + ".json" })
+        }
+    }
+
+    func testExpiredPatchFailureOnlyFallsBackForAValidSharedPin() async throws {
+        try await checkPatchExpiry(interrupted: false)
+    }
+
+    func testExpiredFallbackOnlyRetriesForAValidSharedPin() async throws {
+        try await checkPatchExpiry(interrupted: true)
+    }
+
+    private func checkPatchExpiry(interrupted: Bool) async throws {
+        for shared in [false, true] {
+            let sample = PatchSample()
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            let loader = fixture.client()
+            let datasets = ["songs": sample.ref(sample.target)]
+            let hints = ["songs": sample.hint(sample.patch)]
+            fixture.enqueue(.init(200, try fixture.signed(base: Self.assets, expires: "2030-01-01T00:00:20Z",
+                                                         datasets: datasets, patches: hints)))
+            let old = try await loader.release()
+            fixture.advance(16)
+            fixture.enqueue(.init(200, try fixture.signed(version: 11, base: Self.assets, datasets: datasets,
+                                                         patches: hints)))
+            let fresh = try await loader.release(force: true)
+
+            // A newer manifest alone must not extend the old request. Only an actual join can.
+            let started = expectation(description: "Patch started")
+            let (gate, signal) = AsyncStream<Void>.makeStream()
+            let client = fixture.client(beforeResponse: {
+                if fixture.requests.count == 2 {
+                    started.fulfill()
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                } else if interrupted, fixture.requests.count == 3 {
+                    fixture.advance(4)
+                    fixture.failNext(URLError(.networkConnectionLost))
+                }
+            })
+            _ = try await client.release()
+            fixture.enqueue(.init(404), elapsed: interrupted ? 0 : 4)
+            fixture.enqueue(.init(200, sample.target))
+            let first = Task { try await client.dataset("songs", in: old) }
+            await fulfillment(of: [started], timeout: 3)
+            if shared {
+                // Hold the admission actor until the fresh caller joins the blocked flight.
+                func join(_ owner: isolated CatalogCDN) async throws -> Data {
+                    signal.finish()
+                    return try await owner.dataset("songs", in: fresh)
+                }
+                let result = try await join(client)
+                XCTAssertEqual(result, sample.target)
+            } else {
+                signal.finish()
+            }
+            await rejects { try await first.value }
+            var expected = [sample.patch]
+            if interrupted { expected.append(sample.target) }
+            if shared { expected.append(sample.target) }
+            XCTAssertEqual(fixture.requests.dropFirst(2).map { $0.0 }, expected.map { Self.assets + sample.sha($0) + ".json" })
+            XCTAssertEqual(FileManager.default.fileExists(atPath: sample.file(sample.target, in: fixture).path), shared)
+        }
+    }
+
+    func testExpiredPackNeverStartsOrRetriesAnObjectRequest() async throws {
+        let fixture = Fixture()
+        let limit = Date(timeIntervalSince1970: 1_893_456_002)
+        let pack = CatalogObject(sha256: Self.digest, bytes: 3, ext: "zip")
+        let client = fixture.client(beforeResponse: { fixture.advance(2) })
+        fixture.failNext(URLError(.networkConnectionLost))
+        fixture.enqueue(.init(200, Self.bytes))
+        await rejects { try await client.data(for: pack, cache: false, expires: limit) }
+        await rejects { try await client.data(for: pack, cache: false, expires: limit) }
+        XCTAssertEqual(fixture.requests.count, 1)
+    }
+
+    func testPatchMissAfterCancellationRequiresALiveSubscriber() async throws {
+        for joined in [false, true] {
+            let sample = PatchSample()
+            let fixture = Fixture()
+            try sample.seed(fixture)
+            fixture.enqueue(.init(200, try sample.manifest(fixture)))
+            let release = try await fixture.client().release()
+            let started = expectation(description: "Patch entered transport")
+            let checked = expectation(description: "Fallback admission checked")
+            checked.assertForOverFulfill = false
+            let (gate, signal) = AsyncStream<Void>.makeStream()
+            let client = fixture.client(onClockRead: {
+                if fixture.requests.count == 2 { checked.fulfill() }
+            }, beforeResponse: {
+                if fixture.requests.count == 1 {
+                    started.fulfill()
+                    var iterator = gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }
+            })
+            _ = try await client.release()
+            fixture.enqueue(.init(404))
+            fixture.enqueue(.init(200, joined ? sample.target : sample.patch))
+            let first = Task { try await client.dataset("songs", in: release) }
+            await fulfillment(of: [started], timeout: 3)
+            first.cancel()
+            let result: Data
+            if joined {
+                // Admit a replacement before the worker can check the 404 on this actor.
+                func join(_ owner: isolated CatalogCDN) async throws -> Data {
+                    signal.finish()
+                    return try await owner.dataset("songs", in: release)
+                }
+                result = try await join(client)
+                await fulfillment(of: [checked], timeout: 3)
+            } else {
+                signal.finish()
+                // The clock is read inside admission. A subsequent request must start a new patch.
+                await fulfillment(of: [checked], timeout: 3)
+                result = try await client.dataset("songs", in: release)
+            }
+            do {
+                _ = try await first.value
+                XCTFail("Expected cancellation")
+            } catch is CancellationError {}
+            XCTAssertEqual(result, sample.target)
+            let expected = [sample.patch, joined ? sample.target : sample.patch]
+            XCTAssertEqual(fixture.requests.dropFirst().map { $0.0 }, expected.map { Self.assets + sample.sha($0) + ".json" })
+        }
+    }
+
+    func testPatchSharesTargetFlightAcrossCancelledWaiter() async throws {
+        let sample = PatchSample()
+        let fixture = Fixture()
+        try sample.seed(fixture)
+        fixture.enqueue(.init(200, try sample.manifest(fixture)))
+        let release = try await fixture.client().release()
+        let started = expectation(description: "Patch entered transport")
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        let client = fixture.client(beforeResponse: {
+            started.fulfill()
+            var iterator = gate.makeAsyncIterator()
+            _ = await iterator.next()
+        })
+        _ = try await client.release()
+        fixture.enqueue(.init(200, sample.patch))
+        let first = Task { try await client.dataset("songs", in: release) }
+        await fulfillment(of: [started], timeout: 3)
+        first.cancel()
+        await rejects { try await first.value }
+        let second = Task { try await client.dataset("songs", in: release) }
+        signal.finish()
+        let result = try await second.value
+        XCTAssertEqual(result, sample.target)
+        XCTAssertEqual(fixture.requests.count, 2)
+        XCTAssertEqual(fixture.requests.last?.0, Self.assets + sample.sha(sample.patch) + ".json")
     }
 
     func testCancellationLeavesSharedManifestAndObjectAlive() async throws {

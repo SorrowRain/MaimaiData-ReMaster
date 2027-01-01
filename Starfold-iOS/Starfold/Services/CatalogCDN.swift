@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 
 struct CatalogObject: Codable, Sendable, Hashable {
     let sha256: String
@@ -38,6 +39,9 @@ struct CatalogRelease: Codable, Sendable {
     let expiresAt: Date?
     /// Last successful source checks in Unix seconds. No entry means unknown.
     let verifiedAt: [String: Int64]
+    // Transport hints are rebuilt from the verified envelope, never from an exported release.
+    fileprivate var patches: [String: CatalogPatch] = [:]
+    private enum CodingKeys: CodingKey { case configVersion, datasets, resources, expiresAt, verifiedAt }
 
     init(configVersion: Int64, datasets: [String: CatalogObject], resources: [String: CatalogObject],
          expiresAt: Date? = nil, verifiedAt: [String: Int64] = [:]) {
@@ -56,6 +60,66 @@ struct CatalogRelease: Codable, Sendable {
         expiresAt = try fields.decodeIfPresent(Date.self, forKey: .expiresAt)
         verifiedAt = fields.contains(.verifiedAt)
             ? try fields.decode([String: Int64].self, forKey: .verifiedAt) : [:]
+    }
+}
+
+private struct CatalogPatch: Sendable {
+    let base: CatalogObject
+    let patch: CatalogObject
+
+    private static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !CFNumberIsFloatType(number) else { return nil }
+        return Int(number.stringValue)
+    }
+
+    private static func reference(_ value: Any?) -> CatalogObject? {
+        guard let fields = value as? [String: Any], fields.count == 3,
+              fields["ext"] as? String == "json", let sha = fields["sha256"] as? String,
+              let size = integer(fields["bytes"]) else { return nil }
+        let ref = CatalogObject(sha256: sha, bytes: size, ext: "json")
+        return ref.isValid ? ref : nil
+    }
+
+    static func hints(_ value: Any?, datasets: [String: CatalogObject]) -> [String: Self] {
+        guard let entries = value as? [String: Any] else { return [:] }
+        var result = [String: Self]()
+        for key in ["songs", "aliases", "plate", "zetaraku", "dxrating"] {
+            guard let target = datasets[key], let fields = entries[key] as? [String: Any],
+                  fields.count == 4, integer(fields["schemaVersion"]) == 1,
+                  fields["targetSha256"] as? String == target.sha256,
+                  let base = reference(fields["base"]), let patch = reference(fields["patch"]),
+                  patch.bytes <= 131_072, patch.bytes < target.bytes,
+                  base.sha256 != target.sha256, patch.sha256 != target.sha256,
+                  base.sha256 != patch.sha256 else { continue }
+            result[key] = Self(base: base, patch: patch)
+        }
+        return result
+    }
+
+    func apply(_ raw: Data, to source: Data, target: CatalogObject) -> Data? {
+        guard patch.matches(raw), target.bytes <= source.count + raw.count,
+              !raw.contains(0), String(data: raw, encoding: .utf8) != nil,
+              let document = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              document.count == 2, Self.integer(document["schemaVersion"]) == 1,
+              let ops = document["ops"] as? [[String: Any]], (1...64).contains(ops.count) else { return nil }
+        var output = Data(capacity: target.bytes)
+        var end = 0
+        for op in ops {
+            let remaining = target.bytes - output.count
+            if let text = op["data"] as? String {
+                guard op.count == 1, !text.isEmpty, let literal = Data(base64Encoded: text),
+                      literal.base64EncodedString() == text, literal.count <= remaining else { return nil }
+                output.append(literal)
+            } else {
+                guard op.count == 2, let start = Self.integer(op["start"]), let length = Self.integer(op["length"]),
+                      start >= end, start <= source.count, length > 0, length <= source.count - start,
+                      length <= remaining else { return nil }
+                end = start + length
+                output.append(contentsOf: source[start..<end])
+            }
+        }
+        return end > 0 && target.matches(output) ? output : nil
     }
 }
 
@@ -161,26 +225,36 @@ actor CatalogCDN {
     private var refresh: Flight<CatalogRelease>?
     private var transfers = [Transfer: Flight<Data>]()
 
-    // All mutations run on this actor. Each subscriber owns its own cancellable
-    // stream, while only the worker removes the flight and publishes its result.
+    // The actor owns membership. Cancellation can terminate a stream before
+    // its waiter resumes on this actor to remove the entry.
     private final class Flight<Value: Sendable> {
+        struct Subscriber {
+            let continuation: AsyncStream<Result<Value, Error>>.Continuation
+            let expires: Date
+            let active = OSAllocatedUnfairLock(initialState: true)
+        }
+
         private(set) var completed: Result<Value, Error>?
-        var subscribers = [UUID: AsyncStream<Result<Value, Error>>.Continuation]()
+        var subscribers = [UUID: Subscriber]()
 
         func finish(_ result: Result<Value, Error>) {
             completed = result
             for subscriber in subscribers.values {
-                subscriber.yield(result)
-                subscriber.finish()
+                subscriber.continuation.yield(result)
+                subscriber.continuation.finish()
             }
         }
     }
 
-    private func wait<Value: Sendable>(_ flight: Flight<Value>) async throws -> Value {
+    private func wait<Value: Sendable>(_ flight: Flight<Value>, expires: Date = .distantFuture) async throws -> Value {
         try Task.checkCancellation()
         if let completed = flight.completed { return try completed.get() }
         let id = UUID()
-        let (stream, subscriber) = AsyncStream<Result<Value, Error>>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (stream, continuation) = AsyncStream<Result<Value, Error>>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let subscriber = Flight<Value>.Subscriber(continuation: continuation, expires: expires)
+        continuation.onTermination = { @Sendable [active = subscriber.active] _ in
+            active.withLock { $0 = false }
+        }
         flight.subscribers[id] = subscriber
         defer { flight.subscribers[id] = nil }
         var iterator = stream.makeAsyncIterator()
@@ -251,10 +325,8 @@ actor CatalogCDN {
 
     // JSONDecoder accepts integral floating-point literals as Int64. Preserve
     // the wire type here so neither 1.0 nor true becomes a source timestamp.
-    private static func verificationTimes(in body: Data, datasets: [String: CatalogObject],
+    private static func verificationTimes(in payload: [String: Any], datasets: [String: CatalogObject],
                                           issued: Date) throws -> [String: Int64] {
-        guard let document = try JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let payload = document["payload"] as? [String: Any] else { throw URLError(.cannotParseResponse) }
         guard let value = payload["verifiedAt"] else { return [:] }
         guard let times = value as? [String: NSNumber] else { throw URLError(.cannotParseResponse) }
         var result = [String: Int64]()
@@ -284,9 +356,12 @@ actor CatalogCDN {
               payload.resources.values.allSatisfy({ $0.isValid && $0.ext == "json" }) else {
             throw URLError(.cannotParseResponse)
         }
-        let times = try Self.verificationTimes(in: envelope.rawSignedData, datasets: payload.datasets, issued: issued)
-        let release = CatalogRelease(configVersion: envelope.header.configVersion, datasets: payload.datasets,
+        guard let document = try JSONSerialization.jsonObject(with: envelope.rawSignedData) as? [String: Any],
+              let fields = document["payload"] as? [String: Any] else { throw URLError(.cannotParseResponse) }
+        let times = try Self.verificationTimes(in: fields, datasets: payload.datasets, issued: issued)
+        var release = CatalogRelease(configVersion: envelope.header.configVersion, datasets: payload.datasets,
                                      resources: payload.resources, expiresAt: expires, verifiedAt: times)
+        release.patches = CatalogPatch.hints(fields["patches"], datasets: payload.datasets)
         return Verified(release: release, issued: issued, expires: expires,
                         digest: catalogDigest(envelope.rawSignedData), base: base)
     }
@@ -367,10 +442,8 @@ actor CatalogCDN {
 
     func dataset(_ key: String, in release: CatalogRelease) async throws -> Data {
         guard let ref = release.datasets[key], ref.ext == "json",
-              let expires = release.expiresAt, expires > now() else { throw URLError(.resourceUnavailable) }
-        let bytes = try await data(for: ref)
-        guard expires > now() else { throw URLError(.resourceUnavailable) }
-        return bytes
+              let expires = release.expiresAt else { throw URLError(.resourceUnavailable) }
+        return try await data(for: ref, cache: true, hint: release.patches[key], expires: expires)
     }
 
     private struct Transfer: Hashable {
@@ -379,34 +452,92 @@ actor CatalogCDN {
         let cache: Bool
     }
 
-    func data(for ref: CatalogObject, cache: Bool = true) async throws -> Data {
+    func data(for ref: CatalogObject, cache: Bool = true, expires: Date = .distantFuture) async throws -> Data {
+        try await data(for: ref, cache: cache, hint: nil, expires: expires)
+    }
+
+    private func data(for ref: CatalogObject, cache: Bool, hint: CatalogPatch?, expires: Date) async throws -> Data {
         try Task.checkCancellation()
+        guard expires > now() else { throw URLError(.resourceUnavailable) }
+        let bytes = try await load(ref, cache: cache, hint: hint, expires: expires)
+        guard expires > now() else { throw URLError(.resourceUnavailable) }
+        return bytes
+    }
+
+    private func load(_ ref: CatalogObject, cache: Bool, hint: CatalogPatch?, expires: Date) async throws -> Data {
         guard ref.isValid else { throw URLError(.badURL) }
         let base = current?.base ?? Self.standardBase
         let name = "\(ref.sha256).\(ref.ext)"
         guard let url = URL(string: base + name) else { throw URLError(.badURL) }
         let transfer = Transfer(url: url, bytes: ref.bytes, cache: cache && ref.ext == "json")
-        if let existing = transfers[transfer] { return try await wait(existing) }
+        if let existing = transfers[transfer] { return try await wait(existing, expires: expires) }
         let file = transfer.cache ? objects.appending(path: name) : nil
         let flight = Flight<Data>()
         transfers[transfer] = flight
         Task.detached(priority: .utility) { [fetch] in
+            // Require a live subscriber at every network boundary, including a
+            // patch miss and the retry after a transient connection interruption.
+            let request: Fetch = { url, tag, limit in
+                try await self.requireLiveTransfer(transfer)
+                return try await fetch(url, tag, limit)
+            }
             let result: Result<Data, Error>
             do {
                 if let file, let local = try? Self.read(file, limit: ref.bytes), ref.matches(local) {
                     result = .success(local)
+                } else if let file, let hint,
+                          let rebuilt = try await Self.patched(hint, target: ref, file: file, url: url, fetch: request) {
+                    try? Self.storeObject(rebuilt, at: file)
+                    result = .success(rebuilt)
                 } else {
-                    let response = try await Self.readRemote(url, tag: nil, limit: ref.bytes, fetch: fetch)
+                    let response = try await Self.readRemote(url, tag: nil, limit: ref.bytes, fetch: request)
                     guard response.status == 200, ref.matches(response.data) else { throw URLError(.badServerResponse) }
                     if let file { try? Self.storeObject(response.data, at: file) }
                     result = .success(response.data)
                 }
+            } catch is ClosedTransfer {
+                return // The actor already notified subscribers and closed admission.
             } catch {
                 result = .failure(error)
             }
             await self.finish(transfer, result)
         }
-        return try await wait(flight)
+        return try await wait(flight, expires: expires)
+    }
+
+    // Stay inside the target flight. Never fetch a missing base or retry/cache a patch.
+    private static func patched(_ hint: CatalogPatch, target: CatalogObject, file: URL, url: URL,
+                                fetch: Fetch) async throws -> Data? {
+        let path = file.deletingLastPathComponent().appending(path: hint.base.sha256 + ".json")
+        guard let source = try? read(path, limit: hint.base.bytes), hint.base.matches(source) else { return nil }
+        let patchURL = url.deletingLastPathComponent().appending(path: hint.patch.sha256 + ".json")
+        do {
+            let response = try await fetch(patchURL, nil, hint.patch.bytes)
+            guard response.status == 200 else { return nil }
+            return hint.apply(response.data, to: source, target: target)
+        } catch let closed as ClosedTransfer {
+            throw closed
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
+    private struct ClosedTransfer: Error {}
+
+    private func requireLiveTransfer(_ transfer: Transfer) throws {
+        let date = now()
+        guard let flight = transfers[transfer], flight.subscribers.values.contains(where: { subscriber in
+            subscriber.expires > date && subscriber.active.withLock { $0 }
+        }) else {
+            // Close admission atomically so a later valid caller starts a fresh flight.
+            finish(transfer, .failure(URLError(.resourceUnavailable)))
+            throw ClosedTransfer()
+        }
     }
 
     private func finish(_ transfer: Transfer, _ result: Result<Data, Error>) {
