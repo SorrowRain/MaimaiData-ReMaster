@@ -20,7 +20,7 @@ def fetch_object(ref: dict) -> bytes:
     return check(content, ref)
 
 
-def verify_edge(public, minimum: int = 0, *, full: bool = False) -> dict:
+def verify_edge(public, minimum: int = 0, *, full: bool = False, covers: bool = False) -> dict:
     for attempt in range(5):
         data, _ = feeds.download(release.ROOT + "manifest.json", release.MAX_MANIFEST)
         body = release.verify(data, public)
@@ -52,19 +52,23 @@ def verify_edge(public, minimum: int = 0, *, full: bool = False) -> dict:
                     or len(normalized[field]) != datasets[key]["count"]):
                 raise ValueError("Invalid normalized data")
         checked[key] = len(raw)
+    indexes = {}
     for kind, ref in sorted(payload["resources"].items()):
-        if not full and kind != "jacket":
+        if not full and kind not in ("jacket", "overseas"):
             continue
         index = resources._checked_index(kind, ref, fetch_object(ref))
+        indexes[kind] = index
         rows = index["items"]
         sample = rows.get("8", next(iter(rows.values())))
         for name in ("thumb", "original"):
             fetch_object(sample[name])
-        if full:
-            pack = fetch_object(index["pack"])
-            for row in rows.values():
-                start = row["offset"]
-                check(pack[start:start + row["thumb"]["bytes"]], row["thumb"])
+        if full or covers:
+            resources.check_offsets(fetch_object(index["pack"]), rows, {k: v["offset"] for k, v in rows.items()})
+            if "supplement" in index:
+                doc = index["supplement"]
+                resources.check_offsets(fetch_object(doc["pack"]), rows, doc["offsets"])
+                checked["overseas-supplement"] = len(doc["offsets"])
         checked[kind + "-items"] = len(rows)
         log.info("Verified %s (%d entries)", kind, len(rows))
+    resources.check_binding(payload["resources"], indexes)
     return {"version": serial, "checked": checked}

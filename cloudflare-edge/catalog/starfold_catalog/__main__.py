@@ -35,9 +35,11 @@ def main():
     update.add_argument("--prepared", action="store_true")
     update.add_argument("--refresh", nargs=2, metavar=("KIND", "ID"))
     update.add_argument("--rollback", type=int)
+    commands.add_parser("review-covers")
     check = commands.add_parser("verify")
     check.add_argument("--minimum", type=int, default=0)
     check.add_argument("--full", action="store_true")
+    check.add_argument("--covers", action="store_true", help="Read back both complete cover packs and any supplement")
     prune = commands.add_parser("prune")
     prune.add_argument("--apply", action="store_true")
     args = parser.parse_args()
@@ -47,8 +49,17 @@ def main():
         snapshot.collect(args.incoming, args.scheduled, only=only)
         return
     key = release.public_key((Path(__file__).resolve().parents[1] / "catalog-key.pub").read_bytes())
+    if args.command == "review-covers":
+        from .cover_review import review
+        result = review(key)
+        if output := os.environ.get("GITHUB_OUTPUT"):
+            with open(output, "a", encoding="utf-8") as file:
+                print(f"pairs={result}", file=file)
+        else:
+            print(result)
+        return
     if args.command == "verify":
-        print(json.dumps(checks.verify_edge(key, args.minimum, full=args.full), sort_keys=True))
+        print(json.dumps(checks.verify_edge(key, args.minimum, full=args.full, covers=args.covers), sort_keys=True))
         return
     if args.command == "stage":
         from .stage import prepare
@@ -65,16 +76,28 @@ def main():
     result = publish.run(Storage(), key, ObjectStore(args.work / "public"), args.incoming,
                          local=args.images, supplements=args.supplements, bootstrap=args.bootstrap,
                          dry_run=args.dry_run, rollback=args.rollback,
-                         refresh=tuple(args.refresh) if args.refresh else None, prepared=args.prepared)
+                         refresh=tuple(args.refresh) if args.refresh else None, prepared=args.prepared,
+                         cover_review=os.environ.get("CATALOG_COVER_REVIEW", ""))
     print(json.dumps(result, sort_keys=True))
+    if result["firstDownloadBytes"] > 38_000_000:
+        logging.warning("First catalog download exceeds the 38 MB advisory threshold")
+        if os.environ.get("GITHUB_ACTIONS"):
+            print("::warning::First catalog download exceeds 38 MB. Check cover reuse and data growth.")
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as file:
             print(f"version={result['version']}", file=file)
+            print(f"covers_changed={str(result['changedCoverIndexes']).lower()}", file=file)
             print(f"degraded={str(bool(result['unavailable'])).lower()}", file=file)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as summary:
             print(f"### Catalog {result['version']} ({result['action']})\n", file=summary)
             print(f"Checked {result['objects']} objects, uploaded {result.get('uploaded', 0)}.", file=summary)
+            print(f"Initial download (before HTTP compression, excluding manifest) — "
+                  f"{result['firstDownloadBytes'] / 1_000_000:.2f} MB, "
+                  f"legacy full packs {result['fullDownloadBytes'] / 1_000_000:.2f} MB.", file=summary)
+            if extra := result.get("overseasSupplement"):
+                print(f"Overseas supplement — {extra['items']} covers ({extra['bytes'] / 1_000_000:.2f} MB), "
+                      f"sharing {extra['shared']} domestic covers.", file=summary)
             print("Changed feeds — " + (", ".join(result["changedFeeds"]) or "none"), file=summary)
             if result["clockOnly"]:
                 print("Only a source timestamp changed — " + ", ".join(result["clockOnly"]), file=summary)

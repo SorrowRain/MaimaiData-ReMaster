@@ -96,8 +96,34 @@ jobs:
           compression-level: 0
           overwrite: true
 
-  catalog:
+  # Only compare immutable files from an already signed release, on a
+  # separate runner. Fresh artwork cannot nominate its own omissions.
+  cover-review:
     needs: artwork
+    if: needs.artwork.outputs.collect == 'true' && (github.event_name == 'schedule' || inputs.mode == 'sync')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      pairs: ${{ steps.compare.outputs.pairs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: cloudflare-edge
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - id: compare
+        continue-on-error: true
+        working-directory: cloudflare-edge/catalog
+        run: |
+          python -m pip install --quiet --require-hashes --only-binary=:all: -r requirements.txt
+          python -m starfold_catalog review-covers
+      - if: steps.compare.outcome != 'success'
+        run: echo '::warning::No new cover matches verified. Retaining unconfirmed foreign images.'
+
+  catalog:
+    needs: [artwork, cover-review]
     if: >-
       !cancelled() && ((needs.artwork.result == 'success' && needs.artwork.outputs.collect == 'true') ||
       (needs.artwork.result == 'skipped' && github.event_name == 'workflow_dispatch' &&
@@ -144,6 +170,7 @@ jobs:
         id: publish
         if: env.MODE != 'verify'
         env:
+          CATALOG_COVER_REVIEW: ${{ needs.cover-review.result == 'success' && needs.cover-review.outputs.pairs || '' }}
           CATALOG_R2_ACCOUNT: ${{ secrets.CATALOG_R2_ACCOUNT }}
           CATALOG_R2_ACCESS_KEY_ID: ${{ secrets.CATALOG_R2_ACCESS_KEY_ID }}
           CATALOG_R2_SECRET_ACCESS_KEY: ${{ secrets.CATALOG_R2_SECRET_ACCESS_KEY }}
@@ -163,9 +190,14 @@ jobs:
       - name: Verify published bytes through the public Edge endpoint
         env:
           MINIMUM: ${{ steps.publish.outputs.version || '0' }}
+          COVERS_CHANGED: ${{ steps.publish.outputs.covers_changed }}
         run: |
           args=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args+=(--full); fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args+=(--full)
+          elif [[ "$COVERS_CHANGED" == true ]]; then
+            args+=(--covers)
+          fi
           python -m starfold_catalog verify --minimum "$MINIMUM" "${args[@]}"
       - name: Flag degraded upstream coverage
         if: steps.publish.outputs.degraded == 'true'

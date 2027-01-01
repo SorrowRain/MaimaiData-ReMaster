@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from . import canonical, feeds, history, media, projections, release, resources, snapshot
+from . import canonical, cover_reuse, feeds, history, media, projections, release, resources, snapshot
 from .objects import MANIFEST, OBJECTS, ObjectStore, as_json, check, object_name
 from .storage import PRIVATE, PUBLIC, Storage
 
@@ -254,7 +254,8 @@ def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool,
 
 def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local: Path | None = None,
         supplements: Path | None = None, refresh: tuple[str, str] | None = None,
-        rollback: int | None = None, dry_run: bool = False, bootstrap: bool = False, prepared: bool = False) -> dict:
+        rollback: int | None = None, dry_run: bool = False, bootstrap: bool = False, prepared: bool = False,
+        cover_review: str = "") -> dict:
     if rollback is not None and (type(rollback) is not int or rollback <= 0):
         raise ValueError("Invalid rollback version")
     head = current(r2, public)
@@ -308,8 +309,12 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
         if prepared:
             from . import stage
             additions = stage.load(store, snap.datasets, prior, refresh, failures=snap.failures)
+        prior_indexes = resources.load_indexes(r2, prior)
+        matches = cover_reuse.decode_review(cover_review, prior, prior_indexes)
+        review = cover_reuse.approved(snap.datasets, normalized["catalog"], prior_indexes, additions, matches, refresh)
         groups, indexes = resources.build(store, r2, snap.datasets, prior, additions, refresh=refresh,
-                                           offline=prepared)
+                                           offline=prepared, shared=review.shared, distinct=review.distinct,
+                                           prior_indexes=prior_indexes)
 
     body = release.unsigned(version, datasets, groups, verified_at=verified_at)
     refs = _all_refs(body, indexes)
@@ -322,6 +327,16 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
               "archiveRepairs": sorted(snap.repairs),
               "unavailable": snap.failures, "objects": len(refs),
               "packBytes": {k: idx["pack"]["bytes"] for k, idx in indexes.items()}}
+    if supplement := indexes.get("overseas", {}).get("supplement"):
+        report["overseasSupplement"] = {"bytes": supplement["pack"]["bytes"],
+                                        "items": len(supplement["offsets"]), "shared": len(supplement["shared"])}
+    first = ("songs", "aliases", "plate", "stats", "zetaraku", "dxrating")
+    base_size = (sum(datasets[k]["bytes"] for k in first) + groups["jacket"]["bytes"]
+                 + groups["overseas"]["bytes"] + indexes["jacket"]["pack"]["bytes"])
+    report["firstDownloadBytes"] = base_size + (supplement or indexes["overseas"])["pack"]["bytes"]
+    report["fullDownloadBytes"] = base_size + indexes["overseas"]["pack"]["bytes"]
+    report["changedCoverIndexes"] = any(groups[k] != previous.get("resources", {}).get(k)
+                                        for k in ("jacket", "overseas"))
     if dry_run:
         return {**report, "action": "preview"}
     write_receipt = unchanged and bool(snap.verified) and version - head.version >= 3600

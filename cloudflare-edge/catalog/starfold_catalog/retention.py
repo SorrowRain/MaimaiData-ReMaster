@@ -60,12 +60,13 @@ def prune(r2: Storage, public, *, apply: bool = False) -> dict:
                 and obj["LastModified"].timestamp() < cutoff):
             candidates[name] = obj["Size"]
     if any(name.endswith(".zip") for name in candidates):
-        def pack(row):
+        def packs(row):
             kind, ref = row
             index = resources._checked_index(kind, ref, r2.read_object(ref))
-            return OBJECTS + object_name(index["pack"])
+            return [OBJECTS + object_name(pack) for pack in resources.packs(index)]
         with ThreadPoolExecutor(4) as pool:
-            keep.update(pool.map(pack, indexes.values()))
+            for names in pool.map(packs, indexes.values()):
+                keep.update(names)
     garbage = {(PUBLIC, name): size for name, size in candidates.items() if name not in keep}
     # Uncommitted candidates can exist after a lost CAS. Only remove entries
     # inside the chain we actually walked and past a full day's grace.
