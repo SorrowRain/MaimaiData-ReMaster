@@ -5,9 +5,11 @@ import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.NoRouteToHostException
 import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -53,6 +55,7 @@ private const val CATALOG_KEY = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE10FjUIwt8SI
 private const val ENVELOPE_LIMIT = 256 * 1024
 private const val COALESCE_MS = 15_000L
 private const val FRESH_MS = 7_200_000L
+private val STARTUP_DELAYS_MS = longArrayOf(2_000, 4_000, 8_000, 16_000)
 
 @Serializable
 data class CatalogObject(val sha256: String, val bytes: Int, val ext: String, val count: Int? = null) {
@@ -118,6 +121,7 @@ internal class CatalogCDNClient(
     private val objects: File,
     private val key: String = CATALOG_KEY,
     private val now: () -> Long = System::currentTimeMillis,
+    private val startupWait: suspend (Long) -> Unit = { delay(it) },
     private val fetch: (String, String?, Int) -> CatalogResponse = CatalogHTTP::get
 ) {
     private val envelopeFile = File(state, "manifest.json")
@@ -245,18 +249,33 @@ internal class CatalogCDNClient(
         }
     }
 
-    // A single retry belongs to the shared transfer. Never repeat a grid of
-    // individual image requests, or retry a failed signature or digest check.
-    private suspend fun readRemote(url: String, tag: String?, limit: Int): CatalogResponse {
-        val started = System.nanoTime()
-        return try {
-            fetch(url, tag, limit)
-        } catch (e: IOException) {
-            if ((!url.endsWith(".json") && !url.endsWith(".zip")) ||
-                !e.interruptedTransfer() ||
-                System.nanoTime() - started >= TimeUnit.SECONDS.toNanos(60)) throw e
-            delay(600)
-            fetch(url, tag, limit)
+    // Only the first manifest can wait for network access. Keep that recovery
+    // and the ordinary interrupted-transfer retry mutually exclusive.
+    private suspend fun readRemote(url: String, tag: String?, limit: Int, firstLoad: Boolean = false): CatalogResponse {
+        var retries = 0
+        while (true) {
+            val attempt = System.nanoTime()
+            try {
+                return fetch(url, tag, limit)
+            } catch (e: IOException) {
+                val elapsed = System.nanoTime() - attempt
+                // Socket permission failures can surface as an IOException wrapping a platform denial.
+                val reason = e.message.orEmpty()
+                if (e.cause is SecurityException || "EACCES" in reason || "EPERM" in reason ||
+                    "Permission denied" in reason || "Operation not permitted" in reason) throw e
+                if (firstLoad && elapsed < TimeUnit.SECONDS.toNanos(1) &&
+                    (e is UnknownHostException || e is NoRouteToHostException)) {
+                    if (retries >= STARTUP_DELAYS_MS.size) throw e
+                    // A late wake still gets one attempt. Never catch up missed deadlines in a burst.
+                    startupWait(STARTUP_DELAYS_MS[retries++])
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+                if (retries != 0 || (!url.endsWith(".json") && !url.endsWith(".zip")) ||
+                    !e.interruptedTransfer() || elapsed >= TimeUnit.SECONDS.toNanos(60)) throw e
+                delay(600)
+                return fetch(url, tag, limit)
+            }
         }
     }
 
@@ -280,7 +299,8 @@ internal class CatalogCDNClient(
         }
 
         try {
-            val response = readRemote(MANIFEST, tag, ENVELOPE_LIMIT)
+            val firstLoad = value == null && lastFailure == null && disk == null && checkpoint == null
+            val response = readRemote(MANIFEST, tag, ENVELOPE_LIMIT, firstLoad)
             val next = when {
                 response.status == 200 -> verify(response.data)
                 // The cached envelope was reverified immediately before sending its bound validator.

@@ -189,7 +189,7 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
     }
 
     // Verify an existing pack without allocating another whole archive in the app heap.
-    private fun verifiedPack(index: CatalogAssetIndex): Boolean {
+    fun verifiedPack(index: CatalogAssetIndex): Boolean {
         val file = file(index.pack)
         if (file.length() != index.pack.bytes.toLong()) return false
         return try {
@@ -218,11 +218,14 @@ internal class CatalogAssetFiles(val directory: File, val originals: File) {
         }
     }
 
+    fun patchThumbnails(index: CatalogAssetIndex, base: CatalogAssetIndex): List<CatalogObject> =
+        index.items.values.map { it.thumb }.filter { it.sha256 !in base.offsets }.distinctBy { it.sha256 }
+
     fun plan(index: CatalogAssetIndex, base: CatalogAssetIndex?): Plan {
         if (verifiedPack(index)) return Plan.UsePack
         if (base == null) return Plan.DownloadPack()
         if (base.pack.sha256 == index.pack.sha256 || !verifiedPack(base)) return Plan.DownloadPack(damaged = true)
-        val changed = index.items.values.map { it.thumb }.filter { it.sha256 !in base.offsets }.distinctBy { it.sha256 }
+        val changed = patchThumbnails(index, base)
         // Bound cumulative overlays as well as requests per refresh. Never fan out on a missing ZIP.
         if (changed.size > maxOf(1, index.offsets.size / 4)) return Plan.DownloadPack()
         val missing = changed.filter { looseImage(it, original = false) == null }

@@ -16,10 +16,15 @@ final class CatalogCDNTests: XCTestCase {
         private var time = Date(timeIntervalSince1970: 1_893_456_000)
         private var responses: [(CatalogCDN.Response, TimeInterval)] = []
         private var calls: [(String, String?, Int)] = []
+        private var failures = [Error]()
+        private var waits = [Duration]()
 
         deinit { try? FileManager.default.removeItem(at: root) }
 
         var requests: [(String, String?, Int)] { lock.withLock { calls } }
+        var startupDelays: [Duration] { lock.withLock { waits } }
+
+        func failNext(_ errors: Error...) { lock.withLock { failures.append(contentsOf: errors) } }
 
         func advance(_ seconds: TimeInterval) { lock.withLock { time.addTimeInterval(seconds) } }
 
@@ -27,12 +32,22 @@ final class CatalogCDNTests: XCTestCase {
             lock.withLock { responses.append((response, elapsed)) }
         }
 
-        func client(beforeResponse: @escaping @Sendable () async throws -> Void = {}) -> CatalogCDN {
-            CatalogCDN(root: root, key: signer.publicKey.derRepresentation.base64EncodedString(),
-                       now: { self.lock.withLock { self.time } }) { url, tag, limit in
+        func client(offlineFor: TimeInterval = 0, onWait: @escaping CatalogCDN.StartupWait = { _ in },
+                    beforeResponse: @escaping @Sendable () async throws -> Void = {}) -> CatalogCDN {
+            let onlineAt = lock.withLock { time.addingTimeInterval(offlineFor) }
+            return CatalogCDN(root: root, key: signer.publicKey.derRepresentation.base64EncodedString(),
+                              now: { self.lock.withLock { self.time } }, startupWait: { delay in
+                self.lock.withLock {
+                    self.waits.append(delay)
+                    self.time.addTimeInterval(TimeInterval(delay.components.seconds))
+                }
+                try await onWait(delay)
+            }) { url, tag, limit in
                 try await beforeResponse()
                 return try self.lock.withLock {
                     self.calls.append((url.absoluteString, tag, limit))
+                    if self.time < onlineAt { throw URLError(.notConnectedToInternet) }
+                    if !self.failures.isEmpty { throw self.failures.removeFirst() }
                     guard !self.responses.isEmpty else { throw URLError(.resourceUnavailable) }
                     let (response, elapsed) = self.responses.removeFirst()
                     self.time.addTimeInterval(elapsed)
@@ -72,12 +87,12 @@ final class CatalogCDNTests: XCTestCase {
             let started = expectation(description: "Request entered transport")
             let cancelled = expectation(description: "Caller returned before transport was released")
             let (gate, signal) = AsyncStream<Void>.makeStream()
-            let client = fixture.client {
+            let client = fixture.client(beforeResponse: {
                 started.fulfill()
                 var iterator = gate.makeAsyncIterator()
                 _ = await iterator.next()
                 try Task.checkCancellation()
-            }
+            })
             fixture.enqueue(.init(200, manifest ? try fixture.signed() : Self.bytes))
             let ref = CatalogObject(sha256: Self.digest, bytes: 3, ext: "json")
             let read: @Sendable () async throws -> Void = {
@@ -105,6 +120,95 @@ final class CatalogCDNTests: XCTestCase {
         }
     }
 
+    func testFirstManifestStopsWaitingAsSoonAsOnline() async throws {
+        let fixture = Fixture()
+        fixture.failNext(URLError(.notConnectedToInternet))
+        fixture.enqueue(.init(200, try fixture.signed()))
+        _ = try await fixture.client().release()
+        XCTAssertEqual(fixture.requests.count, 2)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2)])
+    }
+
+    func testFirstManifestSharesRecoveryUntilNetworkPermissionArrives() async throws {
+        let fixture = Fixture()
+        fixture.enqueue(.init(200, try fixture.signed()))
+        let client = fixture.client(offlineFor: 25)
+        async let songs = client.release()
+        async let stats = client.release()
+        async let covers = client.release(force: true)
+        let releases = try await [songs, stats, covers]
+        XCTAssertEqual(releases.map(\.configVersion), [10, 10, 10])
+        XCTAssertEqual(fixture.requests.count, 5)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2), .seconds(4), .seconds(8), .seconds(16)])
+    }
+
+    func testLateWakeStillRunsPendingManifestRequest() async throws {
+        let fixture = Fixture()
+        fixture.enqueue(.init(200, try fixture.signed()))
+        let client = fixture.client(offlineFor: 25, onWait: { delay in
+            if delay == .seconds(8) { fixture.advance(21) } // Wake at 35s instead of 14s.
+        })
+        _ = try await client.release()
+        XCTAssertEqual(fixture.requests.count, 4)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2), .seconds(4), .seconds(8)])
+    }
+
+    func testCancelledStartupWaitStopsBeforeAnotherRequest() async throws {
+        let fixture = Fixture()
+        fixture.failNext(URLError(.cannotFindHost))
+        let client = fixture.client(onWait: { _ in
+            withUnsafeCurrentTask { task in task?.cancel() }
+        })
+        do {
+            _ = try await client.release()
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertEqual(fixture.requests.count, 1)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2)])
+    }
+
+    func testOfflineStartupBudgetIsNotRenewedAfterFailureCooldown() async {
+        let fixture = Fixture()
+        let client = fixture.client(offlineFor: 60)
+        await rejects { try await client.release() }
+        await rejects { try await client.release(force: true) }
+        XCTAssertEqual(fixture.requests.count, 5)
+        fixture.advance(15)
+        await rejects { try await client.release() }
+        XCTAssertEqual(fixture.requests.count, 6)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2), .seconds(4), .seconds(8), .seconds(16)])
+    }
+
+    func testEitherDiskBaselineSkipsStartupWait() async throws {
+        for removed in ["manifest.json", "checkpoint.json"] {
+            let fixture = Fixture()
+            fixture.enqueue(.init(200, try fixture.signed()))
+            _ = try await fixture.client().release()
+            try FileManager.default.removeItem(at: fixture.root.appending(path: "CatalogCDN/" + removed))
+            fixture.failNext(URLError(.notConnectedToInternet))
+            await rejects { try await fixture.client().release() }
+            XCTAssertEqual(fixture.requests.count, 2)
+            XCTAssertTrue(fixture.startupDelays.isEmpty)
+        }
+    }
+
+    func testFirstManifestDoesNotRetryOtherFailuresOrStackRetries() async {
+        let errors: [Error] = [CancellationError(), URLError(.cancelled), URLError(.secureConnectionFailed),
+                               URLError(.dataNotAllowed), URLError(.cannotDecodeContentData), CocoaError(.fileReadUnknown)]
+        for error in errors {
+            let fixture = Fixture()
+            fixture.failNext(error)
+            await rejects { try await fixture.client().release() }
+            XCTAssertEqual(fixture.requests.count, 1)
+            XCTAssertTrue(fixture.startupDelays.isEmpty)
+        }
+        let fixture = Fixture()
+        fixture.failNext(URLError(.dnsLookupFailed), URLError(.networkConnectionLost))
+        await rejects { try await fixture.client().release() }
+        XCTAssertEqual(fixture.requests.count, 2)
+        XCTAssertEqual(fixture.startupDelays, [.seconds(2)])
+    }
+
     func testInterruptedMetadataAndPacksRetryOnceInsideTransfer() async throws {
         actor Transport {
             private(set) var count = 0
@@ -115,7 +219,7 @@ final class CatalogCDNTests: XCTestCase {
         }
         let fixture = Fixture()
         let transient = Transport()
-        let client = fixture.client { try await transient.fail(.timedOut, once: true) }
+        let client = fixture.client(beforeResponse: { try await transient.fail(.timedOut, once: true) })
         fixture.enqueue(.init(200, Self.bytes))
         let pack = CatalogObject(sha256: Self.digest, bytes: 3, ext: "zip")
         async let first = client.data(for: pack)
@@ -127,9 +231,9 @@ final class CatalogCDNTests: XCTestCase {
         for (ext, code, limit) in [("json", URLError.networkConnectionLost, 2),
                                    ("zip", .cancelled, 1), ("webp", .timedOut, 1),
                                    ("json", .badServerResponse, 1), ("zip", .cannotDecodeContentData, 1),
-                                   ("json", .serverCertificateUntrusted, 1)] {
+                                   ("json", .serverCertificateUntrusted, 1), ("json", .notConnectedToInternet, 1)] {
             let failing = Transport()
-            let unavailable = fixture.client { try await failing.fail(code) }
+            let unavailable = fixture.client(beforeResponse: { try await failing.fail(code) })
             let ref = CatalogObject(sha256: Self.digest, bytes: 3, ext: ext)
             await rejects { try await unavailable.data(for: ref) }
             let count = await failing.count
@@ -175,6 +279,21 @@ final class CatalogCDNTests: XCTestCase {
             let before = fixture.requests.count
             await rejects { try await client.data(for: ref) }
             XCTAssertEqual(fixture.requests.count, before + 1)
+        }
+    }
+
+    func testRejectedHeadersAreNotUserCancellation() throws {
+        let url = try XCTUnwrap(URL(string: "https://example.invalid/cover.zip"))
+        for status in [302, 404, 503, 200, 304] {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                                         headerFields: ["Content-Length": "400"]))
+            if status == 304 {
+                XCTAssertNoThrow(try CatalogCDN.Response.checkHeaders(response, limit: 3))
+            } else {
+                XCTAssertThrowsError(try CatalogCDN.Response.checkHeaders(response, limit: 3)) {
+                    XCTAssertEqual(($0 as? URLError)?.code, status == 200 ? .dataLengthExceedsMaximum : .badServerResponse)
+                }
+            }
         }
     }
 

@@ -186,9 +186,17 @@ struct CatalogAssetFiles: Sendable {
         case downloadPack(damaged: Bool)
     }
 
-    private func verifiedPack(_ index: CatalogAssetIndex) -> Bool {
+    func verifiedPack(_ index: CatalogAssetIndex) -> Bool {
         guard let data = bytes(index.pack) else { return false }
         return (try? index.verify(data)) != nil
+    }
+
+    func patchThumbnails(_ index: CatalogAssetIndex, base: CatalogAssetIndex) -> [CatalogObject] {
+        var changed = [String: CatalogObject]()
+        for item in index.items.values where base.offsets[item.thumb.sha256] == nil {
+            changed[item.thumb.sha256] = item.thumb
+        }
+        return Array(changed.values)
     }
 
     func plan(_ index: CatalogAssetIndex, base: CatalogAssetIndex?) -> Plan {
@@ -198,13 +206,10 @@ struct CatalogAssetFiles: Sendable {
             return .downloadPack(damaged: true)
         }
 
-        var changed = [String: CatalogObject]()
-        for item in index.items.values where base.offsets[item.thumb.sha256] == nil {
-            changed[item.thumb.sha256] = item.thumb
-        }
+        let changed = patchThumbnails(index, base: base)
         // Bound both accumulated overlays and requests per refresh. Never fan out on a missing ZIP.
         guard changed.count <= max(1, index.offsets.count / 4) else { return .downloadPack(damaged: false) }
-        let missing = changed.values.filter { looseImage($0, original: false) == nil }
+        let missing = changed.filter { looseImage($0, original: false) == nil }
         guard missing.count <= 32, missing.reduce(0, { $0 + $1.bytes }) < index.pack.bytes else {
             return .downloadPack(damaged: false)
         }

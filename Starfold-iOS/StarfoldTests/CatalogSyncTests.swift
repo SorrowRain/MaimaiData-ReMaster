@@ -70,6 +70,298 @@ final class CatalogSyncTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testCatalogSetupDefersAllRequestsAndRemembersLaterUntilManualDownload() async throws {
+        var saved: Bool?
+        let setup = CatalogSetup { saved = $0 }
+        XCTAssertEqual(setup.phase, .preparing)
+        XCTAssertFalse(setup.choose(true))
+        setup.restore(saved: saved, hasCoverPacks: false)
+        setup.continueInBackground()
+        XCTAssertEqual(setup.phase, .prompt)
+        XCTAssertFalse(setup.hasDecision)
+        XCTAssertNil(setup.download(manual: true, covers: { XCTFail("No decision yet") }, metadata: { XCTFail() }))
+        XCTAssertNil(setup.download(manual: false, covers: { XCTFail("No decision yet") }, metadata: { XCTFail() }))
+        XCTAssertTrue(setup.choose(false))
+        XCTAssertFalse(setup.choose(true))
+        XCTAssertEqual(setup.phase, .ready)
+        XCTAssertEqual(saved, false)
+        XCTAssertTrue(setup.allowsRefresh(manual: true))
+        XCTAssertNil(setup.download(manual: false, covers: { XCTFail("Deferred") }, metadata: { XCTFail() }))
+
+        let reopened = CatalogSetup { saved = $0 }
+        reopened.restore(saved: saved, hasCoverPacks: true)
+        XCTAssertEqual(reopened.phase, .ready)
+        XCTAssertFalse(reopened.enabled)
+        var covers = 0
+        var metadata = 0
+        let first = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 }, metadata: { metadata += 1 }))
+        XCTAssertEqual(saved, true)
+        try await first.value
+        let next = try XCTUnwrap(reopened.download(manual: true, covers: { covers += 1 }, metadata: { metadata += 1 }))
+        try await next.value
+        XCTAssertEqual(covers, 2)
+        XCTAssertEqual(metadata, 1)
+    }
+
+    @MainActor
+    func testCatalogSetupConsumesChoiceOnceAndKeepsBackgroundWork() async throws {
+        var writes: [Bool] = []
+        let setup = CatalogSetup { writes.append($0) }
+        setup.restore(saved: nil, hasCoverPacks: false)
+        XCTAssertTrue(setup.choose(true))
+        XCTAssertFalse(setup.choose(false))
+        XCTAssertEqual(setup.phase, .downloading)
+        var downloads = 0
+        var metadata = 0
+        let task = try XCTUnwrap(setup.download(manual: false, covers: {
+            try Task.checkCancellation()
+            downloads += 1
+        }, metadata: { metadata += 1 }))
+        setup.continueInBackground()
+        XCTAssertEqual(setup.phase, .ready)
+        let joined = try XCTUnwrap(setup.download(manual: true, covers: { XCTFail("Duplicated work") }, metadata: { XCTFail() }))
+        try await joined.value
+        try await task.value
+        XCTAssertEqual(downloads, 1)
+        XCTAssertEqual(metadata, 1)
+        XCTAssertEqual(writes, [true])
+
+        let reopened = CatalogSetup { writes.append($0) }
+        reopened.restore(saved: writes.last, hasCoverPacks: false)
+        XCTAssertEqual(reopened.phase, .ready)
+        let silent = try XCTUnwrap(reopened.download(manual: false, covers: { downloads += 1 }, metadata: { metadata += 1 }))
+        XCTAssertEqual(reopened.phase, .ready)
+        try await silent.value
+        XCTAssertEqual(downloads, 2)
+        XCTAssertEqual(metadata, 2)
+        XCTAssertEqual(writes, [true])
+    }
+
+    @MainActor
+    func testCatalogSetupMigratesBothPacksAndLeavesDownloadingOnFailure() async throws {
+        var writes: [Bool] = []
+        let upgraded = CatalogSetup { writes.append($0) }
+        upgraded.restore(saved: nil, hasCoverPacks: true)
+        XCTAssertEqual(upgraded.phase, .ready)
+        XCTAssertTrue(upgraded.enabled)
+        XCTAssertEqual(writes, [true])
+
+        let fresh = CatalogSetup { _ in }
+        fresh.restore(saved: nil, hasCoverPacks: false)
+        XCTAssertTrue(fresh.choose(true))
+        var finishedMetadata = false
+        let failed = try XCTUnwrap(fresh.download(manual: false, covers: {
+            throw URLError(.notConnectedToInternet)
+        }, metadata: {
+            await Task.yield()
+            finishedMetadata = !Task.isCancelled
+        }))
+        let joined = try XCTUnwrap(fresh.download(manual: true, covers: { XCTFail() }, metadata: { XCTFail() }))
+        do {
+            try await joined.value
+            XCTFail("A manual join must receive the cover failure")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .notConnectedToInternet)
+        }
+        _ = await failed.result
+        XCTAssertTrue(finishedMetadata)
+        XCTAssertEqual(fresh.phase, .ready)
+        XCTAssertTrue(fresh.enabled)
+    }
+
+    @MainActor
+    func testCancelledCoverRequestReleasesSetupAndAllowsRetry() async throws {
+        let setup = CatalogSetup { _ in }
+        setup.restore(saved: nil, hasCoverPacks: false)
+        XCTAssertTrue(setup.choose(true))
+        var metadataFinished = false
+        let task = try XCTUnwrap(setup.download(manual: false, covers: {
+            throw CancellationError()
+        }, metadata: {
+            await Task.yield()
+            metadataFinished = !Task.isCancelled
+        }))
+        do {
+            try await task.value
+            XCTFail("Expected cover cancellation")
+        } catch is CancellationError { }
+        XCTAssertTrue(metadataFinished)
+        XCTAssertEqual(setup.phase, .ready)
+        let retry = try XCTUnwrap(setup.download(manual: true, covers: {}, metadata: { XCTFail() }))
+        try await retry.value
+    }
+
+    @MainActor
+    func testFirstDownloadReportsOnceAndRetriesOnlyIncompleteResources() async throws {
+        var now = Date(timeIntervalSince1970: 100_000)
+        let setup = CatalogSetup(now: { now }) { _ in }
+        setup.restore(saved: nil, hasCoverPacks: false)
+        XCTAssertTrue(setup.choose(true))
+        var notice: DataSyncNotice?
+        var noticeCount = 0
+        var missing = true
+        var metadata = 0
+        var covers = 0
+        @MainActor func start(retry: Bool) -> Task<Void, Error>? {
+            setup.download(manual: retry, retry: retry, covers: {
+                covers += 1
+                if covers == 1 { throw URLError(.notConnectedToInternet) }
+            }, metadata: {
+                metadata += 1
+                if metadata == 3 { missing = false }
+            }, missingMetadata: { missing }, notice: {
+                noticeCount += 1
+                notice = $0
+            })
+        }
+        let initial = try XCTUnwrap(start(retry: false))
+        setup.continueInBackground()
+        _ = await initial.result
+        XCTAssertEqual(setup.phase, .ready)
+        XCTAssertEqual(noticeCount, 1)
+        XCTAssertEqual(notice?.kind, .resources)
+        XCTAssertNil(start(retry: true))
+        XCTAssertEqual(notice?.message, "部分资源未下载，请在 30 秒后重试。")
+        now.addTimeInterval(30)
+        let partial = try XCTUnwrap(start(retry: true))
+        XCTAssertTrue(setup.retrying)
+        _ = start(retry: true)
+        if case .success = await partial.result { XCTFail("Metadata still missing") }
+        XCTAssertFalse(setup.retrying)
+        XCTAssertEqual(notice?.kind, .resources)
+        now.addTimeInterval(30)
+        let completed = try XCTUnwrap(start(retry: true))
+        try await completed.value
+        XCTAssertEqual(noticeCount, 4)
+        XCTAssertNil(notice)
+        XCTAssertEqual(metadata, 3)
+        XCTAssertEqual(covers, 2)
+    }
+
+    @MainActor
+    func testCoverOnlyRetrySkipsMetadataAndLaterLaunchFailureIsSilent() async throws {
+        var now = Date(timeIntervalSince1970: 100_000)
+        let setup = CatalogSetup(now: { now }) { _ in }
+        setup.restore(saved: nil, hasCoverPacks: false)
+        XCTAssertTrue(setup.choose(true))
+        var notice: DataSyncNotice?
+        let initial = try XCTUnwrap(setup.download(manual: false, covers: {
+            throw URLError(.notConnectedToInternet)
+        }, metadata: {}, notice: { notice = $0 }))
+        _ = await initial.result
+        XCTAssertEqual(notice?.kind, .resources)
+        now.addTimeInterval(30)
+        let retry = try XCTUnwrap(setup.download(manual: true, retry: true, covers: {},
+            metadata: { XCTFail("Already complete") }, notice: { notice = $0 }))
+        try await retry.value
+        XCTAssertNil(notice)
+        let reopened = CatalogSetup { _ in }
+        reopened.restore(saved: true, hasCoverPacks: false)
+        let silent = try XCTUnwrap(reopened.download(manual: false, covers: {
+            throw URLError(.notConnectedToInternet)
+        }, metadata: {}, missingMetadata: { true }, notice: { _ in XCTFail("Silent launch") }))
+        _ = await silent.result
+    }
+
+    func testResourceRetryHonorsFailuresAndReusesCommittedData() {
+        let now = Date(timeIntervalSince1970: 100_000)
+        for target in CatalogSyncTarget.allCases {
+            XCTAssertNil(target.mode(lastSync: now.addingTimeInterval(-900_000), attempted: nil,
+                                     now: now, force: false, publishedVersion: 2, retryIncomplete: true))
+            XCTAssertNil(target.mode(lastSync: nil, attempted: now.addingTimeInterval(-29),
+                                     now: now, force: false, retryIncomplete: true))
+            XCTAssertEqual(target.mode(lastSync: nil, attempted: now.addingTimeInterval(-30),
+                                       now: now, force: false, retryIncomplete: true), .refresh)
+            let failed = now.addingTimeInterval(-30)
+            let saved = now.addingTimeInterval(-600)
+            XCTAssertEqual(target.mode(lastSync: saved, signedVersion: 2, attempted: failed,
+                                       now: now, force: false, publishedVersion: 2, retryIncomplete: true),
+                           CatalogSyncMode(allowOrigin: false, signedVersion: 2, originThrough: nil))
+            XCTAssertNil(target.mode(lastSync: saved, signedVersion: 2, attempted: failed,
+                                     now: now, force: false, publishedVersion: 1, retryIncomplete: true))
+        }
+    }
+
+    func testSilentCatalogActivityReservesWorkUntilFinished() {
+        var activity = CatalogSyncActivity()
+        XCTAssertTrue(activity.begin(silent: true))
+        XCTAssertTrue(activity.busy)
+        XCTAssertFalse(activity.begin(silent: true))
+        XCTAssertFalse(activity.showsProgress)
+        var message: String?
+        XCTAssertFalse(activity.begin(silent: false) { message = $0 })
+        XCTAssertEqual(message, "正在检查更新，请稍后重试。")
+        XCTAssertFalse(activity.showsProgress)
+        activity.finish()
+        XCTAssertFalse(activity.busy)
+        XCTAssertFalse(activity.showsProgress)
+        XCTAssertTrue(activity.begin(silent: false))
+        XCTAssertTrue(activity.showsProgress)
+    }
+
+    func testSongRecoveryCanReplaySignedAliasesWithoutBypassingFailureOrOriginProtection() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let names = #"{"aliases":[{"song_id":8,"aliases":["Old"]},{"song_id":9,"aliases":["Added"]}]}"#
+        let seed = try await Fixture(["songs": Self.songs]).batch().songs(replacing: []).value
+        let old = try await Fixture(["aliases": names]).batch().aliases(for: seed)
+        let newer = Self.songs.replacingOccurrences(of: #""songs":["#, with: #""songs":["# + Self.addedSong + ",")
+        let fixture = Fixture(["songs": newer, "aliases": names])
+        let batch = fixture.batch()
+        let recovered = try await batch.songs(replacing: old.value)
+        XCTAssertNil(recovered.value.first { $0.numericId == 10009 }?.alias?.first)
+
+        func mode(_ replay: Bool, attempted: Date? = nil, origin: Int64? = nil, force: Bool = false,
+                  published: Int64 = 1) -> CatalogSyncMode? {
+            CatalogSyncTarget.aliases.mode(lastSync: now, signedVersion: 1, originVersion: origin, attempted: attempted,
+                                           now: now, force: force, publishedVersion: published, reapplyAliases: replay)
+        }
+        XCTAssertNil(mode(false))
+        XCTAssertNil(mode(true, attempted: now))
+        XCTAssertNil(mode(true, origin: 1))
+        XCTAssertNil(mode(true, force: true))
+        XCTAssertNil(mode(true, published: 0))
+        let replay = try XCTUnwrap(mode(true))
+        XCTAssertFalse(replay.allowOrigin)
+        let applied = try await batch.aliases(for: recovered.value, mode: replay)
+        XCTAssertEqual(applied.value.first { $0.numericId == 10009 }?.alias, ["Added"])
+        let reads = await fixture.reads
+        let origins = await fixture.origins
+        XCTAssertEqual(reads, ["1/songs", "1/aliases"])
+        XCTAssertTrue(origins.isEmpty)
+    }
+
+    func testAutomaticProbeUsesOnlyNewerSignedDataAndSharesPin() async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        let fixture = Fixture(["songs": Self.songs], direct: ["stats": Self.stats], firstVersion: 42)
+        let batch = fixture.batch()
+        let version = await batch.publishedVersion()
+        XCTAssertEqual(version, 42)
+        for target in [CatalogSyncTarget.songs, .aliases, .plate, .overseas, .stats] {
+            func check(_ signed: Int64, _ lastSync: Date?) -> CatalogSyncMode? {
+                target.mode(lastSync: lastSync, signedVersion: signed, attempted: nil, now: now,
+                            force: false, publishedVersion: version)
+            }
+            XCTAssertEqual(check(41, now)?.allowOrigin, false)
+            XCTAssertNil(check(42, now))
+            XCTAssertNil(check(42, now.addingTimeInterval(-700_000)))
+            XCTAssertNil(check(43, now))
+            XCTAssertEqual(check(42, nil)?.allowOrigin, true)
+        }
+        let mode = try XCTUnwrap(CatalogSyncTarget.songs.mode(lastSync: now, signedVersion: 41,
+            attempted: nil, now: now, force: false, publishedVersion: version))
+        let result = try await batch.songs(replacing: [], mode: mode)
+        XCTAssertEqual(result.version, 42)
+        do {
+            _ = try await batch.stats(replacing: 0, mode: mode)
+            XCTFail("A failed signed-only probe must not contact the origin")
+        } catch { }
+        let requests = await fixture.requests
+        let origins = await fixture.origins
+        XCTAssertEqual(requests, [false])
+        XCTAssertTrue(origins.isEmpty)
+    }
+
     func testSeedAndFailureUseSeparateClocksFromSuccessfulRefreshes() {
         let now = Date(timeIntervalSince1970: 2_000_000)
         for target in [CatalogSyncTarget.songs, .aliases, .plate, .overseas, .stats] {
@@ -468,11 +760,19 @@ final class CatalogSyncTests: XCTestCase {
 
     func testRetryOfFreshDirectOrLegacyDataNeverPollsTheOrigin() async throws {
         let fixture = Fixture([:], direct: ["stats": Self.stats], offline: true)
+        let batch = fixture.batch()
+        let version = await batch.publishedVersion()
+        let now = Date(timeIntervalSince1970: 2_000_000)
+        XCTAssertNil(version)
+        XCTAssertNil(CatalogSyncTarget.stats.mode(lastSync: now, signedVersion: 1, attempted: nil,
+                                                  now: now, force: false, publishedVersion: version))
         do {
-            _ = try await fixture.batch().stats(replacing: 1, mode: .signedOnly)
+            _ = try await batch.stats(replacing: 1, mode: .signedOnly)
             XCTFail("A signed-only retry must not return direct data")
         } catch { }
+        let requests = await fixture.requests
         let origins = await fixture.origins
+        XCTAssertEqual(requests, [false])
         XCTAssertTrue(origins.isEmpty)
     }
 

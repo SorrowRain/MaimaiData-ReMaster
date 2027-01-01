@@ -9,9 +9,12 @@ import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
+import java.net.NoRouteToHostException
 import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ServerSocket
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
@@ -24,8 +27,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
@@ -37,7 +42,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -58,18 +66,32 @@ class CatalogCDNTests {
         .generateKeyPair()
     private val requests = mutableListOf<Triple<String, String?, Int>>()
     private val responses = ArrayDeque<CatalogResponse>()
+    private val failures = ArrayDeque<Exception>()
+    private val startupDelays = mutableListOf<Long>()
     private var time = 1_893_456_000_000L
     private var elapsed = 0L
 
-    private fun newClient(beforeResponse: () -> Unit = {}) = CatalogCDNClient(
-        File(folder.root, "state"), File(folder.root, "objects"),
-        key = Base64.getEncoder().encodeToString(signer.public.encoded), now = { time }
-    ) { url, tag, limit ->
-        beforeResponse()
-        synchronized(requests) {
-            requests.add(Triple(url, tag, limit))
-            time += elapsed
-            responses.removeFirst()
+    private fun newClient(
+        offlineFor: Long = 0, onWait: suspend (Long) -> Unit = {}, beforeResponse: () -> Unit = {}
+    ): CatalogCDNClient {
+        val onlineAt = time + offlineFor
+        return CatalogCDNClient(
+            File(folder.root, "state"), File(folder.root, "objects"),
+            key = Base64.getEncoder().encodeToString(signer.public.encoded), now = { time },
+            startupWait = {
+                startupDelays.add(it)
+                time += it
+                onWait(it)
+            }
+        ) { url, tag, limit ->
+            beforeResponse()
+            synchronized(requests) {
+                requests.add(Triple(url, tag, limit))
+                if (time < onlineAt) throw UnknownHostException()
+                if (failures.isNotEmpty()) throw failures.removeFirst()
+                time += elapsed
+                responses.removeFirst()
+            }
         }
     }
 
@@ -149,6 +171,85 @@ class CatalogCDNTests {
         }
     }
 
+    @Test fun firstManifestStopsWaitingAsSoonAsOnline() = runBlocking {
+        failures.add(UnknownHostException())
+        responses.add(CatalogResponse(200, signed()))
+        newClient().release()
+        assertEquals(2, requests.size)
+        assertEquals(listOf(2_000L), startupDelays)
+    }
+
+    @Test fun firstManifestSharesRecoveryUntilNetworkPermissionArrives() = runBlocking {
+        responses.add(CatalogResponse(200, signed()))
+        val client = newClient(offlineFor = 25_000)
+        val releases = listOf(async { client.release() }, async { client.release() },
+            async { client.release(force = true) }).awaitAll()
+        assertEquals(listOf(10L, 10L, 10L), releases.map { it.configVersion })
+        assertEquals(5, requests.size)
+        assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L), startupDelays)
+    }
+
+    @Test fun lateWakeStillRunsPendingManifestRequest() = runBlocking {
+        responses.add(CatalogResponse(200, signed()))
+        val client = newClient(offlineFor = 25_000, onWait = {
+            if (it == 8_000L) time += 21_000 // Wake at 35s instead of 14s.
+        })
+        client.release()
+        assertEquals(4, requests.size)
+        assertEquals(listOf(2_000L, 4_000L, 8_000L), startupDelays)
+    }
+
+    @Test fun cancelledStartupWaitStopsBeforeAnotherRequest() = runBlocking {
+        failures.add(NoRouteToHostException())
+        val client = newClient(onWait = { currentCoroutineContext().cancel() })
+        val failure = runCatching { client.release() }.exceptionOrNull()
+        assertTrue(failure is java.util.concurrent.CancellationException)
+        assertEquals(1, requests.size)
+        assertEquals(listOf(2_000L), startupDelays)
+    }
+
+    @Test fun offlineStartupBudgetIsNotRenewedAfterFailureCooldown() = runBlocking {
+        val client = newClient(offlineFor = 60_000)
+        rejects { client.release() }
+        rejects { client.release(force = true) }
+        assertEquals(5, requests.size)
+        time += 15_000
+        rejects { client.release() }
+        assertEquals(6, requests.size)
+        assertEquals(listOf(2_000L, 4_000L, 8_000L, 16_000L), startupDelays)
+    }
+
+    @Test fun eitherDiskBaselineSkipsStartupWait() = runBlocking {
+        for (removed in listOf("manifest.json", "checkpoint.json")) {
+            val before = requests.size
+            responses.add(CatalogResponse(200, signed()))
+            newClient().release()
+            assertTrue(File(folder.root, "state/$removed").delete())
+            failures.add(UnknownHostException())
+            rejects { newClient().release() }
+            assertEquals(before + 2, requests.size)
+            assertTrue(startupDelays.isEmpty())
+        }
+    }
+
+    @Test fun firstManifestDoesNotRetryOtherFailuresOrStackRetries() = runBlocking {
+        for (error in listOf(java.util.concurrent.CancellationException(), IOException("Canceled"),
+            SecurityException(), SocketException("Permission denied"), SocketException("socket failed: EPERM"),
+            UnknownHostException("EACCES (Permission denied)"),
+            javax.net.ssl.SSLException("untrusted"), ProtocolException("invalid length"), IOException("offline"))) {
+            val before = requests.size
+            failures.add(error)
+            rejects { newClient().release() }
+            assertEquals(before + 1, requests.size)
+            assertTrue(startupDelays.isEmpty())
+        }
+        val before = requests.size
+        failures.addAll(listOf(UnknownHostException(), EOFException()))
+        rejects { newClient().release() }
+        assertEquals(before + 2, requests.size)
+        assertEquals(listOf(2_000L), startupDelays)
+    }
+
     @Test fun interruptedMetadataAndPacksRetryOnceInsideTransfer() = runBlocking {
         val attempts = AtomicInteger()
         val client = newClient { if (attempts.incrementAndGet() == 1) throw java.net.SocketTimeoutException() }
@@ -158,7 +259,7 @@ class CatalogCDNTests {
         results.forEach { assertArrayEquals(bytes, it) }
         assertEquals(2, attempts.get())
         for ((ext, error, limit) in listOf(
-            Triple("json", java.net.SocketException(), 2),
+            Triple("json", SocketException(), 2),
             Triple("zip", EOFException(), 2),
             Triple("json", IOException("stream was reset: REFUSED_STREAM"), 2),
             Triple("json", IOException("stream was reset: INTERNAL_ERROR"), 2),
@@ -169,6 +270,7 @@ class CatalogCDNTests {
             Triple("zip", javax.net.ssl.SSLException("unexpected end of stream"), 1),
             Triple("zip", java.util.concurrent.CancellationException(), 1),
             Triple("webp", java.net.SocketTimeoutException(), 1),
+            Triple("json", UnknownHostException(), 1),
             Triple("json", javax.net.ssl.SSLHandshakeException("untrusted"), 1)
         )) {
             val calls = AtomicInteger()
@@ -227,6 +329,23 @@ class CatalogCDNTests {
             val before = requests.size
             rejects { client.data(ref) }
             assertEquals(before + 1, requests.size)
+        }
+    }
+
+    @Test fun rejectedHeadersAreNotUserCancellation() {
+        val request = Request.Builder().url("https://example.invalid/cover.zip").build()
+        for (status in listOf(302, 404, 503, 200, 304)) {
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("test")
+                .code(status).body(ByteArray(400).toResponseBody()).build().use { response ->
+                    if (status == 200) {
+                        val failure = runCatching { response.readCatalogResponse(3, exact = true) }.exceptionOrNull()
+                        assertEquals(IOException::class.java, failure?.javaClass)
+                    } else {
+                        val result = response.readCatalogResponse(3, exact = true)
+                        assertEquals(status, result.status)
+                        assertEquals(0, result.data.size)
+                    }
+                }
         }
     }
 

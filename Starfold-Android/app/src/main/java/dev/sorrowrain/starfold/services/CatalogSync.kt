@@ -57,13 +57,24 @@ internal enum class CatalogSyncTarget {
 
     fun mode(
         lastSync: Long?, attempted: Long?, now: Long, force: Boolean, backfill: Boolean = false,
-        signedVersion: Long = 0, originVersion: Long? = null, unknownSong: Boolean = false
+        signedVersion: Long = 0, originVersion: Long? = null, unknownSong: Boolean = false,
+        publishedVersion: Long? = null, reapplyAliases: Boolean = false, retryIncomplete: Boolean = false
     ): CatalogSyncMode? {
-        val retry = if (force && !unknownSong) FAILURE_RETRY_MS else cooldown
+        // A resource retry keeps completed datasets and uses the manual failure clock.
+        if (retryIncomplete && lastSync != null && attempted == null && !reapplyAliases) return null
+        val retry = if ((force || retryIncomplete) && !unknownSong) FAILURE_RETRY_MS else cooldown
         if (!CatalogPolicy.needsRefresh(attempted, now, retry)) return null
         if (originVersion != null && !CatalogPolicy.needsRefresh(lastSync, now, cooldown)) return null
         val refresh = unknownSong || CatalogPolicy.needsRefresh(lastSync, now, if (force || backfill) cooldown else interval)
-        if (!refresh && (force || (signedVersion > 0L && originVersion == null))) return null
+        // A new publication can be applied before the origin refresh interval.
+        // A matching version is sufficient only if the local payload survived.
+        if (!force && lastSync != null && signedVersion > 0L && publishedVersion != null && publishedVersion <= signedVersion) {
+            // Aliases may have been applied to the seed while the songs request failed.
+            val replay = (this == ALIASES && reapplyAliases) || (retryIncomplete && attempted != null)
+            if (!replay || originVersion != null || publishedVersion != signedVersion) return null
+            return CatalogSyncMode(allowOrigin = false, signedVersion = signedVersion)
+        }
+        if (!refresh && (force || (signedVersion > 0L && originVersion == null && publishedVersion == null))) return null
 
         // Legacy seed timestamps have no origin marker and must not block the first signed publication.
         val through = if (originVersion != null && lastSync != null && lastSync in 1L..now) {
@@ -161,6 +172,15 @@ internal class CatalogSync(
         }
         pinned = result
         result.getOrThrow()
+    }
+
+    // The probe and all subsequent dataset reads share the same result, including a failed check.
+    suspend fun publishedVersion(): Long? = try {
+        pin().configVersion
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
     }
 
     // Persistence happens outside this scope. A disk failure never starts more downloads.

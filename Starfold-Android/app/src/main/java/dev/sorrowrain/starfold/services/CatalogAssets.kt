@@ -90,11 +90,12 @@ object CatalogAssets {
         }
     }
 
-    suspend fun prepare(overseas: Boolean) { store()?.prepare(overseas) }
+    suspend fun hasCoverPacks(): Boolean = store()?.hasCoverPacks() ?: false
+    suspend fun prepareCoversChecked() = checkNotNull(store()).prepareCoversChecked()
     suspend fun image(kind: String, id: String, original: Boolean): ByteArray? = store()?.image(kind, id, original)
     suspend fun revision(): Long = store()?.revision() ?: 0L
     suspend fun status(): CatalogAssetStatus = store()?.status() ?: CatalogAssetStatus()
-    suspend fun updateAll() = checkNotNull(store()).updateAll()
+    suspend fun updateCovers() = checkNotNull(store()).updateCovers()
     suspend fun repair() = checkNotNull(store()).repair()
     suspend fun clearOriginals() { store()?.clearOriginals() }
 }
@@ -107,7 +108,9 @@ internal class CatalogAssetStore(
     private val release: suspend (Boolean) -> CatalogRelease = CatalogCDN::release,
     private val fetch: suspend (CatalogObject, Boolean) -> ByteArray = CatalogCDN::data
 ) {
-    private enum class Job { JACKET, OVERSEAS, UPDATE, REPAIR }
+    private enum class Job { PREPARE, UPDATE, REPAIR }
+
+    private val coverKinds = listOf("jacket", "overseas")
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val maintenance = Mutex()
@@ -127,19 +130,24 @@ internal class CatalogAssetStore(
 
     fun revision(): Long = state.version
 
-    suspend fun prepare(overseas: Boolean) {
+    // Only complete installations have pins here. Loose images never opt a user in.
+    fun hasCoverPacks(): Boolean = state.installed.keys.containsAll(coverKinds)
+
+    suspend fun prepareCoversChecked() {
+        currentCoroutineContext().ensureActive()
         try {
-            run(if (overseas) Job.OVERSEAS else Job.JACKET)
+            run(Job.PREPARE)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             val (status, code) = SyncDiagnostics.failureFields(e)
             SyncDiagnostics.record(operation = "catalog_assets", statusCode = status,
                 errorCode = code, message = "曲绘包未全部更新，保留可用资源")
+            throw e
         }
     }
 
-    suspend fun updateAll() = run(Job.UPDATE)
+    suspend fun updateCovers() = run(Job.UPDATE)
     suspend fun repair() = run(Job.REPAIR)
 
     suspend fun clearOriginals() = withContext(Dispatchers.IO) {
@@ -198,15 +206,10 @@ internal class CatalogAssetStore(
     }
 
     private suspend fun refresh(job: Job) {
-        val auto = job == Job.JACKET || job == Job.OVERSEAS
+        val auto = job == Job.PREPARE
+        val kinds = coverKinds.filter { job != Job.REPAIR || it in state.installed }
+        if (kinds.isEmpty() && state.singles.isEmpty()) return verifyLegacyPacks()
         val value = manifest(force = !auto)
-        val kinds = when (job) {
-            Job.JACKET -> listOf("jacket")
-            Job.OVERSEAS -> listOf("jacket", "overseas")
-            Job.UPDATE -> value.resources.keys.sorted()
-            Job.REPAIR -> (state.installed.keys + value.resources.keys.filter { it == "jacket" }).sorted()
-        }
-        if (kinds.isEmpty() && (job != Job.REPAIR || state.singles.isEmpty())) throw IOException("Missing catalog resources")
         var failure: Exception? = null
         for (kind in kinds) {
             try {
@@ -229,6 +232,25 @@ internal class CatalogAssetStore(
         }
         cleanup()
         failure?.let { throw it }
+        if (job == Job.REPAIR) verifyLegacyPacks()
+    }
+
+    // Legacy collectibles are read-only here. Keep their pins and any usable ranges
+    // so a damaged member can fall back to a verified single on demand.
+    private fun verifyLegacyPacks() {
+        for ((kind, pin) in state.installed) {
+            if (kind in coverKinds) continue
+            val index = localIndex(pin.index, kind, recheck = true) ?: throw IOException("Invalid cached index")
+            val base = localIndex(pin.base, kind, recheck = pin.base != pin.index)
+                ?: throw IOException("Invalid cached base index")
+            if (!files.verifiedPack(base)) {
+                markDamaged(base.pack)
+                throw IOException("Damaged cached pack")
+            }
+            if (pin.base != pin.index && files.patchThumbnails(index, base).any { files.looseImage(it, false) == null }) {
+                throw IOException("Missing or damaged cached thumbnail")
+            }
+        }
     }
 
     private suspend fun repairSingles(release: CatalogRelease) {
@@ -246,8 +268,10 @@ internal class CatalogAssetStore(
             }
             for (ref in listOfNotNull(pin.index, pin.previous)) {
                 try {
-                    val index = localIndex(ref, kind, recheck = true) ?: resolve(ref, kind, recheck = true).also {
-                        repairedKinds.add(kind)
+                    val index = localIndex(ref, kind, recheck = true) ?: run {
+                        // A missing collectible index may only be fetched on demand.
+                        if (kind !in coverKinds) throw IOException("Missing cached index")
+                        resolve(ref, kind, recheck = true).also { repairedKinds.add(kind) }
                     }
                     partial.add(index)
                 } catch (e: CancellationException) {
@@ -566,7 +590,7 @@ internal class CatalogAssetStore(
         val inventory = files.inventory(verifyLoose = true)
         var ready = 0
         var total = 0L
-        for (kind in known.keys + snapshot.installed.keys + snapshot.singles.keys) {
+        for (kind in coverKinds) {
             val candidates = snapshot.candidates(kind).mapNotNull { localIndex(it, kind) }
             val count = known[kind] ?: candidates.firstOrNull()?.items?.size ?: 0
             total += count

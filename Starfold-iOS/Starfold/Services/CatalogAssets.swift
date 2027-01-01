@@ -51,9 +51,10 @@ actor CatalogAssets {
     typealias ThumbnailWriter = @Sendable (CatalogAssetFiles, CatalogObject, Data) async throws -> Void
 
     private enum Job: Equatable {
-        case prepare(Bool), update, repair
+        case prepare, update, repair
     }
 
+    private static let coverKinds = ["jacket", "overseas"]
     private let files: CatalogAssetFiles
     private let originalLimit: Int64
     private let release: Release
@@ -90,18 +91,27 @@ actor CatalogAssets {
 
     func revision() async -> Int64 { state.version }
 
-    func prepare(overseas: Bool) async {
-        do {
-            try await run(.prepare(overseas))
-        } catch {
-            let fields = SyncDiagnostics.failureFields(error)
-            guard fields.code != "cancelled" else { return }
-            SyncDiagnostics.shared.record(operation: "catalog_assets", statusCode: fields.status,
-                                          errorCode: fields.code, message: "曲绘包未全部更新，保留可用资源")
-        }
+    // Only complete installations have pins here. Loose images never opt a user in.
+    func hasCoverPacks() -> Bool {
+        Self.coverKinds.allSatisfy { state.installed[$0] != nil }
     }
 
-    func updateAll() async throws { try await run(.update) }
+    func prepareCoversChecked() async throws {
+        try Task.checkCancellation()
+        do {
+            try await run(.prepare)
+        } catch {
+            try Task.checkCancellation()
+            let fields = SyncDiagnostics.failureFields(error)
+            guard fields.code != "cancelled" else { throw error }
+            SyncDiagnostics.shared.record(operation: "catalog_assets", statusCode: fields.status,
+                                          errorCode: fields.code, message: "曲绘包未全部更新，保留可用资源")
+            throw error
+        }
+        try Task.checkCancellation()
+    }
+
+    func updateCovers() async throws { try await run(.update) }
     func repair() async throws { try await run(.repair) }
 
     func clearOriginals() async {
@@ -114,6 +124,7 @@ actor CatalogAssets {
         while let current = running {
             if current.job == job { return try await current.task.value }
             _ = await current.task.result
+            try Task.checkCancellation()
         }
         let task = Task<Void, Error>(priority: .utility) {
             defer {
@@ -162,19 +173,10 @@ actor CatalogAssets {
     }
 
     private func refresh(_ job: Job) async throws {
-        let auto: Bool
-        if case .prepare = job { auto = true } else { auto = false }
+        let auto = job == .prepare
+        let kinds = Self.coverKinds.filter { job != .repair || state.installed[$0] != nil }
+        guard !kinds.isEmpty || !state.singles.isEmpty else { return try await verifyLegacyPacks() }
         let value = try await manifest(force: !auto)
-        let kinds: [String]
-        switch job {
-        case .prepare(let overseas): kinds = overseas ? ["jacket", "overseas"] : ["jacket"]
-        case .update: kinds = value.resources.keys.sorted()
-        case .repair:
-            var packs = Set(state.installed.keys)
-            if value.resources["jacket"] != nil { packs.insert("jacket") }
-            kinds = packs.sorted()
-        }
-        guard !kinds.isEmpty || (job == .repair && !state.singles.isEmpty) else { throw URLError(.resourceUnavailable) }
 
         var failure: Error?
         for kind in kinds {
@@ -182,6 +184,7 @@ actor CatalogAssets {
                 guard let ref = value.resources[kind] else { throw URLError(.resourceUnavailable) }
                 try await install(kind, ref: ref, release: value, auto: auto)
             } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
                 failure = failure ?? error // A broken group must not prevent another region from installing.
             }
         }
@@ -191,6 +194,31 @@ actor CatalogAssets {
         }
         await cleanup()
         if let failure { throw failure }
+        if job == .repair { try await verifyLegacyPacks() }
+    }
+
+    // Legacy collectibles are read-only here. Keep their pins and any usable ranges
+    // so a damaged member can fall back to a verified single on demand.
+    private func verifyLegacyPacks() async throws {
+        for (kind, pin) in state.installed where !Self.coverKinds.contains(kind) {
+            guard let index = await localIndex(pin.index, kind: kind, recheck: true),
+                  let base = await localIndex(pin.base, kind: kind, recheck: pin.base != pin.index) else {
+                throw URLError(.cannotDecodeContentData)
+            }
+            let valid = await Task.detached(priority: .utility) { [files] in
+                files.verifiedPack(base)
+            }.value
+            if !valid {
+                markDamaged(base.pack)
+                throw URLError(.cannotDecodeContentData)
+            }
+            if pin.base != pin.index {
+                let complete = await Task.detached(priority: .utility) { [files] in
+                    files.patchThumbnails(index, base: base).allSatisfy { files.looseImage($0, original: false) != nil }
+                }.value
+                guard complete else { throw URLError(.cannotDecodeContentData) }
+            }
+        }
     }
 
     private func repairSingles(in release: CatalogRelease) async throws {
@@ -211,6 +239,8 @@ actor CatalogAssets {
                     if let index = await localIndex(ref, kind: kind, recheck: true) {
                         partial.append(index)
                     } else {
+                        // A missing collectible index may only be fetched on demand.
+                        guard Self.coverKinds.contains(kind) else { throw URLError(.resourceUnavailable) }
                         partial.append(try await resolve(ref, kind: kind, recheck: true))
                         repairedKinds.insert(kind)
                     }
@@ -543,8 +573,7 @@ actor CatalogAssets {
         }.value
         var ready = 0
         var total = 0
-        let kinds = Set(known.keys).union(snapshot.installed.keys).union(snapshot.singles.keys)
-        for kind in kinds {
+        for kind in Self.coverKinds {
             var candidates = [CatalogAssetIndex]()
             for ref in snapshot.candidates(kind) {
                 if let index = await localIndex(ref, kind: kind) { candidates.append(index) }

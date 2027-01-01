@@ -7,7 +7,7 @@ final class CatalogResourceActions {
     static let shared = CatalogResourceActions()
 
     enum Action: String {
-        case update = "缩略图更新"
+        case update = "曲绘缩略图更新"
         case repair = "校验修复"
         case clear = "高清缓存清除"
     }
@@ -78,12 +78,12 @@ struct CatalogResourcesView: View {
         AppCard {
             AppInsetGroup {
                 VStack(spacing: 0) {
-                    AppInsetRow(title: "全部缩略图", subtitle: thumbnailSummary) {
+                    AppInsetRow(title: "曲绘缩略图", subtitle: thumbnailSummary) {
                         AppInlineButton(title: updating ? "更新中" : "检查并下载", isLoading: updating,
                                         isDisabled: !available && !updating) {
                             start(.update)
                         }
-                        .accessibilityLabel(updating ? "正在更新缩略图" : "检查更新并下载全部缩略图")
+                        .accessibilityLabel(updating ? "正在更新曲绘缩略图" : "检查更新并下载曲绘缩略图")
                     }
                     AppInsetDivider()
                     AppInsetRow(title: "本地图片占用", subtitle: sizeText(status.map { $0.thumbnailBytes + originalBytes }),
@@ -125,7 +125,7 @@ struct CatalogResourcesView: View {
                 if let notice = actions.takeNotice(originalBytes: originalBytes) {
                     toast.show(notice.text, isError: notice.failed)
                 }
-                // Confirm idle once: region prefetch may start just after the first inventory.
+                // A background cover download can start just after the first inventory.
                 let idle = !current.busy && actions.active == nil
                 if idle && wasIdle { return }
                 wasIdle = idle
@@ -136,10 +136,10 @@ struct CatalogResourcesView: View {
 
     private func start(_ action: CatalogResourceActions.Action) {
         guard available, let revision = loadedRevision else { return }
-        Task { [actions] in
+        Task { [actions, store] in
             await actions.perform(action, revision: revision) {
                 switch action {
-                case .update: try await CatalogAssets.shared.updateAll()
+                case .update: try await store.downloadCatalogResources()
                 case .repair: try await CatalogAssets.shared.repair()
                 case .clear:
                     await CatalogAssets.shared.clearOriginals()

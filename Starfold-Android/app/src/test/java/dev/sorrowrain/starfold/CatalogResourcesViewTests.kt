@@ -22,13 +22,17 @@ class CatalogResourcesViewTests {
         }
         assertNull(actions.active)
         actions.perform(Action.UPDATE, initial) { throw AssertionError("Repeated tap") }
-        assertEquals(false, actions.takeNotice(42L)?.second)
+        assertEquals("曲绘缩略图更新完成" to false, actions.takeNotice(42L))
         assertNull(actions.takeNotice(42L))
     }
 
     @Test
     fun failureReleasesControlsAndClearUsesFreshDiskSize() = runTest {
         val actions = CatalogResourceActions()
+        actions.perform(Action.UPDATE, actions.revision) { throw IOException() }
+        assertEquals("曲绘缩略图更新未完成，请重试" to true, actions.takeNotice(0L))
+        assertNull(actions.active)
+
         actions.perform(Action.REPAIR, actions.revision) { throw IOException() }
         assertNull(actions.active)
         assertEquals(true, actions.takeNotice(0L)?.second)

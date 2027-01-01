@@ -89,6 +89,16 @@ actor CatalogCDN {
             self.etag = etag
         }
 
+        static func checkHeaders(_ response: URLResponse, limit: Int) throws {
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 || http.statusCode == 304 else {
+                throw URLError(.badServerResponse)
+            }
+            if http.statusCode == 200, http.value(forHTTPHeaderField: "Content-Encoding") == nil,
+               http.expectedContentLength > Int64(limit) {
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+        }
+
         init(http: HTTPURLResponse, bytes: Data, limit: Int) throws {
             // URLSession normally reports connection loss. Also catch a short
             // successful completion, but only when the server promised that length.
@@ -106,23 +116,40 @@ actor CatalogCDN {
     }
 
     typealias Fetch = @Sendable (URL, String?, Int) async throws -> Response
+    typealias StartupWait = @Sendable (Duration) async throws -> Void
+    private static let startupDelays: [Duration] = [.seconds(2), .seconds(4), .seconds(8), .seconds(16)]
 
-    // Retry one interrupted public transfer inside the shared flight. An image
-    // grid must never fan out into a second round of per-row requests.
-    private static func readRemote(_ url: URL, tag: String?, limit: Int, fetch: Fetch) async throws -> Response {
-        let started = ContinuousClock.now
-        do {
-            return try await fetch(url, tag, limit)
-        } catch let error as URLError {
-            guard url.pathExtension == "json" || url.pathExtension == "zip",
-                  [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code),
-                  started.duration(to: .now) < .seconds(60) else { throw error }
-            try await Task.sleep(for: .milliseconds(600))
-            return try await fetch(url, tag, limit)
+    // Only the first manifest can wait for network permission. Keep that
+    // recovery and the ordinary interrupted-transfer retry mutually exclusive.
+    private static func readRemote(_ url: URL, tag: String?, limit: Int, fetch: Fetch,
+                                   startupWait: StartupWait? = nil) async throws -> Response {
+        var retries = 0
+        while true {
+            let attempt = ContinuousClock.now
+            do {
+                return try await fetch(url, tag, limit)
+            } catch let error as URLError {
+                let elapsed = attempt.duration(to: .now)
+                if let startupWait, elapsed < .seconds(1),
+                   [.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed].contains(error.code) {
+                    guard retries < startupDelays.count else { throw error }
+                    // A late wake still gets one attempt. Never catch up missed deadlines in a burst.
+                    try await startupWait(startupDelays[retries])
+                    try Task.checkCancellation()
+                    retries += 1
+                    continue
+                }
+                guard retries == 0, url.pathExtension == "json" || url.pathExtension == "zip",
+                      [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code),
+                      elapsed < .seconds(60) else { throw error }
+                try await Task.sleep(for: .milliseconds(600))
+                return try await fetch(url, tag, limit)
+            }
         }
     }
 
     private let fetch: Fetch
+    private let startupWait: StartupWait
     private let now: @Sendable () -> Date
     private let key: String
     private let root: URL?
@@ -163,10 +190,12 @@ actor CatalogCDN {
     }
 
     init(root: URL? = nil, key: String = CatalogCDN.key, now: @escaping @Sendable () -> Date = { Date() },
+         startupWait: @escaping StartupWait = { try await Task.sleep(for: $0) },
          fetch: @escaping Fetch = { try await CatalogHTTP.get($0, etag: $1, limit: $2) }) {
         self.root = root
         self.key = key
         self.now = now
+        self.startupWait = startupWait
         self.fetch = fetch
     }
 
@@ -289,12 +318,14 @@ actor CatalogCDN {
             tag = Self.safeETag(checkpoint.etag)
         }
 
+        let firstLoad = current == nil && lastFailure == nil && disk == nil && checkpoint == nil
         let flight = Flight<CatalogRelease>()
         refresh = flight
         Task { [tag] in
             defer { refresh = nil }
             do {
-                let response = try await Self.readRemote(Self.manifest, tag: tag, limit: Self.envelopeLimit, fetch: fetch)
+                let response = try await Self.readRemote(Self.manifest, tag: tag, limit: Self.envelopeLimit,
+                                                         fetch: fetch, startupWait: firstLoad ? startupWait : nil)
                 let next: Verified
                 switch response.status {
                 case 200:
@@ -468,14 +499,19 @@ private final class CatalogHTTP: NSObject, URLSessionDataDelegate, @unchecked Se
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        guard let http = response as? HTTPURLResponse, let item = pending[dataTask.taskIdentifier],
-              http.statusCode == 200 || http.statusCode == 304,
-              http.statusCode == 304 || http.value(forHTTPHeaderField: "Content-Encoding") != nil ||
-                http.expectedContentLength <= Int64(item.limit) else {
+        guard let item = pending[dataTask.taskIdentifier] else {
             completionHandler(.cancel)
             return
         }
-        completionHandler(.allow)
+        do {
+            try CatalogCDN.Response.checkHeaders(response, limit: item.limit)
+            completionHandler(.allow)
+        } catch {
+            // Rejecting one response must not look like the caller cancelled the entire batch.
+            pending[dataTask.taskIdentifier] = nil
+            item.continuation.resume(throwing: error)
+            completionHandler(.cancel)
+        }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

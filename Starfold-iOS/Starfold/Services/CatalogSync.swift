@@ -24,7 +24,7 @@ enum CatalogSyncSource: Equatable, Sendable {
     case origin(observedVersion: Int64)
 }
 
-enum CatalogSyncTarget: String, Sendable {
+enum CatalogSyncTarget: String, CaseIterable, Sendable {
     case songs, aliases, plate, overseas, stats
 
     var retryKey: String { "catalog_retry_\(rawValue)" }
@@ -45,14 +45,27 @@ enum CatalogSyncTarget: String, Sendable {
     }
 
     func mode(lastSync: Date?, signedVersion: Int64 = 0, originVersion: Int64? = nil, attempted: Date?,
-              now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false) -> CatalogSyncMode? {
-        let retry = force && !unknownSong ? Self.failureRetry : cooldown
+              now: Date, force: Bool, backfill: Bool = false, unknownSong: Bool = false,
+              publishedVersion: Int64? = nil, reapplyAliases: Bool = false, retryIncomplete: Bool = false) -> CatalogSyncMode? {
+        // A resource retry keeps completed datasets and uses the manual failure clock.
+        if retryIncomplete, lastSync != nil, attempted == nil, !reapplyAliases { return nil }
+        let retry = (force || retryIncomplete) && !unknownSong ? Self.failureRetry : cooldown
         guard CatalogPolicy.needsRefresh(attempted, now: now, interval: retry) else { return nil }
         if originVersion != nil && !CatalogPolicy.needsRefresh(lastSync, now: now, interval: cooldown) { return nil }
         let refresh = unknownSong || CatalogPolicy.needsRefresh(
             lastSync, now: now, interval: force || backfill ? cooldown : interval
         )
-        guard refresh || (!force && (signedVersion == 0 || originVersion != nil)) else { return nil }
+        // A new publication can be applied before the origin refresh interval.
+        // A matching version is sufficient only if the local payload survived.
+        if !force, lastSync != nil, signedVersion > 0, let publishedVersion, publishedVersion <= signedVersion {
+            // Aliases may have been applied to the seed while the songs request failed.
+            let replay = (self == .aliases && reapplyAliases) || (retryIncomplete && attempted != nil)
+            guard replay, originVersion == nil, publishedVersion == signedVersion else { return nil }
+            return CatalogSyncMode(allowOrigin: false, signedVersion: signedVersion, originThrough: nil)
+        }
+        guard refresh || (!force && (signedVersion == 0 || originVersion != nil || publishedVersion != nil)) else {
+            return nil
+        }
 
         // Only downloads made by this code have an origin marker. In particular
         // a pre-upgrade seed timestamp must not impose a publication-version floor.
@@ -168,6 +181,11 @@ struct CatalogSync: Sendable {
         self.release = { try await release(force) }
         self.dataset = dataset
         self.direct = direct
+    }
+
+    /// The probe and all subsequent dataset reads share the same result, including a failed check.
+    func publishedVersion() async -> Int64? {
+        try? await pin.resolve(release).configVersion
     }
 
     /// Fall back on transport, decoding or semantic rejection. Persistence

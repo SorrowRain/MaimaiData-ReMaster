@@ -41,7 +41,7 @@ import kotlinx.coroutines.withContext
 // Only the inventory reader belongs to the page. A download can outlive several visits.
 internal class CatalogResourceActions {
     enum class Action(val label: String) {
-        UPDATE("缩略图更新"), REPAIR("校验修复"), CLEAR("高清缓存清除")
+        UPDATE("曲绘缩略图更新"), REPAIR("校验修复"), CLEAR("高清缓存清除")
     }
 
     var active by mutableStateOf<Action?>(null)
@@ -82,7 +82,8 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
     val context = LocalContext.current
     val app = context.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val region = LocalDataStore.current.serverRegion
+    val store = LocalDataStore.current
+    val region = store.serverRegion
     var status by remember { mutableStateOf<CatalogAssetStatus?>(null) }
     var originalBytes by remember { mutableLongStateOf(0L) }
     var loadedRevision by remember { mutableStateOf<Int?>(null) }
@@ -108,7 +109,7 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
                 originalBytes = current.originalBytes + fallback
                 loadedRevision = revision
                 resourceActions.takeNotice(originalBytes)?.let { (text, failed) -> toast.show(text, isError = failed) }
-                // Confirm idle once: region prefetch may start just after the first inventory.
+                // A background cover download can start just after the first inventory.
                 val idle = !current.busy && active == null
                 if (idle && wasIdle) break
                 wasIdle = idle
@@ -121,15 +122,13 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
         if (!available) return
         actionScope.launch {
             resourceActions.perform(action, revision) {
-                withContext(Dispatchers.IO) {
-                    when (action) {
-                        Action.UPDATE -> CatalogAssets.updateAll()
-                        Action.REPAIR -> CatalogAssets.repair()
-                        Action.CLEAR -> {
-                            CatalogAssets.clearOriginals()
-                            CoverImageManager.clearCache(app)
-                            SyncDiagnostics.record(operation = "action", message = "清除高清原图缓存")
-                        }
+                when (action) {
+                    Action.UPDATE -> store.downloadCatalogResources()
+                    Action.REPAIR -> withContext(Dispatchers.IO) { CatalogAssets.repair() }
+                    Action.CLEAR -> withContext(Dispatchers.IO) {
+                        CatalogAssets.clearOriginals()
+                        CoverImageManager.clearCache(app)
+                        SyncDiagnostics.record(operation = "action", message = "清除高清原图缓存")
                     }
                 }
             }
@@ -147,10 +146,10 @@ internal fun CatalogResourcesView(actionScope: CoroutineScope, toast: ToastState
     } ?: "计算中…"
     AppCard {
         AppInsetGroup {
-            AppInsetRow(title = "全部缩略图", subtitle = thumbnailSummary, trailing = {
+            AppInsetRow(title = "曲绘缩略图", subtitle = thumbnailSummary, trailing = {
                 AppInlineButton(title = if (updating) "更新中" else "检查并下载", isLoading = updating,
                     enabled = available || updating,
-                    modifier = Modifier.semantics { contentDescription = if (updating) "正在更新缩略图" else "检查更新并下载全部缩略图" }
+                    modifier = Modifier.semantics { contentDescription = if (updating) "正在更新曲绘缩略图" else "检查更新并下载曲绘缩略图" }
                 ) { start(Action.UPDATE) }
             })
             AppInsetDivider()

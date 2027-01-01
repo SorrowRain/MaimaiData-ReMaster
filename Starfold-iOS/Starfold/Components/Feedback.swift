@@ -128,17 +128,22 @@ struct StatusToast: View {
 struct SyncStatusBanner: View {
     @Bindable var store: DataStore
 
+    private var progressMessage: String {
+        if store.isLoadingLocalData { return "正在读取本地曲库…" }
+        if store.isRetryingCatalogResources { return "正在补齐曲库和曲绘…" }
+        return store.isSyncingSongs ? "正在同步曲库与规则…" : "正在同步拟合定数…"
+    }
+
     var body: some View {
         let retryingStats = store.syncNotice?.kind == .stats && store.isSyncingStats
-        let isLoading = store.isLoadingLocalData || store.isSyncingSongs || retryingStats
+        let isLoading = store.isLoadingLocalData || store.isSyncingSongs || retryingStats || store.isRetryingCatalogResources
         if isLoading || store.syncNotice != nil {
             AppCard(padding: AppTheme.compactCardPadding) {
                 VStack(alignment: .leading, spacing: AppTheme.Space.s) {
                     HStack(alignment: .center, spacing: AppTheme.itemSpacing) {
                         if isLoading {
                             ProgressView().controlSize(.small)
-                            Text(store.isLoadingLocalData ? "正在读取本地曲库…" :
-                                (store.isSyncingSongs ? "正在同步曲库与规则…" : "正在同步拟合定数…"))
+                            Text(progressMessage)
                                 .font(AppTheme.Typography.tag)
                                 .foregroundStyle(.secondary)
                         } else if let notice = store.syncNotice {
@@ -160,6 +165,8 @@ struct SyncStatusBanner: View {
                                     Task { await store.syncAllCatalogsAndRules(force: true) }
                                 case .stats:
                                     Task { await store.refreshChartStatsIfStale(force: true) }
+                                case .resources:
+                                    store.retryCatalogResources()
                                 }
                             }
 
