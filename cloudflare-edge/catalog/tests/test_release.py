@@ -137,15 +137,16 @@ def test_delayed_scheduled_collection_uses_expected_slot(tmp_path, monkeypatch):
         assert set(json.loads((path / "fetch-status.json").read_bytes())) == set(expected)
 
 
-@pytest.mark.parametrize("slot", [0, 2, 6])
-def test_artwork_and_publisher_use_same_explicit_slot(tmp_path, monkeypatch, slot):
+@pytest.mark.parametrize("slot", [None, 0, 2, 6])
+def test_artwork_and_publisher_use_same_collection_scope(tmp_path, monkeypatch, slot):
     from starfold_catalog import __main__, resources
     monkeypatch.setattr(snapshot, "_download_one", lambda name, directory: True)
-    expected = {name for name, feed in feeds.FEEDS.items() if slot % feed.hours == 0}
+    flags = [] if slot is None else ["--scheduled", str(slot)]
+    expected = {name for name, feed in feeds.FEEDS.items() if slot is None or slot % feed.hours == 0}
     artwork = {name for names in resources.SOURCES.values() for name in names}
     for job, extra in (("metadata", []), ("staging", ["--artwork-only"])):
         path = tmp_path / job
-        monkeypatch.setattr("sys.argv", ["catalog", "collect", "--incoming", str(path), "--scheduled", str(slot), *extra])
+        monkeypatch.setattr("sys.argv", ["catalog", "collect", "--incoming", str(path), *flags, *extra])
         __main__.main()
         sources = set(json.loads((path / "fetch-status.json").read_bytes()))
         assert sources == (expected & artwork if extra else expected)
