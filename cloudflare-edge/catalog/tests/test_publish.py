@@ -329,7 +329,7 @@ def test_late_failure_after_staging_still_publishes_healthy_feeds(world, monkeyp
     (world.input / "zetaraku.json").write_bytes(as_json(world.feeds["zetaraku"]))
     art = next((world.extra / "overseas").glob("*.png")).read_bytes()
     monkeypatch.setattr(feeds, "download", lambda *_: (world.r2.require(PUBLIC, MANIFEST), None))
-    monkeypatch.setattr(checks, "fetch_object", world.r2.read_object)
+    monkeypatch.setattr(checks, "fetch_object", lambda ref, *, base: world.r2.read_object(ref))
     monkeypatch.setattr(resources, "remote_image", lambda kind, key, store: media.encode(kind, art, store))
     stage.prepare(public, work, world.input, None)
     assert new in json.loads((work / "prepared.json").read_bytes())["additions"]["overseas"]

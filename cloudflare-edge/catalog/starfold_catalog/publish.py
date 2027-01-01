@@ -283,7 +283,7 @@ def _budget(r2: Storage, refs: dict, snap: snapshot.Snapshot, *, recovery: bool,
 def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local: Path | None = None,
         supplements: Path | None = None, refresh: tuple[str, str] | None = None,
         rollback: int | None = None, dry_run: bool = False, bootstrap: bool = False, prepared: bool = False,
-        cover_review: str = "") -> dict:
+        cover_review: str = "", route: str | None = None, expected_digest: str | None = None) -> dict:
     if rollback is not None and (type(rollback) is not int or rollback <= 0):
         raise ValueError("Invalid rollback version")
     head = current(r2, public)
@@ -297,7 +297,30 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
     if prepared and (local or supplements or bootstrap or rollback):
         raise ValueError("Unexpected inputs for staged media")
     previous = head.payload
-    if rollback:
+    # Host selection is a signed property of the live pointer, not a property
+    # of the content being rolled back. Never infer it from a scheduled job.
+    object_base = previous.get("objectBase", release.OBJECT_BASES["edge"])
+    if route is None and expected_digest is not None:
+        raise ValueError("A preflight digest requires a routing operation")
+    if route is not None:
+        if route not in release.OBJECT_BASES or any((incoming, local, supplements, refresh, rollback,
+                                                    bootstrap, prepared, cover_review)):
+            raise ValueError("Routing requires a known host and no other inputs")
+        if expected_digest != release.manifest_digest(head.body):
+            raise ValueError("The active release changed after the routing preflight")
+        if version >= head.version + release.VALID_FOR or not previous.get("verifiedAt"):
+            raise ValueError("Refresh the catalog before changing its delivery host")
+        object_base = release.OBJECT_BASES[route]
+        # Replay the exact public graph. A host switch never collects upstream
+        # feeds, drops a patch, advances public freshness or changes a rollback.
+        snap, normalized = _replay(r2, head)
+        datasets, groups = previous["datasets"], previous["resources"]
+        indexes = resources.load_indexes(r2, groups)
+        resources.check_coverage(groups)
+        verified_at = previous["verifiedAt"]
+        receipt_times, _ = _checks(r2, head, snap, version, public)
+        baseline = None
+    elif rollback:
         if rollback >= head.version or any((incoming, local, supplements, refresh)):
             raise ValueError("Rollback must point to a previous release without new inputs")
         if rollback not in head.record["committed"] or version - rollback > ROLLBACK_AGE:
@@ -344,17 +367,22 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
                                            offline=prepared, shared=review.shared, distinct=review.distinct,
                                            prior_indexes=prior_indexes)
 
-    hints = {} if rollback else _dataset_patches(r2, store, previous, datasets, baseline)
-    unchanged = ("verifiedAt" in previous and datasets == previous.get("datasets") and groups == previous.get("resources")
+    if route is not None:
+        hints = previous.get("patches", {})
+    else:
+        hints = {} if rollback else _dataset_patches(r2, store, previous, datasets, baseline)
+    unchanged = (object_base == previous.get("objectBase") and "verifiedAt" in previous
+                 and datasets == previous.get("datasets") and groups == previous.get("resources")
                  and not snap.changes and not rollback and version < head.version + 7 * 86400)
-    write_receipt = unchanged and bool(snap.verified) and version - head.version >= 3600
+    write_receipt = route is None and unchanged and bool(snap.verified) and version - head.version >= 3600
     renewal = datasets == previous.get("datasets") and groups == previous.get("resources") and not snap.changes
 
     # A missing old patch/base or insufficient space for the optimization must
     # not prevent a full release. Recompute the budget and verify every required
     # object again on fallback, before any journal or pointer can be committed.
     while True:
-        body = release.unsigned(version, datasets, groups, verified_at=verified_at, patches=hints or None)
+        body = release.unsigned(version, datasets, groups, verified_at=verified_at, patches=hints or None,
+                                object_base=object_base)
         refs = _all_refs(body, indexes)
         if dry_run:
             break
@@ -366,7 +394,7 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
             uploaded = r2.upload(store, refs.values(), public, validation_headroom=headroom)
             break
         except (ValueError, OSError, BotoCoreError, ClientError):
-            if not hints:
+            if route is not None or not hints:
                 raise
             log.warning("Could not verify release with optional patches. Retrying full datasets only.")
             hints = {}
@@ -375,7 +403,7 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
             unchanged = False
             write_receipt = False
 
-    report = {"previous": head.version, "version": head.version if unchanged else version,
+    report = {"objectBase": object_base, "previous": head.version, "version": head.version if unchanged else version,
               "datasets": {k: d["count"] for k, d in datasets.items()},
               "patchBytes": {k: h["patch"]["bytes"] for k, h in hints.items()},
               "newPatches": sorted(k for k, h in hints.items() if previous.get("patches", {}).get(k) != h),
@@ -404,5 +432,6 @@ def run(r2: Storage, public, store: ObjectStore, incoming: Path | None, *, local
             proof = release.seal("freshness", {"version": head.version, "verifiedAt": verified_at})
             r2.put(PRIVATE, FRESHNESS_PATH, proof, "application/json", expected=receipt_etag)
         return {**report, "action": "unchanged"}
-    _activate(r2, head, snap, normalized, raw, version, public, rollback, verified_at)
+    _activate(r2, head, snap, normalized, raw, version, public, rollback,
+              receipt_times if route is not None else verified_at)
     return {**report, "action": "rollback" if rollback else "published"}

@@ -179,7 +179,7 @@ def _artwork(world, monkeypatch, suffix=""):
     public = world.key.public_key()
     work = world.root / ("artwork" + suffix)
     monkeypatch.setattr(feeds, "download", lambda *_: (world.r2.require(PUBLIC, MANIFEST), None))
-    monkeypatch.setattr(checks, "fetch_object", world.r2.read_object)
+    monkeypatch.setattr(checks, "fetch_object", lambda ref, *, base: world.r2.read_object(ref))
     stage.prepare(public, work, world.input, None)
     return work
 

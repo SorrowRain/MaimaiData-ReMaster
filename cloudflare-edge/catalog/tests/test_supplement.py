@@ -104,7 +104,8 @@ def test_one_unavailable_pair_does_not_drop_other_results_or_poison_cache(covers
     broken = w.indexes["overseas"]["items"][B]["thumb"]
     calls = []
 
-    def read(ref):
+    def read(ref, *, base):
+        assert base == w.first.payload['objectBase']
         calls.append(ref)
         if ref == broken:
             raise feeds.DownloadError(502)

@@ -73,6 +73,31 @@ class Inventory:
             yield {"Contents": rows[start:start + 1000]}
 
 
+def test_direct_public_bucket_only_accepts_immutable_content_addresses_and_manifest():
+    client = Inventory()
+    r2 = Storage(client)
+    content = b'{"v":1}'
+    digest = hashlib.sha256(content).hexdigest()
+    key = OBJECTS + digest + ".json"
+    valid = "application/json"
+    for path, mime, body, expected in (
+        (OBJECTS + "unlisted/source.json", valid, content, None),
+        (OBJECTS + digest + ".txt", "text/plain", content, None),
+        (key, valid, b'{"v":2}', None),
+        (key, "image/png", content, None),
+        (key, valid, content, "replace"),
+        (storage.MANIFEST, valid, content, None),
+    ):
+        with pytest.raises(ValueError):
+            r2.put(PUBLIC, path, body, mime, immutable=True, expected=expected)
+    with pytest.raises(ValueError):
+        r2.put(PUBLIC, storage.MANIFEST, content, "application/octet-stream")
+    assert not client.writes
+    assert r2.put(PUBLIC, key, content, valid, immutable=True) == tag(content)
+    assert r2.put(PUBLIC, key, content, valid, immutable=True) == tag(content)
+    assert client.writes == [(PUBLIC, key)]
+
+
 def test_validation_index_drops_collected_objects_but_preserves_restored_bytes(tmp_path, public):
     client = Inventory()
     store = ObjectStore(tmp_path)

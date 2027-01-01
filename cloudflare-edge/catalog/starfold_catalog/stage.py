@@ -85,7 +85,7 @@ def prepare(public, work: Path, incoming: Path | None, refresh: tuple[str, str] 
                 break
             if source not in collected:
                 ref = payload["datasets"][source]
-                data = feeds.parse(source, checks.fetch_object(ref))
+                data = feeds.parse(source, checks.fetch_object(ref, base=payload["objectBase"]))
                 if feeds.validate(source, data) != ref["count"]:
                     raise ValueError("Invalid release dataset count")
                 if key in resources.feed_identities({source: data})[kind]:
@@ -96,7 +96,7 @@ def prepare(public, work: Path, incoming: Path | None, refresh: tuple[str, str] 
     pending = []
     for kind, keys in sorted(expected.items()):
         ref = previous[kind]
-        raw = checks.fetch_object(ref)
+        raw = checks.fetch_object(ref, base=payload["objectBase"])
         old = resources._checked_index(kind, ref, raw)
         missing = keys - old["items"].keys()
         if refresh and refresh[0] == kind:

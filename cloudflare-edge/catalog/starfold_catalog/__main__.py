@@ -35,10 +35,13 @@ def main():
     update.add_argument("--prepared", action="store_true")
     update.add_argument("--refresh", nargs=2, metavar=("KIND", "ID"))
     update.add_argument("--rollback", type=int)
+    update.add_argument("--route", choices=release.OBJECT_BASES)
+    update.add_argument("--expected-digest", help="Verified release digest from the target-host preflight")
     commands.add_parser("review-covers")
     check = commands.add_parser("verify")
     check.add_argument("--minimum", type=int, default=0)
     check.add_argument("--full", action="store_true")
+    check.add_argument("--probe-host", choices=release.OBJECT_BASES, help="Preflight all public data on a candidate host")
     check.add_argument("--covers", action="store_true", help="Read back both complete cover packs and any supplement")
     prune = commands.add_parser("prune")
     prune.add_argument("--apply", action="store_true")
@@ -59,7 +62,11 @@ def main():
             print(result)
         return
     if args.command == "verify":
-        print(json.dumps(checks.verify_edge(key, args.minimum, full=args.full, covers=args.covers), sort_keys=True))
+        result = checks.verify_edge(key, args.minimum, full=args.full, covers=args.covers, probe_host=args.probe_host)
+        print(json.dumps(result, sort_keys=True))
+        if args.probe_host and (output := os.environ.get("GITHUB_OUTPUT")):
+            with open(output, "a", encoding="utf-8") as file:
+                print(f"digest={result['digest']}", file=file)
         return
     if args.command == "stage":
         from .stage import prepare
@@ -71,12 +78,15 @@ def main():
         return
     if args.rollback is not None and args.rollback <= 0:
         parser.error("Invalid rollback version")
-    if not (args.incoming or args.rollback or args.images or args.refresh or args.supplements):
-        parser.error("Specify an input, refresh or rollback")
+    if bool(args.route) != bool(args.expected_digest):
+        parser.error("--route requires --expected-digest and vice versa")
+    if not (args.incoming or args.rollback or args.images or args.refresh or args.supplements or args.route):
+        parser.error("Specify an input, refresh, rollback or route")
     result = publish.run(Storage(), key, ObjectStore(args.work / "public"), args.incoming,
                          local=args.images, supplements=args.supplements, bootstrap=args.bootstrap,
                          dry_run=args.dry_run, rollback=args.rollback,
                          refresh=tuple(args.refresh) if args.refresh else None, prepared=args.prepared,
+                         route=args.route, expected_digest=args.expected_digest,
                          cover_review=os.environ.get("CATALOG_COVER_REVIEW", ""))
     print(json.dumps(result, sort_keys=True))
     if result["firstDownloadBytes"] > 38_000_000:
@@ -91,6 +101,7 @@ def main():
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(path, "a", encoding="utf-8") as summary:
             print(f"### Catalog {result['version']} ({result['action']})\n", file=summary)
+            print(f"Object base — `{result['objectBase']}`.", file=summary)
             print(f"Checked {result['objects']} objects, uploaded {result.get('uploaded', 0)}.", file=summary)
             if result["patchBytes"]:
                 sizes = ", ".join(f"{k} ({n} bytes)" for k, n in sorted(result["patchBytes"].items()))

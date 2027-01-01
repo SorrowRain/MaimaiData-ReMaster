@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,8 @@ from .objects import as_json, object_name
 DOMAIN = b"remaidata-v1\n"  # Existing mobile SignedEnvelopeVerifier wire format.
 KEY_ID = "c1"
 ROOT = "https://edge.0xsr.dev/v1/catalog/"
+# The pointer stays on Edge. Only these complete prefixes are supported by both clients.
+OBJECT_BASES = {"edge": ROOT + "objects/", "assets": "https://assets.0xsr.dev/v1/catalog/objects/"}
 MAX_MANIFEST = 256 * 1024
 VALID_FOR = 14 * 86400
 NAME = re.compile("[a-z][a-z0-9-]{0,47}")
@@ -34,8 +37,15 @@ def timestamp(seconds: int) -> str:
     return datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def manifest_digest(body: dict) -> str:
+    """Bind a routing preflight to the exact verified release, independent of signature bytes."""
+    return hashlib.sha256(as_json(body)).hexdigest()
+
+
 def unsigned(version: int, datasets: dict, resources: dict, *, verified_at: dict | None = None,
-             patches: dict | None = None) -> dict:
+             patches: dict | None = None, object_base: str = OBJECT_BASES["edge"]) -> dict:
+    if object_base not in OBJECT_BASES.values():
+        raise ValueError("Unexpected catalog object base")
     optional = {}
     if verified_at is not None:
         if not isinstance(verified_at, dict) or not verified_at or not verified_at.keys() <= datasets.keys():
@@ -47,7 +57,7 @@ def unsigned(version: int, datasets: dict, resources: dict, *, verified_at: dict
     if patches is not None:
         optional["patches"] = patches
     return {"schemaVersion": 1, "configVersion": version, "audience": "catalog", "issuedAt": timestamp(version),
-            "payload": {"expiresAt": timestamp(version + VALID_FOR), "objectBase": ROOT + "objects/",
+            "payload": {"expiresAt": timestamp(version + VALID_FOR), "objectBase": object_base,
                         "datasets": datasets, "resources": resources, **optional}}
 
 
@@ -80,7 +90,7 @@ def verify(data: bytes, public: ec.EllipticCurvePublicKey) -> dict:
     if not all(isinstance(group, dict) and group for group in (datasets, resources)):
         raise ValueError("Empty release group")
     expected = unsigned(version, datasets, resources, verified_at=payload.get("verifiedAt"),
-                        patches=payload.get("patches"))
+                        patches=payload.get("patches"), object_base=payload.get("objectBase"))
     if body != expected or as_json(body) != content:
         raise ValueError("Unexpected audience, lifetime or schema")
     for group in (datasets, resources):

@@ -125,10 +125,15 @@ class Storage:
         conditions = {"IfMatch": expected} if expected else {"IfNoneMatch": "*"}
         if bucket == PUBLIC:
             if immutable:
-                if not key.startswith(OBJECTS):
-                    raise ValueError("Unexpected public object path")
+                # This bucket is served directly by the CDN. Validate the full
+                # public key and media type here, even for future callers of put().
+                ext = key.rsplit(".", 1)[-1]
+                ref = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "ext": ext}
+                if (expected is not None or key != OBJECTS + object_name(ref)
+                        or content_type != TYPES[ext] or len(data) > MAX_OBJECT_BYTES):
+                    raise ValueError("Unexpected public object, type or write condition")
                 cache = "public, max-age=31536000, immutable"
-            elif key == MANIFEST:
+            elif key == MANIFEST and content_type == TYPES["json"]:
                 cache = "public, max-age=60, must-revalidate"
             else:
                 raise ValueError("Unknown public key")

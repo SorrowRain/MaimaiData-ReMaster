@@ -7,6 +7,7 @@ credentials and takes no input from the fresh artwork staging artifact.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from io import BytesIO
 import json
 import logging
@@ -59,16 +60,17 @@ def similar(left: bytes, right: bytes) -> bool:
 
 def compare(payload: dict) -> str:
     refs = payload["resources"]
-    indexes = {k: resources._checked_index(k, refs[k], checks.fetch_object(refs[k]))
+    read = partial(checks.fetch_object, base=payload["objectBase"])
+    indexes = {k: resources._checked_index(k, refs[k], read(refs[k]))
                for k in ("jacket", "overseas")}
     resources.check_binding(refs, indexes)
-    data = {key: json.loads(checks.fetch_object(payload["datasets"][key])) for key in ("songs", "zetaraku")}
+    data = {key: json.loads(read(payload["datasets"][key])) for key in ("songs", "zetaraku")}
     prior = cover_reuse.cached(indexes)
     pairs = [(k, j) for k, j in cover_reuse.candidates(data).items()
              if prior.shared.get(k) != j and prior.distinct.get(k) != j]
     # A typical recheck involves only a few dozen previously rejected pairs.
     # Bound request count for initial adoption and larger releases.
-    packs = ({k: checks.fetch_object(index["pack"]) for k, index in indexes.items()}
+    packs = ({k: read(index["pack"]) for k, index in indexes.items()}
              if len(pairs) > 32 else {})
 
     def preview(kind, key):
@@ -76,7 +78,7 @@ def compare(payload: dict) -> str:
         row = index["items"][key]
         ref = row["thumb"]
         if not packs:
-            return checks.fetch_object(ref)
+            return read(ref)
         start = row["offset"]
         return check(packs[kind][start:start + ref["bytes"]], ref)
 
