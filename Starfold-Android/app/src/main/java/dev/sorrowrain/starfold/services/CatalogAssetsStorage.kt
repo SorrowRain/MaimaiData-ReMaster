@@ -35,6 +35,22 @@ internal data class CatalogAssetPin(
         (previous == null || base == null && previous.isValid && previous.ext == "json" && previous != index)
 }
 
+/** Signed references for single-image routing, never evidence that either ZIP is installed. */
+@Serializable
+internal data class CatalogCoverBinding(
+    val jacket: CatalogObject, val overseas: CatalogObject, val expiresAt: Long?, val version: Long? = null
+) {
+    fun sameIndexes(other: CatalogCoverBinding?) = jacket == other?.jacket && overseas == other?.overseas
+
+    companion object {
+        fun from(release: CatalogRelease): CatalogCoverBinding? {
+            val jacket = release.resources["jacket"] ?: return null
+            val overseas = release.resources["overseas"] ?: return null
+            return CatalogCoverBinding(jacket, overseas, release.expiresAt, release.configVersion)
+        }
+    }
+}
+
 @Serializable
 internal data class CatalogAssetState(
     val installed: Map<String, CatalogAssetPin> = emptyMap(),
@@ -44,7 +60,8 @@ internal data class CatalogAssetState(
     val counts: Map<String, Int> = emptyMap(),
     val damagedPacks: Set<String> = emptySet(),
     // A first download can fail after validating the binding, before a ZIP is installed.
-    val supplementTarget: CatalogObject? = null
+    val supplementTarget: CatalogObject? = null,
+    val singleBinding: CatalogCoverBinding? = null
 ) {
     val version: Long
         get() = maxOf(installed.values.maxOfOrNull { it.version } ?: 0, singles.values.maxOfOrNull { it.version } ?: 0)
@@ -57,16 +74,22 @@ internal data class CatalogAssetState(
         return target
     }
 
-    // Substitution is only authorized by the installed pair, never a newer
-    // partial index, an old mapping, or an expired release.
-    fun sharedJacket(release: CatalogRelease?): CatalogAssetPin? {
+    fun coverBinding(): CatalogCoverBinding? {
+        if (singleBinding?.version != null &&
+            singleBinding.version >= maxOf(current("jacket")?.version ?: 0L, current("overseas")?.version ?: 0L))
+            return singleBinding
+        if ("overseas" in singles || ("jacket" in singles && singleBinding != null)) return singleBinding
+        val jacket = installed["jacket"] ?: return null
+        pendingSupplement(null)?.let { return CatalogCoverBinding(jacket.index, it, singleBinding?.expiresAt) }
+        val overseas = installed["overseas"]?.takeIf { it.version == jacket.version } ?: return null
+        return CatalogCoverBinding(jacket.index, overseas.index, overseas.bindingExpiresAt)
+    }
+
+    // The installed pair must be intact. Newer indexes are checked per image by the reader.
+    fun sharedJacket(): CatalogAssetPin? {
         val overseas = installed["overseas"] ?: return null
         val jacket = installed["jacket"] ?: return null
-        val now = System.currentTimeMillis()
-        if (!overseas.supplement || jacket.version != overseas.version || jacket.supplement || jacket.baseSupplement ||
-            "overseas" in singles || "jacket" in singles || (overseas.bindingExpiresAt ?: Long.MAX_VALUE) <= now) return null
-        if (release != null && (release.resources["overseas"] != overseas.index ||
-            release.resources["jacket"] != jacket.index || (release.expiresAt ?: Long.MAX_VALUE) <= now)) return null
+        if (!overseas.supplement || jacket.version != overseas.version || jacket.supplement || jacket.baseSupplement) return null
         return jacket
     }
 
@@ -86,9 +109,15 @@ internal class CatalogAssetIndex private constructor(
             jacket.kind == "jacket" && jacketSha256 == ref.sha256 && shared.values.all { it in jacket.items }
     }
 
-    data class Item(val original: CatalogObject, val thumb: CatalogObject, val offset: Int)
+    data class Item(val original: CatalogObject, val thumb: CatalogObject, val offset: Int) {
+        fun sameArt(other: Item?) = other != null && thumb == other.thumb && original == other.original
+    }
 
     val offsets = items.values.associate { it.thumb.sha256 to it.offset }
+
+    fun shares(filename: String, jacketId: String, binding: CatalogCoverBinding) =
+        supplement != null && supplement.jacketSha256 == binding.jacket.sha256 &&
+            supplement.shared[filename] == jacketId
 
     companion object {
         private fun JsonObject.integer(name: String): Int {

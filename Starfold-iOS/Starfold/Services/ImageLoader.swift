@@ -37,22 +37,32 @@ struct CatalogImageSource: Hashable, Sendable {
         return "catalog:\(revision):\(original ? "original" : "thumb"):\(kind):\(digest):\(id)"
     }
 
-    /// An export deadline cancels the waiter, even when the underlying transfer
-    /// is shared with an on-screen image and must continue for that other caller.
-    func data(original: Bool, deadlineBound: Bool) async -> Data? {
-        guard deadlineBound else {
-            return await CatalogAssets.shared.image(kind: kind, id: id, original: original)
-        }
-        let (stream, continuation) = AsyncStream<Data>.makeStream()
+    /// The index lookup and image can each share a transfer with a visible row.
+    /// An export deadline must cancel the waiter without cancelling that transfer.
+    private static func waitForImage<Value: Sendable>(
+        deadlineBound: Bool, read: @escaping @Sendable () async -> Value?
+    ) async -> Value? {
+        guard deadlineBound else { return await read() }
+        let (stream, continuation) = AsyncStream<Value>.makeStream()
         let reader = Task {
             defer { continuation.finish() }
-            guard !Task.isCancelled,
-                  let bytes = await CatalogAssets.shared.image(kind: kind, id: id, original: original) else { return }
-            continuation.yield(bytes)
+            guard !Task.isCancelled, let value = await read() else { return }
+            continuation.yield(value)
         }
         defer { reader.cancel() }
         var iterator = stream.makeAsyncIterator()
         return await iterator.next()
+    }
+
+    static func requestedArtwork(for song: SongData, deadlineBound: Bool) async -> SongData? {
+        guard song.domesticJacketId != nil, song.coverFileName != nil else { return song }
+        return await waitForImage(deadlineBound: deadlineBound) { await artwork(for: song) }
+    }
+
+    func data(original: Bool, deadlineBound: Bool, mappedFrom: String? = nil) async -> Data? {
+        await Self.waitForImage(deadlineBound: deadlineBound) {
+            await CatalogAssets.shared.image(kind: kind, id: id, original: original, mappedFrom: mappedFrom)
+        }
     }
 
     /// Prefer the chosen artwork's thumbnail over another region's original when offline.
@@ -199,7 +209,7 @@ final class CoverImageCache: @unchecked Sendable {
         song: SongData, coalescing: Bool = true, maxPixelSize: Int? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
     ) async -> UIImage? {
-        let selected = await CatalogImageSource.artwork(for: song)
+        guard let selected = await CatalogImageSource.requestedArtwork(for: song, deadlineBound: !coalescing) else { return nil }
         return await loadImage(
             sources: CatalogImageSource.covers(for: selected), original: maxPixelSize == nil,
             coalescing: coalescing, maxPixelSize: maxPixelSize, preview: preview,
@@ -209,8 +219,9 @@ final class CoverImageCache: @unchecked Sendable {
 
     /// The last slice of an export budget may still recover a local thumbnail. Never retry legacy hosts here.
     func catalogThumbnail(for song: SongData) async -> UIImage? {
-        await loadImage(
-            sources: CatalogImageSource.covers(for: await CatalogImageSource.artwork(for: song)), original: false,
+        guard let selected = await CatalogImageSource.requestedArtwork(for: song, deadlineBound: true) else { return nil }
+        return await loadImage(
+            sources: CatalogImageSource.covers(for: selected), original: false,
             coalescing: false, legacyURLs: { [] }
         )
     }
@@ -256,8 +267,9 @@ final class CoverImageCache: @unchecked Sendable {
         return await CatalogImageSource.resolve(
             sources, original: original, preview: preview,
             fetch: { source, full in
+                let mappedFrom = source.kind == "jacket" ? sources.first(where: { $0.kind == "overseas" })?.id : nil
                 guard legacy.generation == generation,
-                      let data = await source.data(original: full, deadlineBound: !coalescing),
+                      let data = await source.data(original: full, deadlineBound: !coalescing, mappedFrom: mappedFrom),
                       !Task.isCancelled else { return nil }
                 let key = source.memoryKey(revision: revision, original: full, data: data) as NSString
                 if let cached = memory.object(forKey: key) { return cached }

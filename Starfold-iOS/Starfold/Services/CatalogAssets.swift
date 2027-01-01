@@ -47,7 +47,7 @@ actor CatalogAssets {
     static let shared = CatalogAssets()
 
     typealias Release = @Sendable (Bool) async throws -> CatalogRelease
-    typealias Fetch = @Sendable (CatalogObject, Bool) async throws -> Data
+    typealias Fetch = @Sendable (CatalogObject, Bool, Date) async throws -> Data
     typealias ThumbnailWriter = @Sendable (CatalogAssetFiles, CatalogObject, Data) async throws -> Void
 
     private enum Job: Equatable {
@@ -58,6 +58,7 @@ actor CatalogAssets {
     private let files: CatalogAssetFiles
     private let originalLimit: Int64
     private let release: Release
+    private let now: @Sendable () -> Date
     private let fetch: Fetch
     private let writeThumbnail: ThumbnailWriter
     private let onRangeFailure: @Sendable () async -> Void
@@ -66,7 +67,7 @@ actor CatalogAssets {
     private var indexes = [CatalogObject: CatalogAssetIndex]()
     private var reading = [CatalogObject: Task<CatalogAssetIndex?, Never>]()
     private var loading = [CatalogObject: Task<CatalogAssetIndex, Error>]()
-    private var writing = [URL: [UUID: AsyncStream<Void>.Continuation]]()
+    private var writing = [URL: [UUID: AsyncStream<Data>.Continuation]]()
     private var running: (job: Job, task: Task<Void, Error>)?
     private var failures = [String: Date]()
     private var originalEpoch = 0
@@ -76,13 +77,14 @@ actor CatalogAssets {
     private var verifiedForCleanup = [String: CatalogAssetPin]()
 
     init(root: URL? = nil, originalLimit: Int64 = 192 * 1_048_576,
+         now: @escaping @Sendable () -> Date = { Date() },
          observeVerification: @escaping @Sendable () -> Void = {},
          onRangeFailure: @escaping @Sendable () async -> Void = {},
          writeThumbnail: @escaping ThumbnailWriter = { files, ref, bytes in
              try files.write(bytes, to: files.url(ref))
          },
          release: @escaping Release = { try await CatalogCDN.shared.release(force: $0) },
-         fetch: @escaping Fetch = { try await CatalogCDN.shared.data(for: $0, cache: $1) }) {
+         fetch: @escaping Fetch = { try await CatalogCDN.shared.data(for: $0, cache: $1, expires: $2) }) {
         files = CatalogAssetFiles(
             directory: (root ?? URL.applicationSupportDirectory).appending(path: "CatalogAssets-v1"),
             originals: (root ?? URL.cachesDirectory).appending(path: "CatalogOriginals-v1"),
@@ -92,6 +94,7 @@ actor CatalogAssets {
         self.writeThumbnail = writeThumbnail
         self.onRangeFailure = onRangeFailure
         self.release = release
+        self.now = now
         self.fetch = fetch
     }
 
@@ -100,21 +103,77 @@ actor CatalogAssets {
     // A manual metadata refresh can advance the manifest without opting in to any packs.
     func observe(_ release: CatalogRelease) async {
         guard release.configVersion > (latest?.configVersion ?? 0),
-              release.configVersion >= state.version,
-              (release.expiresAt ?? .distantFuture) > Date() else { return }
+              release.configVersion >= max(state.version, state.singleBinding?.version ?? 0),
+              (release.expiresAt ?? .distantFuture) > now() else { return }
         latest = release
     }
 
-    // A matching song ID alone does not establish that both regions use the
-    // same art. Consult only local indexes so planning a row never starts I/O
-    // on the network. Older complete indexes retain their original order.
+    // A signed index can identify local bytes indefinitely. Only a live release
+    // authorizes network access. Never let an unverified replacement hide a cached row.
+    private func localBinding(_ snapshot: CatalogAssetState) -> CatalogCoverBinding? {
+        if let latest, let route = CatalogCoverBinding(latest), indexes[route.overseas]?.kind == "overseas" {
+            return route
+        }
+        return snapshot.coverBinding()
+    }
+
+    private var refreshingRoute = false
+
+    private func refreshRoute() {
+        guard !refreshingRoute else { return }
+        refreshingRoute = true
+        Task(priority: .utility) {
+            defer { refreshingRoute = false }
+            do {
+                _ = try await resolveRoute()
+                await CatalogAssetChanges.shared.queueReplacement("overseas")
+            } catch { /* Keep the verified local choice. */ }
+        }
+    }
+
+    private func resolveRoute() async throws -> CatalogCoverBinding {
+        let value: CatalogRelease
+        if let latest, (latest.expiresAt ?? .distantFuture) > now() { value = latest }
+        else { value = try await manifest(force: false) }
+        guard let binding = CatalogCoverBinding(value) else { throw URLError(.resourceUnavailable) }
+        _ = try await resolve(binding.overseas, kind: "overseas", release: value)
+        return binding
+    }
+
     func needsOverseasCover(_ filename: String, jacketID: String) async -> Bool {
+        guard !Task.isCancelled else { return true }
         let snapshot = state
-        guard let pin = snapshot.current("overseas"),
-              let index = await localIndex(pin.index, kind: "overseas"),
-              index.items[filename] != nil, let extra = index.supplement else { return false }
-        return extra.shared[filename] != jacketID ||
-            extra.jacketSha256 != snapshot.current("jacket")?.index.sha256
+        if let binding = localBinding(snapshot),
+           let index = await localIndex(binding.overseas, kind: "overseas"),
+           binding.sameIndexes(as: localBinding(state)) {
+            if let latest, let desired = latest.resources["overseas"], desired != binding.overseas { refreshRoute() }
+            if let latest, latest.resources["overseas"] == binding.overseas, snapshot.singleBinding != binding {
+                try? rememberRoute(binding.overseas, kind: "overseas", release: latest)
+            }
+            guard index.shares(filename, with: jacketID, in: binding) else { return true }
+            if snapshot.installed["overseas"]?.supplement == true,
+               snapshot.current("jacket")?.index != binding.jacket || snapshot.current("overseas")?.index != binding.overseas {
+                let item = await installedSharedItem(filename, snapshot: snapshot, binding: binding)
+                return item == nil || !binding.sameIndexes(as: localBinding(state))
+            }
+            return false
+        }
+        // Old single pins predate pair metadata. They prove only the foreign filename.
+        for ref in snapshot.candidates("overseas") {
+            guard let item = await localIndex(ref, kind: "overseas")?.items[filename] else { continue }
+            let pin = snapshot.installed["overseas"]
+            let base = pin?.physical(await localIndex(pin?.base, kind: "overseas"))
+            if files.present(item.thumb, damaged: []) || base?.offsets[item.thumb.sha256] != nil ||
+                FileManager.default.fileExists(atPath: files.url(item.original, original: true).path) {
+                refreshRoute()
+                return true
+            }
+        }
+        do {
+            let binding = try await resolveRoute()
+            guard binding.sameIndexes(as: localBinding(state)), let index = indexes[binding.overseas] else { return true }
+            return !index.shares(filename, with: jacketID, in: binding)
+        } catch { return true }
     }
 
     // Only complete installations have pins here. Loose images never opt a user in.
@@ -173,29 +232,36 @@ actor CatalogAssets {
     }
 
     private func checkCurrent(_ value: CatalogRelease) throws {
-        guard value.configVersion >= max(state.version, latest?.configVersion ?? 0),
-              (value.expiresAt ?? .distantFuture) > Date() else { throw URLError(.resourceUnavailable) }
+        guard value.configVersion >= max(state.version, latest?.configVersion ?? 0, state.singleBinding?.version ?? 0),
+              latest?.configVersion != value.configVersion || latest?.resources == value.resources,
+              (value.expiresAt ?? .distantFuture) > now() else { throw URLError(.resourceUnavailable) }
     }
 
     // The CDN stops sharing as soon as the response arrives. Serialize through
     // the atomic write, then let the next caller recheck the content-addressed file.
-    private func beginWrite(_ file: URL) async throws {
+    @discardableResult
+    private func beginWrite(_ file: URL, acceptUncached: Bool = false) async throws -> Data? {
         while writing[file] != nil {
             let id = UUID()
-            let (stream, waiter) = AsyncStream<Void>.makeStream()
+            let (stream, waiter) = AsyncStream<Data>.makeStream()
             writing[file]?[id] = waiter
             var iterator = stream.makeAsyncIterator()
-            _ = await iterator.next() // Cancellation only releases this waiter.
+            let uncached = await iterator.next() // Cancellation only releases this waiter.
             writing[file]?[id] = nil
             try Task.checkCancellation()
+            if acceptUncached, let uncached { return uncached }
         }
         try Task.checkCancellation()
         writing[file] = [:]
+        return nil
     }
 
-    private func endWrite(_ file: URL) {
+    private func endWrite(_ file: URL, uncached: Data? = nil) {
         guard let waiters = writing.removeValue(forKey: file) else { return }
-        for waiter in waiters.values { waiter.finish() }
+        for waiter in waiters.values {
+            if let uncached { waiter.yield(uncached) }
+            waiter.finish()
+        }
     }
 
     private func refresh(_ job: Job) async throws {
@@ -243,7 +309,7 @@ actor CatalogAssets {
             }
         }
         if job == .repair {
-            do { try await verifyLegacyPacks() }
+            do { try await verifyLegacyPacks(in: value) }
             catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
                 failure = failure ?? error
@@ -277,10 +343,13 @@ actor CatalogAssets {
 
     // Only explicit repair can restore a missing installed index. Never advance
     // collectible pins to the current release or redownload a collectible ZIP.
-    private func verifyLegacyPacks() async throws {
+    private func verifyLegacyPacks(in release: CatalogRelease? = nil) async throws {
+        var authority = release
         func pinnedIndex(_ ref: CatalogObject, kind: String) async throws -> CatalogAssetIndex {
             if let index = await localIndex(ref, kind: kind, recheck: true) { return index }
-            let index = try await resolve(ref, kind: kind, recheck: true)
+            if authority == nil { authority = try await manifest(force: true) }
+            guard let authority else { throw URLError(.resourceUnavailable) }
+            let index = try await resolve(ref, kind: kind, release: authority, recheck: true)
             needsCleanup = true
             await CatalogAssetChanges.shared.advance([kind])
             return index
@@ -334,7 +403,7 @@ actor CatalogAssets {
                     } else {
                         // A missing collectible index may only be fetched on demand.
                         guard Self.coverKinds.contains(kind) else { throw URLError(.resourceUnavailable) }
-                        partial.append(try await resolve(ref, kind: kind, recheck: true))
+                        partial.append(try await resolve(ref, kind: kind, release: release, recheck: true))
                         repairedKinds.insert(kind)
                     }
                 } catch { failure = failure ?? error }
@@ -369,7 +438,7 @@ actor CatalogAssets {
                 guard stillDamaged else { continue }
                 if original && ref.bytes > originalLimit { throw URLError(.dataLengthExceedsMaximum) }
                 try checkCurrent(release)
-                let data = try await download(ref, automatic: false)
+                let data = try await download(ref, release: release, automatic: false)
                 try checkCurrent(release)
                 if try await cacheSingle(data, ref: ref, original: original, epoch: epoch, repairing: true) {
                     repairedImages.insert(ref)
@@ -398,12 +467,16 @@ actor CatalogAssets {
 
     private func install(_ kind: String, ref: CatalogObject, release: CatalogRelease, auto: Bool,
                          jacketReady: Bool, standaloneVersion: Int64?) async throws -> Installation? {
+        try checkIndex(ref, kind: kind, release: release)
         let installed = state.installed[kind]
         let oldRef = installed?.base
         let local = await localIndex(ref, kind: kind, recheck: true)
         let full: CatalogAssetIndex
-        if let local { full = local }
-        else { full = try await resolve(ref, kind: kind, recheck: !auto) }
+        if let local {
+            full = local
+            try rememberRoute(ref, kind: kind, release: release)
+        }
+        else { full = try await resolve(ref, kind: kind, release: release, recheck: !auto) }
         // Only the physical ZIP uses subset offsets. Keep the full signed index
         // for individual requests, including shared artwork and originals.
         var subset: CatalogAssetIndex?
@@ -418,6 +491,7 @@ actor CatalogAssets {
                     try checkCurrent(release)
                     var next = state
                     next.supplementTarget = ref
+                    next.singleBinding = CatalogCoverBinding(release)
                     next.counts[kind] = extra.subset.items.count
                     if next != state {
                         try files.save(next)
@@ -460,8 +534,8 @@ actor CatalogAssets {
             repaired = repaired || !missing.isEmpty
             var patched = true
             for thumb in missing {
-                if try await fillPatch(thumb, automatic: auto) { continue }
-                try await downloadPack(index, automatic: false)
+                if try await fillPatch(thumb, release: release, automatic: auto) { continue }
+                try await downloadPack(index, release: release, automatic: false)
                 patched = false
                 break
             }
@@ -472,20 +546,20 @@ actor CatalogAssets {
             }
         case .downloadPack(let damaged):
             if damaged, let old { markDamaged(old.pack) }
-            try await downloadPack(index, automatic: auto)
+            try await downloadPack(index, release: release, automatic: auto)
             repaired = true
         }
         if useSubset { pin.bindingExpiresAt = release.expiresAt }
         return Installation(pin: pin, pack: pack, kind: kind, repaired: repaired, count: index.items.count)
     }
 
-    private func fillPatch(_ thumb: CatalogObject, automatic: Bool) async throws -> Bool {
+    private func fillPatch(_ thumb: CatalogObject, release: CatalogRelease, automatic: Bool) async throws -> Bool {
         let file = files.url(thumb)
         try await beginWrite(file)
         defer { endWrite(file) }
         if await read(thumb, original: false, base: nil) != nil { return true }
         let bytes: Data
-        do { bytes = try await download(thumb, automatic: automatic) }
+        do { bytes = try await download(thumb, release: release, automatic: automatic) }
         catch {
             guard !automatic, !(error is CancellationError) else { throw error }
             return false
@@ -493,15 +567,17 @@ actor CatalogAssets {
         return try await cacheSingle(bytes, ref: thumb, original: false, epoch: originalEpoch)
     }
 
-    private func downloadPack(_ index: CatalogAssetIndex, automatic: Bool) async throws {
-        let data = try await download(index.pack, automatic: automatic)
+    private func downloadPack(_ index: CatalogAssetIndex, release: CatalogRelease, automatic: Bool) async throws {
+        let data = try await download(index.pack, release: release, automatic: automatic)
         do {
             try await Task.detached(priority: .utility) { [files] in
                 files.observeVerification()
                 try index.verify(data)
+                try await self.checkCurrent(release)
                 try files.write(data, to: files.url(index.pack))
             }.value
         } catch {
+            try checkCurrent(release)
             recordFailure(index.pack)
             throw error
         }
@@ -528,6 +604,10 @@ actor CatalogAssets {
                 current?.baseSupplement != pin.baseSupplement || current?.supplement != pin.supplement ||
                 current?.bindingExpiresAt != pin.bindingExpiresAt ||
                 state.damagedPacks.contains(entry.pack.sha256) { changed.insert(kind) }
+        }
+        if packs.contains(where: { $0.kind == "overseas" && $0.pin.index == release.resources["overseas"] }),
+           next.supplementTarget == nil && next.singles["overseas"] == nil && next.singles["jacket"] == nil {
+            next.singleBinding = nil
         }
         if next != state {
             try files.save(next)
@@ -578,7 +658,51 @@ actor CatalogAssets {
     }
 
     /// Share the short JSON request with row loads, never the long-running pack transfer.
-    private func resolve(_ ref: CatalogObject, kind: String, recheck: Bool = false) async throws -> CatalogAssetIndex {
+    private func resolve(_ ref: CatalogObject, kind: String, release: CatalogRelease,
+                         recheck: Bool = false) async throws -> CatalogAssetIndex {
+        try checkIndex(ref, kind: kind, release: release)
+        let index = try await resolveIndex(ref, kind: kind, release: release, recheck: recheck)
+        try rememberRoute(ref, kind: kind, release: release)
+        // An overseas single can advance the route without a pack update. Cache the
+        // matching jacket index so a cold reader can compare both sides of the old pair.
+        if kind == "overseas", ref == release.resources[kind], let installed = state.sharedJacket(),
+           let jacket = release.resources["jacket"], jacket != installed.index,
+           index.supplement?.jacketSha256 == jacket.sha256, indexes[jacket] == nil {
+            try Task.checkCancellation()
+            do {
+                _ = try await resolveIndex(jacket, kind: "jacket", release: release, recheck: false)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                // The requested foreign image is still independently verifiable.
+            }
+            try Task.checkCancellation()
+            try checkIndex(ref, kind: kind, release: release)
+        }
+        return index
+    }
+
+    private func checkIndex(_ ref: CatalogObject, kind: String, release: CatalogRelease) throws {
+        try checkCurrent(release)
+        guard let current = release.resources[kind],
+              ref == current || state.candidates(kind).contains(ref) || state.installed[kind]?.base == ref
+        else { throw URLError(.resourceUnavailable) }
+    }
+
+    // A verified routing decision survives a failed image transfer without advancing any pack or single pin.
+    private func rememberRoute(_ ref: CatalogObject, kind: String, release: CatalogRelease) throws {
+        try checkIndex(ref, kind: kind, release: release)
+        guard kind == "overseas", let binding = CatalogCoverBinding(release), binding.overseas == ref,
+              state.singleBinding != binding else { return }
+        if state.singleBinding == nil, state.installed["overseas"]?.version == release.configVersion,
+           state.installed["jacket"]?.index == binding.jacket, state.installed["overseas"]?.index == ref { return }
+        var next = state
+        next.singleBinding = binding
+        try files.save(next)
+        state = next
+    }
+
+    private func resolveIndex(_ ref: CatalogObject, kind: String, release: CatalogRelease,
+                              recheck: Bool) async throws -> CatalogAssetIndex {
         guard ref.isValid, ref.ext == "json" else { throw URLError(.badServerResponse) }
         if !recheck, let index = indexes[ref], index.kind == kind { return index }
         if let task = loading[ref] {
@@ -590,7 +714,9 @@ actor CatalogAssets {
         try checkCooldown(ref, automatic: !recheck)
         let task = Task.detached(priority: .utility) { [files, fetch] in
             if let local = files.localIndex(ref, kind: kind) { return local }
-            let data = try await fetch(ref, true)
+            try await self.checkIndex(ref, kind: kind, release: release)
+            let data = try await fetch(ref, true, release.expiresAt ?? .distantFuture)
+            try await self.checkIndex(ref, kind: kind, release: release)
             let index = try CatalogAssetIndex(data, ref: ref, kind: kind)
             try files.write(data, to: files.url(ref))
             return index
@@ -605,6 +731,7 @@ actor CatalogAssets {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try checkCurrent(release)
             recordFailure(ref)
             throw error
         }
@@ -621,10 +748,12 @@ actor CatalogAssets {
         failures[ref.sha256] = Date()
     }
 
-    private func download(_ ref: CatalogObject, automatic: Bool) async throws -> Data {
+    private func download(_ ref: CatalogObject, release: CatalogRelease, automatic: Bool) async throws -> Data {
         try checkCooldown(ref, automatic: automatic)
         do {
-            let data = try await fetch(ref, false)
+            try checkCurrent(release)
+            let data = try await fetch(ref, false, release.expiresAt ?? .distantFuture)
+            try checkCurrent(release)
             // A pack is checked together with its members on a worker in install().
             if ref.ext != "zip" {
                 let valid = await Task.detached(priority: .utility) { ref.matches(data) }.value
@@ -636,37 +765,57 @@ actor CatalogAssets {
             // Cancelling a subscriber says nothing about the shared transfer.
             throw CancellationError()
         } catch {
+            try checkCurrent(release)
             recordFailure(ref)
             throw error
         }
     }
 
-    func image(kind: String, id: String, original: Bool) async -> Data? {
+    func image(kind: String, id: String, original: Bool, mappedFrom: String? = nil) async -> Data? {
         guard !Task.isCancelled, !kind.isEmpty, !id.isEmpty else { return nil }
-        return await request(kind: kind, id: id, original: original, epoch: originalEpoch, replacing: nil)
+        let binding = mappedFrom == nil ? nil : localBinding(state)
+        if let mappedFrom {
+            guard kind == "jacket", let binding,
+                  await localIndex(binding.overseas, kind: "overseas")?.shares(mappedFrom, with: id, in: binding) == true
+            else { return nil }
+            if (binding.expiresAt ?? .distantFuture) <= now(), !original,
+               let foreign = state.installed["overseas"], foreign.supplement == true {
+                let snapshot = state
+                guard let base = foreign.physical(await localIndex(foreign.base, kind: "overseas")),
+                      binding.sameIndexes(as: localBinding(state)) else { return nil }
+                return await sharedThumbnail(mappedFrom, snapshot: snapshot, overseasBase: base)
+            }
+        }
+        let result = await request(kind: kind, id: id, original: original, epoch: originalEpoch,
+                                   replacing: nil, binding: binding)
+        if let binding, !binding.sameIndexes(as: localBinding(state)) { return nil }
+        return result
     }
 
-    private func request(kind: String, id: String, original: Bool, epoch: Int, replacing: String?) async -> Data? {
+    private func request(kind: String, id: String, original: Bool, epoch: Int, replacing: String?,
+                         binding: CatalogCoverBinding? = nil) async -> Data? {
         if replacing != nil, running != nil || (original && epoch != originalEpoch) { return nil }
         readers += 1
-        let result = await loadImage(kind: kind, id: id, original: original, epoch: epoch, replacing: replacing)
+        let result = await loadImage(kind: kind, id: id, original: original, epoch: epoch,
+                                     replacing: replacing, binding: binding)
         readers -= 1
         if readers == 0, needsCleanup, running == nil { await cleanup() }
         return Task.isCancelled ? nil : result
     }
 
-    private func loadImage(kind: String, id: String, original: Bool, epoch: Int, replacing: String?) async -> Data? {
+    private func loadImage(kind: String, id: String, original: Bool, epoch: Int, replacing: String?,
+                           binding: CatalogCoverBinding?) async -> Data? {
         let snapshot = state
         let installed = snapshot.installed[kind]
         let base = original ? nil : installed?.physical(await localIndex(installed?.base, kind: kind))
         if replacing == nil {
-            // A partial index cannot hide the previous installation or delay a verified hit.
-            for ref in snapshot.candidates(kind) {
+            // A mapped jacket can reuse bytes from an old ZIP only by current content digest.
+            for ref in binding.map({ [$0.jacket] }) ?? snapshot.candidates(kind) {
                 guard let item = await localIndex(ref, kind: kind)?.items[id] else { continue }
                 let displayed = original ? item.original : item.thumb
                 guard let data = await read(displayed, original: original, base: base) else { continue }
-                if !Task.isCancelled, running == nil, let latest, let desired = latest.resources[kind],
-                   desired != ref, (latest.expiresAt ?? .distantFuture) > Date(),
+                if binding == nil, !Task.isCancelled, running == nil, let latest, let desired = latest.resources[kind],
+                   desired != ref, (latest.expiresAt ?? .distantFuture) > now(),
                    indexes[desired] == nil || indexes[desired]?.items[id] != nil {
                     Task(priority: .utility) {
                         _ = await request(kind: kind, id: id, original: original, epoch: epoch, replacing: displayed.sha256)
@@ -677,35 +826,49 @@ actor CatalogAssets {
             if kind == "overseas", !original, let base,
                let data = await sharedThumbnail(id, snapshot: snapshot, overseasBase: base) { return data }
         }
+        if let binding, (binding.expiresAt ?? .distantFuture) <= now() { return nil }
         do {
             try Task.checkCancellation()
             let value: CatalogRelease
-            if let latest, (latest.expiresAt ?? .distantFuture) > Date() { value = latest }
+            if let latest, (latest.expiresAt ?? .distantFuture) > now() { value = latest }
             else { value = try await manifest(force: false) }
+            if let binding, binding.overseas != value.resources["overseas"] || binding.jacket != value.resources["jacket"] {
+                return nil
+            }
             guard let ref = value.resources[kind] else { return nil }
-            let index = try await resolve(ref, kind: kind)
+            let index = try await resolve(ref, kind: kind, release: value)
             guard let item = index.items[id] else { return nil }
             let object = original ? item.original : item.thumb
             let file = files.url(object, original: original)
-            try await beginWrite(file)
-            defer { endWrite(file) }
+            if let bytes = try await beginWrite(file, acceptUncached: true) {
+                try checkCurrent(value)
+                return bytes
+            }
+            var uncached: Data?
+            defer { endWrite(file, uncached: uncached) }
+            try checkCurrent(value)
             let data: Data
             if let local = await read(object, original: original, base: base) {
                 data = local
             } else {
                 try Task.checkCancellation()
-                data = try await download(object, automatic: true)
+                data = try await download(object, release: value, automatic: true)
                 try Task.checkCancellation()
-                guard latest?.resources[kind] == ref else { return nil }
-                guard (value.expiresAt ?? .distantFuture) > Date() else { return nil }
+                try checkCurrent(value)
                 do {
-                    guard try await cacheSingle(data, ref: object, original: original, epoch: epoch) else { return data }
+                    guard try await cacheSingle(data, ref: object, original: original, epoch: epoch) else {
+                        uncached = data
+                        return data
+                    }
                 } catch {
-                    return data // Display the verified response without rotating the offline pins.
+                    try Task.checkCancellation()
+                    try checkCurrent(value)
+                    uncached = data
+                    return data // Share the verified response without rotating the offline pins.
                 }
             }
             // A slow transfer cannot publish an old index after the complete pack changed.
-            guard latest?.resources[kind] == ref else { return nil }
+            try checkCurrent(value)
             if original, epoch != originalEpoch { return data }
             try? await publishSingle(kind, release: value, ref: ref,
                                      replaced: replacing != nil && replacing != object.sha256)
@@ -715,20 +878,36 @@ actor CatalogAssets {
         }
     }
 
+    // A single from another release only permits the old pair for unchanged
+    // artwork on both sides of this mapping. ZIP offsets may have moved.
+    private func installedSharedItem(_ id: String, snapshot: CatalogAssetState,
+                                     binding: CatalogCoverBinding) async -> CatalogAssetIndex.Item? {
+        guard !Task.isCancelled, let jacket = snapshot.sharedJacket(),
+              let foreign = snapshot.installed["overseas"],
+              let installed = await localIndex(foreign.index, kind: "overseas"),
+              let extra = installed.supplement,
+              extra.jacketSha256 == jacket.index.sha256, let mapped = extra.shared[id],
+              let current = await localIndex(binding.overseas, kind: "overseas"),
+              current.shares(id, with: mapped, in: binding),
+              current.items[id]?.sameArt(as: installed.items[id]) == true,
+              let item = await localIndex(jacket.index, kind: "jacket")?.items[mapped],
+              let domestic = await localIndex(binding.jacket, kind: "jacket"),
+              item.sameArt(as: domestic.items[mapped]) else { return nil }
+        return item
+    }
+
     // A stale song catalog may still ask for the overseas-only source. Resolve
     // the pinned domestic thumbnail locally, without publishing it as overseas.
     private func sharedThumbnail(_ id: String, snapshot: CatalogAssetState,
                                  overseasBase: CatalogAssetIndex) async -> Data? {
-        guard !Task.isCancelled, let jacket = snapshot.sharedJacket(in: latest),
-              let foreign = snapshot.installed["overseas"],
-              let extra = await localIndex(foreign.index, kind: "overseas")?.supplement,
-              extra.jacketSha256 == jacket.index.sha256, let mapped = extra.shared[id],
-              let thumb = await localIndex(jacket.index, kind: "jacket")?.items[mapped]?.thumb,
+        guard let jacket = snapshot.sharedJacket(), let binding = localBinding(snapshot),
+              let item = await installedSharedItem(id, snapshot: snapshot, binding: binding),
               let base = await localIndex(jacket.base, kind: "jacket"),
               files.present(overseasBase.pack, damaged: snapshot.damagedPacks),
               files.present(base.pack, damaged: snapshot.damagedPacks),
-              let data = await read(thumb, original: false, base: base),
-              state == snapshot, state.sharedJacket(in: latest) == jacket else { return nil }
+              let data = await read(item.thumb, original: false, base: base),
+              state == snapshot, state.sharedJacket() == jacket,
+              binding.sameIndexes(as: localBinding(state)) else { return nil }
         return data
     }
 
@@ -818,6 +997,7 @@ actor CatalogAssets {
         let snapshot = state
         var live = Set((latest?.resources ?? [:]).values)
         if let target = snapshot.supplementTarget { live.insert(target) }
+        if let binding = snapshot.singleBinding { live.formUnion([binding.jacket, binding.overseas]) }
         live.formUnion(loading.keys)
         for (kind, pin) in Array(snapshot.installed) + Array(snapshot.singles) {
             for ref in [pin.index, pin.previous, pin.base].compactMap({ $0 }) {

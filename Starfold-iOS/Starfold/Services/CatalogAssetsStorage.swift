@@ -24,6 +24,34 @@ struct CatalogAssetPin: Codable, Sendable, Equatable {
     }
 }
 
+/// Remember the two signed references together, even if only one single was cached.
+/// This is a lookup hint, never evidence that either ZIP is installed.
+struct CatalogCoverBinding: Codable, Sendable, Equatable {
+    let jacket: CatalogObject
+    let overseas: CatalogObject
+    let expiresAt: Date?
+    let version: Int64?
+
+    init?(_ release: CatalogRelease) {
+        guard let domestic = release.resources["jacket"], let foreign = release.resources["overseas"] else { return nil }
+        jacket = domestic
+        overseas = foreign
+        expiresAt = release.expiresAt
+        version = release.configVersion
+    }
+
+    func sameIndexes(as other: CatalogCoverBinding?) -> Bool {
+        jacket == other?.jacket && overseas == other?.overseas
+    }
+
+    init(jacket: CatalogObject, overseas: CatalogObject, expiresAt: Date?) {
+        self.jacket = jacket
+        self.overseas = overseas
+        self.expiresAt = expiresAt
+        version = nil
+    }
+}
+
 struct CatalogAssetState: Codable, Sendable, Equatable {
     var installed: [String: CatalogAssetPin] = [:]
     // A single must work offline even if the first pack is still downloading or failed.
@@ -34,6 +62,7 @@ struct CatalogAssetState: Codable, Sendable, Equatable {
     var damagedPacks: Set<String> = []
     // A first download can fail after validating the binding, before a ZIP is installed.
     var supplementTarget: CatalogObject?
+    var singleBinding: CatalogCoverBinding?
 
     var version: Int64 {
         max(installed.values.reduce(0) { max($0, $1.version) }, singles.values.reduce(0) { max($0, $1.version) })
@@ -46,18 +75,23 @@ struct CatalogAssetState: Codable, Sendable, Equatable {
         return target
     }
 
-    // Substitution is only authorized by the installed pair, never a newer
-    // partial index, an old mapping, or an expired release.
-    func sharedJacket(in release: CatalogRelease?) -> CatalogAssetPin? {
+    func coverBinding() -> CatalogCoverBinding? {
+        if let singleBinding, let version = singleBinding.version,
+           version >= max(current("jacket")?.version ?? 0, current("overseas")?.version ?? 0) { return singleBinding }
+        if singles["overseas"] != nil || (singles["jacket"] != nil && singleBinding != nil) { return singleBinding }
+        guard let jacket = installed["jacket"] else { return nil }
+        if let target = pendingSupplement(in: nil) {
+            return CatalogCoverBinding(jacket: jacket.index, overseas: target, expiresAt: singleBinding?.expiresAt)
+        }
+        guard let overseas = installed["overseas"], overseas.version == jacket.version else { return nil }
+        return CatalogCoverBinding(jacket: jacket.index, overseas: overseas.index, expiresAt: overseas.bindingExpiresAt)
+    }
+
+    // The installed pair must be intact. Newer indexes are checked per image by the reader.
+    func sharedJacket() -> CatalogAssetPin? {
         guard let overseas = installed["overseas"], overseas.supplement == true,
               let jacket = installed["jacket"], jacket.version == overseas.version,
-              jacket.supplement != true, jacket.baseSupplement != true,
-              singles["overseas"] == nil, singles["jacket"] == nil,
-              (overseas.bindingExpiresAt ?? .distantFuture) > Date() else { return nil }
-        if let release {
-            guard release.resources["overseas"] == overseas.index, release.resources["jacket"] == jacket.index,
-                  (release.expiresAt ?? .distantFuture) > Date() else { return nil }
-        }
+              jacket.supplement != true, jacket.baseSupplement != true else { return nil }
         return jacket
     }
 
@@ -74,6 +108,8 @@ struct CatalogAssetIndex: Sendable {
         let original: CatalogObject
         let thumb: CatalogObject
         let offset: Int
+
+        func sameArt(as other: Item?) -> Bool { thumb == other?.thumb && original == other?.original }
     }
 
     private struct Document: Decodable {
@@ -128,6 +164,10 @@ struct CatalogAssetIndex: Sendable {
     let pack: CatalogObject
     let items: [String: Item]
     let offsets: [String: Int]
+
+    func shares(_ filename: String, with jacketID: String, in binding: CatalogCoverBinding) -> Bool {
+        supplement?.jacketSha256 == binding.jacket.sha256 && supplement?.shared[filename] == jacketID
+    }
 
     private init(pack: CatalogObject, items: [String: Item]) {
         kind = "overseas"

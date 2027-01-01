@@ -17,6 +17,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -138,6 +139,7 @@ class CatalogAssetsTests {
         val resume = CompletableDeferred<Unit>()
         var hold: CatalogObject? = null
         var holdWrite = false
+        var failWrite = false
         var holdRangeFailure = false
         var holdFirst = emptySet<CatalogObject>()
 
@@ -157,6 +159,7 @@ class CatalogAssetsTests {
             files, limit,
             writeThumbnail = { file, bytes ->
                 if (holdWrite && started.complete(Unit)) resume.await()
+                if (failWrite) throw IOException("Disk full")
                 writeBytesAtomically(file, bytes)
             },
             onRangeFailure = { if (holdRangeFailure && started.complete(Unit)) resume.await() },
@@ -165,7 +168,7 @@ class CatalogAssetsTests {
                 if (offline) throw IOException("Offline")
                 CatalogRelease(version, emptyMap(), groups.associate { it.kind to it.index })
             },
-            fetch = { ref, cache ->
+            fetch = { ref, cache, _ ->
                 history.add(ref)
                 assertEquals(ref.ext == "json", cache)
                 val response = groups.firstNotNullOfOrNull { it.objects[ref.sha256] }
@@ -278,6 +281,290 @@ class CatalogAssetsTests {
     }
 
     @Test
+    fun deferredArtworkSharesOneIndexAndOnlyDownloadsRequestedImages() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("different"))
+        val foreign = Fixture("overseas", listOf("shared", "different"), jacket = jacket.index, subset = small)
+        source.set(2, jacket, foreign)
+        val store = source.store(files)
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to jacket.index, "overseas" to foreign.index)))
+        val song = SongData(
+            basicInfo = SongData.BasicInfo("", 100, "", "", false, "", ""),
+            charts = emptyList(), ds = emptyList(), id = "10008", level = emptyList(), title = "Same title",
+            type = "DX", remoteCoverName = "JP-1.png"
+        )
+        val rows = List(24) { async { store.needsOverseasCover("JP-1.png", "8") } }
+        assertTrue(rows.all { it.await() })
+        assertTrue(source.checks.isEmpty())
+        assertEquals(listOf(foreign.index), source.history)
+        assertEquals(2L, files.loadState().singleBinding?.version)
+        assertTrue(files.loadState().singles.isEmpty())
+        val selected = CatalogImageSource.artwork(song, store::needsOverseasCover)
+        assertNull(selected.domesticJacketId)
+        assertArrayEquals("thumb-different".encodeToByteArray(), store.image("overseas", "JP-1.png", false))
+        val shared = CatalogImageSource.artwork(song.copy(remoteCoverName = "JP-0.png"), store::needsOverseasCover)
+        assertEquals(8, shared.domesticJacketId)
+        assertArrayEquals("orig-a".encodeToByteArray(), store.image("jacket", "8", true, mappedFrom = shared.coverFileName))
+        assertTrue(store.needsOverseasCover("unknown.png", "8"))
+        assertEquals(listOf(foreign.index, foreign.rows.getValue("JP-1.png").thumb,
+            jacket.index, jacket.rows.getValue("8").original), source.history)
+        assertTrue(files.loadState().installed.isEmpty())
+        val newer = Fixture("overseas", listOf("shared", "different"))
+        source.set(3, jacket, newer, unavailable = setOf(newer.rows.getValue("JP-0.png").thumb))
+        store.observe(CatalogRelease(3, emptyMap(), mapOf("jacket" to jacket.index, "overseas" to newer.index)))
+        assertNull(store.image("overseas", "JP-0.png", false))
+        assertEquals(3L, files.loadState().singleBinding?.version)
+        assertEquals(foreign.index, files.loadState().singles["overseas"]?.index)
+        assertTrue(store.needsOverseasCover("JP-0.png", "8"))
+        assertNull(store.image("jacket", "8", true, mappedFrom = "JP-0.png"))
+        source.offline = true
+        val cold = source.store(files)
+        assertTrue(cold.needsOverseasCover("JP-0.png", "8"))
+        assertNull(cold.image("jacket", "8", true, mappedFrom = "JP-0.png"))
+    }
+
+    @Test
+    fun legacyForeignSingleDoesNotWaitForManifest() = runBlocking {
+        val foreign = Fixture("overseas", listOf("different"))
+        source.set(1, foreign)
+        val cached = source.store(files).image("overseas", "JP-0.png", false)
+        assertArrayEquals("thumb-different".encodeToByteArray(), cached)
+        assertNull(files.loadState().singleBinding)
+        val store = CatalogAssetStore(files, release = {
+            source.started.complete(Unit)
+            source.resume.await()
+            throw IOException("Offline")
+        }, fetch = { _, _, _ -> error("Unexpected object request") })
+        try {
+            withTimeout(5_000) {
+                assertTrue(store.needsOverseasCover("JP-0.png", "8"))
+                source.started.await()
+                assertArrayEquals(cached, store.image("overseas", "JP-0.png", false))
+            }
+        } finally {
+            source.resume.complete(Unit)
+        }
+    }
+
+    @Test
+    fun cachedPairDoesNotWaitForNewForeignIndex() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("different"))
+        val foreign = Fixture("overseas", listOf("shared", "different"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, foreign)
+        source.store(files).updateCovers()
+        val newer = Fixture("overseas", listOf("changed", "different"))
+        source.set(2, jacket, newer)
+        val store = source.store(files)
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to jacket.index, "overseas" to newer.index)))
+        source.hold = newer.index
+        try {
+            withTimeout(5_000) {
+                assertTrue(store.needsOverseasCover("JP-1.png", "8"))
+                source.started.await()
+                assertArrayEquals("thumb-different".encodeToByteArray(), store.image("overseas", "JP-1.png", false))
+                assertFalse(store.needsOverseasCover("JP-0.png", "8"))
+                assertArrayEquals("thumb-a".encodeToByteArray(), store.image("jacket", "8", false, "JP-0.png"))
+            }
+        } finally {
+            source.resume.complete(Unit)
+        }
+        store.image("overseas", "JP-0.png", true)
+        assertTrue(store.needsOverseasCover("JP-0.png", "8"))
+    }
+
+    @Test
+    fun expiryWhileWaitingForIndexStopsBothRowAndPack() = runBlocking {
+        val jacket = Fixture()
+        val foreign = Fixture("overseas", listOf("extra"))
+        val deadline = 100L
+        val clock = AtomicLong(deadline - 1)
+        val release = CatalogRelease(1, emptyMap(), mapOf("jacket" to jacket.index, "overseas" to foreign.index),
+            expiresAt = deadline)
+        val store = CatalogAssetStore(files, release = { release }, now = clock::get, fetch = { ref, cache, expires ->
+            assertEquals(deadline, expires)
+            assertTrue(cache)
+            source.history.add(ref)
+            source.started.complete(Unit)
+            source.resume.await()
+            jacket.objects.getValue(ref.sha256)
+        })
+        val install = async { expectDownloadFailure { store.updateCovers() } }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            val row = async { store.image("jacket", "8", false) }
+            delay(100)
+            clock.set(deadline)
+            source.resume.complete(Unit)
+            assertNull(row.await())
+            install.await()
+        } finally {
+            source.resume.complete(Unit)
+        }
+        assertEquals(listOf(jacket.index), source.history)
+        assertEquals(CatalogAssetState(), files.loadState())
+    }
+
+    @Test
+    fun expiredWriterAndWaiterCannotPublishOrRedownload() = runBlocking {
+        val jacket = Fixture()
+        val deadline = 100L
+        val clock = AtomicLong(deadline - 1)
+        val release = CatalogRelease(1, emptyMap(), mapOf("jacket" to jacket.index), expiresAt = deadline)
+        val store = CatalogAssetStore(files, writeThumbnail = { _, _ ->
+            source.started.complete(Unit)
+            source.resume.await()
+            throw IOException("Disk full")
+        }, release = { release }, now = clock::get, fetch = { ref, _, expires ->
+            assertEquals(deadline, expires)
+            source.history.add(ref)
+            jacket.objects.getValue(ref.sha256)
+        })
+        val owner = async { store.image("jacket", "8", false) }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            val waiter = async { store.image("jacket", "12", false) }
+            delay(100)
+            clock.set(deadline)
+            source.resume.complete(Unit)
+            assertNull(owner.await())
+            assertNull(waiter.await())
+        } finally {
+            source.resume.complete(Unit)
+        }
+        assertEquals(listOf(jacket.index, jacket.rows.getValue("8").thumb), source.history)
+        assertTrue(files.loadState().singles.isEmpty())
+    }
+
+    @Test
+    fun concurrentRowsShareVerifiedBytesWhenThumbnailWriteFails() = runBlocking {
+        val jacket = Fixture()
+        source.set(1, jacket)
+        source.holdWrite = true
+        source.failWrite = true
+        val store = source.store(files)
+        val rows = List(12) { async { store.image("jacket", "8", false) } }
+        try {
+            withTimeout(5_000) { source.started.await() }
+            delay(100)
+        } finally {
+            source.resume.complete(Unit)
+        }
+        for (row in rows) assertArrayEquals("thumb-a".encodeToByteArray(), row.await())
+        assertEquals(listOf(jacket.index, jacket.rows.getValue("8").thumb), source.history)
+        assertTrue(files.loadState().singles.isEmpty())
+    }
+
+    @Test
+    fun pendingSupplementRoutesArtworkOfflineWithoutMoreDownloads() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("different"))
+        val overseas = Fixture("overseas", listOf("shared", "different"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, overseas, unavailable = setOf(small.pack))
+        expectDownloadFailure { source.store(files).updateCovers() }
+        val offline = Source().apply { offline = true }
+        val cold = offline.store(files)
+        assertTrue(cold.needsOverseasCover("JP-1.png", "8"))
+        assertFalse(cold.needsOverseasCover("JP-0.png", "8"))
+        assertArrayEquals("thumb-a".encodeToByteArray(), cold.image("jacket", "8", false, mappedFrom = "JP-0.png"))
+        assertTrue(offline.checks.isEmpty())
+        assertTrue(offline.history.isEmpty())
+    }
+
+    @Test
+    fun observedOverseasSingleKeepsUnchangedPairAvailableAfterOfflineRestart() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("prior"))
+        val first = Fixture("overseas", listOf("shared", "prior"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, first)
+        val store = source.store(files)
+        store.updateCovers()
+        val installed = files.loadState().installed
+
+        val changed = Fixture("jacket", listOf("a", "new", "c", "d", "a"))
+        val extra = Fixture("overseas", listOf("new-b", "new-c"))
+        val next = Fixture("overseas", listOf("shared", "new-b", "new-c"), jacket = changed.index, subset = extra)
+        source.set(2, changed, next)
+        store.observe(CatalogRelease(2, emptyMap(), mapOf("jacket" to changed.index, "overseas" to next.index)))
+        assertArrayEquals("orig-new-c".encodeToByteArray(), store.image("overseas", "JP-2.png", true))
+        assertEquals(listOf(next.index, changed.index, next.rows.getValue("JP-2.png").original), source.history)
+        val saved = files.loadState()
+        assertEquals(installed, saved.installed)
+        assertNull(saved.singles["jacket"])
+
+        val offline = Source().apply { offline = true }
+        val cold = offline.store(files)
+        assertFalse(cold.needsOverseasCover("JP-0.png", "8"))
+        val mapped = cold.image("jacket", "8", false, mappedFrom = "JP-0.png")
+        assertArrayEquals("thumb-a".encodeToByteArray(), mapped)
+        assertArrayEquals(mapped, cold.image("overseas", "JP-0.png", false))
+        assertTrue(offline.checks.isEmpty())
+        assertTrue(offline.history.isEmpty())
+        assertEquals(saved, files.loadState())
+
+        // A changed domestic original alone invalidates the fallback, even with the same thumbnail.
+        val different = Fixture("jacket", listOf("a", "new", "c", "d", "a"), hd = "-v3")
+        val third = Fixture("overseas", listOf("shared", "new-b", "new-c"), jacket = different.index, subset = extra)
+        source.set(3, different, third)
+        store.observe(CatalogRelease(3, emptyMap(), mapOf("jacket" to different.index, "overseas" to third.index)))
+        assertArrayEquals("orig-new-b".encodeToByteArray(), store.image("overseas", "JP-1.png", true))
+        val reader = offline.store(files)
+        assertTrue(reader.needsOverseasCover("JP-0.png", "8"))
+        assertNull(reader.image("overseas", "JP-0.png", false))
+
+        // A missing companion index must neither block the single nor revive the old mapping.
+        val missing = Fixture("jacket", listOf("a", "other"))
+        val last = Fixture("overseas", listOf("shared", "new-b", "new-c"), jacket = missing.index, subset = extra)
+        source.set(4, missing, last, unavailable = setOf(missing.index))
+        store.observe(CatalogRelease(4, emptyMap(), mapOf("jacket" to missing.index, "overseas" to last.index)))
+        assertArrayEquals("thumb-new-c".encodeToByteArray(), store.image("overseas", "JP-2.png", false))
+        assertTrue(offline.store(files).needsOverseasCover("JP-0.png", "8"))
+    }
+
+    @Test
+    fun unrelatedNewSinglePreservesOnlyUnchangedSharedArtAfterFailedPair() = runBlocking {
+        val jacket = Fixture()
+        val small = Fixture("overseas", listOf("prior"))
+        val first = Fixture("overseas", listOf("shared", "prior"), jacket = jacket.index, subset = small)
+        source.set(1, jacket, first)
+        val store = source.store(files)
+        store.updateCovers()
+        assertEquals(listOf(jacket.index, jacket.pack, first.index, small.pack), source.history)
+        val old = files.loadState().installed
+        val changed = Fixture("jacket", listOf("a", "new", "c", "d", "a"))
+        val extra = Fixture("overseas", listOf("new-b", "new-c"))
+        val next = Fixture("overseas", listOf("shared", "new-b", "new-c"), jacket = changed.index, subset = extra)
+        source.set(2, changed, next, unavailable = setOf(extra.pack))
+        expectDownloadFailure { store.updateCovers() }
+        assertArrayEquals("orig-new-c".encodeToByteArray(), store.image("overseas", "JP-2.png", true))
+        assertEquals(old, files.loadState().installed)
+        val offline = Source().apply { offline = true }
+        val cold = offline.store(files)
+        assertFalse(cold.needsOverseasCover("JP-0.png", "8"))
+        val shared = cold.image("jacket", "8", false, mappedFrom = "JP-0.png")
+        assertArrayEquals("thumb-a".encodeToByteArray(), shared)
+        assertArrayEquals(shared, cold.image("overseas", "JP-0.png", false))
+        assertTrue(offline.checks.isEmpty())
+        assertTrue(offline.history.isEmpty())
+
+        // A changed original invalidates the old shared fallback even if the thumbnail stayed identical.
+        val changedHD = Fixture("overseas", listOf("shared", "new-b", "new-c"), hd = "-v3",
+            jacket = changed.index, subset = extra)
+        val remapped = Fixture("overseas", listOf("shared", "new-b", "new-c"), hd = "-v4",
+            jacket = changed.index, subset = extra, shared = mapOf("JP-0.png" to "9"))
+        for ((i, foreign) in listOf(changedHD, remapped).withIndex()) {
+            store.clearOriginals()
+            source.set(3L + i, changed, foreign, unavailable = setOf(extra.pack))
+            expectDownloadFailure { store.updateCovers() }
+            store.image("overseas", "JP-1.png", true)
+            assertEquals(foreign.index, files.loadState().singles["overseas"]?.index)
+            val reader = offline.store(files)
+            assertTrue(reader.needsOverseasCover("JP-0.png", "8"))
+            assertNull(reader.image("overseas", "JP-0.png", false))
+        }
+    }
+
+    @Test
     fun manualCatalogAdvanceAllowsNewSingleWithoutAnyPacks() = runBlocking {
         val first = Fixture("jacket", listOf("a"))
         val second = Fixture("jacket", listOf("a", "new"))
@@ -379,7 +666,7 @@ class CatalogAssetsTests {
     }
 
     @Test
-    fun sharedThumbnailRequiresLivePairAndIntactDomesticBytes() = runBlocking {
+    fun expiredPairStillRequiresMatchingIndexesAndIntactDomesticBytes() = runBlocking {
         val jacket = Fixture()
         val small = Fixture("overseas", listOf("extra"))
         val shared = Fixture("overseas", listOf("jp", "extra"), jacket = jacket.index, subset = small)
@@ -402,7 +689,19 @@ class CatalogAssetsTests {
         val expired = pins + ("overseas" to pin.copy(bindingExpiresAt = 1L))
         val unbound = pins + ("overseas" to pin.copy(supplement = false))
         source.offline = true
-        for (invalid in listOf(missing, mismatched, expired, unbound)) {
+        files.save(valid.copy(installed = expired))
+        val cold = source.store(files)
+        val checks = source.checks.toList()
+        val history = source.history.toList()
+        assertFalse(cold.needsOverseasCover("JP-0.png", "8"))
+        val mapped = cold.image("jacket", "8", false, mappedFrom = "JP-0.png")
+        assertArrayEquals("thumb-a".encodeToByteArray(), mapped)
+        assertArrayEquals(mapped, cold.image("overseas", "JP-0.png", false))
+        assertNull(cold.image("jacket", "8", true, mappedFrom = "JP-0.png"))
+        assertEquals(checks, source.checks)
+        assertEquals(history, source.history)
+        assertEquals(valid.copy(installed = expired), files.loadState())
+        for (invalid in listOf(missing, mismatched, unbound)) {
             files.save(valid.copy(installed = invalid))
             assertNull(source.store(files).image("overseas", "JP-0.png", false))
         }
@@ -768,7 +1067,7 @@ class CatalogAssetsTests {
         val store = CatalogAssetStore(files, release = { force ->
             assertFalse(force)
             CatalogRelease(1, emptyMap(), mapOf("jacket" to jacket.index, "overseas" to overseas.index))
-        }, fetch = { ref, _ ->
+        }, fetch = { ref, _, _ ->
             assertEquals(jacket.index, ref)
             throw CancellationException()
         })
@@ -846,7 +1145,7 @@ class CatalogAssetsTests {
         val release = CatalogRelease(3, emptyMap(), mapOf(
             "icon" to newer.index, "jacket" to next.index, "overseas" to second.index
         ))
-        val store = CatalogAssetStore(files, release = { release }, fetch = { ref, cache ->
+        val store = CatalogAssetStore(files, release = { release }, fetch = { ref, cache, _ ->
             assertTrue(cache)
             assertEquals(icon.index, ref)
             icon.objects.getValue(ref.sha256)
@@ -869,14 +1168,15 @@ class CatalogAssetsTests {
         writeBytesAtomically(files.file(thumb), patch.objects.getValue(thumb.sha256))
         writeBytesAtomically(files.file(patch.index), ByteArray(patch.index.bytes))
         files.save(CatalogAssetState(installed = mapOf("icon" to pin)))
-        val wrong = CatalogAssetStore(files, release = { error("No manifest required") },
-            fetch = { _, _ -> base.objects.getValue(base.index.sha256) })
+        val release = CatalogRelease(3, emptyMap(), mapOf("icon" to patch.index))
+        val wrong = CatalogAssetStore(files, release = { release },
+            fetch = { _, _, _ -> base.objects.getValue(base.index.sha256) })
         try {
             wrong.repair()
             fail("Expected digest mismatch")
         } catch (_: IllegalArgumentException) {}
         assertNull(files.localIndex(patch.index, "icon"))
-        val store = CatalogAssetStore(files, release = { error("No manifest required") }, fetch = { ref, cache ->
+        val store = CatalogAssetStore(files, release = { release }, fetch = { ref, cache, _ ->
             assertTrue(cache)
             assertTrue(ref == base.index || ref == patch.index)
             base.objects[ref.sha256] ?: patch.objects.getValue(ref.sha256)

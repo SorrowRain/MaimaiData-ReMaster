@@ -71,6 +71,7 @@ data class CatalogAssetStatus(
 object CatalogAssets {
     @Volatile private var application: Context? = null
     @Volatile private var instance: CatalogAssetStore? = null
+    private var pendingRelease: CatalogRelease? = null
 
     @Synchronized
     fun initialize(context: Context) {
@@ -85,18 +86,30 @@ object CatalogAssets {
             synchronized(this@CatalogAssets) {
                 instance ?: CatalogAssetStore(
                     CatalogAssetFiles(File(app.noBackupFilesDir, "CatalogAssets-v1"), File(app.cacheDir, "CatalogOriginals-v1"))
-                ).also { instance = it }
+                ).also { store ->
+                    pendingRelease?.let(store::observe)
+                    pendingRelease = null
+                    instance = store
+                }
             }
         }
     }
 
     suspend fun hasCoverPacks(): Boolean = store()?.hasCoverPacks() ?: false
     suspend fun prepareCoversChecked() = checkNotNull(store()).prepareCoversChecked()
-    suspend fun image(kind: String, id: String, original: Boolean): ByteArray? = store()?.image(kind, id, original)
+    suspend fun image(kind: String, id: String, original: Boolean, mappedFrom: String? = null): ByteArray? =
+        store()?.image(kind, id, original, mappedFrom)
     suspend fun revision(): Long = store()?.revision() ?: 0L
-    internal fun observe(release: CatalogRelease) { instance?.observe(release) }
+    @Synchronized
+    internal fun observe(release: CatalogRelease) {
+        // A saved "later" choice skips the initial hasCoverPacks() lookup.
+        val store = instance
+        if (store != null) store.observe(release)
+        else if (release.configVersion > (pendingRelease?.configVersion ?: 0L) &&
+            (release.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis()) pendingRelease = release
+    }
     internal suspend fun needsOverseasCover(filename: String, jacketId: String) =
-        store()?.needsOverseasCover(filename, jacketId) ?: false
+        store()?.needsOverseasCover(filename, jacketId) ?: true
     suspend fun status(): CatalogAssetStatus = store()?.status() ?: CatalogAssetStatus()
     suspend fun updateCovers() = checkNotNull(store()).updateCovers()
     suspend fun repair() = checkNotNull(store()).repair()
@@ -110,7 +123,10 @@ internal class CatalogAssetStore(
     private val writeThumbnail: suspend (File, ByteArray) -> Unit = { file, data -> writeBytesAtomically(file, data) },
     private val onRangeFailure: suspend () -> Unit = {},
     private val release: suspend (Boolean) -> CatalogRelease = CatalogCDN::release,
-    private val fetch: suspend (CatalogObject, Boolean) -> ByteArray = CatalogCDN::data
+    private val now: () -> Long = System::currentTimeMillis,
+    private val fetch: suspend (CatalogObject, Boolean, Long) -> ByteArray = { ref, cache, expires ->
+        CatalogCDN.data(ref, cache, expires)
+    }
 ) {
     private enum class Job { PREPARE, UPDATE, REPAIR }
 
@@ -120,7 +136,7 @@ internal class CatalogAssetStore(
     private val maintenance = Mutex()
     private val jobs = mutableMapOf<Job, Deferred<Unit>>()
     private val loading = mutableMapOf<CatalogObject, Deferred<CatalogAssetIndex>>()
-    private val writing = ConcurrentHashMap<File, CompletableDeferred<Unit>>()
+    private val writing = ConcurrentHashMap<File, CompletableDeferred<ByteArray?>>()
     private val indexes = ConcurrentHashMap<CatalogObject, CatalogAssetIndex>()
     private val failures = ConcurrentHashMap<String, Long>()
     private val publication = Any()
@@ -138,17 +154,82 @@ internal class CatalogAssetStore(
     // A manual metadata refresh can advance the manifest without opting in to any packs.
     fun observe(release: CatalogRelease) = synchronized(publication) {
         if (release.configVersion > (latest?.configVersion ?: 0L) &&
-            release.configVersion >= state.version &&
-            (release.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis()) latest = release
+            release.configVersion >= maxOf(state.version, state.singleBinding?.version ?: 0L) &&
+            (release.expiresAt ?: Long.MAX_VALUE) > now()) latest = release
     }
 
-    // A shared song identity can have different art. No network requests for row planning.
+    // A signed index can identify local bytes indefinitely. Only a live release
+    // authorizes network access. Never let an unverified replacement hide a cached row.
+    private fun localBinding(snapshot: CatalogAssetState): CatalogCoverBinding? =
+        latest?.let { CatalogCoverBinding.from(it) }?.takeIf { indexes[it.overseas]?.kind == "overseas" }
+            ?: snapshot.coverBinding()
+
+    private var refreshingRoute = false
+
+    private fun refreshRoute() {
+        synchronized(publication) {
+            if (refreshingRoute) return
+            refreshingRoute = true
+        }
+        scope.launch {
+            try {
+                resolveRoute()
+                CatalogAssetChanges.queueReplacement(scope, "overseas")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Keep the verified local choice.
+            } finally {
+                synchronized(publication) { refreshingRoute = false }
+            }
+        }
+    }
+
+    private suspend fun resolveRoute(): CatalogCoverBinding {
+        val value = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() } ?: manifest(force = false)
+        val binding = CatalogCoverBinding.from(value) ?: throw IOException("Missing cover indexes")
+        resolve(binding.overseas, "overseas", value)
+        return binding
+    }
+
     suspend fun needsOverseasCover(filename: String, jacketId: String): Boolean = withContext(Dispatchers.IO) {
         val snapshot = state
-        val index = localIndex(snapshot.current("overseas")?.index, "overseas")
-        val extra = index?.supplement ?: return@withContext false
-        filename in index.items && (extra.shared[filename] != jacketId ||
-            extra.jacketSha256 != snapshot.current("jacket")?.index?.sha256)
+        val binding = localBinding(snapshot)
+        val index = binding?.let { localIndex(it.overseas, "overseas") }
+        if (binding != null && index != null && binding.sameIndexes(localBinding(state))) {
+            val current = latest
+            val desired = current?.resources?.get("overseas")
+            if (desired != null && desired != binding.overseas) refreshRoute()
+            if (current != null && desired == binding.overseas && snapshot.singleBinding != binding) {
+                try {
+                    rememberRoute(binding.overseas, "overseas", current)
+                } catch (_: IOException) { /* Local reads remain available. */ }
+            }
+            if (!index.shares(filename, jacketId, binding)) return@withContext true
+            if (snapshot.installed["overseas"]?.supplement == true &&
+                (snapshot.current("jacket")?.index != binding.jacket || snapshot.current("overseas")?.index != binding.overseas)) {
+                val item = installedSharedItem(filename, snapshot, binding)
+                return@withContext item == null || !binding.sameIndexes(localBinding(state))
+            }
+            return@withContext false
+        }
+        // Old single pins predate pair metadata. They prove only the foreign filename.
+        for (ref in snapshot.candidates("overseas")) {
+            val item = localIndex(ref, "overseas")?.items?.get(filename) ?: continue
+            val pin = snapshot.installed["overseas"]
+            val base = pin?.physical(localIndex(pin.base, "overseas"))
+            if (files.present(item.thumb, emptySet()) || base?.offsets?.get(item.thumb.sha256) != null ||
+                files.file(item.original, true).isFile) {
+                refreshRoute()
+                return@withContext true
+            }
+        }
+        try {
+            val route = resolveRoute()
+            !route.sameIndexes(localBinding(state)) || indexes[route.overseas]?.shares(filename, jacketId, route) != true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { true }
     }
 
     // Only complete installations have pins here. Loose images never opt a user in.
@@ -207,24 +288,27 @@ internal class CatalogAssetStore(
     }
 
     private fun checkCurrent(value: CatalogRelease) {
-        if (value.configVersion < maxOf(state.version, latest?.configVersion ?: 0) ||
-            (value.expiresAt ?: Long.MAX_VALUE) <= System.currentTimeMillis()) throw IOException("Stale catalog")
+        if (value.configVersion < maxOf(state.version, latest?.configVersion ?: 0, state.singleBinding?.version ?: 0) ||
+            (latest?.configVersion == value.configVersion && latest?.resources != value.resources) ||
+            (value.expiresAt ?: Long.MAX_VALUE) <= now()) throw IOException("Stale catalog")
     }
 
     // The CDN stops sharing as soon as the response arrives. Serialize through
     // the atomic write, then let the next caller recheck the content-addressed file.
-    private suspend inline fun <T> withWriter(file: File, operation: () -> T): T {
-        val completed = CompletableDeferred<Unit>()
+    private suspend inline fun <T> withWriter(
+        file: File, acceptUncached: (ByteArray) -> Unit = {}, operation: (CompletableDeferred<ByteArray?>) -> T
+    ): T {
+        val completed = CompletableDeferred<ByteArray?>()
         while (true) {
             currentCoroutineContext().ensureActive()
             val owner = writing.putIfAbsent(file, completed) ?: break
-            owner.await() // Cancellation only releases this waiter.
+            owner.await()?.let(acceptUncached) // Cancellation only releases this waiter.
         }
         return try {
-            operation()
+            operation(completed)
         } finally {
             writing.remove(file, completed)
-            completed.complete(Unit)
+            completed.complete(null)
         }
     }
 
@@ -269,7 +353,7 @@ internal class CatalogAssetStore(
         }
         if (job == Job.REPAIR) {
             try {
-                verifyLegacyPacks()
+                verifyLegacyPacks(value)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -308,10 +392,12 @@ internal class CatalogAssetStore(
 
     // Only explicit repair can restore a missing installed index. Never advance
     // collectible pins to the current release or redownload a collectible ZIP.
-    private suspend fun verifyLegacyPacks() {
+    private suspend fun verifyLegacyPacks(release: CatalogRelease? = null) {
+        var authority = release
         suspend fun pinnedIndex(ref: CatalogObject, kind: String): CatalogAssetIndex {
             localIndex(ref, kind, recheck = true)?.let { return it }
-            val index = resolve(ref, kind, recheck = true)
+            val current = authority ?: manifest(force = true).also { authority = it }
+            val index = resolve(ref, kind, current, recheck = true)
             synchronized(publication) { needsCleanup = true }
             CatalogAssetChanges.advance(setOf(kind))
             return index
@@ -360,7 +446,7 @@ internal class CatalogAssetStore(
                     val index = localIndex(ref, kind, recheck = true) ?: run {
                         // A missing collectible index may only be fetched on demand.
                         if (kind !in coverKinds) throw IOException("Missing cached index")
-                        resolve(ref, kind, recheck = true).also { repairedKinds.add(kind) }
+                        resolve(ref, kind, release, recheck = true).also { repairedKinds.add(kind) }
                     }
                     partial.add(index)
                 } catch (e: CancellationException) {
@@ -392,7 +478,7 @@ internal class CatalogAssetStore(
                     if (!file.isFile || files.looseImage(ref, original) != null) return@withWriter
                     if (original && ref.bytes > originalLimit) throw IOException("Original exceeds cache budget")
                     checkCurrent(release)
-                    val bytes = download(ref, automatic = false)
+                    val bytes = download(ref, release, automatic = false)
                     checkCurrent(release)
                     if (cacheSingle(bytes, ref, original, epoch, repairing = true)) repairedImages.add(ref)
                 }
@@ -422,10 +508,12 @@ internal class CatalogAssetStore(
         kind: String, ref: CatalogObject, release: CatalogRelease, auto: Boolean, jacketReady: Boolean,
         standaloneVersion: Long?
     ): Installation? {
+        checkIndex(ref, kind, release)
         val installed = state.installed[kind]
         val oldRef = installed?.base
         val local = localIndex(ref, kind, recheck = true)
-        val full = local ?: resolve(ref, kind, recheck = !auto)
+        val full = local?.also { rememberRoute(ref, kind, release) }
+            ?: resolve(ref, kind, release, recheck = !auto)
         // Keep the full signed index for singles and originals. Only physical ZIP
         // offsets and the set of thumbnails to install come from the subset.
         // A standalone legacy repair must stay on the full overseas view.
@@ -437,7 +525,8 @@ internal class CatalogAssetStore(
         }
         if (subset != null && installed == null) synchronized(publication) {
             checkCurrent(release)
-            val next = state.copy(supplementTarget = ref, counts = state.counts + (kind to subset.items.size))
+            val next = state.copy(supplementTarget = ref, counts = state.counts + (kind to subset.items.size),
+                singleBinding = CatalogCoverBinding.from(release))
             if (next != state) {
                 files.save(next)
                 state = next
@@ -467,27 +556,27 @@ internal class CatalogAssetStore(
             CatalogAssetFiles.Plan.UsePack -> Unit
             is CatalogAssetFiles.Plan.Patch -> {
                 repaired = repaired || plan.missing.isNotEmpty()
-                if (plan.missing.all { fillPatch(it, automatic = auto) }) {
+                if (plan.missing.all { fillPatch(it, release, automatic = auto) }) {
                     val prior = checkNotNull(installed)
                     pin = pin.copy(base = prior.base, baseSupplement = prior.baseSupplement)
                     pack = checkNotNull(old).pack
                 } else {
-                    downloadPack(index, automatic = false)
+                    downloadPack(index, release, automatic = false)
                 }
             }
             is CatalogAssetFiles.Plan.DownloadPack -> {
                 if (plan.damaged && old != null) markDamaged(old.pack)
-                downloadPack(index, automatic = auto)
+                downloadPack(index, release, automatic = auto)
                 repaired = true
             }
         }
         return Installation(pin, pack, kind, repaired, index.items.size)
     }
 
-    private suspend fun fillPatch(thumb: CatalogObject, automatic: Boolean): Boolean = withWriter(files.file(thumb)) {
+    private suspend fun fillPatch(thumb: CatalogObject, release: CatalogRelease, automatic: Boolean): Boolean = withWriter(files.file(thumb)) {
         if (files.looseImage(thumb, original = false) != null) return@withWriter true
         val bytes = try {
-            download(thumb, automatic)
+            download(thumb, release, automatic)
         } catch (e: Exception) {
             if (automatic || e is CancellationException) throw e
             return@withWriter false
@@ -495,13 +584,15 @@ internal class CatalogAssetStore(
         cacheSingle(bytes, thumb, original = false, epoch = originalEpoch)
     }
 
-    private suspend fun downloadPack(index: CatalogAssetIndex, automatic: Boolean) {
-        val bytes = download(index.pack, automatic)
+    private suspend fun downloadPack(index: CatalogAssetIndex, release: CatalogRelease, automatic: Boolean) {
+        val bytes = download(index.pack, release, automatic)
         try {
             files.observeVerification()
             index.verify(bytes)
+            checkCurrent(release)
             writeBytesAtomically(files.file(index.pack), bytes)
         } catch (e: Exception) {
+            checkCurrent(release)
             recordFailure(index.pack)
             throw e
         }
@@ -526,6 +617,10 @@ internal class CatalogAssetStore(
                     current.baseSupplement != pin.baseSupplement || current.supplement != pin.supplement ||
                     current.bindingExpiresAt != pin.bindingExpiresAt ||
                     pack.sha256 in state.damagedPacks) changed.add(kind)
+            }
+            if (packs.any { it.kind == "overseas" && it.pin.index == release.resources["overseas"] } &&
+                target == null && "overseas" !in next.singles && "jacket" !in next.singles) {
+                next = next.copy(singleBinding = null)
             }
             if (next != state) {
                 files.save(next)
@@ -577,23 +672,77 @@ internal class CatalogAssetStore(
         }
     }
 
-    private suspend fun resolve(ref: CatalogObject, kind: String, recheck: Boolean = false): CatalogAssetIndex {
+    private suspend fun resolve(
+        ref: CatalogObject, kind: String, release: CatalogRelease, recheck: Boolean = false
+    ): CatalogAssetIndex {
+        checkIndex(ref, kind, release)
+        val index = resolveIndex(ref, kind, release, recheck)
+        rememberRoute(ref, kind, release)
+        // An overseas single can advance the route without a pack update. Cache the
+        // matching jacket index so a cold reader can compare both sides of the old pair.
+        val installed = state.sharedJacket()
+        val jacket = release.resources["jacket"]
+        if (kind == "overseas" && ref == release.resources[kind] && installed != null &&
+            jacket != null && jacket != installed.index && index.supplement?.jacketSha256 == jacket.sha256 &&
+            indexes[jacket] == null) {
+            currentCoroutineContext().ensureActive()
+            try {
+                resolveIndex(jacket, "jacket", release, recheck = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) { /* The requested foreign image is still independently verifiable. */ }
+            currentCoroutineContext().ensureActive()
+            checkIndex(ref, kind, release)
+        }
+        return index
+    }
+
+    private fun checkIndex(ref: CatalogObject, kind: String, release: CatalogRelease) {
+        checkCurrent(release)
+        val current = release.resources[kind] ?: throw IOException("Missing catalog resource")
+        if (ref != current && ref !in state.candidates(kind) && state.installed[kind]?.base != ref)
+            throw IOException("Unpinned catalog index")
+    }
+
+    // Persist a verified routing decision independently of successful image transfers.
+    private fun rememberRoute(ref: CatalogObject, kind: String, release: CatalogRelease) = synchronized(publication) {
+        checkIndex(ref, kind, release)
+        if (kind != "overseas") return@synchronized
+        val binding = CatalogCoverBinding.from(release) ?: return@synchronized
+        if (binding.overseas != ref || state.singleBinding == binding) return@synchronized
+        if (state.singleBinding == null && state.installed["overseas"]?.version == release.configVersion &&
+            state.installed["jacket"]?.index == binding.jacket && state.installed["overseas"]?.index == ref)
+            return@synchronized
+        val next = state.copy(singleBinding = binding)
+        files.save(next)
+        state = next
+    }
+
+    private suspend fun resolveIndex(
+        ref: CatalogObject, kind: String, release: CatalogRelease, recheck: Boolean
+    ): CatalogAssetIndex {
         require(ref.isValid && ref.ext == "json")
         if (!recheck) indexes[ref]?.takeIf { it.kind == kind }?.let { return it }
         return shared(loading, ref) {
             checkCooldown(ref, automatic = !recheck)
             try {
                 localIndex(ref, kind, recheck) ?: run {
-                    val bytes = fetch(ref, true)
+                    checkIndex(ref, kind, release)
+                    val bytes = fetch(ref, true, release.expiresAt ?: Long.MAX_VALUE)
+                    checkIndex(ref, kind, release)
                     val index = CatalogAssetIndex.decode(bytes, ref, kind)
                     writeBytesAtomically(files.file(ref), bytes)
                     indexes[ref] = index
                     failures.remove(ref.sha256)
                     index
+                }.also {
+                    // The shared task outlives a cancelled row.
+                    rememberRoute(ref, kind, release)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                checkCurrent(release)
                 recordFailure(ref)
                 throw e
             }
@@ -612,31 +761,53 @@ internal class CatalogAssetStore(
         failures[ref.sha256] = System.nanoTime()
     }
 
-    private suspend fun download(ref: CatalogObject, automatic: Boolean): ByteArray {
+    private suspend fun download(ref: CatalogObject, release: CatalogRelease, automatic: Boolean): ByteArray {
         checkCooldown(ref, automatic)
         return try {
-            val data = fetch(ref, false)
+            checkCurrent(release)
+            val data = fetch(ref, false, release.expiresAt ?: Long.MAX_VALUE)
+            checkCurrent(release)
             if (ref.ext != "zip") require(ref.matches(data)) // Packs are verified alongside their entries.
             failures.remove(ref.sha256)
             data
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            checkCurrent(release)
             recordFailure(ref)
             throw e
         }
     }
 
-    suspend fun image(kind: String, id: String, original: Boolean): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun image(
+        kind: String, id: String, original: Boolean, mappedFrom: String? = null
+    ): ByteArray? = withContext(Dispatchers.IO) {
         if (kind.isEmpty() || id.isEmpty()) return@withContext null
-        request(kind, id, original, originalEpoch, replacing = null)
+        val binding = if (mappedFrom == null) null else {
+            val current = localBinding(state) ?: return@withContext null
+            if (kind != "jacket" || localIndex(current.overseas, "overseas")?.shares(mappedFrom, id, current) != true)
+                return@withContext null
+            val snapshot = state
+            val foreign = snapshot.installed["overseas"]
+            if ((current.expiresAt ?: Long.MAX_VALUE) <= now() && !original && foreign?.supplement == true) {
+                val base = foreign.physical(localIndex(foreign.base, "overseas")) ?: return@withContext null
+                if (!current.sameIndexes(localBinding(state))) return@withContext null
+                return@withContext sharedThumbnail(mappedFrom, snapshot, base)
+            }
+            current
+        }
+        val result = request(kind, id, original, originalEpoch, replacing = null, binding = binding)
+        if (binding != null && !binding.sameIndexes(localBinding(state))) return@withContext null
+        result
     }
 
-    private suspend fun request(kind: String, id: String, original: Boolean, epoch: Long, replacing: String?): ByteArray? {
+    private suspend fun request(
+        kind: String, id: String, original: Boolean, epoch: Long, replacing: String?, binding: CatalogCoverBinding? = null
+    ): ByteArray? {
         if (replacing != null && (maintenance.isLocked || original && epoch != originalEpoch)) return null
         val snapshot = synchronized(publication) { readers++; state }
         return try {
-            loadImage(snapshot, kind, id, original, epoch, replacing)
+            loadImage(snapshot, kind, id, original, epoch, replacing, binding)
         } finally {
             val collect = synchronized(publication) { --readers == 0 && needsCleanup }
             if (collect && maintenance.tryLock()) {
@@ -648,20 +819,21 @@ internal class CatalogAssetStore(
     }
 
     private suspend fun loadImage(
-        snapshot: CatalogAssetState, kind: String, id: String, original: Boolean, epoch: Long, replacing: String?
+        snapshot: CatalogAssetState, kind: String, id: String, original: Boolean, epoch: Long, replacing: String?,
+        binding: CatalogCoverBinding?
     ): ByteArray? {
         val installed = snapshot.installed[kind]
         val base = if (original) null else installed?.physical(localIndex(installed.base, kind))
         if (replacing == null) {
-            // A partial index cannot hide the previous installation or delay a verified hit.
-            for (ref in snapshot.candidates(kind)) {
+            // A mapped jacket can reuse bytes from an old ZIP only by current content digest.
+            for (ref in binding?.let { listOf(it.jacket) } ?: snapshot.candidates(kind)) {
                 val item = localIndex(ref, kind)?.items?.get(id) ?: continue
                 val displayed = if (original) item.original else item.thumb
                 val data = read(displayed, original, base) ?: continue
                 val current = latest
                 val desired = current?.resources?.get(kind)
-                if (!maintenance.isLocked && current != null && desired != null && desired != ref &&
-                    (current.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() &&
+                if (binding == null && !maintenance.isLocked && current != null && desired != null && desired != ref &&
+                    (current.expiresAt ?: Long.MAX_VALUE) > now() &&
                     (indexes[desired] == null || indexes[desired]?.items?.get(id) != null)) {
                     currentCoroutineContext().ensureActive()
                     scope.launch { request(kind, id, original, epoch, replacing = displayed.sha256) }
@@ -672,28 +844,38 @@ internal class CatalogAssetStore(
                 sharedThumbnail(id, snapshot, base)?.let { return it }
             }
         }
+        if (binding != null && (binding.expiresAt ?: Long.MAX_VALUE) <= now()) return null
         return try {
             currentCoroutineContext().ensureActive()
-            val release = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > System.currentTimeMillis() }
+            val release = latest?.takeIf { (it.expiresAt ?: Long.MAX_VALUE) > now() }
                 ?: manifest(force = false)
+            if (binding != null && (binding.overseas != release.resources["overseas"] ||
+                    binding.jacket != release.resources["jacket"])) return null
             val ref = release.resources[kind] ?: return null
-            val item = resolve(ref, kind).items[id] ?: return null
+            val item = resolve(ref, kind, release).items[id] ?: return null
             val obj = if (original) item.original else item.thumb
-            val data = withWriter(files.file(obj, original)) {
+            val data = withWriter(files.file(obj, original), acceptUncached = {
+                checkCurrent(release)
+                return it.copyOf()
+            }) { owner ->
+                checkCurrent(release)
                 read(obj, original, base)?.let { return@withWriter it }
                 currentCoroutineContext().ensureActive()
-                val bytes = download(obj, automatic = true)
+                val bytes = download(obj, release, automatic = true)
                 currentCoroutineContext().ensureActive()
-                if (latest?.resources?.get(kind) != ref) return null
-                if ((release.expiresAt ?: Long.MAX_VALUE) <= System.currentTimeMillis()) return null
-                try {
-                    if (!cacheSingle(bytes, obj, original, epoch)) return bytes
-                } catch (_: IOException) {
-                    return bytes // Display the verified response without rotating the offline pins.
+                checkCurrent(release)
+                val saved = try {
+                    cacheSingle(bytes, obj, original, epoch)
+                } catch (_: IOException) { false }
+                if (!saved) {
+                    currentCoroutineContext().ensureActive()
+                    checkCurrent(release)
+                    owner.complete(bytes.copyOf())
+                    return bytes // Share the verified response without rotating the offline pins.
                 }
                 bytes
             }
-            if (latest?.resources?.get(kind) != ref) return null
+            checkCurrent(release)
             if (original && epoch != originalEpoch) return data
             try {
                 publishSingle(kind, release, ref, replaced = replacing != null && replacing != obj.sha256)
@@ -706,23 +888,39 @@ internal class CatalogAssetStore(
         }
     }
 
+    // A single from another release only permits the old pair for unchanged
+    // artwork on both sides of this mapping. ZIP offsets may have moved.
+    private fun installedSharedItem(
+        id: String, snapshot: CatalogAssetState, binding: CatalogCoverBinding
+    ): CatalogAssetIndex.Item? {
+        val jacket = snapshot.sharedJacket() ?: return null
+        val foreign = snapshot.installed["overseas"] ?: return null
+        val installed = localIndex(foreign.index, "overseas") ?: return null
+        val extra = installed.supplement ?: return null
+        if (extra.jacketSha256 != jacket.index.sha256) return null
+        val mapped = extra.shared[id] ?: return null
+        val current = localIndex(binding.overseas, "overseas") ?: return null
+        if (!current.shares(id, mapped, binding) || current.items[id]?.sameArt(installed.items[id]) != true) return null
+        val item = localIndex(jacket.index, "jacket")?.items?.get(mapped) ?: return null
+        val domestic = localIndex(binding.jacket, "jacket") ?: return null
+        return item.takeIf { it.sameArt(domestic.items[mapped]) }
+    }
+
     // A stale song catalog may still ask for the overseas-only source. Resolve
     // the pinned domestic thumbnail locally, without publishing it as overseas.
     private suspend fun sharedThumbnail(
         id: String, snapshot: CatalogAssetState, overseasBase: CatalogAssetIndex
     ): ByteArray? {
         currentCoroutineContext().ensureActive()
-        val jacket = snapshot.sharedJacket(latest) ?: return null
-        val foreign = snapshot.installed["overseas"] ?: return null
-        val extra = localIndex(foreign.index, "overseas")?.supplement ?: return null
-        if (extra.jacketSha256 != jacket.index.sha256) return null
-        val mapped = extra.shared[id] ?: return null
-        val thumb = localIndex(jacket.index, "jacket")?.items?.get(mapped)?.thumb ?: return null
+        val jacket = snapshot.sharedJacket() ?: return null
+        val binding = localBinding(snapshot) ?: return null
+        val item = installedSharedItem(id, snapshot, binding) ?: return null
         val base = localIndex(jacket.base, "jacket") ?: return null
         if (!files.present(overseasBase.pack, snapshot.damagedPacks) ||
             !files.present(base.pack, snapshot.damagedPacks)) return null
-        val data = read(thumb, false, base) ?: return null
-        return data.takeIf { state == snapshot && state.sharedJacket(latest) == jacket }
+        val data = read(item.thumb, false, base) ?: return null
+        return data.takeIf { state == snapshot && state.sharedJacket() == jacket &&
+            binding.sameIndexes(localBinding(state)) }
     }
 
     private suspend fun read(ref: CatalogObject, original: Boolean, base: CatalogAssetIndex?): ByteArray? {
@@ -804,6 +1002,7 @@ internal class CatalogAssetStore(
         }
         val live = latest?.resources.orEmpty().values.toMutableSet()
         snapshot.supplementTarget?.let(live::add)
+        snapshot.singleBinding?.let { live.add(it.jacket); live.add(it.overseas) }
         synchronized(loading) { live.addAll(loading.keys) }
         for ((kind, pin) in snapshot.installed.toList() + snapshot.singles.toList()) {
             for (ref in listOfNotNull(pin.index, pin.previous, pin.base)) {

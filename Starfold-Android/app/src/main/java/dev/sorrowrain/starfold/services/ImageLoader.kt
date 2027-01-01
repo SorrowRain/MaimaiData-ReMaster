@@ -361,7 +361,8 @@ object CoverImageManager {
             fetch = { source, full ->
                 withContext(Dispatchers.IO) {
                     if (loader !== loaders.current) return@withContext null
-                    val bytes = CatalogAssets.image(source.kind, source.id, full) ?: return@withContext null
+                    val mappedFrom = if (source.kind == "jacket") sources.firstOrNull { it.kind == "overseas" }?.id else null
+                    val bytes = CatalogAssets.image(source.kind, source.id, full, mappedFrom) ?: return@withContext null
                     currentCoroutineContext().ensureActive()
                     if (loader !== loaders.current) return@withContext null
                     val request = ImageRequest.Builder(appContext)
