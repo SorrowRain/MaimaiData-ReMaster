@@ -428,6 +428,13 @@ fun MainTabView() {
     if (selectedRoot !in visitedTabs) visitedTabs.add(selectedRoot)
     val songListSession = remember(store.serverRegion) { SongListSession() }
 
+    val rootBackStackEntry by navController.currentBackStackEntryAsState()
+    val onRootTabs = rootBackStackEntry?.destination?.hasRoute<RouteRootTabs>() == true
+    // Register before NavHost and gate on onRootTabs so predictive back on subpages is never stolen.
+    BackHandler(enabled = onRootTabs && selectedRoot != 0 && !(selectedRoot == 1 && ratingEditor.editing) && !showingDetail) {
+        selectedRoot = 0
+    }
+
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         NavHost(
             navController = navController,
@@ -446,9 +453,6 @@ fun MainTabView() {
                 .then(if (showingDetail) Modifier.clearAndSetSemantics { } else Modifier)
         ) {
             composable<RouteRootTabs> { entry ->
-                BackHandler(enabled = selectedRoot != 0 && !(selectedRoot == 1 && ratingEditor.editing) && !showingDetail) {
-                    selectedRoot = 0
-                }
                 val showsTabs = !(selectedRoot == 1 && ratingEditor.editing)
                 val reserve = if (showsTabs) PaddingValues(bottom = appTabBarReserve()) else PaddingValues()
                 Box(Modifier.fillMaxSize().padding(reserve).consumeWindowInsets(reserve)) {

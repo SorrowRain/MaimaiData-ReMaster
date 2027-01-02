@@ -54,12 +54,33 @@ struct ArchiveRatingSeries {
     let samples: [Sample]
     /// Every history row looks itself up, including while the plot is scrubbed.
     private let positions: [Int64: Int]
+    /// Sequences whose displayed predecessor had no missing, pending or invalid settlement in between.
+    private let contiguous: Set<Int64>
 
     init(batches: [ArchiveBatch]) {
-        let settled = batches.filter {
-            guard let rating = $0.rating else { return false }
-            return rating.cnRating >= 0 && rating.b35Rating >= 0 && rating.b15Rating >= 0
+        var settled: [ArchiveBatch] = []
+        var contiguous = Set<Int64>()
+        var lastValidSeq: Int64?
+        for batch in batches {
+            guard let rating = batch.rating,
+                  rating.cnRating >= 0, rating.b35Rating >= 0, rating.b15Rating >= 0 else {
+                lastValidSeq = nil
+                continue
+            }
+            let adjacent = lastValidSeq == batch.seq - 1
+            // Skip consecutive saves where every score and rating component stayed identical.
+            if let prev = settled.last, adjacent, !batch.hasScoreChange, !batch.isLegacy, !prev.isLegacy,
+               let last = prev.rating,
+               rating.cnRating == last.cnRating, rating.b35Rating == last.b35Rating, rating.b15Rating == last.b15Rating,
+               batch.catalog == prev.catalog, batch.rules == prev.rules {
+                lastValidSeq = batch.seq
+                continue
+            }
+            if adjacent && !settled.isEmpty { contiguous.insert(batch.seq) }
+            settled.append(batch)
+            lastValidSeq = batch.seq
         }
+        self.contiguous = contiguous
         if let latest = batches.last, latest.rating == nil {
             self.batches = settled + [latest]
         } else {
@@ -99,18 +120,19 @@ struct ArchiveRatingSeries {
             guard let previous, let last = previous.rating else { return result() }
             return result(note: "最近结算 \(ArchiveDisplay.time(previous.observedAtMs)) · \(last.cnRating)")
         }
-        if batch.isLegacy { return result(note: "旧版摘要，无法比较增量") }
         // The reader can omit pending or invalid rows between two displayed settlements.
-        guard let previous, let last = previous.rating, batch.seq > 0, previous.seq == batch.seq - 1 else {
+        guard let previous, let last = previous.rating, batch.seq > 0, contiguous.contains(batch.seq) else {
+            if batch.isLegacy { return result(note: "旧版摘要") }
             return result(note: batch.seq > 1 ? "缺少上次结算记录" : nil)
         }
-        if previous.isLegacy { return result(note: "上次为旧版摘要，无法比较增量") }
-        guard let catalog = batch.catalog, !catalog.isEmpty, let rules = batch.rules, !rules.isEmpty,
-              previous.catalog?.isEmpty == false, previous.rules?.isEmpty == false else {
-            return result(note: "缺少算分信息，无法比较增量")
-        }
-        guard catalog == previous.catalog, rules == previous.rules else {
-            return result(note: "曲库或算分规则已变，无法比较增量")
+        if !batch.isLegacy && !previous.isLegacy {
+            guard let catalog = batch.catalog, !catalog.isEmpty, let rules = batch.rules, !rules.isEmpty,
+                  previous.catalog?.isEmpty == false, previous.rules?.isEmpty == false else {
+                return result(note: "缺少算分信息，无法比较增量")
+            }
+            guard catalog == previous.catalog, rules == previous.rules else {
+                return result(note: "曲库或算分规则已变，无法比较增量")
+            }
         }
         return result(delta: Delta(total: rating.cnRating - last.cnRating,
                                    b35: rating.b35Rating - last.b35Rating,

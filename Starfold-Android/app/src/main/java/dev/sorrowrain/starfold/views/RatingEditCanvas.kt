@@ -255,9 +255,19 @@ internal fun RatingEditCanvas(
             }
             layout(limits.maxWidth, (height - gapPx).coerceAtLeast(0)) {
                 marker?.placeRelative(markerX, top[landingIndex])
+                val rtl = layoutDirection == LayoutDirection.Rtl
                 cells.forEachIndexed { i, cell ->
                     val second = i > 0 && top[i - 1] == top[i]
-                    cell.placeRelative(if (second) limits.maxWidth - half else 0, top[i])
+                    val relX = if (second) limits.maxWidth - half else 0
+                    // Record final frame before parent onGloballyPositioned fires, so row anchor compensates in the same frame.
+                    if (!isLookingAhead) {
+                        val absX = if (rtl) limits.maxWidth - relX - cell.width else relX
+                        canvas.frames[items[i].first.kind] = Rect(
+                            Offset(absX.toFloat(), top[i].toFloat()),
+                            androidx.compose.ui.geometry.Size(cell.width.toFloat(), cell.height.toFloat())
+                        )
+                    }
+                    cell.placeRelative(relX, top[i])
                 }
             }
         }

@@ -52,12 +52,35 @@ internal class ArchiveRatingSeries(batches: List<ArchiveBatch>) {
     val samples: List<Sample>
     /** Every history row looks itself up, including while the plot is scrubbed. */
     private val positions: Map<Long, Int>
+    /** Sequences whose displayed predecessor had no missing, pending or invalid settlement in between. */
+    private val contiguous: Set<Long>
 
     init {
-        val settled = batches.filter { batch ->
-            val rating = batch.rating ?: return@filter false
-            rating.cnRating >= 0 && rating.b35Rating >= 0 && rating.b15Rating >= 0
+        val settled = mutableListOf<ArchiveBatch>()
+        val linked = mutableSetOf<Long>()
+        var lastValidSeq: Long? = null
+        for (batch in batches) {
+            val rating = batch.rating
+            if (rating == null || rating.cnRating < 0 || rating.b35Rating < 0 || rating.b15Rating < 0) {
+                lastValidSeq = null
+                continue
+            }
+            val adjacent = lastValidSeq == batch.seq - 1
+            val prev = settled.lastOrNull()
+            val last = prev?.rating
+            // Skip consecutive saves where every score and rating component stayed identical.
+            if (prev != null && last != null && adjacent && !batch.hasScoreChange && !batch.isLegacy && !prev.isLegacy &&
+                rating.cnRating == last.cnRating && rating.b35Rating == last.b35Rating && rating.b15Rating == last.b15Rating &&
+                batch.catalog == prev.catalog && batch.rules == prev.rules
+            ) {
+                lastValidSeq = batch.seq
+                continue
+            }
+            if (adjacent && settled.isNotEmpty()) linked.add(batch.seq)
+            settled.add(batch)
+            lastValidSeq = batch.seq
         }
+        contiguous = linked
         val latest = batches.lastOrNull()
         this.batches = if (latest != null && latest.rating == null) settled + latest else settled
         positions = this.batches.withIndex().associate { it.value.seq to it.index }
@@ -89,17 +112,18 @@ internal class ArchiveRatingSeries(batches: List<ArchiveBatch>) {
             if (previous == null || last == null) return result()
             return result(note = "最近结算 ${ArchiveDisplay.time(previous.observedAtMs)} · ${last.cnRating}")
         }
-        if (batch.isLegacy) return result(note = "旧版摘要，无法比较增量")
         // The reader can omit pending or invalid rows between two displayed settlements.
-        if (previous == null || last == null || batch.seq <= 0 || previous.seq != batch.seq - 1) {
+        if (previous == null || last == null || batch.seq <= 0 || batch.seq !in contiguous) {
+            if (batch.isLegacy) return result(note = "旧版摘要")
             return result(note = if (batch.seq > 1) "缺少上次结算记录" else null)
         }
-        if (previous.isLegacy) return result(note = "上次为旧版摘要，无法比较增量")
-        if (batch.catalog.isNullOrEmpty() || batch.rules.isNullOrEmpty() ||
-            previous.catalog.isNullOrEmpty() || previous.rules.isNullOrEmpty()
-        ) return result(note = "缺少算分信息，无法比较增量")
-        if (batch.catalog != previous.catalog || batch.rules != previous.rules) {
-            return result(note = "曲库或算分规则已变，无法比较增量")
+        if (!batch.isLegacy && !previous.isLegacy) {
+            if (batch.catalog.isNullOrEmpty() || batch.rules.isNullOrEmpty() ||
+                previous.catalog.isNullOrEmpty() || previous.rules.isNullOrEmpty()
+            ) return result(note = "缺少算分信息，无法比较增量")
+            if (batch.catalog != previous.catalog || batch.rules != previous.rules) {
+                return result(note = "曲库或算分规则已变，无法比较增量")
+            }
         }
         return result(delta = Delta(
             total = rating.cnRating - last.cnRating,

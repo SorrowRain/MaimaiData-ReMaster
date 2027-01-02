@@ -150,7 +150,7 @@ internal fun ChartListRow(
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = when {
                     difficulty == null -> Int.MAX_VALUE
-                    showCover && !singleLineTitle -> 2
+                    showCover && !singleLineTitle -> Int.MAX_VALUE
                     else -> 1
                 },
                 overflow = TextOverflow.Ellipsis
@@ -225,14 +225,14 @@ internal fun BestRecordCell(
                     onClick(label = "查看曲目详情") { onClick(); true }
                 }
             },
-        verticalAlignment = if (showcase) Alignment.Top else Alignment.CenterVertically,
+        verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
     ) {
         SongCoverBadgeView(song, SongCoverSize.Compact, borderColor = record.difficulty.boardDarkColor,
             showCornerTypeBadge = rank != null)
         Column(
             modifier = Modifier.weight(1f).then(if (showcase) Modifier.heightIn(min = coverHeight) else Modifier),
-            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs, Alignment.CenterVertically)
         ) {
             if (rank == null) {
                 Text(record.title, style = AppTheme.AppTypography.cellTitle, color = MaterialTheme.colorScheme.onSurface,
@@ -281,7 +281,8 @@ internal fun BestRecordCell(
         if (showcase) {
             Column(
                 Modifier.heightIn(min = coverHeight).widthIn(min = AppTheme.rowMinHeight - AppTheme.Space.xs),
-                horizontalAlignment = Alignment.End
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs, Alignment.CenterVertically)
             ) {
                 Text("Rating", style = AppTheme.AppTypography.captionBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("${record.computedRating}", style = AppTheme.AppTypography.rowMetric,

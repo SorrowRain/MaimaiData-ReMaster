@@ -27,11 +27,21 @@ private struct QueueContent<Content: View>: View {
         let key = Request(scope: store.ratingScope, revision: store.ratingRevision, catalog: store.catalogRevision,
                           ready: input.catalogReady, hasScores: input.hasScores, quick: input.isQuickSync,
                           goals: board.checklists, waiting: board.waiting, dxEnabled: store.dxFeaturesEnabled)
+        let syncRows: [PlayQueueEntry]? = {
+            if snapshot?.key == key { return snapshot?.rows }
+            if key.scope == scope, store.ratingAvailable, !key.waiting.isEmpty,
+               key.waiting.charts.count + key.waiting.unresolved.count <= 20 {
+                return PlayQueueProjection.rows(waiting: key.waiting, input: input, goals: key.goals, dxEnabled: key.dxEnabled)
+            }
+            return nil
+        }()
         Group {
             if key.scope != scope || !store.ratingAvailable {
                 AppNoticeText("请返回 Rating 页重新打开清单")
             } else if key.waiting.isEmpty {
                 content([])
+            } else if let syncRows {
+                content(syncRows).disabled(store.isRestoringCachedRecords)
             } else if let snapshot, snapshot.key.scope == scope, snapshot.key.revision == key.revision,
                       snapshot.key.catalog == key.catalog, snapshot.key.hasScores == key.hasScores,
                       snapshot.key.quick == key.quick, snapshot.key.ready == key.ready,
@@ -43,6 +53,10 @@ private struct QueueContent<Content: View>: View {
         }
         .task(id: key) {
             guard key.scope == scope, key != snapshot?.key, !key.waiting.isEmpty else { return }
+            if let syncRows {
+                snapshot = (key, syncRows)
+                return
+            }
             let rows = await Task.detached(priority: .userInitiated) {
                 PlayQueueProjection.rows(waiting: key.waiting, input: input, goals: key.goals, dxEnabled: key.dxEnabled)
             }.value
@@ -246,7 +260,7 @@ private struct QueueLabel: View {
 
     private func chart(context: String?) -> some View {
         ChartListRow(song: entry.song, title: entry.title, difficulty: entry.rowDifficulty, badge: entry.badge,
-                     showCover: entry.song != nil, singleLineTitle: true, context: context) {
+                     showCover: entry.song != nil, context: context) {
             if let score = entry.currentText {
                 Text(score).font(AppTheme.Typography.captionMono).foregroundStyle(.primary)
             }

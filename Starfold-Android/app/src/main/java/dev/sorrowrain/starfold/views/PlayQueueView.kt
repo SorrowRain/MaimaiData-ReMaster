@@ -102,15 +102,23 @@ private fun queueRows(
     if (request.waiting.isEmpty) return QueueSnapshot(emptyList(), isCurrent = true)
     val local = remember(scope) { mutableStateOf<Pair<QueueRequest, List<PlayQueueEntry>>?>(null) }
     val holder = cache ?: local
-    LaunchedEffect(holder, request) {
+    // Small queues project in microseconds; compute synchronously on first mount to avoid a loading-height flash.
+    val syncRows = remember(request, input, holder.value) {
+        if (holder.value?.first == request) holder.value?.second
+        else if (request.waiting.charts.size + request.waiting.unresolved.size <= 20) {
+            PlayQueueProjection.rows(request.waiting, input, request.goals, request.dxEnabled)
+        } else null
+    }
+    LaunchedEffect(holder, request, syncRows) {
         if (holder.value?.first == request) return@LaunchedEffect
-        val rows = withContext(Dispatchers.Default) {
+        val rows = syncRows ?: withContext(Dispatchers.Default) {
             PlayQueueProjection.rows(request.waiting, input, request.goals, request.dxEnabled)
         }
         if (store.ratingScope == scope) {
             holder.value = request to rows
         }
     }
+    if (syncRows != null) return QueueSnapshot(syncRows, isCurrent = true)
     val current = holder.value?.takeIf { it.first.sameSource(request) } ?: return null
     return QueueSnapshot(current.second, isCurrent = current.first == request)
 }
@@ -334,7 +342,7 @@ private fun QueueLabel(entry: PlayQueueEntry, modifier: Modifier, preferColumn: 
 private fun QueueChart(entry: PlayQueueEntry, modifier: Modifier, context: String?) {
     ChartListRow(
         entry.song, entry.title, entry.rowDifficulty, entry.badge, modifier = modifier,
-        showCover = entry.song != null, singleLineTitle = true, context = context
+        showCover = entry.song != null, context = context
     ) {
         entry.currentText?.let {
             Text(it, style = AppTheme.AppTypography.captionMono, color = MaterialTheme.colorScheme.onSurface)

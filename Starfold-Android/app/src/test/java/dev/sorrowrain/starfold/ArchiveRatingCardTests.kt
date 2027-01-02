@@ -16,7 +16,8 @@ class ArchiveRatingCardTests {
     private fun batch(
         seq: Long, rating: Int?, b35: Int? = null, b15: Int = 0,
         time: Long = 1_700_000_000_000L, mode: SyncMode = SyncMode.QUICK,
-        catalog: String? = "cn", rules: String? = "v1", legacy: Boolean = false
+        catalog: String? = "cn", rules: String? = "v1", legacy: Boolean = false,
+        hasScoreChange: Boolean = true
     ): ArchiveBatch {
         val entry = rating?.let {
             SyncHistoryEntry(
@@ -25,7 +26,7 @@ class ArchiveRatingCardTests {
                 recordCount = 50, playedSongsCount = 50, isBadgeBaseline = false
             )
         }
-        return ArchiveBatch(seq, time, mode, entry, catalog, rules, legacy)
+        return ArchiveBatch(seq, time, mode, entry, catalog, rules, legacy, hasScoreChange)
     }
 
     @Test
@@ -58,11 +59,9 @@ class ArchiveRatingCardTests {
     }
 
     @Test
-    fun legacyAndMissingOrChangedInputsHideDelta() {
+    fun missingOrChangedInputsHideDeltaWhileLegacyComputesDelta() {
         val first = batch(1, 10)
-        val next = batch(2, 11)
         for (pair in listOf(
-            listOf(batch(1, 10, legacy = true), next), listOf(first, batch(2, 11, legacy = true)),
             listOf(first, batch(2, 11, catalog = "new")), listOf(first, batch(2, 11, rules = "v2")),
             listOf(batch(1, 10, catalog = null), batch(2, 11, catalog = null)),
             listOf(batch(1, 10, rules = ""), batch(2, 11, rules = ""))
@@ -73,6 +72,36 @@ class ArchiveRatingCardTests {
             assertNotNull(selected.note)
             assertEquals(11, selected.batch.rating?.cnRating)
         }
+        for (pair in listOf(
+            listOf(batch(1, 15_000, b35 = 10_490, b15 = 4_510, legacy = true),
+                batch(2, 15_014, b35 = 10_504, b15 = 4_510)),
+            listOf(batch(1, 15_000, b35 = 10_490, b15 = 4_510, legacy = true),
+                batch(2, 15_014, b35 = 10_504, b15 = 4_510, legacy = true))
+        )) {
+            val selected = requireNotNull(ArchiveRatingSeries(pair).selection(2))
+            assertEquals(ArchiveRatingSeries.Delta(14, 14, 0), selected.delta)
+            assertNull(selected.note)
+        }
+        val soloLegacy = requireNotNull(ArchiveRatingSeries(listOf(batch(1, 15_000, legacy = true))).selection(1))
+        assertNull(soloLegacy.delta)
+        assertEquals("旧版摘要", soloLegacy.note)
+    }
+
+    @Test
+    fun unchangedSyncsAreSkippedWithoutBreakingContiguousDelta() {
+        val series = ArchiveRatingSeries(listOf(
+            batch(1, 15_000, b35 = 10_490, b15 = 4_510, hasScoreChange = true),
+            batch(2, 15_000, b35 = 10_490, b15 = 4_510, hasScoreChange = false),
+            batch(3, 15_000, b35 = 10_490, b15 = 4_510, hasScoreChange = false),
+            batch(4, 15_000, b35 = 10_490, b15 = 4_510, hasScoreChange = true),
+            batch(5, 15_000, b35 = 10_490, b15 = 4_510, hasScoreChange = false),
+            batch(6, 15_014, b35 = 10_504, b15 = 4_510, hasScoreChange = true)
+        ))
+        assertEquals(listOf(1L, 4L, 6L), series.batches.map { it.seq })
+        assertEquals(listOf(1L, 4L, 6L), series.samples.map { it.seq })
+        assertEquals(ArchiveRatingSeries.Delta(0, 0, 0), series.selection(4)?.delta)
+        assertEquals(ArchiveRatingSeries.Delta(14, 14, 0), series.selection(6)?.delta)
+        assertNull(series.selection(6)?.note)
     }
 
     @Test

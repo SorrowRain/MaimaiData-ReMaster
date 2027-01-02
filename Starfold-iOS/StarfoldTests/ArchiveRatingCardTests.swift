@@ -4,14 +4,15 @@ import XCTest
 final class ArchiveRatingCardTests: XCTestCase {
     private func batch(_ seq: Int64, _ rating: Int?, b35: Int? = nil, b15: Int = 0,
                        time: Int64 = 1_700_000_000_000, mode: SyncMode = .quick,
-                       catalog: String? = "cn", rules: String? = "v1", legacy: Bool = false) -> ArchiveBatch {
+                       catalog: String? = "cn", rules: String? = "v1", legacy: Bool = false,
+                       hasScoreChange: Bool = true) -> ArchiveBatch {
         let entry = rating.map {
             SyncHistoryEntry(identityId: "sample", timestampEpochMs: time, syncMode: mode,
                              cnRating: $0, b35Rating: b35 ?? max(0, $0), b15Rating: b15,
                              recordCount: 50, playedSongsCount: 50, isBadgeBaseline: false)
         }
         return ArchiveBatch(seq: seq, observedAtMs: time, mode: mode, rating: entry,
-                            catalog: catalog, rules: rules, isLegacy: legacy)
+                            catalog: catalog, rules: rules, isLegacy: legacy, hasScoreChange: hasScoreChange)
     }
 
     func testWindowKeepsSequenceAndPredecessorDespiteEqualTimestamps() {
@@ -41,11 +42,9 @@ final class ArchiveRatingCardTests: XCTestCase {
         }
     }
 
-    func testLegacyAndMissingOrChangedInputsHideDelta() throws {
+    func testMissingOrChangedInputsHideDeltaWhileLegacyComputesDelta() throws {
         let first = batch(1, 10)
-        let next = batch(2, 11)
         for pair in [
-            [batch(1, 10, legacy: true), next], [first, batch(2, 11, legacy: true)],
             [first, batch(2, 11, catalog: "new")], [first, batch(2, 11, rules: "v2")],
             [batch(1, 10, catalog: nil), batch(2, 11, catalog: nil)],
             [batch(1, 10, rules: ""), batch(2, 11, rules: "")]
@@ -56,6 +55,35 @@ final class ArchiveRatingCardTests: XCTestCase {
             XCTAssertNotNil(selected.note)
             XCTAssertEqual(selected.batch.rating?.cnRating, 11)
         }
+        for pair in [
+            [batch(1, 15_000, b35: 10_490, b15: 4_510, legacy: true),
+             batch(2, 15_014, b35: 10_504, b15: 4_510)],
+            [batch(1, 15_000, b35: 10_490, b15: 4_510, legacy: true),
+             batch(2, 15_014, b35: 10_504, b15: 4_510, legacy: true)]
+        ] {
+            let selected = try XCTUnwrap(ArchiveRatingSeries(batches: pair).selection(for: 2))
+            XCTAssertEqual(selected.delta, ArchiveRatingSeries.Delta(total: 14, b35: 14, b15: 0))
+            XCTAssertNil(selected.note)
+        }
+        let soloLegacy = try XCTUnwrap(ArchiveRatingSeries(batches: [batch(1, 15_000, legacy: true)]).selection(for: 1))
+        XCTAssertNil(soloLegacy.delta)
+        XCTAssertEqual(soloLegacy.note, "旧版摘要")
+    }
+
+    func testUnchangedSyncsAreSkippedWithoutBreakingContiguousDelta() throws {
+        let series = ArchiveRatingSeries(batches: [
+            batch(1, 15_000, b35: 10_490, b15: 4_510, hasScoreChange: true),
+            batch(2, 15_000, b35: 10_490, b15: 4_510, hasScoreChange: false),
+            batch(3, 15_000, b35: 10_490, b15: 4_510, hasScoreChange: false),
+            batch(4, 15_000, b35: 10_490, b15: 4_510, hasScoreChange: true),
+            batch(5, 15_000, b35: 10_490, b15: 4_510, hasScoreChange: false),
+            batch(6, 15_014, b35: 10_504, b15: 4_510, hasScoreChange: true)
+        ])
+        XCTAssertEqual(series.batches.map(\.seq), [1, 4, 6])
+        XCTAssertEqual(series.samples.map(\.seq), [1, 4, 6])
+        XCTAssertEqual(series.selection(for: 4)?.delta, ArchiveRatingSeries.Delta(total: 0, b35: 0, b15: 0))
+        XCTAssertEqual(series.selection(for: 6)?.delta, ArchiveRatingSeries.Delta(total: 14, b35: 14, b15: 0))
+        XCTAssertNil(series.selection(for: 6)?.note)
     }
 
     func testPendingIsSelectableAndBackfillKeepsSequence() throws {

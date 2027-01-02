@@ -291,7 +291,7 @@ private fun GoalSuggestion(row: RatingCard.Preview, modifier: Modifier) {
 @Composable
 private fun GoalDistance(row: RatingCard.Preview, wide: Boolean, sideBySide: Boolean) {
     val chart: @Composable (Modifier) -> Unit = { modifier ->
-        ChartListRow(row.song, row.index, detail = null, singleLineTitle = true,
+        ChartListRow(row.song, row.index, detail = null,
             modifier = modifier.clearAndSetSemantics {
                 contentDescription = "${row.song.title}，${row.song.type}，${PracticePicker.badge(row.song, row.index)}"
             })

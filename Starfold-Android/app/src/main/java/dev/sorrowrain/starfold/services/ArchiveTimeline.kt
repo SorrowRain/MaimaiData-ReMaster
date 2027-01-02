@@ -13,7 +13,8 @@ internal data class ArchiveBatch(
     val rating: SyncHistoryEntry?,
     val catalog: String?,
     val rules: String?,
-    val isLegacy: Boolean
+    val isLegacy: Boolean,
+    val hasScoreChange: Boolean = true
 )
 
 internal data class ArchiveComparison(
@@ -66,7 +67,13 @@ internal object ArchiveTimelineReader {
         ), latest AS (
             SELECT MAX(seq) AS seq FROM batches WHERE catalog IS NOT 'legacy'
         )
-        SELECT seq,observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline,catalog,rules
+        SELECT seq,observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline,catalog,rules,
+               CASE
+                   WHEN catalog='legacy'
+                     OR seq=(SELECT MIN(seq) FROM batches WHERE catalog IS NOT 'legacy')
+                     OR EXISTS (SELECT 1 FROM display_scores WHERE first_seq=batches.seq OR end_seq=batches.seq)
+                   THEN 1 ELSE 0
+               END
         FROM batches WHERE seq IN (SELECT seq FROM recent)
             OR (cn IS NULL AND seq=(SELECT seq FROM latest))
         ORDER BY seq
@@ -77,7 +84,7 @@ internal object ArchiveTimelineReader {
             SyncHistoryEntry(owner, time, mode, cn.toInt(), row[4]!!.toInt(), row[5]!!.toInt(),
                 row[6]!!.toInt(), row[7]!!.toInt(), row[8] == "1")
         }
-        ArchiveBatch(row[0]!!.toLong(), time, mode, rating, row[9], row[10], row[9] == "legacy")
+        ArchiveBatch(row[0]!!.toLong(), time, mode, rating, row[9], row[10], row[9] == "legacy", row[11] != "0")
     }
 
     fun compare(db: ArchiveDatabase, seq: Long): ArchiveComparison? {

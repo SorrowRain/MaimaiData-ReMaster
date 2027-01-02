@@ -28,10 +28,16 @@ struct RatingRecap: Sendable {
         self.includeDXChanges = includeDXChanges
         let series = ArchiveRatingSeries(batches: archive.batches)
         self.series = series
-        // selection(for:) falls back to a previous point if the requested save was invalid.
-        let latest = series.batches.last.flatMap { $0.seq == archive.batches.last?.seq ? $0 : nil }
+        // Keep showing the latest trend node when the newest save was completely unchanged and folded out,
+        // while still rejecting corrupt negative settlements.
+        let rawLast = archive.batches.last
+        let rawLastValid = rawLast.map { batch in
+            guard let rating = batch.rating else { return true }
+            return rating.cnRating >= 0 && rating.b35Rating >= 0 && rating.b15Rating >= 0
+        } ?? false
+        let latest = rawLastValid ? series.batches.last : nil
         self.latest = latest.flatMap { series.selection(for: $0.seq) }
-        let current = latest?.isLegacy == false && review?.seq == latest?.seq ? review : nil
+        let current = rawLastValid && rawLast?.isLegacy == false && review?.seq == rawLast?.seq ? review : nil
         self.review = current
         let changes = current?.comparison?.visibleChanges(includeDX: includeDXChanges)
         changeCount = changes?.count

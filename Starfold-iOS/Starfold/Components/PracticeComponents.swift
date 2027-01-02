@@ -78,10 +78,12 @@ struct ChartListRow<Status: View>: View {
                 }
             }
             VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                let wrapsTitle = difficulty == nil || (showCover && !singleLineTitle)
                 Text(title)
                     .font(AppTheme.Typography.rowTitle)
                     .foregroundStyle(.primary)
-                    .lineLimit(difficulty == nil ? nil : (showCover && !singleLineTitle ? 2 : 1))
+                    .lineLimit(wrapsTitle ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: wrapsTitle)
                 FlowLayout(spacing: AppTheme.Space.s, lineSpacing: AppTheme.Space.xs) {
                     if let difficulty {
                         DifficultyLevelBadge(

@@ -8,6 +8,19 @@ struct ArchiveBatch: Sendable, Equatable {
     let catalog: String?
     let rules: String?
     let isLegacy: Bool
+    let hasScoreChange: Bool
+
+    init(seq: Int64, observedAtMs: Int64, mode: SyncMode, rating: SyncHistoryEntry?,
+         catalog: String?, rules: String?, isLegacy: Bool, hasScoreChange: Bool = true) {
+        self.seq = seq
+        self.observedAtMs = observedAtMs
+        self.mode = mode
+        self.rating = rating
+        self.catalog = catalog
+        self.rules = rules
+        self.isLegacy = isLegacy
+        self.hasScoreChange = hasScoreChange
+    }
 }
 
 struct ArchiveComparison: Sendable, Equatable {
@@ -68,7 +81,13 @@ enum ArchiveTimelineReader {
             ), latest AS (
                 SELECT MAX(seq) AS seq FROM batches WHERE catalog IS NOT 'legacy'
             )
-            SELECT seq,observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline,catalog,rules
+            SELECT seq,observed_ms,mode,cn,b35,b15,record_count,played_songs,baseline,catalog,rules,
+                   CASE
+                       WHEN catalog='legacy'
+                         OR seq=(SELECT MIN(seq) FROM batches WHERE catalog IS NOT 'legacy')
+                         OR EXISTS (SELECT 1 FROM display_scores WHERE first_seq=batches.seq OR end_seq=batches.seq)
+                       THEN 1 ELSE 0
+                   END
             FROM batches WHERE seq IN (SELECT seq FROM recent)
                 OR (cn IS NULL AND seq=(SELECT seq FROM latest))
             ORDER BY seq
@@ -86,7 +105,8 @@ enum ArchiveTimelineReader {
                                           isBadgeBaseline: row[8] == "1")
             }
             return ArchiveBatch(seq: seq, observedAtMs: time, mode: mode, rating: rating,
-                                catalog: row[9], rules: row[10], isLegacy: row[9] == "legacy")
+                                catalog: row[9], rules: row[10], isLegacy: row[9] == "legacy",
+                                hasScoreChange: row[11] != "0")
         }
     }
 

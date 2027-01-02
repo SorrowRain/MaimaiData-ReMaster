@@ -83,21 +83,28 @@ struct CardReorderGesture: UIViewRepresentable {
             guard heldRowY != nil else { return }
             rowRestoreGeneration &+= 1
             let token = rowRestoreGeneration
-            // SwiftUI reports the row before UIScrollView has committed its new content size.
+            // Adjust immediately before CoreAnimation commits this frame so the row never flashes down.
+            restoreRow(at: y, clampToContentSize: false)
+            // Re-verify once UIScrollView commits its updated contentSize (e.g. if the queue shrank).
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.rowRestoreGeneration == token else { return }
-                self.restoreRow(at: y)
+                self.restoreRow(at: y, clampToContentSize: true)
             }
         }
 
-        private func restoreRow(at y: CGFloat) {
+        private func restoreRow(at y: CGFloat, clampToContentSize: Bool) {
             guard let heldRowY, let scroll, scroll.window != nil, actions?.editing == false,
                   !scroll.isDragging, !scroll.isDecelerating else { return }
             let desired = convert(CGPoint(x: 0, y: y), to: scroll).y - heldRowY
             let minimum = -scroll.adjustedContentInset.top
-            let maximum = max(minimum, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
-            let clamped = min(max(desired, minimum), maximum)
-            if abs(clamped - scroll.contentOffset.y) > 0.5 { scroll.contentOffset.y = clamped }
+            let target: CGFloat
+            if clampToContentSize {
+                let maximum = max(minimum, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+                target = min(max(desired, minimum), maximum)
+            } else {
+                target = max(desired, minimum)
+            }
+            if abs(target - scroll.contentOffset.y) > 0.5 { scroll.contentOffset.y = target }
         }
 
         func releaseRow() {

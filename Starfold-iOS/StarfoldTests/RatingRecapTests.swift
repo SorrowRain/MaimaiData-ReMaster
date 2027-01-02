@@ -5,14 +5,15 @@ final class RatingRecapTests: XCTestCase {
     private let time: Int64 = 1_700_000_000_000
 
     private func batch(_ seq: Int64, _ total: Int?, catalog: String = "cn", mode: SyncMode = .quick,
-                       b35: Int? = nil, b15: Int = 0) -> ArchiveBatch {
+                       b35: Int? = nil, b15: Int = 0, hasScoreChange: Bool = true) -> ArchiveBatch {
         let rating = total.map {
             SyncHistoryEntry(identityId: "sample", timestampEpochMs: time, syncMode: mode,
                              cnRating: $0, b35Rating: b35 ?? max(0, $0), b15Rating: b15,
                              recordCount: 12, playedSongsCount: 10, isBadgeBaseline: false)
         }
         return ArchiveBatch(seq: seq, observedAtMs: time, mode: mode, rating: rating,
-                            catalog: catalog, rules: "v1", isLegacy: catalog == "legacy")
+                            catalog: catalog, rules: "v1", isLegacy: catalog == "legacy",
+                            hasScoreChange: hasScoreChange)
     }
 
     private func archive(_ batches: ArchiveBatch...) -> PlayerArchiveSnapshot {
@@ -36,6 +37,22 @@ final class RatingRecapTests: XCTestCase {
         [21, 10, 7, 7].enumerated().map { index, count in
             ArchivePlayEntry(songId: index + 1, levelIndex: 3, playCount: Int64(count), title: "Sample")
         }
+    }
+
+    func testUnchangedLatestSyncKeepsLastTrendPointAndShowsUnchangedReview() {
+        let snapshot = archive(
+            batch(1, 15_000, hasScoreChange: true),
+            batch(2, 15_014, hasScoreChange: true),
+            batch(3, 15_014, hasScoreChange: false)
+        )
+        let latestReview = review(3, kinds: [])
+        let recap = RatingRecap(archive: snapshot, review: latestReview)
+        XCTAssertEqual(recap.series.samples.map(\.seq), [1, 2])
+        XCTAssertEqual(recap.latest?.batch.seq, 2)
+        XCTAssertEqual(recap.delta, 14)
+        XCTAssertEqual(recap.historyStatus, "+14")
+        XCTAssertEqual(recap.changeCount, 0)
+        XCTAssertEqual(recap.changeStatus, "成绩未变")
     }
 
     func testEmptyLegacyAndStaleReviewsHaveNoComparison() {

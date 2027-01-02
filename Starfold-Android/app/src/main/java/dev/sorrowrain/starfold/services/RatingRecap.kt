@@ -36,10 +36,14 @@ internal class RatingRecap(
     }
 
     init {
-        // selection() falls back to a previous point if the requested save was invalid.
-        val batch = series.batches.lastOrNull()?.takeIf { it.seq == archive.batches.lastOrNull()?.seq }
+        // Keep showing the latest trend node when the newest save was completely unchanged and folded out,
+        // while still rejecting corrupt negative settlements.
+        val rawLast = archive.batches.lastOrNull()
+        val rawLastValid = rawLast != null && (rawLast.rating == null ||
+            (rawLast.rating.cnRating >= 0 && rawLast.rating.b35Rating >= 0 && rawLast.rating.b15Rating >= 0))
+        val batch = if (rawLastValid) series.batches.lastOrNull() else null
         latest = batch?.let { series.selection(it.seq) }
-        val current = review?.takeIf { batch != null && !batch.isLegacy && it.seq == batch.seq }
+        val current = review?.takeIf { rawLastValid && rawLast?.isLegacy == false && it.seq == rawLast.seq }
         this.review = current
         val changes = current?.comparison?.visibleChanges(includeDXChanges)
         changeCount = changes?.size

@@ -314,7 +314,7 @@ struct RatingGoalTile: View {
     }
 
     @ViewBuilder private func distance(_ row: RatingCard.Preview) -> some View {
-        let chart = ChartListRow(song: row.song, index: row.index, detail: nil, singleLineTitle: true)
+        let chart = ChartListRow(song: row.song, index: row.index, detail: nil)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(row.song.title)，\(row.song.type)，\(PracticePicker.badge(for: row.song, index: row.index))")
         let scores = VStack(alignment: sideBySide ? .trailing : .leading, spacing: AppTheme.Space.xs) {

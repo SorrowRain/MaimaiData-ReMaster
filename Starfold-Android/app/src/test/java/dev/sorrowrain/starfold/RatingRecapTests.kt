@@ -27,11 +27,11 @@ class RatingRecapTests {
     private val time = 1_700_000_000_000L
 
     private fun batch(seq: Long, total: Int?, catalog: String = "cn", mode: SyncMode = SyncMode.QUICK,
-                      b35: Int? = null, b15: Int = 0): ArchiveBatch {
+                      b35: Int? = null, b15: Int = 0, hasScoreChange: Boolean = true): ArchiveBatch {
         val rating = total?.let {
             SyncHistoryEntry("sample", time, mode, it, b35 ?: it.coerceAtLeast(0), b15, 12, 10, false)
         }
-        return ArchiveBatch(seq, time, mode, rating, catalog, "v1", catalog == "legacy")
+        return ArchiveBatch(seq, time, mode, rating, catalog, "v1", catalog == "legacy", hasScoreChange)
     }
 
     private fun archive(vararg batches: ArchiveBatch) =
@@ -51,6 +51,23 @@ class RatingRecapTests {
 
     private val ranked = listOf(21L, 10L, 7L, 7L).mapIndexed { index, count ->
         ArchivePlayEntry(index + 1, 3, count, "Sample")
+    }
+
+    @Test
+    fun unchangedLatestSyncKeepsLastTrendPointAndShowsUnchangedReview() {
+        val snapshot = archive(
+            batch(1, 15_000, hasScoreChange = true),
+            batch(2, 15_014, hasScoreChange = true),
+            batch(3, 15_014, hasScoreChange = false)
+        )
+        val latestReview = review(3, emptyList())
+        val recap = RatingRecap(snapshot, latestReview)
+        assertEquals(listOf(1L, 2L), recap.series.samples.map { it.seq })
+        assertEquals(2L, recap.latest?.batch?.seq)
+        assertEquals(14, recap.delta)
+        assertEquals("+14", recap.historyStatus)
+        assertEquals(0, recap.changeCount)
+        assertEquals("成绩未变", recap.changeStatus)
     }
 
     @Test
