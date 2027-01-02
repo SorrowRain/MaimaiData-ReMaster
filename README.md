@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/SorrowRain/Starfold/releases/latest"><strong>下载 APK / IPA</strong></a> ·
-  <a href="#安装">TestFlight 邀请</a> ·
+  <a href="https://testflight.apple.com/join/BbTvA9S2"><strong>加入 TestFlight</strong></a> ·
   <a href="https://github.com/SorrowRain/Starfold/issues">反馈问题</a>
 </p>
 
@@ -24,14 +24,14 @@
 ## 功能
 
 - **查歌**　在国服、国际服和日服之间切换，用曲名、别名、曲师、谱师或 ID 搜索。
-- **看谱面**　对照定数和拟合定数，查绝赞数量、判定扣分和分段 Rating，生成谱面分享图。
-- **同步成绩**　支持国服直连、落雪和水鱼，可切换多个档案。国服绑定后可免扫码快速同步，也可将成绩回传至已绑定的查分器。
-- **看进度**　查看 B35 和 B15 明细，导出 B50，跟踪牌子、等级和段位进度，规划下一首推分曲。
+- **看谱面**　对照定数、拟合定数与谱面标签，查绝赞数量、判定扣分和分段 Rating，生成谱面分享图。
+- **同步成绩与历史**　支持国服直连、落雪和水鱼，可切换多个档案；国服绑定后可免扫码快速同步、回看 Rating 趋势、每次成绩变化与常玩谱面，并支持回传至已绑定的查分器。
+- **看进度与挑歌**　自定义 Rating 首页组件布局，浏览 B50 曲绘与榜单、导出 B50 成绩图，跟踪牌子、等级与段位进度，发现临门一脚谱面并管理待打清单。
 
 ## 安装
 
 - **Android 8.0+**　从 [GitHub Releases](https://github.com/SorrowRain/Starfold/releases/latest) 下载已签名的 `.apk` 安装。
-- **iOS 17+**　加入 QQ 交流群 **1016143695** 获取 TestFlight 邀请，或下载 `-unsigned.ipa` 自签安装。
+- **iOS 17+**　直接通过 [TestFlight 公开链接](https://testflight.apple.com/join/BbTvA9S2) 安装，或下载 `-unsigned.ipa` 自签安装；交流反馈可加 QQ 群 **1016143695**。
 
 请直接覆盖升级以保留已有档案。自签用户请沿用原签名身份和应用标识。
 
