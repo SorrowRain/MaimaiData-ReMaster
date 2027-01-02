@@ -53,6 +53,33 @@ sealed interface SyncPlan {
     data object CNDirectQuick : SyncPlan
     data class SingleProber(val channel: SyncChannelKind) : SyncPlan
     data object MergedProbers : SyncPlan
+
+    val actionTitle: String? get() = when (this) {
+        None -> null
+        CNDirectQuick -> "快速同步"
+        is SingleProber, MergedProbers -> "同步成绩"
+    }
+}
+
+/** Same thresholds for the gesture hint and the native pull handler. */
+enum class SyncPullPhase {
+    IDLE, PULLING, ARMED, REFRESHING;
+
+    fun message(action: String): String = when (this) {
+        IDLE -> ""
+        PULLING -> "继续下拉$action"
+        ARMED -> "松开$action"
+        REFRESHING -> "正在$action"
+    }
+
+    companion object {
+        fun resolve(fraction: Float, enabled: Boolean, refreshing: Boolean) = when {
+            refreshing -> REFRESHING
+            !enabled || !fraction.isFinite() || fraction <= 0f -> IDLE
+            fraction >= 1f -> ARMED
+            else -> PULLING
+        }
+    }
 }
 
 data class SyncOutcome(
@@ -77,12 +104,6 @@ enum class SyncMode {
             FULL -> "完整同步"
             LXNS, DIVING_FISH -> "同步成绩"
         }
-
-    val isSelfHosted: Boolean
-        get() = this == QUICK || this == FULL
-
-    val isAuthoritativeBadge: Boolean
-        get() = this == FULL || this == LXNS || this == DIVING_FISH
 }
 
 /**
@@ -293,14 +314,6 @@ data class PlayerIdentity(
 
     val boundChannelCount: Int
         get() = listOfNotNull(selfHosted, lxns, divingFish).size
-
-    val defaultSyncMode: SyncMode?
-        get() = when {
-            selfHosted != null -> SyncMode.QUICK
-            lxns != null -> SyncMode.LXNS
-            divingFish != null -> SyncMode.DIVING_FISH
-            else -> null
-        }
 
     val primaryDisplayName: String
         get() = listOf(

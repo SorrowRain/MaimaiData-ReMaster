@@ -58,14 +58,6 @@ enum class DifficultyType(val rawValue: Int) {
             else -> AppTheme.Palette.diffUtage.brightened(minimumBrightness = 1.0f, maxSaturation = 0.5f)
         }
 
-    fun solidFill(isDark: Boolean): Color {
-        return if (isDark && (this == BASIC || this == ADVANCED)) {
-            color.copy(alpha = 0.9f)
-        } else {
-            color
-        }
-    }
-
     val boardDarkColor: Color
         get() = when (this) {
             BASIC -> AppTheme.Palette.diffBasicDark
@@ -92,3 +84,10 @@ enum class DifficultyType(val rawValue: Int) {
         }
     }
 }
+
+/** Standard charts have distinct colours; both banquet sides share one. */
+internal val DifficultyType.isStandard: Boolean get() = rawValue in 0..4
+
+/** Keep the chart level or constant verbatim. A missing level must not turn "2P" into a 2. */
+internal fun DifficultyType.ratingLevel(badge: String): String =
+    badge.removePrefix(shortName).trim().takeIf { it.firstOrNull()?.isDigit() == true } ?: "—"

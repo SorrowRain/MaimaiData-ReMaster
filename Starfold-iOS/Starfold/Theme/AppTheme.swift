@@ -66,7 +66,6 @@ enum AppTheme {
         static let remasterDarkText = Color(hex: 0x43155F)
         static let remasterDarkSubtleFill = Color(hex: 0xECE2F4).opacity(0.20)
         static let remasterDarkSubtleText = Color(hex: 0xF0E8F7)
-        static let remasterDarkSubtleBorder = Color(hex: 0xECE2F4).opacity(0.55)
         static let deltaUp = Color(hex: 0xE53935)
         static let deltaDown = Color(hex: 0x1E8E3E)
 
@@ -76,8 +75,10 @@ enum AppTheme {
 
         // Rating tool row icons (shared with note / difficulty colors)
         static let ratingPurple = Color(hex: 0x9F51DC)
-        static let ratingOrange = noteHold
-        static let ratingBlue = noteTap
+        static let b35 = Color(hex: 0x7AEDD9)
+        static let b15 = Color(hex: 0xF3B1DE)
+        static let goalComplete = Color.adaptive(light: statFC, dark: noteSlide)
+        static let scoreChange = Color.adaptive(light: chartRemaster, dark: remasterDarkFill)
 
         // Difficulty fills & readable text
         static let diffBasic = Color(hex: 0x6FD43D)
@@ -153,9 +154,27 @@ enum AppTheme {
     static let cardSpacing: CGFloat = 12
     static let itemSpacing: CGFloat = 10
     static let rowMinHeight: CGFloat = 50
+    static let controlHitSize: CGFloat = 44
+    static let tabBarHeight: CGFloat = 62
+    static let tabGroupWidth: CGFloat = 306
+    static let tabBarInset: CGFloat = 20
 
     // MARK: - Corner Radii (Always use .continuous)
+    static let brandIconSize: CGFloat = 72
+    static let setupColumnWidth: CGFloat = 440
+    static let coverGutter: CGFloat = 2
+    /// Space each side keeps between neighbouring jackets on the showcase wall.
+    static let wallInset: CGFloat = 1
+
+    enum Stroke {
+        static let thin: CGFloat = 1
+        static let hairline: CGFloat = 1.5
+        static let focus: CGFloat = 2
+        static let outline: CGFloat = 3
+    }
+
     enum Radius {
+        static let micro: CGFloat = 4
         static let card: CGFloat = 16
         static let inset: CGFloat = 12
         static let button: CGFloat = 14
@@ -165,8 +184,15 @@ enum AppTheme {
         static let chip: CGFloat = 12
     }
 
+    enum IconTileSize {
+        static let compact: CGFloat = 24
+        static let row: CGFloat = 32
+        static let grid: CGFloat = 40
+    }
+
     // MARK: - Spacing Scale
     enum Space {
+        static let xxs: CGFloat = 2
         static let xs: CGFloat = 4
         static let s: CGFloat = 8
         static let m: CGFloat = 12
@@ -186,6 +212,7 @@ enum AppTheme {
             scaledSystem(size: 24, weight: .bold, relativeTo: .title2)
         }
         static let songRowTitle = Font.callout.weight(.semibold)
+        static let tabSymbol = Font.title2.weight(.medium)
 
         /// Point sizes without a system text style, still scaled with Dynamic Type.
         private static func scaledSystem(size: CGFloat, weight: UIFont.Weight, relativeTo style: UIFont.TextStyle) -> Font {
@@ -194,8 +221,6 @@ enum AppTheme {
 
         // 1. Hero & Section Headers (20pt / 17pt)
         static let heroTitle = Font.title3.weight(.bold).monospacedDigit()
-        /// Proportional 20pt bold for centered KPI metric tiles (avoids tabular '1' left-sidebearing shift).
-        static let metricDisplay = Font.title3.weight(.bold)
         static let sectionMetric = Font.headline.weight(.bold).monospacedDigit()
         static let cardTitle = Font.headline.weight(.bold)
 

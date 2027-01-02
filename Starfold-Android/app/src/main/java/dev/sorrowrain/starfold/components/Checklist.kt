@@ -3,7 +3,7 @@ package dev.sorrowrain.starfold.components
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -38,12 +38,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -52,6 +54,7 @@ import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.services.ChecklistProgress.Filter
 import dev.sorrowrain.starfold.services.CoverImageView
 import dev.sorrowrain.starfold.theme.AppDenseFontScale
 import dev.sorrowrain.starfold.theme.AppTheme
@@ -67,26 +70,26 @@ internal fun ChecklistEmptyCatalog(region: String, onRetry: () -> Unit) {
     )
 }
 
-enum class CheckDisplayMode(val title: String) {
-    SSS("SSS"),
-    FC("FC"),
-    AP("AP"),
-    FSD("FSD"),
-    CLEAR("CLEAR");
+typealias CheckDisplayMode = dev.sorrowrain.starfold.models.CheckDisplayMode
 
-    fun isCompleted(record: ProberRecord?): Boolean {
-        if (record == null) return false
-        return when (this) {
-            SSS -> record.achievements >= 100.0
-            FC -> record.fc.isNotEmpty()
-            AP -> record.fc == "ap" || record.fc == "app"
-            FSD -> record.fs == "fsd" || record.fs == "fsdp"
-            CLEAR -> record.achievements >= 80.0
-        }
-    }
-
-    companion object {
-        val standardModes: List<CheckDisplayMode> = listOf(SSS, FC, AP, FSD)
+@Composable
+internal fun ChecklistGoalButton(
+    title: String,
+    isSaved: Boolean,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    AppDenseFontScale {
+        AppInlineButton(
+            title = if (isSaved) "已设目标" else "设为目标",
+            isSolidActive = isSaved,
+            enabled = enabled,
+            modifier = Modifier.semantics {
+                selected = isSaved
+                contentDescription = if (isSaved) "$title，已设目标，点按移除目标" else "将「$title」设为目标"
+            },
+            onClick = onClick
+        )
     }
 }
 
@@ -98,56 +101,92 @@ fun ChecklistStatsHeader(
     stats: ChecklistStats,
     displayMode: CheckDisplayMode,
     onDisplayModeChange: (CheckDisplayMode) -> Unit,
-    onlyUnfinished: Boolean,
-    onOnlyUnfinishedChange: (Boolean) -> Unit,
+    filter: Filter,
+    onFilterChange: (Filter) -> Unit,
+    recentCount: Int,
+    canFilter: Boolean,
     modifier: Modifier = Modifier,
     isClearGoal: Boolean = false,
-    showsHeroProgress: Boolean = false,
+    showsProgressBar: Boolean = false,
     footnote: String? = null,
+    goalButton: (@Composable () -> Unit)? = null,
     extraTrailing: (@Composable () -> Unit)? = null
 ) {
-    AppSectionCard(
-        title = "完成度统计",
-        modifier = modifier,
-        trailing = {
+    val filters: @Composable () -> Unit = {
+        AppDenseFontScale {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
             ) {
                 extraTrailing?.invoke()
-                AppInlineButton(
-                    title = "仅看未达成",
-                    icon = Icons.Rounded.FilterList,
-                    tint = AppTheme.accent,
-                    isNeutral = !onlyUnfinished,
-                    isSolidActive = onlyUnfinished,
-                    onClick = { onOnlyUnfinishedChange(!onlyUnfinished) }
-                )
+                if (recentCount > 0 || filter == Filter.RECENT) {
+                    val label: (Filter) -> String = {
+                        when (it) {
+                            Filter.REMAINING -> "仅看未达成"
+                            Filter.ALL -> "全部"
+                            Filter.RECENT -> "新达成 $recentCount"
+                        }
+                    }
+                    AppOptionMenu(
+                        label(filter), Filter.entries, filter, label, enabled = canFilter, onSelect = onFilterChange
+                    )
+                } else {
+                    val remaining = filter == Filter.REMAINING
+                    AppInlineButton(
+                        title = "仅看未达成",
+                        icon = Icons.Rounded.FilterList,
+                        isNeutral = !remaining,
+                        isSolidActive = remaining,
+                        enabled = canFilter,
+                        modifier = Modifier.semantics { selected = remaining },
+                        onClick = { onFilterChange(if (remaining) Filter.ALL else Filter.REMAINING) }
+                    )
+                }
             }
         }
-    ) {
+    }
+    AppCard(modifier = modifier) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
         ) {
-            if (showsHeroProgress || isClearGoal) {
-                val mode = if (isClearGoal) CheckDisplayMode.CLEAR else displayMode
-                ChecklistCompletionHero(mode = mode, stats = stats)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stack = goalButton != null &&
+                    (shouldStackHeader(LocalDensity.current.fontScale) || maxWidth < 264.dp)
+                if (stack) {
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                        filters()
+                        Box(Modifier.align(Alignment.End)) { goalButton?.invoke() }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        filters()
+                        Spacer(Modifier.weight(1f))
+                        goalButton?.invoke()
+                    }
+                }
             }
-            if (!isClearGoal) {
+            if (isClearGoal) {
+                ChecklistCompletionHero(label = "CLEAR (≥80%)", count = stats.clearCount, total = stats.totalCount)
+            } else {
                 AppSegmentedTrack(
                     segmentCount = CheckDisplayMode.standardModes.size,
                     selectedIndex = CheckDisplayMode.standardModes.indexOf(displayMode),
-                    onSelect = { onDisplayModeChange(CheckDisplayMode.standardModes[it]) }
+                    onSelect = { onDisplayModeChange(CheckDisplayMode.standardModes[it]) },
+                    modifier = Modifier.fillMaxWidth()
                 ) { index ->
                     val mode = CheckDisplayMode.standardModes[index]
-                    val (count, tint) = statAppearance(mode, stats)
                     StatModeSegment(
                         mode = mode,
-                        count = count,
+                        count = stats.count(mode),
                         total = stats.totalCount,
-                        tint = tint,
+                        tint = statTint(mode),
                         isSelected = displayMode == mode
+                    )
+                }
+                if (showsProgressBar && stats.totalCount > 0) {
+                    ChecklistCompletionHero(
+                        label = displayMode.title, count = stats.count(displayMode), total = stats.totalCount, showsLabel = false
                     )
                 }
             }
@@ -164,13 +203,12 @@ fun ChecklistStatsHeader(
 }
 
 @Composable
-private fun ChecklistCompletionHero(mode: CheckDisplayMode, stats: ChecklistStats) {
-    val (count, _) = statAppearance(mode, stats)
-    val label = if (mode == CheckDisplayMode.CLEAR) "CLEAR (≥80%)" else mode.title
-    val total = stats.totalCount
+internal fun ChecklistCompletionHero(
+    label: String, count: Int, total: Int, modifier: Modifier = Modifier, showsLabel: Boolean = true
+) {
     val progress = count.toFloat() / total.coerceAtLeast(1)
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clearAndSetSemantics {
                 contentDescription = "$label 进度 $count / $total"
@@ -178,8 +216,13 @@ private fun ChecklistCompletionHero(mode: CheckDisplayMode, stats: ChecklistStat
             },
         verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
     ) {
-        Text(label, style = AppTheme.AppTypography.caption2Semibold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text("$count/$total", style = AppTheme.AppTypography.metricHero, color = MaterialTheme.colorScheme.onSurface)
+        if (showsLabel) {
+            Text(label, style = AppTheme.AppTypography.caption2Semibold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        AppAutoShrinkText(
+            text = "$count/$total", style = AppTheme.AppTypography.metricHero,
+            color = MaterialTheme.colorScheme.onSurface, minScale = 0.7f
+        )
         LinearProgressIndicator(
             progress = { progress },
             modifier = Modifier.fillMaxWidth().height(4.dp),
@@ -191,15 +234,12 @@ private fun ChecklistCompletionHero(mode: CheckDisplayMode, stats: ChecklistStat
     }
 }
 
-private fun statAppearance(
-    mode: CheckDisplayMode,
-    stats: ChecklistStats
-): Pair<Int, Color> = when (mode) {
-    CheckDisplayMode.SSS -> stats.sssCount to AppTheme.Palette.statSSS
-    CheckDisplayMode.FC -> stats.fcCount to AppTheme.Palette.statFC
-    CheckDisplayMode.AP -> stats.apCount to AppTheme.Palette.statAP
-    CheckDisplayMode.FSD -> stats.fsdCount to AppTheme.Palette.statFSD
-    CheckDisplayMode.CLEAR -> stats.clearCount to AppTheme.accent
+private fun statTint(mode: CheckDisplayMode): Color = when (mode) {
+    CheckDisplayMode.SSS -> AppTheme.Palette.statSSS
+    CheckDisplayMode.FC -> AppTheme.Palette.statFC
+    CheckDisplayMode.AP -> AppTheme.Palette.statAP
+    CheckDisplayMode.FSD -> AppTheme.Palette.statFSD
+    CheckDisplayMode.CLEAR -> AppTheme.accent
 }
 
 @Composable
@@ -217,7 +257,7 @@ private fun StatModeSegment(
             modifier = Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 44.dp)
-                .semantics {
+                .clearAndSetSemantics {
                     contentDescription = "${mode.title} 进度 $count / $total"
                 },
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -282,15 +322,19 @@ fun resolveChecklistGridLayout(
 fun ChecklistList(
     modifier: Modifier = Modifier,
     state: LazyListState = rememberLazyListState(),
+    horizontalPadding: Dp = AppTheme.pagePadding,
+    topPadding: Dp = AppTheme.Space.m,
     content: LazyListScope.(ChecklistGridLayout) -> Unit
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val width = maxWidth - AppTheme.pagePadding * 2 - AppTheme.cardPadding * 2
+        val width = maxWidth - horizontalPadding * 2 - AppTheme.cardPadding * 2
         val layout = resolveChecklistGridLayout(availableWidth = width)
         LazyColumn(
             state = state,
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m)
+            contentPadding = PaddingValues(
+                start = horizontalPadding, end = horizontalPadding, top = topPadding, bottom = AppTheme.Space.m
+            )
         ) { content(layout) }
     }
 }
@@ -316,6 +360,7 @@ fun <T> LazyListScope.checklistSongGrid(
     ) { row ->
         Row(
             modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.Top,
             horizontalArrangement = if (layout.columns > 1) Arrangement.SpaceBetween else Arrangement.Start
         ) {
             row.forEach { item ->
@@ -339,19 +384,23 @@ fun ChecklistSongTile(
     showTypeBadge: Boolean = false,
     region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
     tileSize: Dp = 72.dp,
+    isUnknown: Boolean = false,
     modifier: Modifier = Modifier,
+    onLongClickLabel: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
     val shape = RoundedCornerShape(AppTheme.Radius.tile)
     val isRemaster = difficulty == DifficultyType.REMASTER
-    val isCompleted = record != null && displayMode.isCompleted(record)
+    val isCompleted = !isUnknown && displayMode.isCompleted(record)
     val scrimAlpha = when {
         record == null -> 0f
         isCompleted -> 0.60f
         else -> 0.34f
     }
     val accessibilityText = when {
+        isUnknown -> "${song.title}，待确认"
         record == null -> "${song.title}，未游玩"
         else -> {
             val completionText = if (isCompleted) "已达成 ${displayMode.title}" else "未达成 ${displayMode.title}"
@@ -379,10 +428,9 @@ fun ChecklistSongTile(
         modifier = modifier
             .size(tileSize)
             .clip(shape)
-            .semantics(mergeDescendants = true) {
-                contentDescription = accessibilityText
-            }
-            .clickable(role = Role.Button, onClick = onClick)
+            .combinedClickable(role = Role.Button, onClick = onClick,
+                onLongClickLabel = if (onLongClick != null) onLongClickLabel else null, onLongClick = onLongClick)
+            .clearAndSetSemantics { contentDescription = accessibilityText }
     ) {
         CoverImageView(
             song = song,
@@ -390,7 +438,19 @@ fun ChecklistSongTile(
             contentScale = ContentScale.Crop
         )
 
-        if (record != null) {
+        if (isUnknown) {
+            AppDenseFontScale {
+                Text(
+                    text = "待确认",
+                    style = AppTheme.AppTypography.captionBold,
+                    color = Color.White,
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.Center)
+                        .background(Color.Black.copy(alpha = 0.72f), CircleShape)
+                        .padding(AppTheme.Space.xs)
+                )
+            }
+        } else if (record != null) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

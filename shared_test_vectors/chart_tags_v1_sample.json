@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "terms": { "a": "转圈", "b": "扫键", "c": "错位" },
+  "trials": [
+    { "id": 11, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 25, "inserted": 2, "peak": 18 },
+    { "id": 12, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 25, "inserted": 3, "peak": 18 },
+    { "id": 13, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 25, "inserted": 1, "peak": 19 },
+    { "id": 14, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 7, "inserted": 0, "peak": 18 },
+    { "id": 15, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 20, "inserted": 0, "peak": 18 },
+    { "id": 15, "type": "SD", "title": "Fixture", "level": "12", "notes": [50,2,25,4], "heads": 20, "inserted": 0, "peak": 10 },
+    { "id": 16, "type": "SD", "title": "Fixture", "level": "12+", "notes": [50,2,25,4], "heads": 25, "inserted": 0, "peak": 11 }
+  ],
+  "charts": [
+    { "id": 1, "type": "SD", "index": 2, "title": "Fixture", "level": "11", "notes": [1,2,3,4], "tags": ["b"] },
+    { "id": 1, "type": "SD", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,4], "tags": ["a","c","b"], "reference": true },
+    { "id": 1, "type": "SD", "index": 4, "title": "Fixture", "level": "14", "notes": [1,2,3,4], "tags": ["c"] },
+    { "id": 10001, "type": "DX", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,0,4], "tags": ["b","c"] },
+    { "id": 2, "type": "SD", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,4], "tags": ["a"] },
+    { "id": 2, "type": "DX", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,0,4], "tags": ["c"] },
+    { "id": 3, "type": "SD", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,4], "tags": ["a","missing"] },
+    { "id": 4, "type": "SD", "index": 3, "title": "Fixture", "level": "13+", "notes": [1,2,3,4], "tags": ["a","a"] },
+    { "id": 5, "type": "SD", "index": 3, "title": "Fixture", "level": "14+", "notes": [1,2,3,4], "tags": ["b"] },
+    { "id": 6, "type": "SD", "index": 3, "title": "Fixture", "level": "15", "notes": [1,2,3,4], "tags": ["a"] },
+    { "id": 7, "type": "SD", "index": 3, "title": "Fixture", "level": "10+", "notes": [1,2,3,4], "tags": ["c"] },
+    { "id": 8, "type": "SD", "index": 1, "title": "Fixture", "level": "11", "notes": [1,2,3,4], "tags": ["c"] }
+  ]
+}

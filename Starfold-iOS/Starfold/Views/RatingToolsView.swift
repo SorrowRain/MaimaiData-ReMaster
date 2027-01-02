@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// The avatar switches profiles. The name opens the current player's details.
+private struct RatingProfileButton: View {
+    let current: PlayerIdentity
+    let multiple: Bool
+    let show: () -> Void
+
+    var body: some View {
+        Button(action: show) {
+            PlayerAvatarView(identity: current)
+                .overlay(alignment: .bottomTrailing) {
+                    if multiple {
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(AppTheme.Typography.caption2Bold)
+                            .foregroundStyle(.white)
+                            .padding(AppTheme.Space.xs)
+                            .background(AppTheme.accent, in: Circle())
+                            .overlay(Circle().stroke(.background, lineWidth: AppTheme.Stroke.hairline))
+                            .offset(x: AppTheme.Space.xxs, y: AppTheme.Space.xxs)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(multiple ? "切换档案" : RatingShortcut.archive.title)
+        .accessibilityValue(current.primaryDisplayName)
+    }
+}
+
 struct RatingToolsView: View {
     @Environment(DataStore.self) private var store
     @Environment(\.scenePhase) private var scenePhase
@@ -7,17 +35,20 @@ struct RatingToolsView: View {
     @Binding var selectedTab: Int
 
     @State private var path = NavigationPath()
-    @State private var scoreRecommendSession = ScoreRecommendSessionState()
     @State private var toast = ToastState()
     @State private var syncAlertTitle = "同步失败"
     @State private var syncErrorMessage: String?
     @State private var showAddSheet = false
+    @State private var editor = RatingPageEditor()
+    @State private var showingTools = false
+    @State private var showingProfiles = false
     @State private var b50Preview: B50PreviewModel?
     @State private var b50PresentationRequest: UUID?
 
-    private var b50ProgressText: String {
-        let progress = store.b50RenderProgress
-        return "\(progress.completed)/\(progress.total)"
+    /// Handed down unread: the export buttons read it, so this screen doesn't rebuild on each tick.
+    private var exportProgress: () -> String? {
+        let store = store
+        return { store.b50ExportProgress }
     }
 
     private enum ToolRoute: Hashable {
@@ -25,65 +56,101 @@ struct RatingToolsView: View {
         case levelCheck
         case calculator
         case courseCheck
-        case scoreRecommend
+        case playQueue(scope: String)
+        case practice(scope: String, initial: PracticeQuery?)
+        case checklistGoal(id: String, scope: String)
+        case best(scope: String, bucket: Int)
+        case distances(scope: String, target: RatingDistances.Target)
+        case history(identity: String)
+        case latest(identity: String, plays: Bool)
         case accountManagement
     }
 
-    private enum BestSection: Hashable {
-        case b35, b15
-    }
-
     var body: some View {
-        let summary = store.best50Summary
-        let hasRecords = !summary.b35.isEmpty || !summary.b15.isEmpty
+        let input = store.ratingInput
+        let summary = input.best50
+        let hasRecords = input.hasScores
 
+        let editing = editor.editing
+        let owner = store.ratingScope
         NavigationStack(path: $path) {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: AppTheme.cardSpacing) {
-                        if let announcement = store.syncAnnouncement {
-                            AppNoticeBanner(announcement: announcement) { store.dismissAnnouncement(announcement) }
-                        }
-                        if let identity = store.activeIdentity {
-                            ratingSummaryCard(identity: identity, summary: summary) { section in
-                                withAnimation(.smooth) { proxy.scrollTo(section, anchor: .top) }
+                        Group {
+                            if let announcement = store.syncAnnouncement {
+                                AppNoticeBanner(announcement: announcement) { store.dismissAnnouncement(announcement) }
                             }
-                        } else if store.credentialStoreLoadFailed {
-                            AppCard {
-                                syncHealthLine(identity: nil)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            if let identity = store.activeIdentity {
+                                ratingSummaryCard(identity: identity, summary: summary)
+                            } else if store.credentialStoreLoadFailed {
+                                AppCard {
+                                    syncHealthLine(identity: nil)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            } else if !store.isLoadingLocalData {
+                                addProfileCard
                             }
-                        } else if !store.isLoadingLocalData {
-                            addProfileCard
                         }
-                        toolsCard(hasRecords: hasRecords)
-                        if !hasRecords && (store.isLoadingLocalData || store.isRestoringCachedRecords) {
-                            AppLoadingState(message: "正在读取成绩…")
-                        } else if let identity = store.activeIdentity {
-                            if !hasRecords {
+                        .allowsHitTesting(!editing)
+                        .accessibilityHidden(editing)
+                        .opacity(editing ? 0.5 : 1)
+                        if !editing && !store.needsRatingRepair &&
+                            store.activeIdentity != nil && !hasRecords {
+                            if store.isLoadingLocalData || store.isRestoringCachedRecords {
+                                AppLoadingState(message: "正在读取成绩…")
+                            } else if let identity = store.activeIdentity {
                                 emptyRecordsState(identity: identity)
-                            } else {
-                                if !summary.b35.isEmpty {
-                                    bestSection(title: "旧版本 B35", records: summary.b35).id(BestSection.b35)
-                                }
-                                if !summary.b15.isEmpty {
-                                    bestSection(title: "现行版本 B15", records: summary.b15).id(BestSection.b15)
-                                }
                             }
+                        } else {
+                            RatingModulesView(
+                                exportProgress: exportProgress,
+                                editor: editor, onBeginEdit: beginEditing,
+                                onReveal: { kind in
+                                    withAnimation(.snappy) { proxy.scrollTo(kind) }
+                                }, open: openWidget
+                            )
                         }
                     }
                     .padding(.horizontal, AppTheme.pagePadding)
-                    .padding(.vertical, AppTheme.Space.m)
+                    .padding(.top, AppTheme.Space.m)
+                    .padding(.bottom, AppTheme.Space.m)
+                    .modifier(AppPullSync(action: store.ratingSyncTitle, enabled: !editing && store.canSyncRating) {
+                        await syncManually(owner: owner)
+                    })
                 }
-                .refreshable {
-                    guard store.activeIdentity != nil else { return }
-                    await syncRecords()
-                }
+                .id(owner)
+                .scrollBounceBehavior(.always, axes: .vertical)
+                .ratingScrollEdge()
+                .appTabBar(.rating,
+                           action: .tools(open: { showingTools = true }),
+                           hidden: editing || !path.isEmpty)
             }
             .appTabRootBackground()
-            .navigationTitle("Rating 与查分")
+            .sensoryFeedback(.impact(weight: .light), trigger: editor.dragSession)
+            .navigationTitle(editing ? "编辑布局" : "Rating 与查分")
             .navigationBarTitleDisplayMode(.inline)
-            .statusToast(toast)
+            .toolbar(editing || AppRootTab.usesPhoneBar ? .hidden : .automatic, for: .tabBar)
+            .toolbar {
+                if editing {
+                    RatingEditToolbar(editor: editor, save: saveEditing)
+                } else if !AppRootTab.usesPhoneBar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showingTools = true } label: { Label("全部工具", systemImage: "square.grid.2x2") }
+                    }
+                }
+            }
+            .modifier(RatingEditPresentation(editor: editor))
+            .sheet(isPresented: $showingProfiles) { profileSheet }
+            .sheet(isPresented: $showingTools) {
+                RatingToolGallery(access: store.ratingAccess, exportProgress: exportProgress,
+                                  exportAvailable: hasRecords,
+                                  onSelect: { tool in
+                    showingTools = false
+                    openWidget(.tool(tool))
+                }, onClose: { showingTools = false })
+            }
+            .statusToast(toast, aboveTabBar: !editing)
             .errorAlert(syncAlertTitle, message: $syncErrorMessage)
             .sheet(isPresented: $showAddSheet) {
                 AddIdentitySheet { summaryText in
@@ -98,6 +165,13 @@ struct RatingToolsView: View {
                 )
             }
             .onChange(of: selectedTab) { _, _ in b50PresentationRequest = nil }
+            .onChange(of: store.ratingScope) { _, _ in
+                b50PresentationRequest = nil
+                b50Preview = nil
+                editor.close()
+                showingTools = false
+                showingProfiles = false
+            }
             .onChange(of: path) { _, _ in b50PresentationRequest = nil }
             .onChange(of: showAddSheet) { _, showing in
                 if showing { b50PresentationRequest = nil }
@@ -124,20 +198,26 @@ struct RatingToolsView: View {
                     RatingCalculatorView()
                 case .courseCheck:
                     CourseCheckView()
-                case .scoreRecommend:
-                    ScoreRecommendView(session: scoreRecommendSession)
+                case let .playQueue(scope):
+                    PlayQueueView(scope: scope) { path.append(ToolRoute.practice(scope: scope, initial: nil)) }
+                case let .practice(scope, initial):
+                    PracticeView(scope: scope, initial: initial)
+                case let .checklistGoal(id, scope):
+                    ChecklistGoalView(goalID: id, scope: scope)
+                case let .best(scope, bucket):
+                    RatingBestView(scope: scope, initialBucket: bucket)
+                case let .distances(scope, target):
+                    RatingDistancesView(scope: scope, target: target)
+                case let .history(identity):
+                    RatingHistoryView(identityId: identity)
+                case let .latest(identity, plays):
+                    RatingLatestView(identity: identity, plays: plays)
                 case .accountManagement:
                     AccountManagementView()
                 }
             }
-            .navigationDestination(for: ScoreRecommendDiscoveryRoute.self) { _ in
-                ScoreRecommendDiscoveryView(session: scoreRecommendSession)
-            }
-            .navigationDestination(for: PlayerArchiveRoute.self) { route in
-                PlayerArchiveView(identityId: route.identityId)
-            }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
-                IdentityDetailView(identityId: route.identityId)
+                IdentityDetailView(identityId: route.identityId, opensSync: route.opensSync)
             }
             .navigationDestination(for: SongDetailRoute.self) { route in
                 SongDetailView(song: route.song, initialDifficulty: route.initialDifficulty)
@@ -148,134 +228,205 @@ struct RatingToolsView: View {
         }
     }
 
-    // MARK: - Profile
+    private func beginEditing(_ kind: RatingWidgetKind?) {
+        guard store.ratingAvailable, !store.needsRatingRepair,
+              !editor.editing, path.isEmpty else { return }
+        b50PresentationRequest = nil
+        let board = store.ratingBoard
+        let context = RatingLayoutContext(active: board.activeWidgets(hasNear: editor.nearScope == store.ratingScope),
+                                          access: store.ratingAccess,
+                                          groups: board.widgetGroups(input: store.ratingInput))
+        editor.start(RatingLayoutDraft(scope: store.ratingScope, context: context, layout: board.layout), at: kind)
+    }
 
-    private func ratingSummaryCard(
-        identity: PlayerIdentity,
-        summary: Best50Summary,
-        onScroll: @escaping (BestSection) -> Void
-    ) -> some View {
-        let hasRecords = !summary.b35.isEmpty || !summary.b15.isEmpty
+    private func saveEditing() {
+        if store.ratingAvailable, !store.needsRatingRepair,
+           let layout = editor.draft?.commit(for: store.ratingScope) {
+            store.updateRatingBoard { $0.layout = layout }
+        }
+        editor.close()
+    }
 
-        return AppCard {
-            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                HStack(alignment: .center, spacing: 0) {
-                    VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-                        profileButton(identity: identity)
-                        HStack(spacing: AppTheme.Space.s) {
-                            syncHealthLine(identity: identity)
-                            if store.serverRegion != .cn {
-                                Text("按\(store.serverRegion.shortName)规则换算")
-                                    .font(AppTheme.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            }
-                        }
-                    }
-                    Spacer(minLength: AppTheme.Space.s)
-                    if identity.hasAnyChannel {
-                        AppInlineButton(
-                            title: "同步成绩",
-                            isLoading: store.isSyncingRecords,
-                            isDisabled: store.isLoadingLocalData || store.isRestoringCachedRecords
-                        ) {
-                            Task { await syncRecords() }
-                        }
-                    } else {
-                        AppInlineButton(title: "绑定账号") {
-                            path.append(IdentityDetailRoute(identityId: identity.id))
-                        }
-                    }
-                }
-                HStack(alignment: .center, spacing: 0) {
-                    Text(hasRecords ? "\(summary.totalRating)" : "—")
-                        .font(AppTheme.Typography.ratingHero)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: AppTheme.Space.m)
-                    Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                        summaryRow(title: "B35", value: hasRecords ? "\(summary.b35Rating)" : "—",
-                                   onTap: summary.b35.isEmpty ? nil : { onScroll(.b35) })
-                        summaryRow(title: "B15", value: hasRecords ? "\(summary.b15Rating)" : "—",
-                                   onTap: summary.b15.isEmpty ? nil : { onScroll(.b15) })
-                    }
-                    .fixedSize()
-                }
+    private func openWidget(_ action: RatingWidgetAction) {
+        guard !editor.editing else { return }
+        let scope = store.ratingScope
+        switch action {
+        case let .song(chart):
+            guard let song = chart.resolve(in: store.ratingInput) else { return }
+            path.append(SongDetailRoute(song: song, initialDifficulty: .from(genre: song.basicInfo.genre, index: chart.index)))
+        case let .checklist(id): path.append(ToolRoute.checklistGoal(id: id, scope: scope))
+        case let .best(bucket): path.append(ToolRoute.best(scope: scope, bucket: bucket))
+        case let .distance(target):
+            guard target.stars == nil || store.ratingAccess.allows(RatingShortcut.stars) else { return }
+            path.append(ToolRoute.distances(scope: scope, target: target))
+        case let .practice(query): path.append(ToolRoute.practice(scope: scope, initial: query))
+        case let .tool(tool):
+            guard store.ratingAccess.allows(tool) else {
+                if store.activeIdentity == nil { path.append(ToolRoute.accountManagement) }
+                return
+            }
+            switch tool {
+            case .best: path.append(ToolRoute.best(scope: scope, bucket: store.best50Summary.initialBestPage))
+            case .export:
+                if store.isRenderingB50 { cancelBest50Render() }
+                else if !store.ratingInput.hasScores { toast.show("同步成绩后可生成 Best 50 图片") }
+                else { Task { await generateBest50Image(forceRefresh: false) } }
+            case .profile: path.append(ToolRoute.accountManagement)
+            case .archive:
+                if let id = store.activeIdentity?.id { path.append(IdentityDetailRoute(identityId: id)) }
+            case .history:
+                if let id = store.activeIdentity?.id { path.append(ToolRoute.history(identity: id)) }
+            case .changes, .plays:
+                if let id = store.activeIdentity?.id { path.append(ToolRoute.latest(identity: id, plays: tool == .plays)) }
+            case .near, .stars: path.append(ToolRoute.distances(scope: scope, target: tool == .stars ? .four : .sss))
+            case .plan: path.append(ToolRoute.playQueue(scope: scope))
+            case .plate: path.append(ToolRoute.versionCheck)
+            case .level: path.append(ToolRoute.levelCheck)
+            case .calculator: path.append(ToolRoute.calculator)
+            case .course: path.append(ToolRoute.courseCheck)
+            case .practice: path.append(ToolRoute.practice(scope: scope, initial: nil))
             }
         }
     }
 
-    /// Always opens the active profile; switching and managing profiles live in Settings.
+    // MARK: - Profile
+
+    @ViewBuilder
+    private var profileSheet: some View {
+        if let identity = store.activeIdentity {
+            RatingProfileSheet(
+                current: identity, players: store.identities,
+                canSwitch: !store.isSyncingRecords && !store.credentialStoreLoadFailed,
+                onClose: { showingProfiles = false },
+                onManage: {
+                    showingProfiles = false
+                    if !editor.editing { path.append(ToolRoute.accountManagement) }
+                },
+                onSwitch: { player in
+                    showingProfiles = false
+                    guard !editor.editing, store.activeIdentityId == identity.id, !store.isSyncingRecords,
+                          !store.credentialStoreLoadFailed else { return }
+                    store.switchIdentity(to: player.id)
+                    if store.activeIdentityId == player.id {
+                        toast.show("已切换至 \(player.primaryDisplayName)", duration: 1.6)
+                    }
+                }
+            )
+        }
+    }
+
+    private func profileLine(_ identity: PlayerIdentity) -> some View {
+        ViewThatFits(in: .horizontal) {
+            profileDetails(identity, actionBesideName: false)
+            profileDetails(identity, actionBesideName: true)
+        }
+    }
+
+    // Let a long status use the entire line without giving the button its own row.
+    private func profileDetails(_ identity: PlayerIdentity, actionBesideName: Bool) -> some View {
+        HStack(spacing: AppTheme.Space.m) {
+            let multiple = store.identities.count > 1
+            RatingProfileButton(current: identity, multiple: multiple) {
+                guard !editor.editing else { return }
+                if multiple { showingProfiles = true }
+                else { path.append(IdentityDetailRoute(identityId: identity.id)) }
+            }
+            .fixedSize()
+            VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                HStack(spacing: AppTheme.Space.s) {
+                    profileButton(identity: identity)
+                    if actionBesideName {
+                        Spacer(minLength: 0)
+                        profileAction(identity).fixedSize()
+                    }
+                }
+                FlowLayout(spacing: AppTheme.Space.s, lineSpacing: AppTheme.Space.xs) {
+                    syncHealthLine(identity: identity)
+                    if store.serverRegion != .cn {
+                        Text("按\(store.serverRegion.shortName)规则换算")
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !actionBesideName { profileAction(identity).fixedSize() }
+        }
+    }
+
+    @ViewBuilder
+    private func profileAction(_ identity: PlayerIdentity) -> some View {
+        let owner = store.ratingScope
+        if let title = store.ratingSyncTitle {
+            AppInlineButton(
+                title: title,
+                icon: "arrow.triangle.2.circlepath",
+                isLoading: store.isSyncingRecords,
+                isDisabled: !store.canSyncRating,
+                widthReference: title
+            ) {
+                Task { await syncManually(owner: owner) }
+            }
+            .accessibilityValue(store.isSyncingRecords ? "正在同步" : "")
+        } else {
+            AppInlineButton(title: "绑定账号", icon: "link") {
+                if !editor.editing { path.append(IdentityDetailRoute(identityId: identity.id, opensSync: true)) }
+            }
+        }
+    }
+
+    private func ratingSummaryCard(identity: PlayerIdentity, summary: Best50Summary) -> some View {
+        let hasBest = !summary.b35.isEmpty || !summary.b15.isEmpty
+        return AppCard {
+            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
+                profileLine(identity)
+                RatingScoreSummary(
+                    summary: summary,
+                    onTotal: hasBest ? { openWidget(.best(summary.initialBestPage)) } : nil,
+                    onB35: hasBest ? { openWidget(.best(0)) } : nil,
+                    onB15: hasBest ? { openWidget(.best(1)) } : nil
+                )
+            }
+        }
+    }
+
+    /// The name always opens the active archive, even when the avatar can switch profiles.
     private func profileButton(identity: PlayerIdentity) -> some View {
         Button {
-            path.append(PlayerArchiveRoute(identityId: identity.id))
+            if !editor.editing { path.append(IdentityDetailRoute(identityId: identity.id)) }
         } label: {
             HStack(spacing: AppTheme.Space.xs) {
                 Text(identity.primaryDisplayName)
                     .font(AppTheme.Typography.cardTitle)
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Image(systemName: "chevron.right")
                     .font(AppTheme.Typography.captionBold)
                     .foregroundStyle(.tertiary)
+                    .fixedSize()
                     .accessibilityHidden(true)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("查看 \(identity.primaryDisplayName) 玩家档案")
+        .accessibilityLabel("查看 \(identity.primaryDisplayName) 的玩家详情")
     }
 
     private func syncHealthLine(identity: PlayerIdentity?) -> some View {
+        let owner = store.ratingScope
         let hasFailure = store.lastSyncFailure.map { $0.identityId == identity?.id } ?? false
         return SyncHealthLine(
             identity: identity,
             credentialLoadFailed: store.credentialStoreLoadFailed,
             isSyncing: store.isSyncingRecords,
             hasSyncFailure: hasFailure,
-            onOpenIdentity: identity.map { profile in { path.append(IdentityDetailRoute(identityId: profile.id)) } },
+            onOpenIdentity: identity.map { profile in { path.append(IdentityDetailRoute(identityId: profile.id, opensSync: true)) } },
             onOpenAccounts: { path.append(ToolRoute.accountManagement) },
-            onRetry: hasFailure && identity?.hasAnyChannel == true ? { Task { await syncRecords() } } : nil,
+            onRetry: hasFailure && identity?.hasAnyChannel == true ? { Task { await syncManually(owner: owner) } } : nil,
             showsProgress: false
         )
-    }
-
-    // Returns a bare GridRow: wrapping the row in a Button would stop it being a grid row, so each cell is tappable.
-    private func summaryRow(title: String, value: String, onTap: (() -> Void)?) -> some View {
-        GridRow(alignment: .firstTextBaseline) {
-            summaryCell(onTap: onTap) {
-                Text(title)
-                    .font(AppTheme.Typography.captionMono)
-                    .foregroundStyle(onTap == nil ? Color.secondary : AppTheme.accentText)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityHidden(true)
-            .gridColumnAlignment(.leading)
-
-            summaryCell(onTap: onTap) {
-                Text(value)
-                    .font(AppTheme.Typography.rowMetric)
-                    .foregroundStyle(.primary)
-                    .padding(.leading, AppTheme.Space.m)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel(onTap == nil ? "\(title) \(value)" : "查看 \(title) 成绩，\(value) 分")
-            .gridColumnAlignment(.trailing)
-        }
-    }
-
-    @ViewBuilder
-    private func summaryCell<Cell: View>(onTap: (() -> Void)?, @ViewBuilder label: () -> Cell) -> some View {
-        if let onTap {
-            Button(action: onTap, label: label)
-                .buttonStyle(.plain)
-        } else {
-            label()
-        }
     }
 
     private func emptyRecordsState(identity: PlayerIdentity) -> some View {
@@ -283,11 +434,11 @@ struct RatingToolsView: View {
                       description: identity.hasAnyChannel ? "同步数据源以获取最新成绩" : "绑定数据源后即可查看成绩") {
             if identity.hasAnyChannel {
                 AppPrimaryButton(title: "立即同步", isLoading: store.isSyncingRecords) {
-                    Task { await syncRecords() }
+                    Task { [owner = store.ratingScope] in await syncManually(owner: owner) }
                 }
             } else {
                 AppPrimaryButton(title: "绑定账号") {
-                    path.append(IdentityDetailRoute(identityId: identity.id))
+                    path.append(IdentityDetailRoute(identityId: identity.id, opensSync: true))
                 }
             }
         }
@@ -316,80 +467,12 @@ struct RatingToolsView: View {
         }
     }
 
-    // MARK: - Tools & Best Records
-
-    private func toolsCard(hasRecords: Bool) -> some View {
-        AppCard(padding: AppTheme.Space.l) {
-            Grid(horizontalSpacing: AppTheme.Space.s, verticalSpacing: AppTheme.Space.l) {
-                GridRow {
-                    Button {
-                        if store.isRenderingB50 {
-                            cancelBest50Render()
-                        } else {
-                            Task { await generateBest50Image(forceRefresh: false) }
-                        }
-                    } label: {
-                        RatingToolTile(title: store.isRenderingB50 ? "取消 \(b50ProgressText)" : "生成 B50",
-                                       assetIcon: "tool_icon_b50", isLoading: store.isRenderingB50)
-                    }
-                    .disabled(!hasRecords && !store.isRenderingB50)
-                    .opacity(hasRecords || store.isRenderingB50 ? 1 : 0.45)
-                    .accessibilityHint(hasRecords || store.isRenderingB50 ? "" : "同步成绩后可生成 Best 50 图片")
-
-                    NavigationLink(value: ToolRoute.calculator) {
-                        RatingToolTile(title: "Ra 计算器", assetIcon: "tool_icon_calculator")
-                    }
-
-                    NavigationLink(value: ToolRoute.scoreRecommend) {
-                        RatingToolTile(title: "推分规划", assetIcon: "tool_icon_plan")
-                    }
-                }
-
-                GridRow {
-                    NavigationLink(value: ToolRoute.versionCheck) {
-                        RatingToolTile(title: "牌子进度", assetIcon: "tool_icon_plate")
-                    }
-
-                    NavigationLink(value: ToolRoute.levelCheck) {
-                        RatingToolTile(title: "等级进度", assetIcon: "tool_icon_level")
-                    }
-
-                    NavigationLink(value: ToolRoute.courseCheck) {
-                        RatingToolTile(title: "段位认定", assetIcon: "tool_icon_course")
-                    }
-                }
-            }
-            .buttonStyle(RatingToolButtonStyle())
-        }
-    }
-
-    @ViewBuilder
-    private func bestSection(title: String, records: [ProberRecord]) -> some View {
-        if let statistics = bestRatingStatistics(records) {
-            AppSectionCard(
-                title: title,
-                subtitle: String(format: "最低 %d · 平均 %.1f", statistics.minimum, statistics.average),
-                padding: AppTheme.compactCardPadding
-            ) {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: AppTheme.Space.l), GridItem(.flexible())], spacing: AppTheme.Space.xl) {
-                    ForEach(records) { record in
-                        let song = store.songsById[record.songId]
-                        if let song {
-                            NavigationLink(value: SongDetailRoute(song: song, initialDifficulty: record.difficulty)) {
-                                BestRecordCell(record: record, song: song)
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            BestRecordCell(record: record, song: nil)
-                        }
-                    }
-                }
-                .appDenseDynamicType()
-            }
-        }
-    }
-
     // MARK: - Sync & Image Generation
+
+    private func syncManually(owner: String) async {
+        guard !editor.editing, store.ratingScope == owner, store.canSyncRating else { return }
+        await syncRecords()
+    }
 
     private func syncRecords(isAutomatic: Bool = false) async {
         let identityId = store.activeIdentityId
@@ -417,7 +500,7 @@ struct RatingToolsView: View {
         let outcome = await store.renderBest50(forceRefresh: forceRefresh)
         // Only background drops the result: Control Center leaves the scene inactive but still on screen.
         guard let outcome, b50PresentationRequest == request, selectedTab == 1, path.isEmpty, scenePhase != .background,
-              !showAddSheet, store.availableAppUpdate == nil, !forceRefresh || b50Preview != nil else { return }
+              !showAddSheet, !showingProfiles, store.availableAppUpdate == nil, !forceRefresh || b50Preview != nil else { return }
         switch outcome {
         case let .ready(result):
             if let preview = b50Preview {
@@ -462,7 +545,7 @@ private struct B50PreviewCover: View {
     let onCancelRender: () -> Void
 
     var body: some View {
-        let progress = store.b50RenderProgress
+        let progress = store.b50ExportProgress
         let missing = model.result.missingCoverCount
         let rendering = store.isRenderingB50
         PhotoPreviewScaffold(
@@ -472,7 +555,7 @@ private struct B50PreviewCover: View {
             shareAccessibilityLabel: "分享 Best50 图片",
             fileNamePrefix: "\(Bundle.appDisplayName)_B50",
             onRegenerate: missing > 0 ? nil : onRegenerate,
-            renderProgress: rendering ? "\(progress.completed)/\(progress.total)" : nil,
+            renderProgress: progress,
             onCancelRender: onCancelRender
         ) {
             ProgressView().tint(.white)
@@ -493,74 +576,131 @@ private struct B50PreviewCover: View {
     }
 }
 
-private struct RatingToolButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.95 : 1)
-            .opacity(configuration.isPressed ? 0.72 : 1)
-            .animation(.snappy(duration: 0.16), value: configuration.isPressed)
+private extension View {
+    @ViewBuilder
+    func ratingScrollEdge() -> some View {
+        if #available(iOS 26.0, *) {
+            scrollEdgeEffectHidden(for: .bottom)
+        } else {
+            self
+        }
     }
 }
 
-private struct RatingToolTile: View {
-    let title: String
-    let assetIcon: String
-    var isLoading = false
+/// The summary reads the cached lists. Each destination owns one full-height tap target.
+struct RatingScoreSummary: View {
+    let summary: Best50Summary
+    var onTotal: (() -> Void)?
+    var onB35: (() -> Void)?
+    var onB15: (() -> Void)?
+
+    private var scored: Bool { !summary.b35.isEmpty || !summary.b15.isEmpty }
 
     var body: some View {
-        VStack(spacing: 6) {
-            if isLoading {
-                ProgressView()
-                    .frame(width: 42, height: 42)
-            } else {
-                AppIconTile(assetIcon: assetIcon, role: .brand, size: 42)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                total.fixedSize()
+                Spacer(minLength: AppTheme.Space.m)
+                groups.fixedSize()
             }
-            Text(title)
-                .font(AppTheme.Typography.captionBold)
+            VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                total
+                groups.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+        }
+    }
+
+    private var total: some View {
+        let value = scored ? String(summary.totalRating) : "—"
+        return cell(onTotal) {
+            Text(value)
+                .font(AppTheme.Typography.ratingHero)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.65)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, AppTheme.Space.xs)
-        .padding(.horizontal, AppTheme.Space.xs)
-        .contentShape(RoundedRectangle(cornerRadius: AppTheme.Radius.inset, style: .continuous))
+        .accessibilityLabel(scored ? "总 Rating \(value)" : "总 Rating 待同步")
+        .accessibilityHint(onTotal == nil ? "" : "查看 B50 榜单")
+    }
+
+    private var groups: some View {
+        HStack(spacing: AppTheme.Space.l) {
+            group("B35", subtotal: summary.b35Rating, action: onB35)
+            group("B15", subtotal: summary.b15Rating, action: onB15)
+        }
+        .appDenseDynamicType()
+    }
+
+    private func group(_ title: String, subtotal: Int, action: (() -> Void)?) -> some View {
+        let value = scored ? String(subtotal) : "—"
+        return cell(action) {
+            RatingColumn(title: title, value: value)
+        }
+        .accessibilityLabel(scored ? "\(title)，\(value) 分" : "\(title)，待同步")
+        .accessibilityHint(action == nil ? "" : "查看 \(title) 成绩")
+    }
+
+    @ViewBuilder
+    private func cell<Content: View>(_ action: (() -> Void)?, @ViewBuilder content: () -> Content) -> some View {
+        let label = content().frame(minHeight: AppTheme.rowMinHeight - AppTheme.Space.xs).contentShape(Rectangle())
+        if let action {
+            Button(action: action) { label }.buttonStyle(.plain)
+        } else {
+            label.accessibilityElement(children: .combine)
+        }
     }
 }
 
-private struct BestRecordCell: View {
-    let record: ProberRecord
-    let song: SongData?
+struct RatingProfileSheet: View {
+    let current: PlayerIdentity
+    let players: [PlayerIdentity]
+    let canSwitch: Bool
+    let onClose: () -> Void
+    let onManage: () -> Void
+    let onSwitch: (PlayerIdentity) -> Void
+    @State private var listHeight: CGFloat?
 
     var body: some View {
-        HStack(spacing: AppTheme.Space.s) {
-            SongCoverBadgeView(song: song, size: .compact, borderColor: record.difficulty.boardDarkColor)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(record.title)
-                    .font(AppTheme.Typography.cellTitle)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                // Optical spacing agreed for the compact three-line record cell.
-                Text(String(format: "%.4f%%", record.achievements))
-                    .font(AppTheme.Typography.cellMetric)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .padding(.top, 3)
-                HStack(spacing: AppTheme.Space.xs) {
-                    DifficultyLevelBadge(difficulty: record.difficulty, text: String(format: "%.1f", record.ds))
-                    Image(systemName: "arrow.right")
-                        .font(AppTheme.Typography.caption2Bold)
-                        .foregroundStyle(.tertiary)
-                    Text("\(record.computedRating)")
-                        .font(AppTheme.Typography.captionMetaBold)
-                        .foregroundStyle(AppTheme.accentText)
+        let estimate = CGFloat(players.count) * (AppTheme.rowMinHeight + 2 * AppTheme.itemSpacing)
+            + 2 * AppTheme.cardPadding
+        let height = (listHeight ?? estimate) + 2 * AppTheme.Space.m + AppTheme.rowMinHeight + AppTheme.Space.l
+        AppBottomSheet(title: "切换档案", detents: [.height(height), .large], onClose: onClose) {
+            Button(RatingShortcut.profile.title, action: onManage)
+        } content: {
+            AppCard {
+                AppInsetGroup {
+                    VStack(spacing: 0) {
+                        ForEach(Array(players.enumerated()), id: \.element.id) { index, player in
+                            if index > 0 { AppInsetDivider() }
+                            profileRow(player)
+                        }
+                    }
                 }
-                .padding(.top, 5)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
         }
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(record.title)，\(record.difficulty.shortName)，定数 \(String(format: "%.1f", record.ds))，达成率 \(String(format: "%.4f%%", record.achievements))，Rating \(record.computedRating)")
+    }
+
+    private func profileRow(_ player: PlayerIdentity) -> some View {
+        let active = current.id == player.id
+        return Button {
+            if active { onClose() }
+            else if canSwitch { onSwitch(player) }
+        } label: {
+            AppInsetRow(title: player.primaryDisplayName) {
+                PlayerAvatarView(identity: player)
+            } trailing: {
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(AppTheme.Typography.rowTitle)
+                        .foregroundStyle(AppTheme.accentText)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!active && !canSwitch)
+        .accessibilityLabel(player.primaryDisplayName)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 }

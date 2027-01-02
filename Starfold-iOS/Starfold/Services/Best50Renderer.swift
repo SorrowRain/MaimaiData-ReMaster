@@ -252,26 +252,6 @@ enum Best50Renderer {
         return ResolvedTrophy(name: nil, colorKey: "rainbow")
     }
 
-    // MARK: - Bundled CiRCLE Sprites (WebP)
-
-    /// URL of a bundled CiRCLE sprite, shipped as a standalone WebP file
-    /// under `B50Assets/` (a folder reference, so `actool` never compiles
-    /// it into `Assets.car`). Falls back to a bundle-root lookup in case
-    /// the folder reference is ever flattened.
-    static func webPBundleURL(for spriteName: String) -> URL? {
-        Bundle.main.url(forResource: spriteName, withExtension: "webp", subdirectory: "B50Assets")
-            ?? Bundle.main.url(forResource: spriteName, withExtension: "webp")
-    }
-
-    /// Loads a `b50_*` sprite from its bundled WebP file; non-CiRCLE names
-    /// (retained asset-catalog digits/placeholders) return `nil` here and
-    /// are served by `UIImage(named:)` at the call site.
-    static func loadB50Sprite(named spriteName: String) -> UIImage? {
-        guard spriteName.hasPrefix("b50_"),
-              let url = webPBundleURL(for: spriteName) else { return nil }
-        return UIImage(contentsOfFile: url.path)
-    }
-
     // MARK: - Fonts
 
     // Fonts come from the shared `Best50Fonts` helper (`_sy` rounded Han for
@@ -330,7 +310,7 @@ enum Best50Renderer {
         var spriteCache: [String: UIImage] = [:]
         func sprite(_ name: String) -> UIImage? {
             if let cached = spriteCache[name] { return cached }
-            let img = Self.loadB50Sprite(named: name) ?? UIImage(named: name)
+            let img = B50Assets.loadB50Sprite(named: name) ?? UIImage(named: name)
             guard let img else { return nil }
             spriteCache[name] = img
             return img
@@ -601,9 +581,8 @@ enum Best50Renderer {
             // DX score text + star only when both the chart note count and a
             // recorded DX score are trustworthy; never fabricate either.
             if let maxDXScore = maxDXScore(for: record, songsById: songsById), record.dxScore > 0, record.dxScore <= maxDXScore {
-                let percent = Double(record.dxScore) / Double(maxDXScore) * 100
-                if let star = dxStar(forPercent: percent) {
-                    sprite("b50_ui_gam_gauge_dxscoreicon_0\(star)")?
+                if let star = DXProgress.earnedStars(score: record.dxScore, maximum: maxDXScore) {
+                    sprite(B50Assets.dxStarSprite(star))?
                         .draw(in: CGRect(x: x + 217, y: y + 80, width: 47, height: 26))
                 }
                 drawAnchoredText(
@@ -649,34 +628,9 @@ enum Best50Renderer {
         }
     }
 
-    /// Theoretical DX maximum (`resolved chart.totalNotes * 3`).
     static func maxDXScore(for record: ProberRecord, songsById: [Int: SongData]) -> Int? {
-        guard let song = songsById[record.songId],
-              let chartIndex = song.chartArrayIndex(forRecordLevelIndex: record.levelIndex) else {
-            return nil
-        }
-        let resolvedCharts = song.resolvedCharts
-        guard chartIndex < resolvedCharts.count else { return nil }
-        let totalNotes = resolvedCharts[chartIndex].totalNotes
-        return totalNotes > 0 ? totalNotes * 3 : nil
-    }
-
-    /// DX Score star thresholds (85/90/93/95/97%), upstream `dx_score` mapping.
-    static func dxStar(forPercent percent: Double) -> Int? {
-        switch percent {
-        case 97...:
-            return 5
-        case 95...:
-            return 4
-        case 93...:
-            return 3
-        case 90...:
-            return 2
-        case 85...:
-            return 1
-        default:
-            return nil
-        }
+        guard let song = songsById[record.songId], song.numericId == record.songId, song.type == record.type else { return nil }
+        return song.maximumDXScore(record.levelIndex)
     }
 
     // MARK: - Header logo

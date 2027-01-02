@@ -1,33 +1,62 @@
 import SwiftUI
 
-private struct SearchBarHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 54
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
-    }
-}
-
 struct SongListView: View {
-    var selectedTab: Int = 0
+    @Binding var selectedTab: Int
     @Environment(DataStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var criteria = SongFilterCriteria()
     @State private var displayed: SongFilter.Snapshot?
     @State private var showFilterSheet = false
-    @State private var showSearchHistory = false
+    @State private var presentingSearch = false
+    @State private var path = NavigationPath()
     @State private var searchBarHeight: CGFloat = 54
     @FocusState private var isSearchFocused: Bool
+
+    private var syncProgressMessage: String {
+        if store.isLoadingLocalData { return "正在读取本地曲库…" }
+        if store.isRetryingCatalogResources { return "正在补齐曲库和曲绘…" }
+        return store.isSyncingSongs ? "正在同步曲库与规则…" : "正在同步拟合定数…"
+    }
+
+    @ViewBuilder
+    private var syncBanner: some View {
+        let retryingStats = store.syncNotice?.kind == .stats && store.isSyncingStats
+        let isLoading = store.isLoadingLocalData || store.isSyncingSongs || retryingStats || store.isRetryingCatalogResources
+        if isLoading {
+            SyncStatusBanner(message: syncProgressMessage, isLoading: true)
+        } else if let notice = store.syncNotice {
+            SyncStatusBanner(
+                message: notice.message,
+                isLoading: false,
+                onRetry: {
+                    switch notice.kind {
+                    case .songs:
+                        Task { await store.syncAllCatalogsAndRules(force: true) }
+                    case .stats:
+                        Task { await store.refreshChartStatsIfStale(force: true) }
+                    case .resources:
+                        store.retryCatalogResources()
+                    }
+                },
+                onDismiss: { store.syncNotice = nil }
+            )
+        }
+    }
+
+    private var usesBottomSearch: Bool { AppRootTab.usesPhoneBar }
+    private var searchMotion: Animation? { reduceMotion ? nil : .snappy(duration: 0.3) }
 
     var body: some View {
         let query = store.songFilterQuery(criteria)
         let songs = store.songs
         let displayedSongs = displayed?.songs ?? []
         let currentCount = displayed?.currentCount(for: query)
-        let shouldShowSearchHistory = showSearchHistory
+        let shouldShowSearchHistory = isSearchFocused
             && criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && !store.searchHistory.isEmpty
 
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
@@ -39,9 +68,9 @@ struct SongListView: View {
                             if let announcement = store.globalAnnouncement {
                                 AppNoticeBanner(announcement: announcement) { store.dismissAnnouncement(announcement) }
                             }
-                            SyncStatusBanner(store: store)
+                            syncBanner
 
-                            if criteria.isActive || !criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            if criteria.isActive || (!usesBottomSearch && !criteria.keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                                 activeFilterSummaryCard(count: currentCount)
                             }
 
@@ -83,35 +112,52 @@ struct SongListView: View {
                         .padding(.bottom, AppTheme.itemSpacing)
                     }
                 }
-                .scrollDismissesKeyboard(.immediately)
+                .scrollDismissesKeyboard(usesBottomSearch ? .never : .immediately)
+                .appTabBar(.catalog,
+                           action: .search(keyword: criteria.keyword, count: criteria.isActive ? nil : currentCount,
+                                           edit: { withAnimation(searchMotion) { presentingSearch = true } },
+                                           clear: { criteria.keyword = "" }),
+                           hidden: presentingSearch || !path.isEmpty, onDrag: { if presentingSearch { closeSearch() } })
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    searchInputBar
-                        .background {
-                            GeometryReader { geo in
-                                Color.clear.preference(key: SearchBarHeightKey.self, value: geo.size.height)
+                    if !usesBottomSearch {
+                        searchInputBar
+                            .padding(.horizontal, AppTheme.pagePadding)
+                            .padding(.top, AppTheme.itemSpacing)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                                if height > 0 { searchBarHeight = height }
+                            }
+                    }
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if presentingSearch {
+                        VStack(spacing: AppTheme.Space.s) {
+                            if shouldShowSearchHistory { searchHistoryCard }
+                            HStack(spacing: AppTheme.Space.s) {
+                                searchInputBar
+                                AppCircleIconButton(systemImage: "xmark", accessibilityLabel: "收起搜索", action: closeSearch)
                             }
                         }
-                }
-                .onPreferenceChange(SearchBarHeightKey.self) { height in
-                    if height > 0, abs(searchBarHeight - height) > 0.5 {
-                        searchBarHeight = height
+                        .padding(.horizontal, AppTheme.pagePadding)
+                        .padding(.vertical, AppTheme.Space.s)
+                        .appPageBackground()
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                        .onAppear { isSearchFocused = true }
                     }
                 }
                 .overlay(alignment: .top) {
-                    if shouldShowSearchHistory {
+                    if !usesBottomSearch && shouldShowSearchHistory {
                         searchHistoryCard
                             .padding(.horizontal, AppTheme.pagePadding)
-                            .padding(.top, searchBarHeight + 8)
+                            .padding(.top, searchBarHeight + AppTheme.Space.s)
                             .shadow(
                                 color: .black.opacity(colorScheme == .dark ? 0.35 : 0.10),
                                 radius: 12,
                                 y: 6
                             )
                             .transition(.opacity.combined(with: .offset(y: -6)))
-                            .zIndex(1)
                     }
                 }
-                .animation(.easeOut(duration: 0.18), value: shouldShowSearchHistory)
+                .animation(.easeOut(duration: 0.18), value: shouldShowSearchHistory && !usesBottomSearch)
                 .onChange(of: criteria) { _, _ in
                     proxy.scrollTo("song_list_top", anchor: .top)
                 }
@@ -125,10 +171,12 @@ struct SongListView: View {
                 }
             }
             .appTabRootBackground()
-            .background(
-                TabCrossfadeBridge(selectedTab: selectedTab)
-                    .frame(width: 0, height: 0)
-            )
+            .background {
+                if !AppRootTab.usesPhoneBar {
+                    TabCrossfadeBridge(selectedTab: selectedTab)
+                        .frame(width: 0, height: 0)
+                }
+            }
             .navigationTitle("\(store.serverRegion.shortName)曲库")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -184,7 +232,11 @@ struct SongListView: View {
                 SearchFilterSheet(criteria: $criteria)
             }
             .navigationDestination(for: SongData.self) { song in
-                SongDetailView(song: song)
+                let index = displayed?.preferredChartIndex(for: song)
+                SongDetailView(
+                    song: song,
+                    initialDifficulty: index.map { DifficultyType.from(genre: song.basicInfo.genre, index: $0) }
+                )
             }
             .task(id: query) {
                 guard let query, query != displayed?.query else { return }
@@ -197,19 +249,25 @@ struct SongListView: View {
                     store.addSearchHistory(criteria.keyword)
                 }
                 // 若键盘弹起时直接点进歌曲详情页，无动画收起焦点与最近搜索，避免返回时页面跳动
-                if isSearchFocused || showSearchHistory {
+                if isSearchFocused || presentingSearch {
                     var transaction = Transaction()
                     transaction.disablesAnimations = true
                     withTransaction(transaction) {
                         isSearchFocused = false
-                        showSearchHistory = false
+                        presentingSearch = false
                     }
                 }
             }
             .onChange(of: isSearchFocused) { _, focused in
-                showSearchHistory = focused
+                if !focused && presentingSearch { withAnimation(searchMotion) { presentingSearch = false } }
             }
         }
+    }
+
+    private func closeSearch() {
+        if isSearchFocused { KeyboardDismiss.hide() }
+        isSearchFocused = false
+        withAnimation(searchMotion) { presentingSearch = false }
     }
 
     private var searchInputBar: some View {
@@ -225,7 +283,7 @@ struct SongListView: View {
                 .submitLabel(.search)
                 .onSubmit {
                     store.addSearchHistory(criteria.keyword)
-                    isSearchFocused = false
+                    closeSearch()
                 }
 
             if !criteria.keyword.isEmpty {
@@ -235,22 +293,21 @@ struct SongListView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(AppTheme.Typography.body)
                         .foregroundStyle(.secondary)
-                        .padding(AppTheme.Space.xs)
+                        .frame(width: AppTheme.controlHitSize, height: AppTheme.controlHitSize)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清除搜索词")
             }
         }
-        .padding(.horizontal, 14)
-        .frame(minHeight: 42)
+        .padding(.leading, AppTheme.Space.l)
+        .padding(.trailing, criteria.keyword.isEmpty ? AppTheme.Space.l : AppTheme.Space.xs)
+        .frame(minHeight: AppTheme.controlHitSize)
         .contentShape(Capsule())
         .onTapGesture {
             isSearchFocused = true
         }
         .appGlassCapsule()
-        .padding(.horizontal, AppTheme.pagePadding)
-        .padding(.top, AppTheme.itemSpacing)
-        .padding(.bottom, 0)
     }
 
     private var searchHistoryCard: some View {
@@ -274,7 +331,7 @@ struct SongListView: View {
                             FilterCapsuleChip(title: term, isSelected: false) {
                                 criteria.keyword = term
                                 store.addSearchHistory(term)
-                                isSearchFocused = false
+                                closeSearch()
                             }
                             .accessibilityLabel("搜索历史：\(term)")
                         }

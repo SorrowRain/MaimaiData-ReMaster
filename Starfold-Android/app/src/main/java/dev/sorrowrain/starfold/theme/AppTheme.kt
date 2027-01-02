@@ -101,6 +101,16 @@ object AppTheme {
     }
 
     object Palette {
+        val b35 = Color(0xFF7AEDD9)
+        val b15 = Color(0xFFF3B1DE)
+        val goalComplete: Color
+            @Composable
+            @ReadOnlyComposable
+            get() = if (LocalIsDarkTheme.current) noteSlide else statFC
+        val scoreChange: Color
+            @Composable
+            @ReadOnlyComposable
+            get() = if (LocalIsDarkTheme.current) remasterDarkFill else chartRemaster
         // Notes
         val noteTap = Color(0xFF12B4FF)
         val noteHold = Color(0xFFFF9C24)
@@ -116,7 +126,6 @@ object AppTheme {
         val remasterDarkText = Color(0xFF43155F)
         val remasterDarkSubtleFill = Color(0xFFECE2F4).copy(alpha = 0.20f)
         val remasterDarkSubtleText = Color(0xFFF0E8F7)
-        val remasterDarkSubtleBorder = Color(0xFFECE2F4).copy(alpha = 0.55f)
         val deltaUp = Color(0xFFE53935)
         val deltaDown = Color(0xFF1E8E3E)
 
@@ -126,8 +135,6 @@ object AppTheme {
 
         // Rating tool row icons
         val ratingPurple = Color(0xFF9F51DC)
-        val ratingOrange = noteHold
-        val ratingBlue = noteTap
 
         // Difficulty fills & readable text
         val diffBasic = Color(0xFF6FD43D)
@@ -224,8 +231,25 @@ object AppTheme {
     val cardSpacing = 12.dp
     val itemSpacing = 10.dp
     val rowMinHeight = 52.dp
+    /** Smallest touch target for a standalone control. */
+    val controlHitSize = 48.dp
+    val progressBarHeight = 4.dp
+
+    val brandIconSize = 72.dp
+    val setupColumnWidth = 440.dp
+    val coverGutter = 2.dp
+    /** Space each side keeps between neighbouring jackets on the showcase wall. */
+    val wallInset = 1.dp
+
+    object Stroke {
+        val thin = 1.dp
+        val hairline = 1.5.dp
+        val focus = 2.dp
+        val outline = 3.dp
+    }
 
     object Radius {
+        val micro = 4.dp
         val card = 16.dp
         val inset = 12.dp
         val button = 14.dp
@@ -235,7 +259,15 @@ object AppTheme {
         val chip = 12.dp
     }
 
+    object IconTileSize {
+        val badge = 20.dp
+        val compact = 24.dp
+        val row = 32.dp
+        val grid = 40.dp
+    }
+
     object Space {
+        val xxs = 2.dp
         val xs = 4.dp
         val s = 8.dp
         val m = 12.dp
@@ -256,7 +288,6 @@ object AppTheme {
 
         // L1 Hero & Section Headers
         val heroTitle = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
-        val metricDisplay = TextStyle(fontSize = 20.sp, lineHeight = 25.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
         val sectionMetric = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val cardTitle = TextStyle(fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
 
@@ -287,7 +318,6 @@ object AppTheme {
         val badge = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold, fontFeatureSettings = TABULAR, platformStyle = tightPlatform, localeList = cjkLocale)
         val caption2Bold = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold, platformStyle = tightPlatform, localeList = cjkLocale)
         val caption2Semibold = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, platformStyle = tightPlatform, localeList = cjkLocale)
-        val caption2 = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Normal, platformStyle = tightPlatform, localeList = cjkLocale)
     }
 }
 

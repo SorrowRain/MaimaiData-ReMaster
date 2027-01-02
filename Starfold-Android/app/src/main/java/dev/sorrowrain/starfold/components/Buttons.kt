@@ -15,20 +15,19 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.defaultMinSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -63,6 +62,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -71,13 +71,14 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.ResolvedChart
@@ -231,6 +232,7 @@ fun AppInlineButton(
     isNeutral: Boolean = false,
     isSolidActive: Boolean = false,
     modifier: Modifier = Modifier,
+    widthReference: String? = null,
     onClick: () -> Unit
 ) {
     TintedActionCapsuleSurface(
@@ -256,13 +258,19 @@ fun AppInlineButton(
                 tint = LocalContentColor.current
             )
         }
-        Text(
-            text = title,
-            style = AppTheme.AppTypography.inlineAction,
-            color = LocalContentColor.current,
-            maxLines = 1,
-            softWrap = false
-        )
+        Box(contentAlignment = Alignment.Center) {
+            if (widthReference != null) {
+                Text(widthReference, style = AppTheme.AppTypography.inlineAction, maxLines = 1,
+                    softWrap = false, modifier = Modifier.alpha(0f).clearAndSetSemantics {})
+            }
+            Text(
+                text = title,
+                style = AppTheme.AppTypography.inlineAction,
+                color = LocalContentColor.current,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 
@@ -299,6 +307,51 @@ fun AppMenuCapsule(
             modifier = Modifier.size(14.dp),
             tint = LocalContentColor.current
         )
+    }
+}
+
+/** A single-choice menu. A grid cell can supply its own anchor instead of a capsule. */
+@Composable
+internal fun <T> AppOptionMenu(
+    title: String,
+    options: List<T>,
+    selected: T,
+    label: (T) -> String,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    maxHeight: Dp = Dp.Unspecified,
+    anchor: (@Composable (open: () -> Unit) -> Unit)? = null,
+    onSelect: (T) -> Unit
+) {
+    val available = enabled && options.isNotEmpty()
+    var expanded by remember(selected, available) { mutableStateOf(false) }
+    Box(modifier) {
+        val open: () -> Unit = { if (available) expanded = true }
+        if (anchor == null) AppMenuCapsule(title, enabled = available, onClick = open) else anchor(open)
+        AppDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = maxHeight)) {
+            // A long menu opens on the current choice.
+            val current = remember { BringIntoViewRequester() }
+            LaunchedEffect(expanded, selected) {
+                if (expanded) {
+                    withFrameNanos { }
+                    current.bringIntoView()
+                }
+            }
+            options.forEach { option ->
+                val active = option == selected
+                val reveal = if (active) Modifier.bringIntoViewRequester(current) else Modifier
+                DropdownMenuItem(
+                    text = { Text(label(option), style = AppTheme.AppTypography.rowTitle) },
+                    modifier = reveal.semantics { this.selected = active },
+                    trailingIcon = if (active) ({ Icon(Icons.Rounded.Check, null, tint = AppTheme.accentText) }) else null,
+                    onClick = {
+                        expanded = false
+                        if (!active) onSelect(option)
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -564,44 +617,44 @@ fun AppSegmentedTrack(
     }
 
     AppInsetGroup(modifier = modifier, style = AppInsetStyle.Filled, padding = 2.dp) {
-        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val segmentWidth = maxWidth / segmentCount
-            Box(modifier = Modifier.matchParentSize()) {
-                Box(
+        // One measure pass: the segments set the height and the thumb takes one segment of it.
+        Layout(
+            modifier = Modifier.fillMaxWidth(),
+            content = {
+                Box(Modifier.shadow(1.dp, shape).background(thumbColor, shape))
+                Row(
                     modifier = Modifier
-                        .offset {
-                            // Observe the per-frame pager offset only during placement.
-                            val position = selectionPosition?.invoke() ?: animatedPosition.value
-                            IntOffset((segmentWidth * position).roundToPx(), 0)
+                        .fillMaxWidth()
+                        .selectableGroup()
+                ) {
+                    repeat(segmentCount) { index ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(shape)
+                                .selectable(
+                                    selected = selectedIndex == index,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    role = Role.Tab,
+                                    onClick = { onSelect(index) }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            content(index)
                         }
-                        .width(segmentWidth)
-                        .fillMaxHeight()
-                        .shadow(1.dp, shape)
-                        .background(thumbColor, shape)
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .selectableGroup()
-            ) {
-                repeat(segmentCount) { index ->
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(shape)
-                            .selectable(
-                                selected = selectedIndex == index,
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.Tab,
-                                onClick = { onSelect(index) }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        content(index)
                     }
                 }
+            }
+        ) { measurables, constraints ->
+            val row = measurables[1].measure(constraints)
+            val segmentWidth = row.width.toFloat() / segmentCount.coerceAtLeast(1)
+            val thumb = measurables[0].measure(Constraints.fixed(segmentWidth.roundToInt(), row.height))
+            layout(row.width, row.height) {
+                // Observe the per-frame pager offset only during placement.
+                val position = selectionPosition?.invoke() ?: animatedPosition.value
+                thumb.placeRelativeWithLayer((segmentWidth * position).roundToInt(), 0)
+                row.placeRelative(0, 0)
             }
         }
     }
@@ -668,6 +721,7 @@ fun <T> AppSegmentedPager(
     title: (T) -> String,
     horizontalPadding: Dp = AppTheme.pagePadding,
     modifier: Modifier = Modifier,
+    showsTabs: Boolean = true,
     content: @Composable (T) -> Unit
 ) {
     if (pages.isEmpty()) return
@@ -707,18 +761,20 @@ fun <T> AppSegmentedPager(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
     ) {
-        AppSegmentedControl(
-            options = pages.map(title),
-            selectedIndex = pagerState.settledPage,
-            selectionPosition = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
-            onSelect = { page ->
-                if (page != latestSelectedIndex) {
-                    latestOnSelect(page)
-                }
-                scope.launch { pagerState.animateScrollToPage(page) }
-            },
-            modifier = Modifier.padding(horizontal = horizontalPadding)
-        )
+        if (showsTabs) {
+            AppSegmentedControl(
+                options = pages.map(title),
+                selectedIndex = pagerState.settledPage,
+                selectionPosition = { pagerState.currentPage + pagerState.currentPageOffsetFraction },
+                onSelect = { page ->
+                    if (page != latestSelectedIndex) {
+                        latestOnSelect(page)
+                    }
+                    scope.launch { pagerState.animateScrollToPage(page) }
+                },
+                modifier = Modifier.padding(horizontal = horizontalPadding)
+            )
+        }
         HorizontalPager(
             state = pagerState,
             contentPadding = PaddingValues(horizontal = horizontalPadding),

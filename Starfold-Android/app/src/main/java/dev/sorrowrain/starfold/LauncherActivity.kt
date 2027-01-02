@@ -8,6 +8,7 @@ import android.os.Bundle
 class LauncherActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        (application as StarfoldApplication).appIconState.seedFromLauncher(intent.component?.className)
         // Only AppActivity's VIEW filter receives OAuth callbacks. Never forward caller data.
         startActivity(
             Intent(this, AppActivity::class.java)

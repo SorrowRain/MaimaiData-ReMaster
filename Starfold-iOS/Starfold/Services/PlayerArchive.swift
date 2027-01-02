@@ -14,7 +14,6 @@ struct ArchiveReview: Sendable, Equatable {
     let comparison: ArchiveComparison?
     let playsAtMs: Int64?
     let preview: [ArchivePlayEntry]
-    let earlierChange: Int64?
 }
 
 struct ArchiveChartHistory: Sendable, Equatable {
@@ -23,7 +22,6 @@ struct ArchiveChartHistory: Sendable, Equatable {
 }
 
 struct ArchiveGameProfile: Sendable, Equatable {
-    let source: String
     let observedAtMs: Int64
     let playCount: Int64?
     let highestRating: Int?
@@ -34,7 +32,6 @@ struct ArchiveGameProfile: Sendable, Equatable {
     let nameplateId: Int?
     let frameId: Int?
     let partnerId: Int?
-    let trophyId: Int?
 }
 
 struct ArchivePlayTable: Sendable, Equatable {
@@ -81,8 +78,7 @@ enum PlayerArchiveReader {
         )
     }
 
-    static func review(_ db: ArchiveDatabase, identity: PlayerIdentity, seq: Int64,
-                       earlier: [Int64]) throws -> ArchiveReview {
+    static func review(_ db: ArchiveDatabase, identity: PlayerIdentity, seq: Int64) throws -> ArchiveReview {
         let comparison = try ArchiveTimelineReader.compare(db, through: seq)
         let link = identity.selfHosted == nil ? nil : identity.archiveLink(for: .selfHosted)
         let time = try link.flatMap { try ArchivePlaysReader.stamp(db, link: $0, through: seq) }
@@ -91,18 +87,7 @@ enum PlayerArchiveReader {
             let table = try ArchivePlaysReader.read(db, link: link, through: seq)
             preview = Array((table?.entries ?? []).prefix(3))
         }
-        var previous: Int64?
-        if comparison?.changes.isEmpty == true {
-            for candidate in earlier where candidate < seq {
-                try Task.checkCancellation()
-                if try ArchiveTimelineReader.compare(db, through: candidate)?.changes.isEmpty == false {
-                    previous = candidate
-                    break
-                }
-            }
-        }
-        return ArchiveReview(seq: seq, comparison: comparison, playsAtMs: time,
-                             preview: preview, earlierChange: previous)
+        return ArchiveReview(seq: seq, comparison: comparison, playsAtMs: time, preview: preview)
     }
 
     static func chart(_ db: ArchiveDatabase, identity: PlayerIdentity, songId: Int,
@@ -135,7 +120,7 @@ enum PlayerArchiveReader {
         let fields = try db.rows("""
             SELECT name,kind,value FROM profile_fields
             WHERE profile=? AND name IN ('playCount','highestRating','firstPlayDate','lastPlayDate',
-                'lastDataVersion','iconId','plateId','nameplateId','frameId','partnerId','titleId','trophyId')
+                'lastDataVersion','iconId','plateId','nameplateId','frameId','partnerId')
             """, [id])
         var numbers = [String: Int64]()
         var strings = [String: String]()
@@ -147,14 +132,14 @@ enum PlayerArchiveReader {
             }
         }
         func integer(_ name: String) -> Int? { numbers[name].flatMap { Int32(exactly: $0).map(Int.init) } }
-        func decoration(_ direct: String, _ backend: String) -> Int? {
-            source == "cn.profile" ? (integer(direct) ?? integer(backend)) : (integer(backend) ?? integer(direct))
-        }
+        let nameplateId = source == "cn.profile"
+            ? (integer("plateId") ?? integer("nameplateId"))
+            : (integer("nameplateId") ?? integer("plateId"))
         return ArchiveGameProfile(
-            source: source, observedAtMs: time, playCount: numbers["playCount"], highestRating: integer("highestRating"),
+            observedAtMs: time, playCount: numbers["playCount"], highestRating: integer("highestRating"),
             firstPlayDate: strings["firstPlayDate"], lastPlayDate: strings["lastPlayDate"],
-            lastDataVersion: strings["lastDataVersion"], iconId: integer("iconId"), nameplateId: decoration("plateId", "nameplateId"),
-            frameId: integer("frameId"), partnerId: integer("partnerId"), trophyId: decoration("titleId", "trophyId")
+            lastDataVersion: strings["lastDataVersion"], iconId: integer("iconId"), nameplateId: nameplateId,
+            frameId: integer("frameId"), partnerId: integer("partnerId")
         )
     }
 }

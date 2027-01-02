@@ -39,15 +39,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.BookmarkBorder
-import androidx.compose.material.icons.rounded.BookmarkRemove
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,6 +58,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,6 +76,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -85,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import dev.sorrowrain.starfold.components.copyOnLongPress
 import dev.sorrowrain.starfold.components.AppAutoShrinkText
 import dev.sorrowrain.starfold.components.AppCapsuleLabel
+import dev.sorrowrain.starfold.components.AppDropdownMenu
 import dev.sorrowrain.starfold.components.AppEmptyState
 import dev.sorrowrain.starfold.components.AppErrorDialog
 import dev.sorrowrain.starfold.components.AppFavoriteButton
@@ -104,6 +106,7 @@ import dev.sorrowrain.starfold.components.DifficultyLevelBadge
 import dev.sorrowrain.starfold.components.GenreCapsuleTag
 import dev.sorrowrain.starfold.components.LocalCatalogRegion
 import dev.sorrowrain.starfold.components.PreviewDifficultyPicker
+import dev.sorrowrain.starfold.components.QueueChartButton
 import dev.sorrowrain.starfold.components.RatingTierTable
 import dev.sorrowrain.starfold.components.RecordStatusBadges
 import dev.sorrowrain.starfold.components.SongCoverBadgeView
@@ -112,17 +115,20 @@ import dev.sorrowrain.starfold.components.StatusToastHost
 import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.components.difficultyBadgeAppearance
 import dev.sorrowrain.starfold.components.rememberToastState
-import dev.sorrowrain.starfold.models.DifficultyType
+import dev.sorrowrain.starfold.models.ArchiveDisplay
+import dev.sorrowrain.starfold.models.ChartRef
+import dev.sorrowrain.starfold.models.ChartTagIndex
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.ProberRecord
-import dev.sorrowrain.starfold.models.RatingCalculator
 import dev.sorrowrain.starfold.models.ResolvedChart
+import dev.sorrowrain.starfold.models.SongChartSelection
 import dev.sorrowrain.starfold.models.SongData
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
+import dev.sorrowrain.starfold.services.SongRatingComparison
 import dev.sorrowrain.starfold.bridges.PhotoPreviewDialog
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.OriginalCoverRequest
-import dev.sorrowrain.starfold.services.RatingGainTier
+import dev.sorrowrain.starfold.services.PracticePicker
 import dev.sorrowrain.starfold.services.RecommendPlanStatus
 import dev.sorrowrain.starfold.services.ScoreRecommender
 import dev.sorrowrain.starfold.services.SongCardRenderer
@@ -135,13 +141,13 @@ import java.util.Locale
 
 /**
  * Exact 3-tab layout matching iOS `SongDetailView.swift`:
- * 1. `谱面概览` (Chart Info 3 tiles + 2-row Charter/Record inset + Utage comment + 5-bar Notes + Aliases)
- * 2. `Rating与推分` (3-column RatingTierTable across all 3 server regions when logged in)
+ * 1. `谱面概览` (Chart Info 3 tiles + 2-row Charter/Record inset + Utage comment or chart tags + 5-bar Notes + Aliases)
+ * 2. `Rating 与推分` (song-wide comparison and the selected chart's RatingTierTable)
  * 3. `容错参考` (4-column Tap/Hold/Slide loss table + 2-3-2 Break cells + SD FiNALE max)
  */
 private enum class DetailTab(val title: String) {
     OVERVIEW("谱面概览"),
-    RATING("Rating与推分"),
+    RATING("Rating 与推分"),
     TOLERANCE("容错参考")
 }
 
@@ -151,9 +157,8 @@ private enum class DetailTab(val title: String) {
     ExperimentalFoundationApi::class
 )
 @Composable
-fun SongDetailScreen(
-    songId: String,
-    initialDifficultyIndex: Int?,
+internal fun SongDetailScreen(
+    initialSelection: SongChartSelection,
     onOpenChart: (String, Int, Int, String) -> Unit,
     onBack: () -> Unit
 ) {
@@ -161,25 +166,11 @@ fun SongDetailScreen(
     val context = LocalContext.current
     val toastState = rememberToastState()
 
-    var activeSongId by rememberSaveable(songId) { mutableStateOf(songId) }
-    var lastResolvedSong by remember { mutableStateOf<SongData?>(null) }
-    val catalogRevision = store.catalogRevision
-
-    val song: SongData? = remember(activeSongId, catalogRevision, store.songsById, store.songs) {
-        store.songById(activeSongId)
-            ?: lastResolvedSong?.let { prev ->
-                store.songs.firstOrNull {
-                    it.title == prev.title &&
-                        it.basicInfo.genre == prev.basicInfo.genre &&
-                        it.type == prev.type
-                }
-            }
-    }
-
-    SideEffect {
-        if (song != null) {
-            lastResolvedSong = song
-        }
+    var selection by rememberSaveable(initialSelection) { mutableStateOf(initialSelection) }
+    val current = selection
+    val activeSongId = current.songId
+    val song = remember(activeSongId, store.catalogRevision, store.songsById, store.songs) {
+        store.songById(activeSongId)?.takeIf { it.id == activeSongId && it.isDisabled != true }
     }
 
     var showCoverZoom by rememberSaveable { mutableStateOf(false) }
@@ -196,7 +187,7 @@ fun SongDetailScreen(
         }
     }
 
-    if (song == null) {
+    if (song == null || !current.matches(song)) {
         AppPageBackground {
             Scaffold(
                 topBar = { AppTopBar(title = "曲目详情", onBack = onBack) },
@@ -213,7 +204,8 @@ fun SongDetailScreen(
                     } else {
                         AppEmptyState(
                             icon = Icons.Rounded.SearchOff,
-                            title = "未找到对应曲目数据"
+                            title = "当前曲库没有原谱种",
+                            description = "请返回曲库重新选择曲目"
                         )
                     }
                 }
@@ -223,20 +215,16 @@ fun SongDetailScreen(
     }
 
     val chartsDesc = remember(song) { song.resolvedCharts.reversed() }
-
-    var selectedRawChartIndex by rememberSaveable(songId, initialDifficultyIndex) {
-        val defaultIdx = initialDifficultyIndex?.takeIf { target ->
-            song.resolvedCharts.any { it.index == target }
-        } ?: chartsDesc.firstOrNull()?.index ?: 0
-        mutableIntStateOf(defaultIdx)
+    val activeChart = remember(song, current) { current.chart(song) }
+    SideEffect {
+        if (activeChart == null) showSongCardPreview = false
     }
 
-    val activeChart: ResolvedChart? = chartsDesc.firstOrNull { it.index == selectedRawChartIndex }
-        ?: chartsDesc.firstOrNull()
-
-    val genreColors = MaimaiConstants.genreColors(song.basicInfo.genre)
     val isFav = store.isFavorite(song)
     val counterpart = store.counterpartSong(song)
+    val selectDifficulty: (Int) -> Unit = { index ->
+        if (selection == current) current.selecting(index, song)?.let { selection = it }
+    }
 
     AppPageBackground {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -249,8 +237,15 @@ fun SongDetailScreen(
                             AppFavoriteButton(
                                 checked = isFav,
                                 contentDescription = if (isFav) "取消收藏" else "收藏歌曲"
-                            ) { store.toggleFavorite(song) }
-                            IconButton(onClick = { showSongCardPreview = true }) {
+                            ) {
+                                if (selection == current && store.songById(song.id)?.let(current::matches) == true) {
+                                    store.toggleFavorite(song)
+                                }
+                            }
+                            IconButton(onClick = {
+                                if (selection == current && activeChart != null) showSongCardPreview = true
+                                else toastState.show("请选择可用的难度", isError = true)
+                            }) {
                                 Icon(
                                     imageVector = Icons.Rounded.Share,
                                     contentDescription = "分享曲目卡片"
@@ -277,32 +272,36 @@ fun SongDetailScreen(
                                 counterpart = counterpart,
                                 onZoomCover = { showCoverZoom = true },
                                 onSwitchCounterpart = { target ->
-                                    val currentDifficulty = activeChart?.difficulty
-                                    val targetChartsDesc = target.resolvedCharts.reversed()
-                                    val matchedIdx = currentDifficulty?.let { diff ->
-                                        targetChartsDesc.firstOrNull { it.difficulty == diff }?.index
-                                    } ?: targetChartsDesc.firstOrNull()?.index ?: 0
-                                    activeSongId = target.id
-                                    selectedRawChartIndex = matchedIdx
+                                    if (selection == current) current.switching(target)?.let { selection = it }
                                 },
                                 onCopyText = copyToClipboard
                             )
                         }
                     }
 
-                    if (chartsDesc.isNotEmpty() && activeChart != null) {
+                    if (chartsDesc.isNotEmpty()) {
                         // 2. Difficulty Switcher Row
                         item(key = "difficulty_selector") {
                             Box(modifier = Modifier.padding(horizontal = AppTheme.pagePadding)) {
                                 DifficultySelectorRow(
                                     song = song,
                                     chartsDesc = chartsDesc,
-                                    selectedChartIndex = activeChart.index,
-                                    onSelectChart = { chartIdx -> selectedRawChartIndex = chartIdx }
+                                    selectedChartIndex = current.index,
+                                    onSelectChart = selectDifficulty
                                 )
                             }
                         }
+                    }
 
+                    if (activeChart == null) {
+                        item(key = "missing_difficulty") {
+                            Text(
+                                text = if (chartsDesc.isEmpty()) "当前谱种暂无可用谱面" else "该难度暂不可用，请重新选择难度",
+                                style = AppTheme.AppTypography.body, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = AppTheme.pagePadding)
+                            )
+                        }
+                    } else {
                         if (song.isUtage) {
                             item(key = "utage_overview") {
                                 Box(modifier = Modifier.padding(horizontal = AppTheme.pagePadding)) {
@@ -315,7 +314,7 @@ fun SongDetailScreen(
                                 }
                             }
                         } else {
-                            // 3. 3-Way Segmented Pager: 谱面概览 | Rating与推分 | 容错参考
+                            // 3. 3-Way Segmented Pager: 谱面概览 | Rating 与推分 | 容错参考
                             item(key = "detail_pager") {
                                 AppSegmentedPager(
                                     pages = DetailTab.entries,
@@ -332,7 +331,9 @@ fun SongDetailScreen(
                                         DetailTab.RATING -> RatingSection(
                                             song = song,
                                             chart = activeChart,
-                                            toastState = toastState
+                                            toastState = toastState,
+                                            isSelected = { selection == current && current.index == activeChart.index },
+                                            onSelectChart = selectDifficulty
                                         )
                                         DetailTab.TOLERANCE -> {
                                             val metrics = activeChart.toleranceMetrics
@@ -391,11 +392,11 @@ fun SongDetailScreen(
         )
     }
 
-    if (showSongCardPreview) {
+    if (showSongCardPreview && activeChart != null) {
         // Match the iOS sheet's snapshot while the catalog updates in the background.
         SongCardPreviewDialog(
             song = remember(song.id) { song },
-            initialChartIndex = remember(song.id) { activeChart?.index ?: song.resolvedCharts.lastOrNull()?.index ?: 0 },
+            initialChartIndex = remember(song.id) { activeChart.index },
             onDismiss = { showSongCardPreview = false },
             onSavedToast = { msg -> toastState.show(msg) },
             onError = { err -> errorMessage = err }
@@ -580,11 +581,11 @@ private fun DifficultySelectorRow(
 ) {
     val chipShape = RoundedCornerShape(AppTheme.Radius.chip)
 
-    AppDenseFontScale {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-        ) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+    ) {
+        AppDenseFontScale {
             chartsDesc.forEach { chart ->
                 val isSelected = chart.index == selectedChartIndex
                 val badgeTitle = if (song.isUtage) {
@@ -609,7 +610,7 @@ private fun DifficultySelectorRow(
                             role = Role.Tab,
                             onClick = { onSelectChart(chart.index) }
                         )
-                        .padding(vertical = 9.dp, horizontal = 4.dp),
+                        .padding(vertical = 9.dp, horizontal = AppTheme.Space.xs),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
@@ -629,19 +630,6 @@ private fun DifficultySelectorRow(
             }
         }
     }
-}
-
-// MARK: - Chart Plan Menu (wishlist / excluded list)
-
-private fun difficultyLongName(difficulty: DifficultyType): String = when (difficulty) {
-    DifficultyType.BASIC -> "BASIC"
-    DifficultyType.ADVANCED -> "ADVANCED"
-    DifficultyType.EXPERT -> "EXPERT"
-    DifficultyType.MASTER -> "MASTER"
-    DifficultyType.REMASTER -> "RE:MASTER"
-    DifficultyType.UTAGE -> "宴会場"
-    DifficultyType.UTAGE_PLAYER2 -> "宴会場 2P"
-    DifficultyType.UNKNOWN -> "?"
 }
 
 // Key retries by the last miss so incoming revisions never interrupt a render in progress.
@@ -752,7 +740,8 @@ private fun OverviewSection(
     onCopyText: (String, String) -> Unit
 ) {
     val store = LocalDataStore.current
-    val record = store.record(song.numericId, chart.recordLevelIndex)
+    val rawRecord = store.record(song.numericId, chart.recordLevelIndex)
+    val conflict = ScoreRecommender.hasScoreConflict(song, chart.index, store.recordsByKey, store.best50Summary)
     val fitDiff = if (!song.isUtage) store.fitDiff(song.numericId, chart.index) else null
     val (versionAsset, versionFallback) = MaimaiConstants.activeServerVersionDisplay(
         info = song.basicInfo,
@@ -850,7 +839,7 @@ private fun OverviewSection(
 
                 if (song.isUtage && !hasCharter) {
                     AppInsetGroup {
-                        RecordRow(record, onOpenChart)
+                        RecordRow(rawRecord, onOpenChart)
                     }
                 } else {
                     val displayCharter = if (hasCharter) chart.charter else "—"
@@ -873,7 +862,14 @@ private fun OverviewSection(
 
                         AppInsetDivider()
 
-                        RecordRow(record, onOpenChart)
+                        if (conflict) {
+                            DetailRow("我的成绩") {
+                                Text("成绩待核对", style = AppTheme.AppTypography.body,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            RecordRow(rawRecord, onOpenChart)
+                        }
                     }
                 }
             }
@@ -904,8 +900,11 @@ private fun OverviewSection(
             }
         }
 
-        // 3. 物量分布 Card (5 bars: Tap, Hold, Slide, Touch, Break)
+        // 3. 谱面标签 and 物量分布
         if (!song.isUtage) {
+            store.chartTags.detail(song, chart.index, rawRecord, conflict)?.let { detail ->
+                key(detail) { ChartTagLine(detail) }
+            }
             ChartNotesBarCard(chart = chart)
         }
 
@@ -931,6 +930,34 @@ private fun OverviewSection(
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChartTagLine(detail: ChartTagIndex.Detail) {
+    var showFeedback by rememberSaveable { mutableStateOf(false) }
+    AppSectionCard(title = "谱面标签", trailing = {
+        AppInlineButton("反馈", modifier = Modifier.semantics { contentDescription = "反馈谱面标签" }) {
+            showFeedback = true
+        }
+    }) {
+        val description = Modifier.fillMaxWidth().clearAndSetSemantics { contentDescription = detail.accessibilityLabel }
+        if (detail.displayTags.isEmpty()) {
+            Text(detail.tagText, style = AppTheme.AppTypography.bodySecondary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = description)
+        } else {
+            FlowRow(
+                modifier = description,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+            ) {
+                detail.displayTags.forEach { label ->
+                    AppCapsuleLabel(text = label, isNeutral = label != detail.style?.title, style = CapsuleStyle.Filter)
+                }
+            }
+        }
+    }
+    if (showFeedback) FeedbackSheet(chart = detail, onDismiss = { showFeedback = false })
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1116,193 +1143,186 @@ private fun ChartNotesBarCard(
     }
 }
 
-// MARK: - Tab 2: Push Planner Card (top) + Rating Tier Table (bottom)
+// MARK: - Tab 2: Compare the song's charts, then inspect the selected chart's table
+
+private class DetailPlan(
+    val comparison: SongRatingComparison,
+    val scope: String,
+    val ready: Boolean,
+    val hasScores: Boolean,
+    val canEdit: Boolean,
+    val available: Set<Int>,
+    val isCurrent: () -> Boolean
+)
+
+@Composable
+private fun detailPlan(song: SongData, chart: ResolvedChart, isSelected: () -> Boolean): DetailPlan {
+    val store = LocalDataStore.current
+    val scope = store.ratingScope
+    val revision = store.ratingRevision
+    val catalog = store.catalogRevision
+    val input = store.ratingInput
+    val ready = store.ratingCatalogReady && !store.isRestoringCachedRecords
+    val records = store.recordsByKey
+    val best = store.best50Summary
+    val region = store.serverRegion
+    val hasScores = ready && input.hasScores
+    val excluded = store.recommendExcludedKeys
+    val available = song.charts.indices.filter { index ->
+        ChartRef(song, index).resolve(input) != null
+    }.toSet()
+    val marked = song.charts.indices.filter { index ->
+        store.isQueued(ChartRef(song, index))
+    }.toSet()
+    val comparison = remember(song, chart.index, hasScores, records, best, region, excluded, marked) {
+        ScoreRecommender.detailComparison(
+            song, chart.index, records, best, hasScores, region.usesAPBonus,
+            excludedKeys = excluded, markedIndices = marked
+        )
+    }
+    return DetailPlan(comparison, scope, ready, hasScores, ready && store.ratingCanSetGoals, available) {
+        isSelected() && store.ratingScope == scope && store.ratingRevision == revision && store.catalogRevision == catalog
+    }
+}
 
 @Composable
 private fun RatingSection(
-    song: SongData,
-    chart: ResolvedChart,
-    toastState: ToastState
+    song: SongData, chart: ResolvedChart, toastState: ToastState, isSelected: () -> Boolean, onSelectChart: (Int) -> Unit
 ) {
     val store = LocalDataStore.current
-
-    if (song.isUtage || chart.ds <= 0.0) {
-        AppSectionCard(title = "分段 Rating 对照") {
-            Text(
-                text = "宴会场谱面不计入 Rating",
-                style = AppTheme.AppTypography.body,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        return
-    }
-
-    val eligibleCharts = remember(song) { ScoreRecommender.planEligibleCharts(song) }
-    val record = store.record(song.numericId, chart.index)
-    val showB50 = store.isLoggedIn
-    val baseline = if (showB50) store.b50BaselineRating(song, chart.index) else null
-    val rows = remember(chart.ds, record, baseline, store.serverRegion) {
-        RatingCalculator.buildTierRows(
-            ds = chart.ds,
-            currentAchievement = record?.achievements,
-            currentIsAP = record?.isAllPerfect == true,
-            b50BaselineRating = baseline,
-            includeAPBonusRow = store.serverRegion.usesAPBonus
-        )
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-    ) {
-        if (eligibleCharts.isNotEmpty()) {
-            PushPlannerCard(
-                song = song,
-                eligibleCharts = eligibleCharts,
-                toastState = toastState
-            )
-        }
-
-        AppSectionCard(
-            title = "分段 Rating 对照",
-            trailing = {
-                AppCapsuleLabel(text = String.format(Locale.US, "定数 %.1f", chart.ds))
-            }
-        ) {
-            RatingTierTable(
-                rows = rows,
-                showB50Column = showB50,
-                region = store.serverRegion
-            )
-        }
-    }
-}
-
-@Composable
-private fun PushPlannerCard(
-    song: SongData,
-    eligibleCharts: List<ResolvedChart>,
-    toastState: ToastState
-) {
-    val store = LocalDataStore.current
-    val potential = remember(song, store.isLoggedIn, store.recordsByKey, store.best50Summary) {
-        if (store.isLoggedIn) {
-            ScoreRecommender.pushPotential(song, store.recordsByKey, store.best50Summary)
-        } else {
-            null
-        }
-    }
-
-    AppSectionCard(title = "推分规划") {
-        when {
-            store.isLoadingLocalData -> {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = AppTheme.Space.s),
-                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        strokeWidth = 2.dp,
-                        color = AppTheme.accent
-                    )
-                    Text(
-                        text = "读取成绩中…",
-                        style = AppTheme.AppTypography.caption,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            !store.isLoggedIn -> {
-                val ordered = remember(eligibleCharts) {
-                    eligibleCharts.sortedByDescending { it.index }
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
-                    AppInsetGroup {
-                        ordered.forEachIndexed { idx, item ->
-                            if (idx > 0) AppInsetDivider()
-                            PlanHeaderRow(
-                                song = song,
-                                chart = item,
-                                isRecommended = false,
-                                toastState = toastState,
-                                modifier = Modifier.padding(vertical = AppTheme.Space.s)
-                            )
-                        }
-                    }
-                    Text(
-                        text = "绑定档案后显示加分空间",
-                        style = AppTheme.AppTypography.caption,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            potential != null -> {
-                // Fixed descending difficulty order: Re:MAS -> MAS -> EXP
-                val pushableOrdered = remember(potential.pushable) {
-                    potential.pushable.sortedByDescending { it.chart.index }
-                }
-                val markedNoGain = potential.charts
-                    .filter { item ->
-                        !item.isPushable &&
-                            store.recommendPlanStatus(song.numericId, item.chart.index) != RecommendPlanStatus.NONE
-                    }
-                    .sortedByDescending { it.chart.index }
-
-                Column(verticalArrangement = Arrangement.spacedBy(AppTheme.itemSpacing)) {
-                    if (pushableOrdered.isEmpty()) {
-                        Text(
-                            text = "推至 SSS+ 暂无加分",
-                            style = AppTheme.AppTypography.body,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        val showRecommendTag = pushableOrdered.size > 1
-                        AppInsetGroup {
-                            pushableOrdered.forEachIndexed { idx, item ->
-                                if (idx > 0) AppInsetDivider()
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = AppTheme.itemSpacing),
-                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-                                ) {
-                                    PlanHeaderRow(
-                                        song = song,
-                                        chart = item.chart,
-                                        isRecommended = showRecommendTag && item.chart.index == potential.recommendedChartIndex,
-                                        toastState = toastState
-                                    )
-                                    CompactGainStrip(tiers = item.tiers.take(3))
+    val plan = detailPlan(song, chart, isSelected)
+    val comparison = plan.comparison
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
+        AppSectionCard(title = "推分空间") {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                AppDenseFontScale {
+                    AppInsetGroup(style = AppInsetStyle.Filled) {
+                        comparison.rows.forEachIndexed { position, row ->
+                            if (position > 0) AppInsetDivider()
+                            key(row.chart.index, plan.scope, store.ratingRevision, store.catalogRevision) {
+                                ComparisonRow(song, row, row.chart.index == chart.index, plan, toastState) {
+                                    if (plan.isCurrent()) onSelectChart(row.chart.index)
                                 }
                             }
                         }
-
-                        if (pushableOrdered.size > 1) {
-                            Text(
-                                text = "各难度加分单独计算，不直接叠加",
-                                style = AppTheme.AppTypography.caption,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                     }
+                }
+                if (!plan.hasScores) {
+                    if (store.isLoadingLocalData || store.isRestoringCachedRecords) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(AppTheme.Space.l), strokeWidth = 2.dp)
+                            Text("读取成绩中…", style = AppTheme.AppTypography.caption,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        val hint = when {
+                            !plan.ready -> "当前区服曲库未就绪"
+                            store.isLoggedIn -> "同步成绩后显示加分空间"
+                            else -> "绑定档案后显示加分空间"
+                        }
+                        Text(hint, style = AppTheme.AppTypography.caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+        if (comparison.tierRows.isNotEmpty()) {
+            AppSectionCard(title = "分段 Rating 对照", trailing = { ConstantBadge(song, chart) }) {
+                AppDenseFontScale {
+                    RatingTierTable(rows = comparison.tierRows, showB50Column = comparison.showB50, region = store.serverRegion)
+                }
+            }
+        }
+    }
+}
 
-                    if (markedNoGain.isNotEmpty()) {
-                        if (pushableOrdered.isNotEmpty()) {
-                            Text(
-                                text = "已标记",
-                                style = AppTheme.AppTypography.captionBold,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        AppInsetGroup {
-                            markedNoGain.forEachIndexed { idx, item ->
-                                if (idx > 0) AppInsetDivider()
-                                MarkedNoGainInlineRow(song = song, chart = item.chart, toastState = toastState)
-                            }
-                        }
+@Composable
+private fun ConstantBadge(song: SongData, chart: ResolvedChart) {
+    val value = if (chart.ds.isFinite() && chart.ds > 0.0) String.format(Locale.US, "%.1f", chart.ds) else "—"
+    DifficultyLevelBadge(chart.difficulty, value,
+        modifier = Modifier.clearAndSetSemantics { contentDescription = PracticePicker.badge(song, chart.index) })
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ComparisonRow(
+    song: SongData, row: SongRatingComparison.Row, active: Boolean, plan: DetailPlan,
+    toastState: ToastState, onSelect: () -> Unit
+) {
+    val store = LocalDataStore.current
+    val chart = row.chart
+    val status = store.recommendPlanStatus(song.numericId, chart.index)
+    val recommended = plan.comparison.recommendedChartIndex == chart.index
+    val label = PracticePicker.badge(song, chart.index)
+    val score = when {
+        row.conflict -> "成绩待核对"
+        row.record != null -> ArchiveDisplay.achievement(row.record.achievements)
+        plan.hasScores -> "未游玩"
+        else -> "暂无成绩"
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(AppTheme.Space.s),
+        verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f)
+                    .semantics(mergeDescendants = true) { selected = active }
+                    .clickable(role = Role.Button, onClickLabel = "查看这张谱面的分段 Rating 对照", onClick = onSelect)
+                    .padding(start = AppTheme.Space.s),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            ) {
+                FlowRow(
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+                ) {
+                    ConstantBadge(song, chart)
+                    Text(score, style = AppTheme.AppTypography.captionMono, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (recommended) {
+                        AppCapsuleLabel("推荐", tint = AppTheme.Palette.deltaDown, style = CapsuleStyle.Compact)
+                    } else if (status == RecommendPlanStatus.EXCLUDED) {
+                        AppCapsuleLabel("已排除", isNeutral = true, style = CapsuleStyle.Compact)
+                    }
+                }
+                if (row.tiers.isEmpty()) {
+                    val message = when {
+                        row.conflict -> null
+                        !chart.ds.isFinite() || chart.ds <= 0.0 -> "当前谱面暂无定数"
+                        row.apOnlyGain != null -> "仅 AP 可加 ${row.apOnlyGain} 分"
+                        plan.hasScores && row.eligible -> "暂无加分"
+                        else -> null
+                    }
+                    if (message != null) Text(message, style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            ComparisonActions(song, row, status, plan, toastState)
+        }
+        if (row.tiers.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)
+                    .clickable(role = Role.Button, onClickLabel = "查看这张谱面的分段 Rating 对照", onClick = onSelect)
+                    .clearAndSetSemantics {
+                        selected = active
+                        contentDescription = label + "，" + row.tiers.joinToString("，") { "达到 ${it.label} 可加 ${it.gain} 分" }
+                    }
+                    .padding(vertical = AppTheme.Space.xs),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                row.tiers.forEachIndexed { column, tier ->
+                    if (column > 0) AppInsetColumnDivider(verticalPadding = AppTheme.Space.xs)
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs, Alignment.CenterHorizontally)
+                    ) {
+                        Text(tier.label, modifier = Modifier.alignByBaseline(), style = AppTheme.AppTypography.captionBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        Text("+${tier.gain}", modifier = Modifier.alignByBaseline(), style = AppTheme.AppTypography.rowMetric,
+                            color = if (column == 0) AppTheme.accentText else MaterialTheme.colorScheme.onSurface, maxLines = 1)
                     }
                 }
             }
@@ -1311,101 +1331,58 @@ private fun PushPlannerCard(
 }
 
 @Composable
-private fun PlanHeaderRow(
-    song: SongData,
-    chart: ResolvedChart,
-    isRecommended: Boolean,
-    toastState: ToastState,
-    modifier: Modifier = Modifier
+private fun ComparisonActions(
+    song: SongData, row: SongRatingComparison.Row, status: RecommendPlanStatus, plan: DetailPlan, toastState: ToastState
 ) {
     val store = LocalDataStore.current
-    val status = store.recommendPlanStatus(song.numericId, chart.index)
-    val isPinned = status == RecommendPlanStatus.PINNED
-    val isExcluded = status == RecommendPlanStatus.EXCLUDED
-    val shortLabel = String.format(Locale.US, "%s %.1f", chart.difficulty.shortName, chart.ds)
-    val longLabel = String.format(Locale.US, "%s %.1f", difficultyLongName(chart.difficulty), chart.ds)
-
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-    ) {
-        DifficultyLevelBadge(difficulty = chart.difficulty, text = shortLabel)
-        if (isRecommended) {
-            AppCapsuleLabel(text = "推荐", tint = AppTheme.Palette.deltaDown, style = CapsuleStyle.Compact)
+    val chart = row.chart
+    val ref = ChartRef(song, chart.index)
+    val available = chart.index in plan.available
+    val canEdit = plan.canEdit && available
+    val label = PracticePicker.badge(song, chart.index)
+    fun update(target: RecommendPlanStatus) {
+        if (!plan.isCurrent() || !canEdit || !store.ratingCatalogReady || store.isRestoringCachedRecords ||
+            !store.ratingCanSetGoals || ref.resolve(store.ratingInput) == null ||
+            store.recommendPlanStatus(song.numericId, chart.index) != status
+        ) return
+        store.setRecommendPlanStatus(target, song.numericId, chart.index)
+        if (store.recommendPlanStatus(song.numericId, chart.index) != target) {
+            toastState.show("未能更新推荐设置", isError = true)
+            return
         }
-        Spacer(modifier = Modifier.weight(1f))
-        AppInlineButton(
-            title = if (isPinned) "已规划" else "加入规划",
-            icon = if (isPinned) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-            tint = AppTheme.accent,
-            isSolidActive = isPinned
-        ) {
-            store.toggleRecommendPinned(song.numericId, chart.index)
-            toastState.show(if (isPinned) "已将 $longLabel 移出规划清单" else "已将 $longLabel 加入规划清单")
-        }
-        AppInlineButton(
-            title = if (isExcluded) "恢复" else "排除",
-            icon = if (isExcluded) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
-            tint = if (isExcluded) AppTheme.accent else AppTheme.destructive
-        ) {
-            store.toggleRecommendExcluded(song.numericId, chart.index)
-            toastState.show(if (isExcluded) "已恢复 $longLabel 的推荐" else "已将 $longLabel 移入排除列表")
+        toastState.show(
+            if (target == RecommendPlanStatus.EXCLUDED) "已将 $label 移入排除列表"
+            else "已恢复 $label 的推荐"
+        )
+    }
+    val queued = store.isQueued(ref)
+    val canAdd = plan.ready && store.ratingAvailable && !row.conflict && available
+    if (queued || canAdd) {
+        QueueChartButton(chart = ref, isQueued = queued, enabled = true) { requested ->
+            if (!plan.isCurrent() || store.isQueued(ref) != queued || (requested && !canAdd)) return@QueueChartButton
+            if (store.setQueued(requested, ref, plan.scope, row.queueIntent)) {
+                toastState.show(if (requested) "已加入待打" else "已移出待打")
+            } else {
+                toastState.show("未能更新待打", isError = true)
+            }
         }
     }
-}
-
-@Composable
-private fun CompactGainStrip(tiers: List<RatingGainTier>) {
-    val maxVisibleGain = tiers.maxOfOrNull { it.gain } ?: 0
-    AppMetricStrip(
-        metrics = tiers.map { tier ->
-            AppMetric(
-                title = tier.label,
-                value = "+${tier.gain}",
-                highlight = tier.gain == maxVisibleGain
-            )
-        }
-    )
-}
-
-@Composable
-private fun MarkedNoGainInlineRow(
-    song: SongData,
-    chart: ResolvedChart,
-    toastState: ToastState
-) {
-    val store = LocalDataStore.current
-    val status = store.recommendPlanStatus(song.numericId, chart.index)
-    val shortLabel = String.format(Locale.US, "%s %.1f", chart.difficulty.shortName, chart.ds)
-    val longLabel = String.format(Locale.US, "%s %.1f", difficultyLongName(chart.difficulty), chart.ds)
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = AppTheme.Space.s),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
-    ) {
-        DifficultyLevelBadge(difficulty = chart.difficulty, text = shortLabel)
-        Spacer(modifier = Modifier.weight(1f))
-        if (status == RecommendPlanStatus.PINNED) {
-            AppInlineButton(
-                title = "移出规划",
-                icon = Icons.Rounded.BookmarkRemove,
-                isNeutral = true
-            ) {
-                store.toggleRecommendPinned(song.numericId, chart.index)
-                toastState.show("已将 $longLabel 移出规划清单")
+    if (canEdit && status.canToggleExclusion(row.conflict)) {
+        val excluded = status == RecommendPlanStatus.EXCLUDED
+        var menu by remember(ref, status) { mutableStateOf(false) }
+        Box {
+            IconButton(onClick = { menu = true }, modifier = Modifier.size(AppTheme.controlHitSize)) {
+                Icon(Icons.Rounded.MoreHoriz, "$label，更多操作", tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-        } else if (status == RecommendPlanStatus.EXCLUDED) {
-            AppInlineButton(
-                title = "恢复推荐",
-                icon = Icons.Rounded.Visibility,
-                tint = AppTheme.accent
-            ) {
-                store.toggleRecommendExcluded(song.numericId, chart.index)
-                toastState.show("已恢复 $longLabel 的推荐")
+            AppDropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(if (excluded) "恢复推荐" else "排除推荐", style = AppTheme.AppTypography.rowTitle) },
+                    leadingIcon = { Icon(if (excluded) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff, null) },
+                    onClick = {
+                        menu = false
+                        update(if (excluded) RecommendPlanStatus.NONE else RecommendPlanStatus.EXCLUDED)
+                    }
+                )
             }
         }
     }

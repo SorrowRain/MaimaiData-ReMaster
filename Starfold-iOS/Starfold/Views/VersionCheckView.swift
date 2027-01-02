@@ -6,12 +6,21 @@ struct VersionCheckView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var scopeCache: ScopeCache?
     @State private var showDifficultyPopover = false
+    @State private var toast = ToastState()
 
-    private struct LevelGroup: Identifiable {
-        let id: String
-        let level: String
-        let songs: [SongData]
+    private typealias Selection = ChecklistProgress.PlateSelection
+    private let initialGoal: ChecklistGoal?
+    @State private var localScopeID: String?
+    @State private var localMode: CheckDisplayMode
+    @State private var localSelection = Selection.primary
+    @State private var localFilter = ChecklistProgress.Filter.remaining
+
+    init(initialGoal: ChecklistGoal? = nil) {
+        self.initialGoal = initialGoal
+        _localMode = State(initialValue: initialGoal?.mode ?? .sss)
     }
+
+    private var tool: Bool { initialGoal == nil }
 
     private struct ScopeKey: Equatable {
         let scope: PlateCheckScope
@@ -21,8 +30,7 @@ struct VersionCheckView: View {
 
     private struct ScopeCache {
         let key: ScopeKey
-        let songsByDifficulty: [DifficultyType: [SongData]]
-        let groupedByDifficulty: [DifficultyType: [LevelGroup]]
+        let charts: ChecklistProgress.PlateCharts
     }
 
     private var scopes: [PlateCheckScope] {
@@ -30,88 +38,59 @@ struct VersionCheckView: View {
     }
 
     private var activeScope: PlateCheckScope {
-        PlateCheckScope.restore(store.activeVersionCheckScopeId, from: scopes)
+        guard let initialGoal else {
+            return PlateCheckScope.restore(store.activeVersionCheckScopeId, from: scopes)
+        }
+        if let localScopeID, let selected = scopes.first(where: { $0.id == localScopeID }) { return selected }
+        // The entry bridge checks the original saved identity, including promoted previews.
+        return initialGoal.resolve(in: scopes, region: store.serverRegion) ?? .fallback
     }
 
-    private func availableDifficulties(for scope: PlateCheckScope) -> [DifficultyType] {
-        if scope.supportsRemaster {
-            return [.basic, .advanced, .expert, .master, .remaster]
-        }
-        return [.basic, .advanced, .expert, .master]
+    private var effectiveMode: CheckDisplayMode {
+        if activeScope.goal == .clear { return .clear }
+        let selected = tool ? store.checklistDisplayMode : localMode
+        return selected == .clear ? .sss : selected
     }
 
-    private nonisolated static func buildCache(
-        key: ScopeKey, songs: [SongData], diffs: [DifficultyType]
-    ) async -> ScopeCache? {
-        let scope = key.scope
-        var songsByDiff: [DifficultyType: [SongData]] = [:]
-        var groupedByDiff: [DifficultyType: [LevelGroup]] = [:]
-
-        for diff in diffs {
-            guard !Task.isCancelled else { return nil }
-            let diffIdx = diff.rawValue
-            let filtered = songs.filter { scope.contains($0, difficulty: diff) }
-            let sorted = filtered.sorted { ($0.ds[safe: diffIdx] ?? 0) > ($1.ds[safe: diffIdx] ?? 0) }
-            songsByDiff[diff] = sorted
-
-            let dict = Dictionary(grouping: sorted) { $0.level[safe: diffIdx] ?? "?" }
-            groupedByDiff[diff] = dict.keys
-                .sorted { MaimaiConstants.levelSortOrder($0) > MaimaiConstants.levelSortOrder($1) }
-                .map { LevelGroup(id: "\(scope.id)_\(diffIdx)_\($0)", level: $0, songs: dict[$0] ?? []) }
+    private func options(_ scope: PlateCheckScope, includesWhite: Bool) -> [Selection] {
+        var values: [Selection] = [.single(.basic), .single(.advanced), .single(.expert), .single(.master)]
+        if scope.supportsRemaster { values.append(.single(.remaster)) }
+        if !tool {
+            if includesWhite { values.insert(.primary, at: 0) }
+            values.append(.all)
         }
+        return values
+    }
 
-        return ScopeCache(
-            key: key,
-            songsByDifficulty: songsByDiff,
-            groupedByDifficulty: groupedByDiff
-        )
+    private nonisolated static func buildCache(key: ScopeKey, songs: [SongData]) async -> ScopeCache {
+        ScopeCache(key: key, charts: ChecklistProgress.PlateCharts(scope: key.scope, songs: songs, allDifficulties: true))
     }
 
     var body: some View {
-        @Bindable var storeBindable = store
         let scope = activeScope
         let key = ScopeKey(scope: scope, region: store.serverRegion, revision: store.catalogRevision)
-        let cache = scopeCache?.key == key ? scopeCache : nil
-        let diffs = availableDifficulties(for: scope)
-        let effectiveDifficulty: DifficultyType = diffs.contains(store.versionCheckDifficulty)
-            ? store.versionCheckDifficulty
-            : .master
-        let effectiveMode: CheckDisplayMode = scope.goal == .clear
-            ? .clear
-            : (store.checklistDisplayMode == .clear ? .sss : store.checklistDisplayMode)
-        let diffIdx = effectiveDifficulty.rawValue
-        let diffTint = effectiveDifficulty.color
-
+        let charts = scopeCache?.key == key ? scopeCache?.charts : nil
+        let choices = options(scope, includesWhite: charts?.includesRemaster ?? scope.supportsRemaster)
+        let requested: Selection = tool ? .single(store.versionCheckDifficulty) : localSelection
+        let selection: Selection = choices.contains(requested) ? requested : .single(.master)
+        let goal = ChecklistGoal(isPlate: true, key: scope.id, mode: effectiveMode)
+        let progress = ChecklistProgress.table(goal: goal, input: store.checklistInput(tool: tool),
+                                               plate: charts, selection: selection, tool: tool)
+        let filter = store.checklistFilter(tool: tool, local: $localFilter, progress: progress)
         let scopeSelection = Binding<String>(
             get: { scope.id },
-            set: { store.activeVersionCheckScopeId = $0 }
-        )
-
-        let activeSongs = cache?.songsByDifficulty[effectiveDifficulty] ?? []
-        let activeMatchedRecords = activeSongs.compactMap {
-            store.record(forSongId: $0.numericId, difficultyIndex: diffIdx)
-        }
-        let activeStats = ChecklistStats(
-            records: activeMatchedRecords,
-            totalCount: activeSongs.count
-        )
-
-        let activeGroups = cache?.groupedByDifficulty[effectiveDifficulty] ?? []
-        let visibleGroups: [LevelGroup] = store.checklistOnlyUnfinished
-            ? activeGroups.compactMap { group in
-                let remaining = group.songs.filter { song in
-                    !effectiveMode.isCompleted(store.record(forSongId: song.numericId, difficultyIndex: diffIdx))
+            set: { id in
+                if tool { store.activeVersionCheckScopeId = id }
+                else {
+                    localScopeID = id
+                    localSelection = .primary
+                    if localFilter == .recent { localFilter = .remaining }
                 }
-                return remaining.isEmpty ? nil : LevelGroup(id: group.id, level: group.level, songs: remaining)
             }
-            : activeGroups
-
-        let countSummary = cache == nil ? "正在整理谱面…" : "共 \(activeSongs.count) 首"
-
-        let footnoteText: String? = (!scope.hasJiangBadge && scope.goal == .standard)
-            ? "真代无「将」牌，SSS 仅作统计"
-            : nil
-
+        )
+        let countSummary = charts == nil ? "正在整理谱面…" : "共 \(progress.total) \(selection.difficulty == nil ? "张" : "首")"
+        let footnote = !scope.hasJiangBadge && scope.goal == .standard ? "真代无「将」牌，SSS 仅作统计" : nil
+        let notes = [footnote, progress.tableNote].compactMap { $0 }.joined(separator: "\n")
         ScrollView {
             LazyVStack(spacing: AppTheme.cardSpacing) {
                 AppCard(padding: AppTheme.cardPadding) {
@@ -137,7 +116,7 @@ struct VersionCheckView: View {
                             }
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(scope.title)
+                                Text(goal.shortTitle(for: scope))
                                     .font(AppTheme.Typography.rowTitle)
                                     .foregroundStyle(.primary)
                                     .lineLimit(2)
@@ -155,7 +134,7 @@ struct VersionCheckView: View {
                                 .frame(width: 76, height: 34, alignment: .center)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(scope.title)
+                                Text(goal.shortTitle(for: scope))
                                     .font(AppTheme.Typography.rowTitle)
                                     .foregroundStyle(.primary)
                                     .lineLimit(2)
@@ -183,74 +162,23 @@ struct VersionCheckView: View {
                 }
 
                 ChecklistStatsHeader(
-                    stats: activeStats,
+                    stats: progress.stats,
                     displayMode: Binding(
-                        get: { effectiveMode },
+                        get: { goal.mode },
                         set: { next in
-                            if scope.goal != .clear {
-                                store.checklistDisplayMode = next
-                            }
+                            guard scope.goal != .clear else { return }
+                            if tool { store.checklistDisplayMode = next } else { localMode = next }
                         }
                     ),
-                    onlyUnfinished: $storeBindable.checklistOnlyUnfinished,
-                    isClearGoal: scope.goal == .clear,
-                    showsHeroProgress: true,
-                    footnote: footnoteText
+                    filter: filter, recentCount: progress.newlyCompleted, canFilter: progress.canFilter,
+                    isClearGoal: scope.goal == .clear, showsProgressBar: true, footnote: notes,
+                    goalButton: checklistGoalButton(
+                        store: store, goal: goal, hasCharts: charts?.hasPrimaryCharts == true,
+                        toast: toast, enabled: charts != nil,
+                        isCurrent: { activeScope.id == scope.id && effectiveMode == goal.mode }
+                    )
                 ) {
-                    Button {
-                        showDifficultyPopover = true
-                    } label: {
-                        AppMenuCapsule(title: effectiveDifficulty.shortName, tint: diffTint)
-                    }
-                    .buttonStyle(ScalePressButtonStyle())
-                    .popover(isPresented: $showDifficultyPopover, arrowEdge: .top) {
-                        let isDark = colorScheme == .dark
-                        VStack(spacing: 4) {
-                            ForEach(diffs, id: \.self) { diff in
-                                let isSelected = diff == effectiveDifficulty
-                                let isRemaster = diff == .remaster
-                                let pillFill: Color = if isSelected {
-                                    if isRemaster {
-                                        isDark ? AppTheme.Palette.remasterDarkFill : Color.white
-                                    } else {
-                                        diff.solidFill(isDark: isDark)
-                                    }
-                                } else {
-                                    Color.clear
-                                }
-                                let pillFg: Color = if isSelected {
-                                    if isRemaster {
-                                        isDark ? AppTheme.Palette.remasterDarkText : AppTheme.Palette.chartRemaster
-                                    } else {
-                                        diff.readableForeground
-                                    }
-                                } else {
-                                    .primary
-                                }
-                                Button {
-                                    store.versionCheckDifficulty = diff
-                                    showDifficultyPopover = false
-                                } label: {
-                                    Text(diff.shortName)
-                                        .font(isSelected ? AppTheme.Typography.captionBold : AppTheme.Typography.body)
-                                        .foregroundStyle(pillFg)
-                                        .frame(width: 92, height: 34)
-                                        .background(pillFill, in: Capsule())
-                                        .overlay {
-                                            if isSelected && isRemaster {
-                                                Capsule().strokeBorder(diff.color, lineWidth: 1.2)
-                                            }
-                                        }
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(8)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .presentationCornerRadius(16)
-                        .presentationCompactAdaptation(.popover)
-                    }
+                    difficultyMenu(choices: choices, selection: selection)
                 }
 
                 if store.songs.isEmpty && (store.isLoadingLocalData || store.isSyncingSongs) {
@@ -259,41 +187,11 @@ struct VersionCheckView: View {
                     ChecklistEmptyCatalog(region: store.serverRegion.shortName) {
                         Task { await store.refreshCatalog(force: true) }
                     }
-                } else if cache == nil {
+                } else if charts == nil {
                     AppLoadingState(message: "正在整理谱面…")
-                } else if visibleGroups.isEmpty {
-                    let hasCharts = !activeGroups.isEmpty
-                    AppEmptyState(
-                        icon: hasCharts ? "checkmark.seal.fill" : "magnifyingglass",
-                        title: hasCharts ? "已全部达成 \(effectiveMode.title)" : "暂无匹配曲目",
-                        description: hasCharts ? "当前筛选下全部谱面均已达成该目标" : "当前牌子没有匹配谱面，请尝试其他选项"
-                    ) {
-                        if store.checklistOnlyUnfinished {
-                            AppPrimaryButton(title: "显示全部曲目") { store.checklistOnlyUnfinished = false }
-                        }
-                    }
-                    .padding(.top, AppTheme.Space.xl)
                 } else {
-                    ForEach(visibleGroups) { group in
-                        AppSectionCard(title: "Level \(group.level)") {
-                            AppCapsuleLabel(text: "\(group.songs.count) 首", tint: diffTint, isNeutral: false)
-                        } content: {
-                            ChecklistSongGrid {
-                                ForEach(group.songs) { song in
-                                    NavigationLink(value: SongDetailRoute(song: song, initialDifficulty: effectiveDifficulty)) {
-                                        ChecklistSongTile(
-                                            song: song,
-                                            record: store.record(forSongId: song.numericId, difficultyIndex: diffIdx),
-                                            difficulty: effectiveDifficulty,
-                                            displayMode: effectiveMode,
-                                            region: store.serverRegion
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
+                    ChecklistRows(progress: progress, goal: goal, filter: filter, region: store.serverRegion, toast: toast,
+                                  singleDifficulty: selection.difficulty)
                 }
             }
             .padding(.horizontal, AppTheme.pagePadding)
@@ -301,15 +199,63 @@ struct VersionCheckView: View {
         }
         .appPageBackground()
         .sensoryFeedback(.selection, trigger: scope.id)
-        .sensoryFeedback(.selection, trigger: effectiveDifficulty)
-        .navigationTitle("牌子进度表")
+        .sensoryFeedback(.selection, trigger: selection)
+        .navigationTitle(RatingShortcut.plate.title)
         .navigationBarTitleDisplayMode(.inline)
+        .statusToast(toast)
+        .onChange(of: store.ratingScope) { _, _ in toast = ToastState() }
         .task(id: key) {
-            if !diffs.contains(store.versionCheckDifficulty) { store.versionCheckDifficulty = .master }
-            guard scopeCache?.key != key,
-                  let result = await Self.buildCache(key: key, songs: store.songs, diffs: diffs),
-                  !Task.isCancelled else { return }
+            if tool && !choices.contains(.single(store.versionCheckDifficulty)) { store.versionCheckDifficulty = .master }
+            guard scopeCache?.key != key else { return }
+            let result = await Self.buildCache(key: key, songs: store.songs)
+            guard !Task.isCancelled, store.catalogRevision == key.revision, activeScope == key.scope,
+                  store.serverRegion == key.region else { return }
             scopeCache = result
+        }
+    }
+
+    private func difficultyMenu(choices: [Selection], selection: Selection) -> some View {
+        Button {
+            showDifficultyPopover = true
+        } label: {
+            AppMenuCapsule(title: selection.title, tint: selection.difficulty?.color ?? AppTheme.accent)
+        }
+        .buttonStyle(ScalePressButtonStyle())
+        .popover(isPresented: $showDifficultyPopover, arrowEdge: .top) {
+            let isDark = colorScheme == .dark
+            VStack(spacing: AppTheme.Space.xs) {
+                ForEach(choices, id: \.self) { option in
+                    let selected = option == selection
+                    let diff = option.difficulty
+                    let remaster = diff == .remaster
+                    let fill: Color = remaster ? (isDark ? AppTheme.Palette.remasterDarkFill : .white)
+                        : diff?.solidFill(isDark: isDark) ?? AppTheme.accent
+                    let foreground: Color = remaster ? (isDark ? AppTheme.Palette.remasterDarkText : AppTheme.Palette.chartRemaster)
+                        : diff?.readableForeground ?? .white
+                    Button {
+                        if tool, let diff { store.versionCheckDifficulty = diff } else { localSelection = option }
+                        showDifficultyPopover = false
+                    } label: {
+                        Text(option.title)
+                            .font(selected ? AppTheme.Typography.captionBold : AppTheme.Typography.body)
+                            .foregroundStyle(selected ? foreground : Color.primary)
+                            .frame(minWidth: 92, minHeight: 34)
+                            .background(selected ? fill : Color.clear, in: Capsule())
+                            .overlay {
+                                if selected && remaster, let diff {
+                                    Capsule().strokeBorder(diff.color, lineWidth: 1.2)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(AppTheme.Space.s)
+            .fixedSize(horizontal: true, vertical: true)
+            .presentationCornerRadius(AppTheme.Radius.card)
+            .presentationCompactAdaptation(.popover)
         }
     }
 }

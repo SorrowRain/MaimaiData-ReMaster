@@ -23,17 +23,23 @@ import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.theme.AppPageBackground
 import dev.sorrowrain.starfold.theme.AppTheme
 
+internal object TelemetryNotice {
+    const val title = "隐私与统计"
+    const val scope = "获取公告和更新时，仅附带应用版本、系统类型与主版本，以及日、周、月活跃标记。不含设备标识、账号、成绩或日志。"
+    const val prompt = "愿意参与匿名统计，帮助我们了解各版本的使用人数吗？\n\n$scope\n\n可随时在「关于与隐私」中更改。"
+}
+
 @Composable
 fun PrivacyPolicyScreen(onBack: () -> Unit) {
     val store = LocalDataStore.current
     AppPageBackground {
-        Scaffold(topBar = { AppTopBar(title = "隐私与统计", onBack = onBack) }, containerColor = Color.Transparent) { padding ->
+        Scaffold(topBar = { AppTopBar(title = TelemetryNotice.title, onBack = onBack) }, containerColor = Color.Transparent) { padding ->
             Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m), verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)) {
                 AppSectionCard(title = "匿名使用统计") {
                     AppInsetGroup {
                         AppInsetToggleRow(title = "参与匿名版本与活跃统计", checked = store.enableAnonymousTelemetry, onCheckedChange = store::setAnonymousTelemetryEnabled)
                     }
-                    Text("统计默认关闭，可随时在此调整。开启后，仅在拉取公告与更新时附带系统、App 版本及本机计算的日/周/月活跃标记，用于了解各版本大致使用人数。不含任何设备标识、账号、成绩或日志。",
+                    Text("可随时在这里开启或关闭统计。开启后，${TelemetryNotice.scope}",
                         style = AppTheme.AppTypography.caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 AppSectionCard(title = "隐私说明") {

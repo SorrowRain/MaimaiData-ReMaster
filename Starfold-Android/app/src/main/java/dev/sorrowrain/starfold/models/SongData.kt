@@ -72,6 +72,27 @@ data class SongData(
     val isDX: Boolean
         get() = type == MaimaiConstants.CHART_TYPE_DX
 
+    val isStandardSong: Boolean
+        get() = numericId > 0 && !isUtage && isDisabled != true &&
+            (type == MaimaiConstants.CHART_TYPE_SD || type == MaimaiConstants.CHART_TYPE_DX)
+
+    fun isStandardChart(index: Int, requiresConstant: Boolean = true): Boolean {
+        if (!isStandardSong || index !in 0..4 || index !in charts.indices) return false
+        if (!requiresConstant) return true
+        val constant = ds.getOrNull(index) ?: return false
+        val name = level.getOrNull(index) ?: return false
+        return constant.isFinite() && constant > 0 && name != "ALL" && name in MaimaiConstants.allLevels
+    }
+
+    // DX scores use note counts, including charts that have no Rating constant.
+    fun maximumDXScore(index: Int): Int? {
+        if (!isStandardChart(index, requiresConstant = false)) return null
+        val notes = charts[index].notes
+        if (notes.size != (if (isDX) 5 else 4) || notes.any { it < 0 }) return null
+        val count = notes.sumOf(Int::toLong)
+        return if (count in 1L..(Int.MAX_VALUE / 3).toLong()) count.toInt() * 3 else null
+    }
+
     fun chartArrayIndex(recordLevelIndex: Int): Int? {
         val count = maxOf(ds.size, level.size, charts.size)
         if (isUtage) {
@@ -330,5 +351,43 @@ data class ResolvedChart(
         val den = (tap * 500 + hold * 1000 + slide * 1500 + breakCount * 2500).toDouble()
         if (den <= 0.0) return null
         return floor(num / den * 10_000.0) / 100.0
+    }
+}
+
+/** Keep the raw chart index, including for a default selection. Saving the edition
+ * with it also prevents a restored detail from reusing a replacement catalog ID. */
+@Serializable
+internal data class SongChartSelection(
+    val songId: String,
+    private val type: String,
+    private val title: String,
+    private val isUtage: Boolean,
+    val index: Int
+) : java.io.Serializable {
+    constructor(song: SongData, requestedIndex: Int? = null) : this(
+        song.id, song.type, song.title, song.isUtage,
+        if (requestedIndex != null && song.isUtage && requestedIndex in 10..11) requestedIndex - 10
+        else requestedIndex ?: song.charts.lastIndex
+    )
+
+    fun matches(song: SongData): Boolean = song.id == songId && song.type == type && song.title == title &&
+        song.isUtage == isUtage && song.isDisabled != true
+
+    fun chart(song: SongData): ResolvedChart? {
+        if (!matches(song) || index !in song.charts.indices) return null
+        return song.resolvedCharts[index]
+    }
+
+    fun selecting(index: Int, song: SongData): SongChartSelection? {
+        if (!matches(song) || index !in song.charts.indices) return null
+        return SongChartSelection(song, index)
+    }
+
+    /** A missing difficulty stays unselected until the player chooses another or switches back. */
+    fun switching(target: SongData): SongChartSelection? {
+        if (isUtage || target.isUtage || target.isDisabled == true || target.id == songId || target.title != title) return null
+        val counterpart = (type == MaimaiConstants.CHART_TYPE_SD && target.type == MaimaiConstants.CHART_TYPE_DX) ||
+            (type == MaimaiConstants.CHART_TYPE_DX && target.type == MaimaiConstants.CHART_TYPE_SD)
+        return if (counterpart) SongChartSelection(target, index) else null
     }
 }

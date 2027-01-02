@@ -1,6 +1,7 @@
 package dev.sorrowrain.starfold.models
 
 import dev.sorrowrain.starfold.services.ArchiveGameProfile
+import dev.sorrowrain.starfold.services.ArchiveBatch
 import dev.sorrowrain.starfold.services.ArchiveChange
 import dev.sorrowrain.starfold.services.ArchiveChangeKind
 import dev.sorrowrain.starfold.services.ArchiveScoreValue
@@ -43,6 +44,8 @@ internal object ArchiveDisplay {
         else -> mode.displayName
     }
 
+    fun source(batch: ArchiveBatch) = mode(batch.mode) + if (batch.isLegacy) " · 旧版摘要" else ""
+
     fun badges(score: ArchiveScoreValue): String =
         listOf(score.fc, score.fs).filter { it.isNotEmpty() }.joinToString(" · ") { code ->
             when (code) {
@@ -51,8 +54,10 @@ internal object ArchiveDisplay {
             }
         }
 
-    fun scoreLine(score: ArchiveScoreValue): String =
-        listOf("DX ${score.dxScore}", badges(score)).filter { it.isNotEmpty() }.joinToString(" · ")
+    fun scoreLine(score: ArchiveScoreValue, previous: ArchiveScoreValue? = null): String {
+        val dx = if (score.dxScore > 0 && score.dxScore != previous?.dxScore) "DX ${score.dxScore}" else ""
+        return listOf(dx, badges(score)).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
 }
 
 internal val ArchiveChangeKind.heading: String get() = when (this) {
@@ -99,11 +104,6 @@ internal fun PlayerArchiveSnapshot.equipment(player: PlayerIdentity): List<Archi
     val decoration = player.resolvedDecoration
     return items(decoration.iconId, decoration.nameplateId, decoration.frameId, decoration.partnerId)
 }
-
-// Only offer jumps to batches the user can also pick on the graph.
-internal fun PlayerArchiveSnapshot.earlierBatches(seq: Long): List<Long> =
-    batches.asReversed().asSequence().filter { it.rating != null }.take(12)
-        .filter { it.seq < seq && !it.isLegacy }.map { it.seq }.toList()
 
 internal data class ArchiveEquippedItem(val id: String, val name: String, val number: Int)
 

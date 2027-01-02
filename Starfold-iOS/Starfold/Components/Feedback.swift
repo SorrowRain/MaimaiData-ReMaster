@@ -62,8 +62,12 @@ extension View {
     }
 
     /// Bottom glass toast overlay bound to a race-free `ToastState`.
-    func statusToast(_ toast: ToastState) -> some View {
-        overlay(alignment: .bottom) { StatusToastHost(toast: toast) }
+    func statusToast(_ toast: ToastState, aboveTabBar: Bool = false) -> some View {
+        overlay(alignment: .bottom) {
+            StatusToastHost(toast: toast)
+                .padding(.bottom, aboveTabBar && AppRootTab.usesPhoneBar ? AppTheme.tabBarHeight : 0)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -126,59 +130,104 @@ struct StatusToast: View {
 }
 
 struct SyncStatusBanner: View {
-    @Bindable var store: DataStore
-
-    private var progressMessage: String {
-        if store.isLoadingLocalData { return "正在读取本地曲库…" }
-        if store.isRetryingCatalogResources { return "正在补齐曲库和曲绘…" }
-        return store.isSyncingSongs ? "正在同步曲库与规则…" : "正在同步拟合定数…"
-    }
+    let message: String
+    var isLoading: Bool = false
+    var onRetry: (() -> Void)? = nil
+    var onDismiss: (() -> Void)? = nil
 
     var body: some View {
-        let retryingStats = store.syncNotice?.kind == .stats && store.isSyncingStats
-        let isLoading = store.isLoadingLocalData || store.isSyncingSongs || retryingStats || store.isRetryingCatalogResources
-        if isLoading || store.syncNotice != nil {
-            AppCard(padding: AppTheme.compactCardPadding) {
-                VStack(alignment: .leading, spacing: AppTheme.Space.s) {
-                    HStack(alignment: .center, spacing: AppTheme.itemSpacing) {
-                        if isLoading {
-                            ProgressView().controlSize(.small)
-                            Text(progressMessage)
-                                .font(AppTheme.Typography.tag)
-                                .foregroundStyle(.secondary)
-                        } else if let notice = store.syncNotice {
-                            Image(systemName: "wifi.exclamationmark")
-                                .foregroundStyle(AppTheme.warningText)
-                                .accessibilityHidden(true)
-                            Text(notice.message)
-                                .font(AppTheme.Typography.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
+        AppCard(padding: AppTheme.compactCardPadding) {
+            VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                HStack(alignment: .center, spacing: AppTheme.itemSpacing) {
+                    if isLoading {
+                        ProgressView().controlSize(.small)
+                        Text(message)
+                            .font(AppTheme.Typography.tag)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(AppTheme.warningText)
+                            .accessibilityHidden(true)
+                        Text(message)
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    if !isLoading, let notice = store.syncNotice {
-                        HStack(spacing: AppTheme.itemSpacing) {
-                            AppInlineButton(title: "重试", icon: "arrow.clockwise") {
-                                switch notice.kind {
-                                case .songs:
-                                    Task { await store.syncAllCatalogsAndRules(force: true) }
-                                case .stats:
-                                    Task { await store.refreshChartStatsIfStale(force: true) }
-                                case .resources:
-                                    store.retryCatalogResources()
-                                }
-                            }
-
-                            AppInlineButton(title: "关闭", tint: .secondary) {
-                                store.syncNotice = nil
-                            }
+                    Spacer(minLength: 0)
+                }
+                if !isLoading, onRetry != nil || onDismiss != nil {
+                    HStack(spacing: AppTheme.itemSpacing) {
+                        if let onRetry {
+                            AppInlineButton(title: "重试", icon: "arrow.clockwise", action: onRetry)
+                        }
+                        if let onDismiss {
+                            AppInlineButton(title: "关闭", tint: .secondary, action: onDismiss)
                         }
                     }
                 }
             }
-            .accessibilityElement(children: .contain)
         }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Mount on the content of a vertical ScrollView. The hint is revealed above the
+/// first row, in the space already opened by the pull.
+struct AppPullSync: ViewModifier {
+    let action: String?
+    let enabled: Bool
+    let sync: @MainActor () async -> Void
+    @State private var drag = SyncPullPhase.idle
+    @State private var refreshing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let phase: SyncPullPhase = refreshing ? .refreshing : enabled ? drag : .idle
+        let height = AppTheme.rowMinHeight
+        content
+            .overlay(alignment: .top) {
+                if let action, phase != .idle {
+                    HStack(spacing: AppTheme.Space.s) {
+                        if refreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.down")
+                                .accessibilityHidden(true)
+                                .rotationEffect(.degrees(phase == .armed ? 180 : 0))
+                                .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: phase)
+                        }
+                        Text(phase.message(action: action))
+                    }
+                    .font(AppTheme.Typography.bodySecondary)
+                    .foregroundStyle(.secondary)
+                    .frame(height: height)
+                    // The list keeps its own momentum on release. Only the hint
+                    // tracks the rubber band, even during an in-flight sync.
+                    .visualEffect { effect, geometry in
+                        let gap = max(0, geometry.frame(in: .scrollView(axis: .vertical)).minY)
+                        return effect
+                            .offset(y: -(gap + height) / 2)
+                            .opacity(min(1, gap / (height / 2)))
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .background {
+                ScrollPullObserver(threshold: height + AppTheme.Space.l, enabled: enabled && action != nil && !refreshing,
+                    change: { drag = $0 }, trigger: {
+                        guard !refreshing, enabled, action != nil else { return }
+                        refreshing = true
+                        Task { @MainActor in
+                            await sync()
+                            refreshing = false
+                        }
+                    })
+            }
+            .onChange(of: enabled) { _, active in if !active { drag = .idle } }
+            .onChange(of: action == nil) { _, missing in if missing { drag = .idle } }
+            .onDisappear { drag = .idle }
+            .sensoryFeedback(.selection, trigger: phase) { old, new in old != .armed && new == .armed }
     }
 }
 
@@ -186,13 +235,24 @@ struct SyncStatusBanner: View {
 struct AppLoadingState: View {
     let message: String
     var topPadding: CGFloat = AppTheme.Space.xl
+    var compact = false
 
     var body: some View {
-        ProgressView(message)
-            .font(AppTheme.Typography.caption)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.top, topPadding)
+        if compact {
+            HStack(spacing: AppTheme.Space.s) {
+                ProgressView().controlSize(.small).tint(.secondary).accessibilityHidden(true)
+                Text(message)
+                    .font(AppTheme.Typography.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+        } else {
+            ProgressView(message)
+                .font(AppTheme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.top, topPadding)
+        }
     }
 }
 
@@ -349,5 +409,25 @@ struct CopyableContextModifier: ViewModifier {
         } else {
             content
         }
+    }
+}
+
+/// Empty, unavailable and explanatory copy shown in place of content.
+struct AppNoticeText: View {
+    enum Style { case body, secondary }
+
+    let text: String
+    var style: Style = .body
+
+    init(_ text: String, style: Style = .body) {
+        self.text = text
+        self.style = style
+    }
+
+    var body: some View {
+        Text(text)
+            .font(style == .body ? AppTheme.Typography.body : AppTheme.Typography.bodySecondary)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

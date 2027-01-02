@@ -80,6 +80,20 @@ class ArchiveDisplayTests {
     }
 
     @Test
+    fun scoreLineKeepsBadgesAndOnlyPositiveNewDXValues() {
+        val empty = ArchiveScoreValue(99.0, 0, "", "")
+        val first = ArchiveScoreValue(99.0, 700, "", "")
+        val unchanged = ArchiveScoreValue(100.0, 700, "fcp", "fsp")
+        val gain = ArchiveScoreValue(100.0, 712, "app", "fsdp")
+        assertEquals("", ArchiveDisplay.scoreLine(empty))
+        assertEquals("DX 700", ArchiveDisplay.scoreLine(first, empty))
+        assertEquals("", ArchiveDisplay.scoreLine(first, first))
+        assertEquals("FC+ · FS+", ArchiveDisplay.scoreLine(unchanged, first))
+        assertEquals("DX 712 · AP+ · FSD+", ArchiveDisplay.scoreLine(gain, unchanged))
+        assertEquals("DX 700", ArchiveDisplay.scoreLine(first, gain))
+    }
+
+    @Test
     fun profileOverridesBindingWithoutFillingMissingEquipment() {
         val player = PlayerIdentity(selfHosted = SelfHostedBinding(
             externalUserId = 1, displayName = "A", boundAtEpochMs = 1, iconId = 8, frameId = 9))
@@ -111,7 +125,7 @@ class ArchiveDisplayTests {
         assertTrue(missing.details.isEmpty())
         assertTrue(missing.equipped.isEmpty())
         val partial = profile(
-            first = "2000-01-01", last = "2023-02-29", version = "", plate = -1, frame = 0, trophy = 7
+            first = "2000-01-01", last = "2023-02-29", version = "", plate = -1, frame = 0
         )
         assertTrue(partial.details.isEmpty())
         assertEquals(listOf("frame"), partial.equipped.map { it.id })
@@ -142,10 +156,10 @@ class ArchiveDisplayTests {
 
     private fun profile(
         highest: Int? = null, first: String? = null, last: String? = null, version: String? = null,
-        icon: Int? = null, plate: Int? = null, frame: Int? = null, partner: Int? = null, trophy: Int? = null
+        icon: Int? = null, plate: Int? = null, frame: Int? = null, partner: Int? = null
     ) = ArchiveGameProfile(
-        source = "cn.profile", observedAtMs = 0L, playCount = null, highestRating = highest,
+        observedAtMs = 0L, playCount = null, highestRating = highest,
         firstPlayDate = first, lastPlayDate = last, lastDataVersion = version,
-        iconId = icon, nameplateId = plate, frameId = frame, partnerId = partner, trophyId = trophy
+        iconId = icon, nameplateId = plate, frameId = frame, partnerId = partner
     )
 }

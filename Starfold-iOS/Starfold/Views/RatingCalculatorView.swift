@@ -79,7 +79,7 @@ struct RatingCalculatorView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .appPageBackground()
-        .navigationTitle("Rating 计算器")
+        .navigationTitle(RatingShortcut.calculator.title)
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(.selection, trigger: intPart)
         .sensoryFeedback(.selection, trigger: decPart)

@@ -1,13 +1,6 @@
 import SwiftUI
 import UIKit
 
-@MainActor
-enum KeyboardDismiss {
-    static func hide() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-}
-
 /// Shared container chrome for `AppTextField` and `AppSecureField`.
 /// Enforces full-box tap hit-testing (`minHeight = 50pt`) and focus border highlight.
 private struct AppInputFieldBox<Content: View>: View {

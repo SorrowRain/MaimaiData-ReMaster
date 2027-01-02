@@ -13,6 +13,8 @@ import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.LegacyImageLoaders
 import dev.sorrowrain.starfold.services.LegacyImagePlan
 import dev.sorrowrain.starfold.services.OriginalCoverRequest
+import dev.sorrowrain.starfold.services.VerifiedCoverIndex
+import dev.sorrowrain.starfold.services.VerifiedCoverKey
 import java.io.Closeable
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -482,6 +484,29 @@ class CatalogImageTests {
             job.join()
             assertTrue(job.isCancelled)
         }
+    }
+
+    @Test
+    fun verifiedCoverIndexSeparatesRequestsAndDropsOlderRevisions() {
+        fun key(revision: Long, region: MaimaiConstants.ServerRegion = MaimaiConstants.ServerRegion.CN,
+                original: Boolean = false, source: CatalogImageSource = jacket) =
+            VerifiedCoverKey(revision, region, listOf(source), original)
+        val index = VerifiedCoverIndex<String>()
+        index.record(key(1), "thumb", listOf(jacket))
+        assertEquals("thumb", index.find(key(1))?.image)
+        assertEquals(listOf(jacket), index.find(key(1))?.sources)
+        assertNull(index.find(key(1, region = MaimaiConstants.ServerRegion.JP)))
+        assertNull(index.find(key(1, original = true)))
+        assertNull(index.find(key(1, source = overseas)))
+        assertNull(index.find(key(2)))
+
+        index.record(key(2, source = overseas), "new", listOf(overseas))
+        assertNull(index.find(key(1)))
+        index.record(key(1), "late", listOf(jacket))
+        assertNull(index.find(key(1)))
+        assertEquals("new", index.find(key(2, source = overseas))?.image)
+        index.clear()
+        assertNull(index.find(key(2, source = overseas)))
     }
 
     @Test

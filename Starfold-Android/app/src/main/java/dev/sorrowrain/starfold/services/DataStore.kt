@@ -18,6 +18,10 @@ import dev.sorrowrain.starfold.models.CNPlateRuleGroup
 import dev.sorrowrain.starfold.models.ChartDiffStat
 import dev.sorrowrain.starfold.models.ChartStatEntry
 import dev.sorrowrain.starfold.models.ChartStatsResponse
+import dev.sorrowrain.starfold.models.ChartRef
+import dev.sorrowrain.starfold.models.PlayIntent
+import dev.sorrowrain.starfold.models.ChartTagIndex
+import dev.sorrowrain.starfold.models.PracticeQuery
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.DivingFishBinding
 import dev.sorrowrain.starfold.models.DivingFishSecret
@@ -33,6 +37,9 @@ import dev.sorrowrain.starfold.models.confirmingLXNSPlayer
 import dev.sorrowrain.starfold.models.recordBindingChange
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.ProberRecordsResponse
+import dev.sorrowrain.starfold.models.RatingBoard
+import dev.sorrowrain.starfold.models.RatingInput
+import dev.sorrowrain.starfold.models.RatingToolAccess
 import dev.sorrowrain.starfold.models.ResolvedChart
 import dev.sorrowrain.starfold.models.ScoreAuthMethod
 import dev.sorrowrain.starfold.models.SelfHostedBinding
@@ -117,6 +124,101 @@ data class Best50Summary(
 }
 
 data class SyncFailureNotice(val identityId: String, val message: String)
+
+/** Projections may change visible charts without changing scores. A scope change also
+ * revokes pending comparisons, even if the player returns to the original scope. */
+internal class RatingSyncState {
+    class Request(
+        val selectionEpoch: Long,
+        val generation: Int,
+        val owner: String?,
+        val region: MaimaiConstants.ServerRegion,
+        val records: Map<String, ProberRecord>?
+    )
+
+    companion object {
+        // Only a re-read of the very same profile can reuse the on-screen data.
+        fun canKeepSnapshot(owner: String?, target: String?, hasRecords: Boolean, failed: Boolean): Boolean =
+            hasRecords && !failed && !owner.isNullOrEmpty() && owner == target?.lowercase(Locale.ROOT)
+    }
+
+    private var generation by mutableIntStateOf(0)
+    private var awaitingSnapshot = false
+    var revision by mutableIntStateOf(0)
+        private set
+    var previousRatingRecords by mutableStateOf<Map<String, ProberRecord>?>(null, referentialEqualityPolicy())
+        private set
+    var mode by mutableStateOf<SyncMode?>(null)
+        private set
+    val comparisonRevision: Int? get() = generation.takeIf { previousRatingRecords != null }
+
+    fun request(selectionEpoch: Long, owner: String?, region: MaimaiConstants.ServerRegion,
+                records: Map<String, ProberRecord>?) =
+        Request(selectionEpoch, generation, owner, region, records?.takeIf { !awaitingSnapshot && it.isNotEmpty() })
+
+    fun reproject() {
+        revision += 1
+    }
+
+    fun invalidateComparison() {
+        generation += 1
+        previousRatingRecords = null
+        reproject()
+    }
+
+    fun reset() {
+        invalidateComparison()
+        mode = null
+        awaitingSnapshot = false
+    }
+
+    /** The visible rows can stay on screen, but cannot serve as the next baseline
+     * until the durable batch has been read back or superseded by a new sync. */
+    fun markUnpublished() {
+        invalidateComparison()
+        awaitingSnapshot = true
+    }
+
+    fun restore(mode: SyncMode?, recordsChanged: Boolean) {
+        if (!awaitingSnapshot && !recordsChanged && this.mode == mode) return
+        invalidateComparison()
+        this.mode = mode
+        awaitingSnapshot = false
+    }
+
+    fun commit(request: Request?, owner: String, region: MaimaiConstants.ServerRegion, mode: SyncMode) {
+        previousRatingRecords = request?.takeIf {
+            it.generation == generation && it.owner == owner && it.region == region
+        }?.records
+        awaitingSnapshot = false
+        this.mode = mode
+        generation += 1
+        reproject()
+    }
+}
+
+/** A cancelled dispatcher handoff can lose the return value of an already committed save.
+ * Notify on the store dispatcher after publication, including a commit whose metadata failed. */
+internal suspend fun saveRecordSnapshot(
+    save: () -> List<ProberRecord>,
+    publish: suspend (List<ProberRecord>) -> Unit,
+    didCommit: (published: Boolean) -> Unit
+) {
+    var saved = false
+    var published = false
+    try {
+        val committed = withContext(Dispatchers.IO) {
+            val result = save()
+            saved = true
+            result
+        }
+        currentCoroutineContext().ensureActive()
+        publish(committed)
+        published = true
+    } finally {
+        if (saved) didCommit(published)
+    }
+}
 
 internal fun recordSyncFailureMessage(error: Throwable): String? {
     if (error is CancellationException || error is MaimaiAPIException.SyncInProgress ||
@@ -350,6 +452,8 @@ class DataStore(context: Context) {
     }
 
     // Domain Catalog & Score State
+    var chartTags by mutableStateOf(ChartTagIndex.empty)
+        private set
     var songs: List<SongData> by mutableStateOf(emptyList())
         private set
     var songsById: Map<Int, SongData> by mutableStateOf(emptyMap())
@@ -408,6 +512,9 @@ class DataStore(context: Context) {
         private set
     var b50RenderProgress by mutableStateOf(0 to 0)
         private set
+    /** "已完成/总数" while exporting, otherwise null. Only export buttons should read it, so a tick redraws just them. */
+    val b50ExportProgress: String?
+        get() = if (isRenderingB50) "${b50RenderProgress.first}/${b50RenderProgress.second}" else null
     // Keep only the most recent ~34 MiB image. A preview/share may still own evicted images.
     private var b50RenderCache: Pair<B50RenderSignature, Best50Renderer.RenderResult>? = null
     private var b50RenderTask: Deferred<B50RenderOutcome?>? = null
@@ -534,12 +641,22 @@ class DataStore(context: Context) {
         private set
     var disabledEdgeFeatures: Set<String> by mutableStateOf(bootstrapService.disabledFeatures)
         private set
-    var enableAnonymousTelemetry: Boolean by mutableStateOf(PreferenceKeys.isAnonymousTelemetryEnabled(prefs))
-        private set
+    private var dxFeaturesPreference by mutableStateOf(prefs.getBoolean(PreferenceKeys.dxFeaturesEnabled, false))
+    var dxFeaturesEnabled: Boolean
+        get() = dxFeaturesPreference
+        set(value) {
+            if (dxFeaturesPreference == value) return
+            prefs.edit().putBoolean(PreferenceKeys.dxFeaturesEnabled, value).apply()
+            dxFeaturesPreference = value
+        }
+
+    private var telemetryChoice by mutableStateOf(PreferenceKeys.anonymousTelemetryChoice(prefs))
+    val needsTelemetryChoice: Boolean get() = telemetryChoice == null
+    val enableAnonymousTelemetry: Boolean get() = telemetryChoice == true
 
     fun setAnonymousTelemetryEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(PreferenceKeys.anonymousTelemetryOptIn, enabled).apply()
-        enableAnonymousTelemetry = enabled
+        telemetryChoice = enabled
     }
 
     var availableAppUpdate: AppReleaseInfo? by mutableStateOf(null)
@@ -629,27 +746,119 @@ class DataStore(context: Context) {
             }
         }
 
+    /** Snapshot of legacy device-wide preferences read once for one-time migration into [RatingModules]. */
+    private val legacyDevicePins: Set<String>
+    private val legacyDeviceExclusions: Set<String>
+
     /** Plan-list （规划清单） chart keys, `"${songId}_${difficultyIndex}"`. */
-    private var _recommendPinnedKeys: Set<String> by mutableStateOf(emptySet())
-    var recommendPinnedKeys: Set<String>
-        get() = _recommendPinnedKeys
-        set(value) {
-            if (_recommendPinnedKeys != value) {
-                _recommendPinnedKeys = value
-                prefs.edit().putStringSet(PreferenceKeys.recommendPinnedCharts, HashSet(value)).apply()
-            }
-        }
+    val recommendPinnedKeys: Set<String>
+        get() = ratingModules?.plan(activeIdentityId)?.pinned.orEmpty()
 
     /** Excluded-list （从推荐中排除） chart keys; mutually exclusive with [recommendPinnedKeys]. */
-    private var _recommendExcludedKeys: Set<String> by mutableStateOf(emptySet())
-    var recommendExcludedKeys: Set<String>
-        get() = _recommendExcludedKeys
-        set(value) {
-            if (_recommendExcludedKeys != value) {
-                _recommendExcludedKeys = value
-                prefs.edit().putStringSet(PreferenceKeys.recommendExcludedCharts, HashSet(value)).apply()
-            }
+    val recommendExcludedKeys: Set<String>
+        get() = ratingModules?.plan(activeIdentityId)?.excluded.orEmpty()
+
+    private var ratingModules by mutableStateOf(
+        RatingModules.restore(prefs.getString(PreferenceKeys.ratingModules, null))
+    )
+    private val ratingSync = RatingSyncState()
+    private var activeRatingRequest: RatingSyncState.Request? = null
+    val ratingRevision: Int get() = ratingSync.revision
+    /** Identifies a comparable commit across catalog and plate refreshes. */
+    val ratingScope: String get() = RatingModules.scope(activeIdentityId, serverRegion)
+    val ratingAccess: RatingToolAccess get() = RatingToolAccess(activeIdentity != null, dxFeaturesEnabled)
+    val ratingSyncTitle: String? get() = activeIdentity?.syncPlan?.actionTitle
+    val canSyncRating: Boolean
+        get() = ratingSyncTitle != null && !isLoadingLocalData && !isRestoringCachedRecords &&
+            !isSyncingRecords && !credentialStoreLoadFailed
+    private var sessionPractice by mutableStateOf<Map<String, PracticeQuery>>(emptyMap())
+    val ratingBoard: RatingBoard get() {
+        val board = ratingModules?.board(ratingScope) ?: RatingBoard()
+        val current = sessionPractice[ratingScope]
+        return if (current == board.practice) board else board.copy(practice = current)
+    }
+    val ratingAvailable: Boolean get() = ratingModules != null && !credentialStoreLoadFailed
+    val needsRatingRepair: Boolean get() = ratingModules == null && !credentialStoreLoadFailed
+    val ratingCatalogReady: Boolean
+        get() = !isLoadingLocalData && catalogRegion == serverRegion && songs.isNotEmpty()
+    val ratingCanSetGoals: Boolean get() = ratingAvailable && activeIdentity != null && ratingCatalogReady
+    private val hasRatingScores: Boolean
+        get() = ratingCanSetGoals && !isRestoringCachedRecords && recordsByKey.isNotEmpty() &&
+            activeIdentityId?.lowercase(Locale.ROOT) == recordsOwnerIdentityId
+
+    val ratingInput: RatingInput
+        get() {
+            if (!ratingCatalogReady) return RatingInput(region = serverRegion, catalogReady = false)
+            val scored = hasRatingScores
+            return RatingInput(
+                songs = songs, songsById = songsById, recordsByKey = if (scored) recordsByKey else emptyMap(),
+                previousRecords = if (scored) ratingSync.previousRatingRecords else null, region = serverRegion,
+                levelBuckets = levelCheckBuckets, scopes = activePlateScopes,
+                best50 = if (scored) best50Summary else Best50Summary(emptyList(), emptyList()),
+                tags = chartTags, excluded = recommendExcludedKeys,
+                hasScores = scored, isQuickSync = (ratingSync.mode ?: activeIdentity?.lastSyncMode) == SyncMode.QUICK,
+                comparisonRevision = if (scored) ratingSync.comparisonRevision else null,
+                queued = ratingBoard.waiting.charts.toSet()
+            )
         }
+
+    fun updateRatingBoard(change: (RatingBoard) -> RatingBoard) {
+        if (!ratingAvailable) return
+        val scope = ratingScope
+        val board = change(ratingBoard)
+        // A temporary direction must not pin the next launch to one style.
+        val current = board.practice
+        if (current != sessionPractice[scope]) {
+            sessionPractice = if (current == null) sessionPractice - scope else sessionPractice + (scope to current)
+        }
+        updateModules { it.update(scope) { board.copy(practice = null) } }
+    }
+
+    fun isQueued(ref: ChartRef): Boolean = ref in ratingBoard.waiting.charts
+
+    fun setQueued(selected: Boolean, chart: ChartRef, scope: String, intent: PlayIntent? = null): Boolean {
+        if (!ratingAvailable || scope != ratingScope || isRestoringCachedRecords) return false
+        if (selected) {
+            val input = ratingInput
+            val song = chart.resolve(input) ?: return false
+            if (ScoreRecommender.hasScoreConflict(song, chart.index, input.recordsByKey, input.best50)) return false
+        }
+        updateRatingBoard { it.withWaiting(it.waiting.setting(selected, chart, intent)) }
+        return isQueued(chart) == selected
+    }
+
+    fun removeUnresolvedPin(key: String, scope: String) {
+        if (scope == ratingScope) updateRatingBoard { it.withWaiting(it.waiting.removingUnresolved(key)) }
+    }
+
+    private fun updateModules(change: (RatingModules) -> RatingModules) {
+        val current = ratingModules ?: return
+        val updated = change(current)
+        if (updated == current) return
+        val raw = kotlinx.serialization.json.Json.encodeToString(updated)
+        prefs.edit().putString(PreferenceKeys.ratingModules, raw).apply()
+        ratingModules = updated
+    }
+
+    fun resetUnreadableRatingModules() {
+        if (!needsRatingRepair) return
+        val raw = prefs.getString(PreferenceKeys.ratingModules, null) ?: return
+        if (RatingModules.restore(raw) != null) return
+        val empty = RatingModules().resetProfiles()
+        prefs.edit().putString(PreferenceKeys.ratingModules + ".backup", raw)
+            .putString(PreferenceKeys.ratingModules, kotlinx.serialization.json.Json.encodeToString(empty))
+            .apply()
+        ratingModules = empty
+        sessionPractice = emptyMap()
+    }
+
+    private fun inheritPlanIfNeeded() {
+        if (ratingAvailable) updateModules { modules ->
+            val ids = identities.map { it.id }
+            modules.finishGuestQueue(ids).inherit(ids, legacyDevicePins, legacyDeviceExclusions)
+                .upgradeQueues(serverRegion, if (catalogRegion == serverRegion) songsById else emptyMap())
+        }
+    }
 
     private var _searchHistory: List<String> by mutableStateOf(emptyList())
     var searchHistory: List<String>
@@ -673,6 +882,7 @@ class DataStore(context: Context) {
         get() = selectedIdentityId
         private set(value) {
             if (selectedIdentityId == value) return
+            ratingSync.reset()
             identitySelectionEpoch += 1
             lastSyncFailure = null
             selectedIdentityId = value
@@ -692,6 +902,7 @@ class DataStore(context: Context) {
         get() = _serverRegion
         private set(value) {
             if (_serverRegion != value) {
+                ratingSync.invalidateComparison()
                 _serverRegion = value
                 prefs.edit().putString(PreferenceKeys.serverRegion, value.rawValue).apply()
             }
@@ -861,12 +1072,14 @@ class DataStore(context: Context) {
             songs = sourceSongs
         )
         cnPlateCheckGroups = list
-        activePlateScopes = LXNSCatalogConverter.buildPlateScopes(
+        val scopes = LXNSCatalogConverter.buildPlateScopes(
             region = serverRegion,
             cnPlateGroups = list,
             activeSongs = songs,
             zetarakuVersions = zetarakuCatalog?.versions
         )
+        if (activePlateScopes != scopes) ratingSync.reproject()
+        activePlateScopes = scopes
         if (activeVersionCheckScopeId == null && activePlateScopes.isNotEmpty()) {
             activeVersionCheckScopeId = migrateLegacyPlateScopeId(
                 legacyIndex = activeVersionCheckIndex,
@@ -887,9 +1100,6 @@ class DataStore(context: Context) {
             return latest?.let(::formatSyncTimestamp)
         }
 
-    val lastChartStatsSyncText: String
-        get() = lastChartStatsSyncEpochMs?.let(::formatSyncTimestamp) ?: "尚未同步"
-
     private val cachedSongsFile: File get() = File(appFilesDir, "songdata.json")
     private val cachedPlatesFile: File get() = File(appFilesDir, "plate_rules.json")
     private val cachedOverseasFile: File get() = File(appFilesDir, "catalog_overseas.json")
@@ -907,8 +1117,8 @@ class DataStore(context: Context) {
         _favoriteIds = prefs.getStringSet(PreferenceKeys.favorites, null)?.toSet() ?: emptySet()
         // Pinned wins any corrupt overlap so the two lists stay exclusive.
         val loadedPinned = prefs.getStringSet(PreferenceKeys.recommendPinnedCharts, null)?.toSet() ?: emptySet()
-        _recommendPinnedKeys = loadedPinned
-        _recommendExcludedKeys = (prefs.getStringSet(PreferenceKeys.recommendExcludedCharts, null)?.toSet()
+        legacyDevicePins = loadedPinned
+        legacyDeviceExclusions = (prefs.getStringSet(PreferenceKeys.recommendExcludedCharts, null)?.toSet()
             ?: emptySet()) - loadedPinned
         _searchHistory = prefs.getString(PreferenceKeys.searchHistory, null)?.let { raw ->
             runCatching { MaimaiAPI.json.decodeFromString<List<String>>(raw) }.getOrNull()
@@ -975,7 +1185,20 @@ class DataStore(context: Context) {
     suspend fun bootstrap() = withContext(Dispatchers.Main.immediate) {
         if (bootstrapPhase != AppBootstrapPhase.IDLE) return@withContext
         bootstrapPhase = AppBootstrapPhase.STARTING
+        val bundledTags = async(Dispatchers.IO) {
+            try {
+                appContext.assets.open("chart_tags_v1.json").bufferedReader().use {
+                    ChartTagIndex.decode(it.readText())
+                }
+            } catch (_: IOException) {
+                ChartTagIndex.empty
+            } catch (_: IllegalArgumentException) {
+                ChartTagIndex.empty
+            }
+        }
         loadLocalCaches()
+        chartTags = bundledTags.await()
+        ratingSync.reproject()
         val saved = if (prefs.contains(PreferenceKeys.catalogDownloadsEnabled)) {
             prefs.getBoolean(PreferenceKeys.catalogDownloadsEnabled, false)
         } else null
@@ -1256,6 +1479,7 @@ class DataStore(context: Context) {
         // Seeds are immediately usable but never count as successful remote refreshes.
         caches.songSeed?.let { cacheSeed(cachedSongsFile, it) }
         caches.plateSeed?.let { cacheSeed(cachedPlatesFile, it) }
+        inheritPlanIfNeeded()
         isLoadingLocalData = false
     }
 
@@ -1284,7 +1508,9 @@ class DataStore(context: Context) {
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
         catalogRegion = serverRegion
+        updateModules { it.upgradeQueues(serverRegion, snapshot.songsById) }
         catalogRevision += 1
+        ratingSync.reproject()
         rebuildPlateScopeCache()
     }
 
@@ -1357,6 +1583,14 @@ class DataStore(context: Context) {
         recordsOwnerIdentityId = ownerIdentityId?.lowercase(Locale.ROOT)
         _records = list
     }
+
+    private fun setCachedRecords(list: List<ProberRecord>, ownerIdentityId: String?) {
+        ratingSync.reset()
+        setRecordsSnapshot(list, ownerIdentityId)
+    }
+
+    private fun canActivateAfterBinding(id: String) =
+        activeIdentityId != id && activeRatingRequest?.selectionEpoch == identitySelectionEpoch
 
     // Server Region Switching & Multi-Tier Throttled Sync
 
@@ -1823,6 +2057,11 @@ class DataStore(context: Context) {
                     throw error
                 }
                 if (lastSyncFailure?.identityId == id) lastSyncFailure = null
+                if (activeIdentityId == id) ratingSync.invalidateComparison()
+                if (channel == null) {
+                    updateModules { it.forget(id) }
+                    sessionPractice = sessionPractice.filterKeys { !it.startsWith(id.lowercase(Locale.ROOT) + "/") }
+                }
                 if (channel == null && activeIdentityId == id) {
                     setActiveIdentityInternal(updated.firstOrNull()?.id, restoreFromCache = true)
                 }
@@ -1841,7 +2080,10 @@ class DataStore(context: Context) {
                 revokeBackendToken(oldToken)
                 if (!deleted) {
                     // A committed channel removal can be retried without locking the remaining bindings.
-                    if (channel == null) credentialStoreLoadFailed = true
+                    if (channel == null) {
+                        credentialStoreLoadFailed = true
+                        ratingSync.invalidateComparison()
+                    }
                     throw AccountCredentialStore.StorageError.WriteFailed()
                 }
                 SyncDiagnostics.record(operation = "action", message = if (channel == null) "移除成绩档案" else "解绑同步渠道")
@@ -1859,12 +2101,17 @@ class DataStore(context: Context) {
                     !it.loadFailed && AccountCredentialStore.boundSecretsReadable(appContext, it.identities)
                 }
             } ?: return
+            // Recovery can suspend before it starts the cache read. A later sync owns its scores.
+            val restoreId = if (selectionEpoch == identitySelectionEpoch) loaded.activeIdentityId else activeIdentityId
+            val recoveryEpoch = ++recordsEpoch
+            isRestoringCachedRecords = activeIdentityId != null
             credentialStoreLoadFailed = false
             identities = loaded.identities
+            inheritPlanIfNeeded()
             recoverArchives()
             prepareArchives(cnSongsById)
-            if (selectionEpoch != identitySelectionEpoch || credentialStoreLoadFailed) return
-            setActiveIdentityInternal(loaded.activeIdentityId, restoreFromCache = true)
+            if (recoveryEpoch != recordsEpoch || credentialStoreLoadFailed) return
+            setActiveIdentityInternal(restoreId, restoreFromCache = true)
         }
     }
 
@@ -1881,6 +2128,8 @@ class DataStore(context: Context) {
             if (!cleared) return@withLock false
             credentialStoreLoadFailed = false
             identities = emptyList()
+            updateModules { it.resetProfiles() }
+            sessionPractice = sessionPractice.filterKeys { it.startsWith("guest/") }
             lastSyncFailure = null
             setActiveIdentityInternal(null, restoreFromCache = true)
             true
@@ -1990,8 +2239,11 @@ class DataStore(context: Context) {
             val targetId = identityId?.lowercase(Locale.ROOT)
             val selectionEpoch = identitySelectionEpoch
             if (targetId != null && identities.none { it.id == targetId }) throw CancellationException("档案已移除")
+            val comparable = targetId == recordsOwnerIdentityId && hasRatingScores
+            val request = ratingSync.request(selectionEpoch, targetId, serverRegion, if (comparable) recordsByKey else null)
             coordinator.run(targetId, binding = operation == SyncOperationKind.BIND) {
                 lastSyncFailure = null
+                activeRatingRequest = request
                 activeSyncTask = ActiveSyncTask(identityId = targetId, operation = operation)
                 try {
                     ensureCredentialStoreWritable()
@@ -2010,6 +2262,7 @@ class DataStore(context: Context) {
                     recordDiagnosticFailure(name, diagnosticChannel, error, start, "${label}失败")
                     throw error
                 } finally {
+                    activeRatingRequest = null
                     activeSyncTask = null
                 }
             }
@@ -2027,7 +2280,7 @@ class DataStore(context: Context) {
         throw ce
     } catch (err: Exception) {
         ticket(id)
-        if (makeActive && activeIdentityId != id) setActiveIdentityInternal(id, restoreFromCache = true)
+        if (makeActive && canActivateAfterBinding(id)) setActiveIdentityInternal(id, restoreFromCache = true)
         throw initialRecordSyncFailure(err, id)
     }
 
@@ -2417,7 +2670,7 @@ class DataStore(context: Context) {
                 (activeIdentityId == targetId)
             val resolvedIdentity = identities.first { it.id == targetId }
             if (resolvedIdentity.selfHosted != null) {
-                if (makeActive && activeIdentityId != targetId) {
+                if (makeActive && canActivateAfterBinding(targetId)) {
                     setActiveIdentityInternal(targetId, restoreFromCache = true)
                 }
                 SyncDiagnostics.record(operation = "bind", channel = "lxns", message = "绑定落雪账号（保留国服直连成绩）")
@@ -2487,7 +2740,7 @@ class DataStore(context: Context) {
         val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
         val resolvedIdentity = identities.first { it.id == targetId }
         if (resolvedIdentity.selfHosted != null) {
-            if (makeActive && activeIdentityId != targetId) {
+            if (makeActive && canActivateAfterBinding(targetId)) {
                 setActiveIdentityInternal(targetId, restoreFromCache = true)
             }
             SyncDiagnostics.record(operation = "bind", channel = "lxns", message = "绑定落雪个人密钥（保留国服直连成绩）")
@@ -2542,7 +2795,7 @@ class DataStore(context: Context) {
         val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
         val resolvedIdentity = identities.first { it.id == targetId }
         if (resolvedIdentity.selfHosted != null) {
-            if (makeActive && activeIdentityId != targetId) {
+            if (makeActive && canActivateAfterBinding(targetId)) {
                 setActiveIdentityInternal(targetId, restoreFromCache = true)
             }
             SyncDiagnostics.record(operation = "bind", channel = "divingFish", message = "绑定水鱼账号（保留国服直连成绩）")
@@ -2595,7 +2848,7 @@ class DataStore(context: Context) {
         val makeActive = (activeIdentityId == null) || (targetIdentityId == null) || (activeIdentityId == targetId)
         val resolvedIdentity = identities.first { it.id == targetId }
         if (resolvedIdentity.selfHosted != null) {
-            if (makeActive && activeIdentityId != targetId) {
+            if (makeActive && canActivateAfterBinding(targetId)) {
                 setActiveIdentityInternal(targetId, restoreFromCache = true)
             }
             SyncDiagnostics.record(operation = "bind", channel = "divingFish", message = "绑定水鱼导入密钥（保留国服直连成绩）")
@@ -2882,7 +3135,10 @@ class DataStore(context: Context) {
         work()
     } catch (error: AccountCredentialStore.StorageError) {
         if (error is AccountCredentialStore.StorageError.ReadFailed ||
-            error is AccountCredentialStore.StorageError.RollbackFailed) credentialStoreLoadFailed = true
+            error is AccountCredentialStore.StorageError.RollbackFailed) {
+            credentialStoreLoadFailed = true
+            ratingSync.invalidateComparison()
+        }
         throw error
     }
 
@@ -2898,6 +3154,8 @@ class DataStore(context: Context) {
                 list[index] = list[index].recordBindingChange(AccountCredentialStore.channel(secret), identities.firstOrNull { it.id == id })
             }
         }
+        val firstBinding = secret != null && identities.isEmpty() && checked.size == 1
+        if (firstBinding) updateModules { it.prepareGuestQueue(id, serverRegion) }
         protectCredentials {
             withContext(NonCancellable) {
                 withContext(Dispatchers.IO) {
@@ -2910,6 +3168,8 @@ class DataStore(context: Context) {
                     }
                     if (permit != null) permit.commit(id, ::write) else write()
                 }
+                if (secret != null && activeIdentityId == id) ratingSync.invalidateComparison()
+                if (firstBinding) updateModules { it.finishGuestQueue(checked.map { profile -> profile.id }) }
                 identities = checked
             }
         }
@@ -3572,8 +3832,8 @@ class DataStore(context: Context) {
     internal suspend fun playerArchive(identityId: String): PlayerArchiveSnapshot =
         readArchive(identityId) { repo, player -> repo.loadPlayerArchive(player) }
 
-    internal suspend fun archiveReview(identityId: String, seq: Long, earlier: List<Long>): ArchiveReview =
-        readArchive(identityId) { repo, player -> repo.loadArchiveReview(player, seq, earlier) }
+    internal suspend fun archiveReview(identityId: String, seq: Long): ArchiveReview =
+        readArchive(identityId) { repo, player -> repo.loadArchiveReview(player, seq) }
 
     internal suspend fun archivePlays(identityId: String, seq: Long): ArchivePlayTable? =
         readArchive(identityId) { repo, player -> repo.loadArchivePlays(player, seq) }
@@ -3612,30 +3872,43 @@ class DataStore(context: Context) {
         val player = identities.firstOrNull { it.id == lower } ?: throw CancellationException("档案已移除")
         val hasMemoryRecords = recordsOwnerIdentityId == lower && records.isNotEmpty()
         val catalog = cnSongsById
-        val committed = withContext(Dispatchers.IO) {
-            recordRepository.save(fetched, player, permit, syncMode, syncedAt, observations, catalog, hasMemoryRecords)
-                .also { storeScope.launch { didUpdateArchive(lower) } }
-        }
-        if (catalog.isEmpty() && cnSongsById.isNotEmpty()) prepareArchives(cnSongsById)
-        updateIdentity(lower) { identity ->
-            val updated = update(identity)
-            updated.copy(
-                lastSyncMode = syncMode,
-                lastSyncedAtEpochMs = syncedAt,
-                lastFullSyncAtEpochMs = if (syncMode == SyncMode.FULL) syncedAt else updated.lastFullSyncAtEpochMs,
-                hasMixedScoreSources = syncMode != SyncMode.FULL && updated.hasMixedScoreSources
-            )
-        }
-        ticket(lower)
-        if (makeActive && activeIdentityId != lower) {
-            isRestoringCachedRecords = false
-            setActiveIdentityInternal(lower, restoreFromCache = false)
-        }
-        if (activeIdentityId == lower) {
-            recordsEpoch += 1
-            isRestoringCachedRecords = false
-            setRecordsSnapshot(committed, ownerIdentityId = lower)
-        }
+        saveRecordSnapshot(
+            save = {
+                recordRepository.save(fetched, player, permit, syncMode, syncedAt, observations, catalog, hasMemoryRecords)
+            },
+            publish = { committed ->
+                ticket(lower)
+                updateIdentity(lower) { identity ->
+                    val updated = update(identity)
+                    updated.copy(
+                        lastSyncMode = syncMode,
+                        lastSyncedAtEpochMs = syncedAt,
+                        lastFullSyncAtEpochMs = if (syncMode == SyncMode.FULL) syncedAt else updated.lastFullSyncAtEpochMs,
+                        hasMixedScoreSources = syncMode != SyncMode.FULL && updated.hasMixedScoreSources
+                    )
+                }
+                ticket(lower)
+                if (makeActive && canActivateAfterBinding(lower)) {
+                    isRestoringCachedRecords = false
+                    setActiveIdentityInternal(lower, restoreFromCache = false)
+                }
+                if (activeIdentityId == lower) {
+                    recordsEpoch += 1
+                    isRestoringCachedRecords = false
+                    ratingSync.commit(activeRatingRequest, lower, serverRegion, syncMode)
+                    setRecordsSnapshot(committed, ownerIdentityId = lower)
+                }
+            },
+            didCommit = { published ->
+                // A durable batch may outlive its ticket. Re-read it as cache, without a confirmation.
+                if (!published && activeIdentityId == lower) {
+                    ratingSync.markUnpublished()
+                    restoreCachedRecords()
+                }
+                didUpdateArchive(lower)
+                if (published && catalog.isEmpty() && cnSongsById.isNotEmpty()) prepareArchives(cnSongsById)
+            }
+        )
     }
 
     private val unknownSongScope: CatalogSync.PendingSongs.Scope?
@@ -3693,6 +3966,7 @@ class DataStore(context: Context) {
                 val reprojected = records.map { rec ->
                     lookup[rec.songId]?.let { rec.projected(onto = it, region = serverRegion) } ?: rec
                 }
+                ratingSync.reproject()
                 setRecordsSnapshot(reprojected, ownerIdentityId = scope.identityId)
             }
         } finally {
@@ -3714,32 +3988,46 @@ class DataStore(context: Context) {
         } else if (lower != previousId) {
             recordsEpoch += 1
             isRestoringCachedRecords = false
-            setRecordsSnapshot(emptyList(), ownerIdentityId = null)
+            setCachedRecords(emptyList(), ownerIdentityId = null)
         }
     }
 
-    private fun restoreCachedRecords() {
+    private fun restoreCachedRecords(): Job? {
         val targetId = activeIdentityId
         recordsEpoch += 1
         val epoch = recordsEpoch
-        isRestoringCachedRecords = targetId != null
-        setRecordsSnapshot(emptyList(), ownerIdentityId = null)
-        if (targetId == null) return
+        val keep = RatingSyncState.canKeepSnapshot(recordsOwnerIdentityId, targetId, records.isNotEmpty(), credentialStoreLoadFailed)
+        isRestoringCachedRecords = targetId != null && !keep
+        if (!keep) setCachedRecords(emptyList(), ownerIdentityId = null)
+        if (targetId == null) return null
 
-        storeScope.launch { restoreArchive(targetId, epoch) }
+        return storeScope.launch { restoreArchive(targetId, epoch) }
     }
 
     private suspend fun restoreArchive(id: String, epoch: Int) {
-        if (credentialStoreLoadFailed) {
+        if (activeIdentityId != id || recordsEpoch != epoch) return
+        val player = identities.firstOrNull { it.id == id }
+        if (credentialStoreLoadFailed || player == null) {
             isRestoringCachedRecords = false
             return
         }
-        val player = identities.firstOrNull { it.id == id } ?: return
-        val restored = withContext(Dispatchers.IO) { runCatchingCancellable { recordRepository.load(player) } }
+        val restored = withContext(Dispatchers.IO) { runCatchingCancellable { recordRepository.loadSnapshot(player) } }
         if (activeIdentityId != id || recordsEpoch != epoch) return
         isRestoringCachedRecords = false
+        if (credentialStoreLoadFailed) return
+        val current = activeIdentity ?: return
+        if (current.archiveLinks != player.archiveLinks) {
+            restoreCachedRecords()?.join()
+            return
+        }
         restored.onSuccess {
-            setRecordsSnapshot(it, ownerIdentityId = id)
+            if (it.records.isEmpty() && recordsOwnerIdentityId == id.lowercase(Locale.ROOT) && records.isNotEmpty()) {
+                lastSyncFailure = SyncFailureNotice(id, "本地成绩库不可用，已停止覆盖")
+                return
+            }
+            val changed = recordsOwnerIdentityId != id.lowercase(Locale.ROOT) || records != it.records
+            ratingSync.restore(it.mode, recordsChanged = changed)
+            if (changed) setRecordsSnapshot(it.records, ownerIdentityId = id)
         }.onFailure { lastSyncFailure = SyncFailureNotice(id, it.message ?: "本地成绩库不可用，已停止覆盖") }
     }
 
@@ -3767,44 +4055,15 @@ class DataStore(context: Context) {
     /** Sets one chart's plan status strictly exclusively: pinning removes any exclusion and vice versa; `NONE` removes it from both lists. */
     fun setRecommendPlanStatus(status: RecommendPlanStatus, songId: Int, difficultyIndex: Int) {
         val key = ScoreRecommender.chartPlanKey(songId, difficultyIndex)
-        when (status) {
-            RecommendPlanStatus.PINNED -> {
-                recommendExcludedKeys = recommendExcludedKeys - key
-                recommendPinnedKeys = recommendPinnedKeys + key
-            }
-
-            RecommendPlanStatus.EXCLUDED -> {
-                recommendPinnedKeys = recommendPinnedKeys - key
-                recommendExcludedKeys = recommendExcludedKeys + key
-            }
-
-            RecommendPlanStatus.NONE -> {
-                recommendPinnedKeys = recommendPinnedKeys - key
-                recommendExcludedKeys = recommendExcludedKeys - key
-            }
-        }
-    }
-
-    fun toggleRecommendPinned(songId: Int, difficultyIndex: Int) {
-        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.PINNED) {
-            RecommendPlanStatus.NONE
-        } else {
-            RecommendPlanStatus.PINNED
-        }
-        setRecommendPlanStatus(next, songId, difficultyIndex)
-    }
-
-    fun toggleRecommendExcluded(songId: Int, difficultyIndex: Int) {
-        val next = if (recommendPlanStatus(songId, difficultyIndex) == RecommendPlanStatus.EXCLUDED) {
-            RecommendPlanStatus.NONE
-        } else {
-            RecommendPlanStatus.EXCLUDED
-        }
-        setRecommendPlanStatus(next, songId, difficultyIndex)
+        if (!ratingCanSetGoals) return
+        val id = activeIdentityId ?: return
+        updateModules { modules -> modules.updatePlan(id) { it.setting(status, key) } }
     }
 
     fun clearRecommendExcluded() {
-        recommendExcludedKeys = emptySet()
+        if (!ratingCanSetGoals) return
+        val id = activeIdentityId ?: return
+        updateModules { it.updatePlan(id) { plan -> plan.copy(excluded = emptySet()) } }
     }
 
     fun addSearchHistory(term: String) {

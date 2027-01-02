@@ -12,9 +12,82 @@ struct AppSheetScrollView<Content: View>: View {
     }
 }
 
+/// The shared chrome of a sheet that edits or browses one scrolling page: a navigation bar with
+/// 关闭 on the leading side, an optional trailing action and the standard page padding.
+struct AppBottomSheet<Content: View, Trailing: View>: View {
+    let title: String
+    var detents: Set<PresentationDetent> = [.large]
+    var toast: ToastState? = nil
+    var onClose: (() -> Void)? = nil
+    @ViewBuilder let trailing: () -> Trailing
+    @ViewBuilder let content: () -> Content
+    @Environment(\.dismiss) private var dismiss
+
+    init(
+        title: String,
+        detents: Set<PresentationDetent> = [.large],
+        toast: ToastState? = nil,
+        onClose: (() -> Void)? = nil,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.detents = detents
+        self.toast = toast
+        self.onClose = onClose
+        self.trailing = trailing
+        self.content = content
+    }
+
+    var body: some View {
+        NavigationStack {
+            AppSheetScrollView {
+                content()
+                    .padding(.horizontal, AppTheme.pagePadding)
+                    .padding(.vertical, AppTheme.Space.m)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { if let onClose { onClose() } else { dismiss() } }
+                }
+                if Trailing.self != EmptyView.self {
+                    ToolbarItem(placement: .topBarTrailing) { trailing() }
+                }
+            }
+        }
+        .modifier(SheetToastModifier(toast: toast))
+        .presentationDetents(detents)
+        .presentationDragIndicator(.visible)
+        .appSheetContainer()
+    }
+}
+
+extension AppBottomSheet where Trailing == EmptyView {
+    init(
+        title: String,
+        detents: Set<PresentationDetent> = [.large],
+        toast: ToastState? = nil,
+        onClose: (() -> Void)? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(title: title, detents: detents, toast: toast, onClose: onClose, trailing: { EmptyView() }, content: content)
+    }
+}
+
+private struct SheetToastModifier: ViewModifier {
+    let toast: ToastState?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let toast { content.statusToast(toast) } else { content }
+    }
+}
+
 struct FlowLayout: Layout {
     var spacing: CGFloat = AppTheme.Space.s
     var lineSpacing: CGFloat = AppTheme.Space.s
+    var centerVertically = true
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let maxWidth = proposal.width ?? .infinity
@@ -43,18 +116,29 @@ struct FlowLayout: Layout {
         var currentX = bounds.minX
         var currentY = bounds.minY
         var lineHeight: CGFloat = 0
+        var line: [(view: LayoutSubview, size: CGSize, x: CGFloat)] = []
+
+        func placeLine() {
+            for item in line {
+                let y = currentY + (centerVertically ? (lineHeight - item.size.height) / 2 : 0)
+                item.view.place(at: CGPoint(x: item.x, y: y), proposal: ProposedViewSize(item.size))
+            }
+        }
 
         for subview in subviews {
             let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
             if currentX + size.width > bounds.maxX && currentX > bounds.minX {
+                placeLine()
+                line.removeAll(keepingCapacity: true)
                 currentX = bounds.minX
                 currentY += lineHeight + lineSpacing
                 lineHeight = 0
             }
-            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            line.append((subview, size, currentX))
             currentX += size.width + spacing
             lineHeight = max(lineHeight, size.height)
         }
+        placeLine()
     }
 }
 
@@ -88,26 +172,39 @@ struct AppCard<Content: View>: View {
     }
 }
 
+enum AppSectionHeaderStyle {
+    case standard, widget
+}
+
 struct AppSectionHeader<Trailing: View>: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     var subtitle: String? = nil
+    let style: AppSectionHeaderStyle
+    let titleActionLabel: String?
+    let titleAction: (() -> Void)?
     @ViewBuilder let trailing: () -> Trailing
 
     init(
         title: String,
         subtitle: String? = nil,
+        style: AppSectionHeaderStyle = .standard,
+        titleActionLabel: String? = nil,
+        titleAction: (() -> Void)? = nil,
         @ViewBuilder trailing: @escaping () -> Trailing
     ) {
         self.title = title
         self.subtitle = subtitle
+        self.style = style
+        self.titleActionLabel = titleActionLabel
+        self.titleAction = titleAction
         self.trailing = trailing
     }
 
     var body: some View {
         if dynamicTypeSize >= .xxLarge && Trailing.self != EmptyView.self {
             VStack(alignment: .leading, spacing: AppTheme.Space.s) {
-                titleBlock()
+                headerTitle()
                 HStack {
                     Spacer(minLength: 0)
                     trailing()
@@ -115,17 +212,42 @@ struct AppSectionHeader<Trailing: View>: View {
             }
         } else {
             HStack(alignment: .center, spacing: AppTheme.Space.s) {
-                titleBlock()
-                Spacer(minLength: AppTheme.Space.s)
+                headerTitle()
+                if titleAction == nil && style != .widget {
+                    Spacer(minLength: AppTheme.Space.s)
+                }
                 trailing()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func headerTitle() -> some View {
+        if let titleAction {
+            let defaultLabel = subtitle.flatMap { $0.isEmpty ? nil : "\(title)，\($0)" } ?? title
+            Button(action: titleAction) {
+                HStack(spacing: AppTheme.Space.xs) {
+                    titleBlock()
+                    Image(systemName: "chevron.right")
+                        .font(AppTheme.Typography.cellTitle).foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(titleActionLabel ?? defaultLabel)
+        } else if style == .widget {
+            titleBlock().frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            titleBlock()
         }
     }
 
     private func titleBlock() -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(AppTheme.Typography.cardTitle)
+                .font(style == .widget ? AppTheme.Typography.songTitle : AppTheme.Typography.cardTitle)
                 .foregroundStyle(.primary)
             if let subtitle {
                 Text(subtitle)
@@ -416,9 +538,9 @@ struct AppIconTile: View {
     var assetIcon: String? = nil
     var role: AppIconTileRole = .brand
     var tint: Color? = nil
-    var size: CGFloat = 32
+    var size: CGFloat = AppTheme.IconTileSize.row
 
-    init(icon: String = "", assetIcon: String? = nil, role: AppIconTileRole = .brand, tint: Color? = nil, size: CGFloat = 32) {
+    init(icon: String = "", assetIcon: String? = nil, role: AppIconTileRole = .brand, tint: Color? = nil, size: CGFloat = AppTheme.IconTileSize.row) {
         self.icon = icon
         self.assetIcon = assetIcon
         self.role = role

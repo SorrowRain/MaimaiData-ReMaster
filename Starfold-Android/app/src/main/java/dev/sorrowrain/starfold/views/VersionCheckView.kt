@@ -8,13 +8,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.SearchOff
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -22,9 +21,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,178 +34,124 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import dev.sorrowrain.starfold.components.AppCapsuleLabel
 import dev.sorrowrain.starfold.components.AppDeferredScrollScaffold
 import dev.sorrowrain.starfold.components.AppDropdownMenu
 import dev.sorrowrain.starfold.components.AppCard
-import dev.sorrowrain.starfold.components.AppEmptyState
 import dev.sorrowrain.starfold.components.AppLoadingState
-import dev.sorrowrain.starfold.components.AppPrimaryButton
 import dev.sorrowrain.starfold.components.AppMenuCapsule
+import dev.sorrowrain.starfold.components.AppOptionMenu
 import dev.sorrowrain.starfold.components.shouldStackHeader
 import dev.sorrowrain.starfold.components.CheckDisplayMode
 import dev.sorrowrain.starfold.components.ChecklistEmptyCatalog
 import dev.sorrowrain.starfold.components.ChecklistList
-import dev.sorrowrain.starfold.components.checklistSongGrid
-import dev.sorrowrain.starfold.components.ChecklistSongTile
 import dev.sorrowrain.starfold.components.ChecklistStatsHeader
-import dev.sorrowrain.starfold.models.ChecklistStats
+import dev.sorrowrain.starfold.components.StatusToastHost
+import dev.sorrowrain.starfold.components.rememberToastState
+import dev.sorrowrain.starfold.models.ChecklistGoal
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlateCheckScope
-import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.models.RatingShortcut
+import dev.sorrowrain.starfold.services.ChecklistProgress
+import dev.sorrowrain.starfold.services.ChecklistProgress.Filter
+import dev.sorrowrain.starfold.services.ChecklistProgress.PlateSelection
 import dev.sorrowrain.starfold.services.LocalDataStore
+import dev.sorrowrain.starfold.services.checklistInput
 import dev.sorrowrain.starfold.theme.AppPageBackground
 import dev.sorrowrain.starfold.theme.AppTheme
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
-
-private data class PlateLevelGroup(
-    val level: String,
-    val songs: List<SongData>
-)
-
-private data class PlateScopeCache(
-    val songsByDifficulty: Map<DifficultyType, List<SongData>>,
-    val groupedByDifficulty: Map<DifficultyType, List<PlateLevelGroup>>
-)
 
 @Composable
 fun VersionCheckScreen(
     onBack: () -> Unit,
-    onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit
+    onOpenSong: (songId: String, initialDifficultyIndex: Int?) -> Unit,
+    initialGoal: ChecklistGoal? = null
 ) {
     val store = LocalDataStore.current
     val catalogScope = rememberCoroutineScope()
+    val toast = key(store.ratingScope) { rememberToastState() }
     var showPlateMenu by remember { mutableStateOf(false) }
-    var showDifficultyMenu by remember { mutableStateOf(false) }
-
+    val tool = initialGoal == null
+    var localScopeId by rememberSaveable(initialGoal) { mutableStateOf<String?>(null) }
+    var localMode by rememberSaveable(initialGoal) { mutableStateOf(initialGoal?.mode ?: CheckDisplayMode.SSS) }
+    var localSelection by rememberSaveable(initialGoal) { mutableStateOf(PlateSelection.PRIMARY) }
+    var localFilter by rememberSaveable(initialGoal) { mutableStateOf(Filter.REMAINING) }
     val scopes = store.activePlateScopes
-
-    val savedScopeId = store.activeVersionCheckScopeId
-    val activeScope = remember(scopes, savedScopeId) {
-        PlateCheckScope.restore(savedScopeId, scopes)
+    fun currentScope(): PlateCheckScope {
+        if (initialGoal == null) return PlateCheckScope.restore(store.activeVersionCheckScopeId, scopes)
+        return scopes.firstOrNull { it.id == localScopeId }
+            ?: initialGoal.resolve(scopes, store.serverRegion) ?: PlateCheckScope.fallback
     }
-
-    val availableDifficulties = remember(activeScope.supportsRemaster) {
-        if (activeScope.supportsRemaster) {
-            listOf(
-                DifficultyType.BASIC,
-                DifficultyType.ADVANCED,
-                DifficultyType.EXPERT,
-                DifficultyType.MASTER,
-                DifficultyType.REMASTER
-            )
-        } else {
-            listOf(
-                DifficultyType.BASIC,
-                DifficultyType.ADVANCED,
-                DifficultyType.EXPERT,
-                DifficultyType.MASTER
-            )
-        }
+    fun currentMode(scope: PlateCheckScope): CheckDisplayMode {
+        if (scope.goal == PlateCheckScope.Goal.CLEAR) return CheckDisplayMode.CLEAR
+        val selected = if (tool) store.checklistDisplayMode else localMode
+        return if (selected == CheckDisplayMode.CLEAR) CheckDisplayMode.SSS else selected
     }
-
-    val effectiveDifficulty = if (store.versionCheckDifficulty in availableDifficulties) {
-        store.versionCheckDifficulty
-    } else {
-        DifficultyType.MASTER
+    fun selectFilter(next: Filter) {
+        if (tool) store.checklistOnlyUnfinished = next == Filter.REMAINING else localFilter = next
     }
-
-    LaunchedEffect(availableDifficulties) {
-        if (store.versionCheckDifficulty !in availableDifficulties) {
+    val activeScope = currentScope()
+    val goal = ChecklistGoal(true, activeScope.id, currentMode(activeScope))
+    LaunchedEffect(activeScope, tool) {
+        if (tool && !activeScope.supportsRemaster && store.versionCheckDifficulty == DifficultyType.REMASTER) {
             store.versionCheckDifficulty = DifficultyType.MASTER
         }
-    }
-
-    val effectiveMode = if (activeScope.goal == PlateCheckScope.Goal.CLEAR) {
-        CheckDisplayMode.CLEAR
-    } else if (store.checklistDisplayMode == CheckDisplayMode.CLEAR) {
-        CheckDisplayMode.SSS
-    } else {
-        store.checklistDisplayMode
     }
 
     val songs = store.songs
     val listState = rememberLazyListState()
     val revision = store.catalogRevision
     val region = store.serverRegion
-    var scopeCache by remember(revision, region, activeScope) { mutableStateOf<PlateScopeCache?>(null) }
+    var scopeCache by remember(revision, region, activeScope) { mutableStateOf<ChecklistProgress.PlateCharts?>(null) }
     LaunchedEffect(revision, region, activeScope) {
         scopeCache = withContext(Dispatchers.Default) {
-            val songsByDiff = HashMap<DifficultyType, List<SongData>>(availableDifficulties.size)
-            val groupedByDiff = HashMap<DifficultyType, List<PlateLevelGroup>>(availableDifficulties.size)
-
-            for (diff in availableDifficulties) {
-                ensureActive()
-                val idx = diff.rawValue
-                val filtered = songs.filter { activeScope.contains(it, diff) }
-                val sorted = filtered.sortedByDescending { it.ds.getOrElse(idx) { 0.0 } }
-                songsByDiff[diff] = sorted
-
-                val byLevel = sorted.groupBy { it.level.getOrElse(idx) { "?" } }
-                groupedByDiff[diff] = byLevel.keys
-                    .sortedByDescending(MaimaiConstants::levelSortOrder)
-                    .map { level ->
-                        PlateLevelGroup(
-                            level = level,
-                            songs = byLevel[level].orEmpty()
-                        )
-                    }
-            }
-
-            PlateScopeCache(
-                songsByDifficulty = songsByDiff,
-                groupedByDifficulty = groupedByDiff
-            )
+            ChecklistProgress.PlateCharts(activeScope, songs, allDifficulties = true)
         }
     }
 
-    val diffIdx = effectiveDifficulty.rawValue
-    val diffTint = effectiveDifficulty.color
+    val choices = remember(activeScope, tool, scopeCache?.includesRemaster) {
+        buildList {
+            if (!tool && (scopeCache?.includesRemaster ?: activeScope.supportsRemaster)) add(PlateSelection.PRIMARY)
+            add(PlateSelection.BASIC)
+            add(PlateSelection.ADVANCED)
+            add(PlateSelection.EXPERT)
+            add(PlateSelection.MASTER)
+            if (activeScope.supportsRemaster) add(PlateSelection.REMASTER)
+            if (!tool) add(PlateSelection.ALL)
+        }
+    }
+    val requested = if (tool) PlateSelection.single(store.versionCheckDifficulty) else localSelection
+    val selection = if (requested in choices) requested else PlateSelection.MASTER
     val syncingEmptyCatalog = songs.isEmpty() && store.isSyncingSongs
     val loadingMessage = if (syncingEmptyCatalog) "正在同步${region.shortName}曲库…" else "正在整理谱面…"
 
     AppPageBackground {
         AppDeferredScrollScaffold(
-            title = "牌子进度表",
+            title = RatingShortcut.PLATE.title,
             onBack = onBack,
             scrollState = listState,
             data = scopeCache.takeUnless { store.isLoadingLocalData || syncingEmptyCatalog },
             loadingMessage = loadingMessage
         ) { innerPadding, state, cache ->
-            val activeSongs = cache?.songsByDifficulty?.getValue(effectiveDifficulty).orEmpty()
-            val activeGroups = cache?.groupedByDifficulty?.getValue(effectiveDifficulty).orEmpty()
-
-            val activeStats = remember(activeSongs, store.records, diffIdx) {
-                val matched = activeSongs.mapNotNull { store.record(it.numericId, diffIdx) }
-                ChecklistStats(
-                    records = matched,
-                    totalCount = activeSongs.size
-                )
+            val progress = remember(
+                cache, goal, tool, selection, store.ratingScope, store.ratingRevision,
+                store.recordsByKey, revision, store.ratingCatalogReady,
+                store.isRestoringCachedRecords, store.ratingAvailable, store.activeIdentity?.lastSyncMode
+            ) {
+                ChecklistProgress.table(goal, store.checklistInput(tool), cache, selection, tool)
             }
-
-            val visibleGroups = remember(activeGroups, store.checklistOnlyUnfinished, effectiveMode, store.records, diffIdx) {
-                if (!store.checklistOnlyUnfinished) {
-                    activeGroups
-                } else {
-                    activeGroups.mapNotNull { group ->
-                        val remaining = group.songs.filter { song ->
-                            !effectiveMode.isCompleted(store.record(song.numericId, diffIdx))
-                        }
-                        if (remaining.isEmpty()) null else PlateLevelGroup(group.level, remaining)
-                    }
-                }
-            }
-
-            val countSummary = if (cache == null) loadingMessage else "共 ${activeSongs.size} 首"
-            val footnoteText = if (!activeScope.hasJiangBadge && activeScope.goal == PlateCheckScope.Goal.STANDARD) {
+            val stats = remember(progress) { progress.stats }
+            val filter = progress.tableFilter(if (tool) {
+                if (store.checklistOnlyUnfinished) Filter.REMAINING else Filter.ALL
+            } else localFilter)
+            val unit = if (selection.difficulty == null) "张" else "首"
+            val countSummary = if (cache == null) loadingMessage else "共 ${progress.total} $unit"
+            val footnote = if (!activeScope.hasJiangBadge && activeScope.goal == PlateCheckScope.Goal.STANDARD) {
                 "真代无「将」牌，SSS 仅作统计"
-            } else {
-                null
-            }
+            } else null
+            val notes = listOfNotNull(footnote, progress.tableNote).joinToString("\n")
 
             ChecklistList(modifier = Modifier.padding(innerPadding), state = state) { gridLayout ->
                 // 1. Plate Scope Card (single-row balanced layout, stacks at large font scale)
@@ -255,7 +202,11 @@ fun VersionCheckScreen(
                                                 null
                                             },
                                             onClick = {
-                                                store.activeVersionCheckScopeId = item.id
+                                                if (tool) store.activeVersionCheckScopeId = item.id else {
+                                                    localScopeId = item.id
+                                                    localSelection = PlateSelection.PRIMARY
+                                                    if (localFilter == Filter.RECENT) localFilter = Filter.REMAINING
+                                                }
                                                 showPlateMenu = false
                                             }
                                         )
@@ -297,7 +248,7 @@ fun VersionCheckScreen(
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Text(
-                                        text = activeScope.title,
+                                        text = goal.shortTitle(activeScope),
                                         style = AppTheme.AppTypography.rowTitle,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 2,
@@ -336,7 +287,7 @@ fun VersionCheckScreen(
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Text(
-                                        text = activeScope.title,
+                                        text = goal.shortTitle(activeScope),
                                         style = AppTheme.AppTypography.rowTitle,
                                         color = MaterialTheme.colorScheme.onSurface,
                                         maxLines = 2,
@@ -360,63 +311,28 @@ fun VersionCheckScreen(
                 item(key = "plate_stats_header") {
                     ChecklistStatsHeader(
                         modifier = Modifier.padding(bottom = AppTheme.cardSpacing),
-                        stats = activeStats,
-                        displayMode = effectiveMode,
+                        stats = stats, displayMode = goal.mode,
                         onDisplayModeChange = { next ->
                             if (activeScope.goal != PlateCheckScope.Goal.CLEAR) {
-                                store.checklistDisplayMode = next
+                                if (tool) store.checklistDisplayMode = next else localMode = next
                             }
                         },
-                        onlyUnfinished = store.checklistOnlyUnfinished,
-                        onOnlyUnfinishedChange = { store.checklistOnlyUnfinished = it },
-                        isClearGoal = activeScope.goal == PlateCheckScope.Goal.CLEAR,
-                        showsHeroProgress = true,
-                        footnote = footnoteText,
+                        filter = filter, onFilterChange = ::selectFilter, recentCount = progress.newlyCompleted,
+                        canFilter = progress.canFilter, isClearGoal = activeScope.goal == PlateCheckScope.Goal.CLEAR,
+                        showsProgressBar = true, footnote = notes,
+                        goalButton = checklistGoalButton(
+                            store, goal, hasCharts = cache?.hasPrimaryCharts == true, toast = toast, enabled = cache != null,
+                            isCurrent = { currentScope() == activeScope && currentMode(activeScope) == goal.mode }
+                        ),
                         extraTrailing = {
-                            Box {
-                                AppMenuCapsule(
-                                    title = effectiveDifficulty.shortName,
-                                    tint = diffTint,
-                                    onClick = { showDifficultyMenu = true }
-                                )
-
-                                AppDropdownMenu(
-                                    expanded = showDifficultyMenu,
-                                    onDismissRequest = { showDifficultyMenu = false }
-                                ) {
-                                    availableDifficulties.forEach { diff ->
-                                        val isSelected = diff == effectiveDifficulty
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    text = diff.shortName,
-                                                    style = AppTheme.AppTypography.body,
-                                                    color = if (isSelected) {
-                                                        AppTheme.accentText
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurface
-                                                    }
-                                                )
-                                            },
-                                            trailingIcon = if (isSelected) {
-                                                {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Check,
-                                                        contentDescription = null,
-                                                        tint = AppTheme.accentText,
-                                                        modifier = Modifier.size(18.dp)
-                                                    )
-                                                }
-                                            } else {
-                                                null
-                                            },
-                                            onClick = {
-                                                store.versionCheckDifficulty = diff
-                                                showDifficultyMenu = false
-                                            }
-                                        )
-                                    }
+                            AppOptionMenu(
+                                title = selection.title, options = choices, selected = selection, label = { it.title },
+                                anchor = { open ->
+                                    AppMenuCapsule(selection.title, tint = selection.difficulty?.color ?: AppTheme.accent, onClick = open)
                                 }
+                            ) { next ->
+                                if (tool) store.versionCheckDifficulty = next.difficulty ?: DifficultyType.MASTER
+                                else localSelection = next
                             }
                         }
                     )
@@ -436,45 +352,11 @@ fun VersionCheckScreen(
                         }
                     }
 
-                    visibleGroups.isEmpty() -> {
-                        item(key = "no_visible_charts") {
-                            val hasCharts = activeGroups.isNotEmpty()
-                            AppEmptyState(
-                                icon = if (hasCharts) Icons.Rounded.CheckCircle else Icons.Rounded.SearchOff,
-                                title = if (hasCharts) "已全部达成 ${effectiveMode.title}" else "暂无匹配曲目",
-                                description = if (hasCharts) "当前筛选下全部谱面均已达成该目标" else "当前牌子没有匹配谱面，请尝试其他选项",
-                                action = if (store.checklistOnlyUnfinished) {
-                                    { AppPrimaryButton(title = "显示全部曲目", onClick = { store.checklistOnlyUnfinished = false }) }
-                                } else null
-                            )
-                        }
-                    }
-
-                    else -> visibleGroups.forEachIndexed { index, group ->
-                        checklistSongGrid(
-                            sectionKey = "plate:${activeScope.id}:$diffIdx:${group.level}",
-                            title = "Level ${group.level}",
-                            layout = gridLayout,
-                            items = group.songs,
-                            itemKey = { it.id },
-                            spaceAfter = if (index == visibleGroups.lastIndex) 0.dp else AppTheme.cardSpacing,
-                            trailing = {
-                                AppCapsuleLabel(text = "${group.songs.size} 首", tint = diffTint, isNeutral = false)
-                            }
-                        ) { song, tileSize ->
-                            ChecklistSongTile(
-                                song = song,
-                                record = store.record(song.numericId, diffIdx),
-                                difficulty = effectiveDifficulty,
-                                displayMode = effectiveMode,
-                                region = store.serverRegion,
-                                tileSize = tileSize,
-                                onClick = { onOpenSong(song.id, diffIdx) }
-                            )
-                        }
-                    }
+                    else -> checklistRows(progress, goal, filter, region, gridLayout, toast,
+                        onShowAll = { selectFilter(Filter.ALL) }, onOpenSong = onOpenSong, singleDifficulty = selection.difficulty)
                 }
             }
         }
+        StatusToastHost(toastState = toast, modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
     }
 }

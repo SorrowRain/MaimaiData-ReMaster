@@ -16,6 +16,7 @@ enum class AppIconChoice(
     // Existing home-screen shortcuts refer to this component from before aliases were introduced.
     Levels("Levels", "默认", R.mipmap.ic_launcher, "MainActivity"),
     Kaleido("Kaleido", "万花筒", R.mipmap.ic_launcher_kaleido),
+    Porcelain("Porcelain", "白瓷", R.mipmap.ic_launcher_porcelain),
     PinkNote("PinkNote", "粉星", R.mipmap.ic_launcher_pink_note),
     Sky("Sky", "晴空", R.mipmap.ic_launcher_sky),
     Double("Double", "双押", R.mipmap.ic_launcher_double),
@@ -26,6 +27,10 @@ enum class AppIconChoice(
     // Android stores enabled states and shortcuts against the declared component class name.
     internal val componentClassName: String
         get() = "$LAUNCHER_ALIAS_PACKAGE.$alias"
+
+    internal companion object {
+        fun fromLauncher(className: String?): AppIconChoice? = entries.firstOrNull { it.componentClassName == className }
+    }
 }
 
 internal interface IconComponents {
@@ -38,7 +43,7 @@ internal interface IconComponents {
 class AppIconSwitcher internal constructor(private val components: IconComponents) {
     constructor(context: Context) : this(PackageIconComponents(context))
 
-    // Separate settings instances must not interleave legacy enable/disable calls.
+    // Serialize repairs with switches on devices that update aliases one at a time.
     private companion object {
         val lock = Any()
     }

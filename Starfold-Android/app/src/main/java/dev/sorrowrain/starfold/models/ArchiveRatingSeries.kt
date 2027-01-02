@@ -50,6 +50,8 @@ internal class ArchiveRatingSeries(batches: List<ArchiveBatch>) {
 
     val batches: List<ArchiveBatch>
     val samples: List<Sample>
+    /** Every history row looks itself up, including while the plot is scrubbed. */
+    private val positions: Map<Long, Int>
 
     init {
         val settled = batches.filter { batch ->
@@ -58,6 +60,7 @@ internal class ArchiveRatingSeries(batches: List<ArchiveBatch>) {
         }
         val latest = batches.lastOrNull()
         this.batches = if (latest != null && latest.rating == null) settled + latest else settled
+        positions = this.batches.withIndex().associate { it.value.seq to it.index }
         val visible = settled.takeLast(12)
         val ratings = visible.mapNotNull { it.rating?.cnRating }
         val high = ratings.maxOrNull() ?: 0
@@ -76,7 +79,7 @@ internal class ArchiveRatingSeries(batches: List<ArchiveBatch>) {
 
     fun selection(seq: Long): Selection? {
         if (batches.isEmpty()) return null
-        val index = batches.indexOfFirst { it.seq == seq }.takeIf { it >= 0 } ?: batches.lastIndex
+        val index = positions[seq] ?: batches.lastIndex
         val batch = batches[index]
         val previous = batches.getOrNull(index - 1)
         fun result(delta: Delta? = null, note: String? = null) = Selection(index, batch, delta, note)

@@ -70,7 +70,7 @@ final class CourseCatalogTests: XCTestCase {
                 "rank \(course.courseRank) plate asset"
             )
             XCTAssertNotNil(
-                Best50Renderer.loadB50Sprite(named: course.plateAsset),
+                B50Assets.loadB50Sprite(named: course.plateAsset),
                 "plate sprite \(course.plateAsset) must load from the bundle"
             )
         }

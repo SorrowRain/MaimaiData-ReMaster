@@ -20,14 +20,12 @@ internal data class ArchiveReview(
     val seq: Long,
     val comparison: ArchiveComparison?,
     val playsAtMs: Long?,
-    val preview: List<ArchivePlayEntry>,
-    val earlierChange: Long?
+    val preview: List<ArchivePlayEntry>
 )
 
 internal data class ArchiveChartHistory(val points: List<ArchiveChartPoint>, val count: ArchivePlayCount?)
 
 internal data class ArchiveGameProfile(
-    val source: String,
     val observedAtMs: Long,
     val playCount: Long?,
     val highestRating: Int?,
@@ -37,8 +35,7 @@ internal data class ArchiveGameProfile(
     val iconId: Int?,
     val nameplateId: Int?,
     val frameId: Int?,
-    val partnerId: Int?,
-    val trophyId: Int?
+    val partnerId: Int?
 )
 
 internal data class ArchivePlayTable(
@@ -77,17 +74,14 @@ internal object PlayerArchiveReader {
         )
     }
 
-    fun review(db: ArchiveDatabase, identity: PlayerIdentity, seq: Long, earlier: List<Long>): ArchiveReview {
+    fun review(db: ArchiveDatabase, identity: PlayerIdentity, seq: Long): ArchiveReview {
         val comparison = ArchiveTimelineReader.compare(db, seq)
         val link = identity.selfHosted?.let { identity.archiveLink(SyncChannelKind.SELF_HOSTED) }
         val time = link?.let { ArchivePlaysReader.stamp(db, it, seq) }
         val preview = if (comparison == null && time != null) {
             ArchivePlaysReader.read(db, link, seq)?.entries?.take(3).orEmpty()
         } else emptyList()
-        val previous = if (comparison?.changes?.isEmpty() == true) {
-            earlier.firstOrNull { it < seq && ArchiveTimelineReader.compare(db, it)?.changes?.isNotEmpty() == true }
-        } else null
-        return ArchiveReview(seq, comparison, time, preview, previous)
+        return ArchiveReview(seq, comparison, time, preview)
     }
 
     fun chart(db: ArchiveDatabase, identity: PlayerIdentity, songId: Int, levelIndex: Int, seq: Long?, type: String?): ArchiveChartHistory {
@@ -114,22 +108,22 @@ internal object PlayerArchiveReader {
         val fields = db.rows("""
             SELECT name,kind,value FROM profile_fields
             WHERE profile=? AND name IN ('playCount','highestRating','firstPlayDate','lastPlayDate',
-                'lastDataVersion','iconId','plateId','nameplateId','frameId','partnerId','titleId','trophyId')
+                'lastDataVersion','iconId','plateId','nameplateId','frameId','partnerId')
         """, row[2]!!).associateBy { it[0]!! }
         fun number(name: String) = fields[name]?.takeIf { it[1] == "int" }?.get(2)
         fun integer(name: String) = number(name)?.toIntOrNull()
         fun text(name: String) = fields[name]?.takeIf { it[1] == "text" }?.get(2)?.takeIf { it.isNotBlank() }
-        fun decoration(direct: String, backend: String) = if (row[0] == "cn.profile") {
-            integer(direct) ?: integer(backend)
+        val nameplateId = if (row[0] == "cn.profile") {
+            integer("plateId") ?: integer("nameplateId")
         } else {
-            integer(backend) ?: integer(direct)
+            integer("nameplateId") ?: integer("plateId")
         }
         return ArchiveGameProfile(
-            source = row[0]!!, observedAtMs = row[1]!!.toLong(),
+            observedAtMs = row[1]!!.toLong(),
             playCount = number("playCount")?.toLongOrNull(), highestRating = integer("highestRating"),
             firstPlayDate = text("firstPlayDate"), lastPlayDate = text("lastPlayDate"),
-            lastDataVersion = text("lastDataVersion"), iconId = integer("iconId"), nameplateId = decoration("plateId", "nameplateId"),
-            frameId = integer("frameId"), partnerId = integer("partnerId"), trophyId = decoration("titleId", "trophyId")
+            lastDataVersion = text("lastDataVersion"), iconId = integer("iconId"), nameplateId = nameplateId,
+            frameId = integer("frameId"), partnerId = integer("partnerId")
         )
     }
 }

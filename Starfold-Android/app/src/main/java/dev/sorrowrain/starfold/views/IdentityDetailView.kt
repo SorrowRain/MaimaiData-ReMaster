@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -15,24 +17,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
-import dev.sorrowrain.starfold.components.ProfileSelectionPill
 import dev.sorrowrain.starfold.components.AppCard
 import dev.sorrowrain.starfold.components.AppConfirmDialog
 import dev.sorrowrain.starfold.components.AppErrorDialog
@@ -40,20 +45,29 @@ import dev.sorrowrain.starfold.components.AppInlineButton
 import dev.sorrowrain.starfold.components.AppInsetDivider
 import dev.sorrowrain.starfold.components.AppInsetGroup
 import dev.sorrowrain.starfold.components.AppInsetRow
-import dev.sorrowrain.starfold.components.PlayerAvatarView
+import dev.sorrowrain.starfold.components.AppMetric
+import dev.sorrowrain.starfold.components.AppMetricStrip
 import dev.sorrowrain.starfold.components.AppSecondaryButton
+import dev.sorrowrain.starfold.components.AppSegmentedPager
+import dev.sorrowrain.starfold.components.LocalCatalogRegion
+import dev.sorrowrain.starfold.components.PlayerAvatarView
+import dev.sorrowrain.starfold.components.ProfileSelectionPill
 import dev.sorrowrain.starfold.components.AppGroupedSection
 import dev.sorrowrain.starfold.components.AppTextField
 import dev.sorrowrain.starfold.components.AppTopBar
 import dev.sorrowrain.starfold.components.StatusToastHost
 import dev.sorrowrain.starfold.components.rememberToastState
 import dev.sorrowrain.starfold.models.ChannelBindingStatus
+import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerIdentity
+import dev.sorrowrain.starfold.models.RatingShortcut
 import dev.sorrowrain.starfold.models.SyncChannelKind
 import dev.sorrowrain.starfold.models.SyncOperationKind
 import dev.sorrowrain.starfold.models.SyncPlan
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.MaimaiAPIException
+import dev.sorrowrain.starfold.services.PlayerArchiveSnapshot
+import dev.sorrowrain.starfold.theme.AppDenseFontScale
 import dev.sorrowrain.starfold.theme.AppPageBackground
 import dev.sorrowrain.starfold.theme.AppTheme
 import java.util.Locale
@@ -63,17 +77,25 @@ import kotlinx.coroutines.launch
 @Composable
 fun IdentityDetailScreen(
     identityId: String,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    opensSync: Boolean = false
+) {
+    val normalizedId = identityId.lowercase(Locale.ROOT)
+    key(normalizedId) { IdentityDetailContent(normalizedId, onBack, opensSync) }
+}
+
+@Composable
+private fun IdentityDetailContent(
+    normalizedId: String,
+    onBack: () -> Unit,
+    opensSync: Boolean
 ) {
     val store = LocalDataStore.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val toastState = rememberToastState()
 
-    val normalizedId = identityId.lowercase(Locale.ROOT)
     val identity = store.identities.firstOrNull { it.id == normalizedId }
-    val isMultiProfile = store.identities.size > 1
-    val isCurrent = store.activeIdentityId == normalizedId
 
     var rebindChannel by remember { mutableStateOf<SyncChannelKind?>(null) }
     var showFullSyncSheet by remember { mutableStateOf(false) }
@@ -81,14 +103,12 @@ fun IdentityDetailScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var alertTitle by remember { mutableStateOf("操作提示") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var b50NameDraft by remember(normalizedId) {
-        mutableStateOf(identity?.customNickname.orEmpty())
-    }
+    var b50NameDraft by remember(normalizedId) { mutableStateOf<String?>(null) }
     val latestDraft by rememberUpdatedState(b50NameDraft)
 
     DisposableEffect(normalizedId) {
         onDispose {
-            store.updateCustomNickname(latestDraft, normalizedId)
+            latestDraft?.let { store.updateCustomNickname(it, normalizedId) }
         }
     }
 
@@ -116,9 +136,7 @@ fun IdentityDetailScreen(
 
     AppPageBackground {
         Scaffold(
-            topBar = {
-                AppTopBar(title = "档案管理", onBack = onBack)
-            },
+            topBar = { AppTopBar(title = RatingShortcut.ARCHIVE.title, onBack = onBack) },
             containerColor = Color.Transparent
         ) { innerPadding ->
             Box(
@@ -127,54 +145,10 @@ fun IdentityDetailScreen(
                     .padding(innerPadding)
             ) {
                 if (identity != null) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = AppTheme.pagePadding, vertical = AppTheme.Space.m),
-                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
-                    ) {
-                        // 1. Summary Card
-                        AppCard(padding = AppTheme.cardPadding) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
-                            ) {
-                                PlayerAvatarView(identity)
-
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
-                                ) {
-                                    Text(
-                                        text = identity.primaryDisplayName,
-                                        style = AppTheme.AppTypography.cardTitle,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = identity.lastSyncText() ?: "尚未同步",
-                                        style = AppTheme.AppTypography.caption,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-
-                                if (isMultiProfile) {
-                                    ProfileSelectionPill(
-                                        isCurrent = isCurrent,
-                                        name = identity.primaryDisplayName,
-                                        enabled = !store.isSyncingRecords
-                                    ) {
-                                        store.switchIdentity(identity.id)
-                                        toastState.show("已切换至 ${identity.primaryDisplayName}")
-                                    }
-                                }
-                            }
-                        }
-
-                        // 2. Sync Section
+                    IdentityTabs(identity, opensSync, onMakeCurrent = {
+                        store.switchIdentity(identity.id)
+                        toastState.show("已切换至 ${identity.primaryDisplayName}")
+                    }) {
                         AppGroupedSection(title = "数据源与同步") {
                             if (!identity.hasAnyChannel) {
                                 Text(
@@ -347,7 +321,6 @@ fun IdentityDetailScreen(
                             }
                         }
 
-                        // 3. Channels Section
                         AppGroupedSection(title = "账号绑定") {
                             AppInsetGroup {
                                 SyncChannelKind.entries.forEachIndexed { idx, channel ->
@@ -366,26 +339,23 @@ fun IdentityDetailScreen(
                             }
                         }
 
-                        // 4. B50 Image Player Name
                         AppGroupedSection(title = "B50 图片玩家名称") {
                             AppTextField(
-                                value = b50NameDraft,
+                                value = b50NameDraft ?: identity.customNickname,
                                 onValueChange = { if (!store.credentialStoreLoadFailed) b50NameDraft = it },
                                 placeholder = identity.primaryDisplayName,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(if (store.credentialStoreLoadFailed) 0.55f else 1f),
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !store.credentialStoreLoadFailed,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                 keyboardActions = KeyboardActions(
                                     onDone = {
-                                        store.updateCustomNickname(b50NameDraft, identity.id)
+                                        b50NameDraft?.let { store.updateCustomNickname(it, identity.id) }
                                         focusManager.clearFocus()
                                     }
                                 )
                             )
                         }
 
-                        // 5. Delete Profile
                         AppSecondaryButton(
                             title = "移除此档案",
                             tint = AppTheme.destructive,
@@ -467,6 +437,67 @@ fun IdentityDetailScreen(
     )
 }
 
+private enum class IdentityTab(val title: String) { PROFILE("资料"), SYNC("同步") }
+
+@Composable
+private fun IdentityTabs(
+    player: PlayerIdentity, opensSync: Boolean, onMakeCurrent: () -> Unit, syncContent: @Composable () -> Unit
+) {
+    val store = LocalDataStore.current
+    val focusManager = LocalFocusManager.current
+    var selected by rememberSaveable(player.id, opensSync) {
+        mutableIntStateOf(if (opensSync) IdentityTab.SYNC.ordinal else IdentityTab.PROFILE.ordinal)
+    }
+    val profileScroll = rememberScrollState()
+    val syncScroll = rememberScrollState()
+
+    CompositionLocalProvider(LocalCatalogRegion provides MaimaiConstants.ServerRegion.CN) {
+        PlayerArchiveSource(player) { archive, placeholder ->
+            Column(
+                modifier = Modifier.fillMaxSize().padding(top = AppTheme.Space.m),
+                verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+            ) {
+                Box(Modifier.fillMaxWidth().padding(horizontal = AppTheme.pagePadding)) {
+                    ArchivePlayerHeader(player, archive) {
+                        if (store.identities.size > 1) {
+                            ProfileSelectionPill(
+                                isCurrent = store.activeIdentityId == player.id,
+                                name = player.primaryDisplayName,
+                                enabled = !store.isSyncingRecords,
+                                onSelect = onMakeCurrent
+                            )
+                        }
+                    }
+                }
+                AppSegmentedPager(
+                    pages = IdentityTab.entries, selectedIndex = selected,
+                    onSelect = { page ->
+                        if (page == IdentityTab.PROFILE.ordinal) focusManager.clearFocus()
+                        selected = page
+                    },
+                    title = { it.title }, horizontalPadding = AppTheme.pagePadding,
+                    modifier = Modifier.weight(1f)
+                ) { tab ->
+                    val profile = tab == IdentityTab.PROFILE
+                    Column(
+                        modifier = Modifier.fillMaxSize()
+                            .then(if (profile) Modifier else Modifier.imePadding())
+                            .verticalScroll(if (profile) profileScroll else syncScroll)
+                            .padding(bottom = AppTheme.Space.m),
+                        verticalArrangement = Arrangement.spacedBy(AppTheme.cardSpacing)
+                    ) {
+                        if (profile) {
+                            if (archive != null) ArchiveProfileDetails(player, archive) else placeholder()
+                        } else {
+                            syncContent()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ChannelBindingRow(
     channel: SyncChannelKind,
@@ -541,4 +572,43 @@ private fun ChannelBindingRow(
             }
         }
     )
+}
+
+/** One fixed identity card serves both tabs. A missing reading is distinct from an observed zero. */
+@Composable
+private fun ArchivePlayerHeader(player: PlayerIdentity, archive: PlayerArchiveSnapshot?, accessory: @Composable () -> Unit) {
+    val songs = archive?.currentSongs?.toString()
+    val charts = archive?.currentCharts?.toString()
+    val plays = archive?.profile?.playCount?.toString()
+    AppCard {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AppTheme.Space.m)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.m)
+            ) {
+                PlayerAvatarView(player)
+                Column(Modifier.weight(1f).semantics(mergeDescendants = true) {},
+                    verticalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)) {
+                    Text(player.primaryDisplayName, style = AppTheme.AppTypography.cardTitle,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(player.lastSyncText() ?: "尚未同步", style = AppTheme.AppTypography.caption,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                accessory()
+            }
+            AppDenseFontScale {
+                AppMetricStrip(
+                    metrics = listOf(
+                        AppMetric("收录曲目", songs ?: "—"),
+                        AppMetric("收录谱面", charts ?: "—"),
+                        AppMetric("游玩次数", plays ?: "—")
+                    ),
+                    modifier = Modifier.clearAndSetSemantics {
+                        contentDescription = "收录曲目 ${songs ?: "暂无数据"}，收录谱面 ${charts ?: "暂无数据"}，游玩次数 ${plays ?: "暂无数据"}"
+                    }
+                )
+            }
+        }
+    }
 }

@@ -3,6 +3,9 @@ import Foundation
 /// UserDefaults / Keychain key names used by DataStore.
 enum PreferenceKeys {
     static let favorites = "favorite_ids"
+    static let ratingModules = "rating_modules_v1"
+    // Keep the existing opt-in when upgrading from the archive-only switch.
+    static let dxFeaturesEnabled = "include_dx_score_changes"
     static let recommendPinnedCharts = "recommend_pinned_charts"
     static let recommendExcludedCharts = "recommend_excluded_charts"
     static let searchHistory = "search_history"
@@ -14,7 +17,6 @@ enum PreferenceKeys {
     static let aliasSync = "alias_sync_ts"
     static let plateSync = "plate_sync_ts"
     static let catalogDownloadsEnabled = "catalog_downloads_enabled"
-    static let catalogInitialized = "catalog_seed_initialized"
     static let zetarakuSync = "zetaraku_sync_ts"
     static let chartStatsSync = "chart_stats_sync_ts"
     static let unknownSongCatalogRefresh = "unknown_song_catalog_refresh_ts"
@@ -62,8 +64,15 @@ extension PreferenceKeys {
         ])
     }
 
+    /// Only a stored Boolean is a decision. Missing values keep statistics off until the user answers.
+    static func anonymousTelemetryChoice(in defaults: UserDefaults) -> Bool? {
+        guard let value = defaults.object(forKey: enableAnonymousTelemetry) as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+
     static func isAnonymousTelemetryEnabled(in defaults: UserDefaults) -> Bool {
-        defaults.object(forKey: enableAnonymousTelemetry) as? Bool ?? false
+        anonymousTelemetryChoice(in: defaults) == true
     }
 
     /// Search and alias capabilities are always on; drop the values that older

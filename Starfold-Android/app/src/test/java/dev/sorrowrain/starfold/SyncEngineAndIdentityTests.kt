@@ -17,7 +17,6 @@ import dev.sorrowrain.starfold.models.LXNSUploadScoresRequest
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerIdentity
 import dev.sorrowrain.starfold.models.archiveLink
-import dev.sorrowrain.starfold.models.earlierBatches
 import dev.sorrowrain.starfold.models.confirmingLXNSPlayer
 import dev.sorrowrain.starfold.models.recordBindingChange
 import dev.sorrowrain.starfold.models.ProberRecord
@@ -159,6 +158,7 @@ class SyncEngineAndIdentityTests {
         val prefs = java.lang.reflect.Proxy.newProxyInstance(SharedPreferences::class.java.classLoader,
             arrayOf(SharedPreferences::class.java)) { _, method, args ->
             when (method.name) {
+                "contains" -> values.containsKey(args[0])
                 "getBoolean", "getString" -> values[args[0]] ?: args[1]
                 else -> error("Unexpected preferences call: ${method.name}")
             }
@@ -1477,11 +1477,12 @@ class SyncEngineAndIdentityTests {
             assertEquals(listOf(true, false), entries.map { it.isBadgeBaseline })
             assertEquals(listOf(914, 280), entries.map { it.cnRating })
             val prepared = store.loadPlayerArchive(player)
-            assertEquals(listOf(comparison.previousSeq, selected.seq), prepared.batches.map { it.seq })
             assertEquals(listOf(500L, 600L), prepared.batches.map { it.observedAtMs })
             assertEquals(entries, prepared.batches.mapNotNull { it.rating })
-            assertEquals(listOf(comparison.previousSeq), prepared.earlierBatches(selected.seq))
-            assertNull(store.loadArchiveReview(player, comparison.previousSeq).comparison)
+            val firstBatch = prepared.batches.first()
+            assertEquals(selected.seq, prepared.batches.last().seq)
+            assertTrue(firstBatch.seq < selected.seq)
+            assertNull(store.loadArchiveReview(player, firstBatch.seq).comparison)
             assertEquals(review, store.loadArchiveReview(player, selected.seq))
             assertEquals(reduced, store.load(player))
         } finally {

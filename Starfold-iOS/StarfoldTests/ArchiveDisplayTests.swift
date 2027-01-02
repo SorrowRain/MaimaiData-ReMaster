@@ -54,6 +54,19 @@ final class ArchiveDisplayTests: XCTestCase {
         check(.correction, badges, plain, "FC+ · FS+ → 未记录", "成绩修正")
     }
 
+    func testScoreLineKeepsBadgesAndOnlyPositiveNewDXValues() {
+        let empty = ArchiveScoreValue(achievements: 99, dxScore: 0, fc: "", fs: "")
+        let first = ArchiveScoreValue(achievements: 99, dxScore: 700, fc: "", fs: "")
+        let unchanged = ArchiveScoreValue(achievements: 100, dxScore: 700, fc: "fcp", fs: "fsp")
+        let gain = ArchiveScoreValue(achievements: 100, dxScore: 712, fc: "app", fs: "fsdp")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(empty), "")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(first, previous: empty), "DX 700")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(first, previous: first), "")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(unchanged, previous: first), "FC+ · FS+")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(gain, previous: unchanged), "DX 712 · AP+ · FSD+")
+        XCTAssertEqual(ArchiveDisplay.scoreLine(first, previous: gain), "DX 700")
+    }
+
     func testProfileOverridesBindingWithoutFillingMissingEquipment() {
         let player = PlayerIdentity(selfHosted: SelfHostedBinding(
             externalUserId: 1, displayName: "A", playerRating: nil, boundAtEpochMs: 1, iconId: 8, frameId: 9))
@@ -88,7 +101,7 @@ final class ArchiveDisplayTests: XCTestCase {
         XCTAssertTrue(missing.details.isEmpty)
         XCTAssertTrue(missing.equipped.isEmpty)
         let partial = profile(first: "2000-01-01", last: "2023-02-29", version: "",
-                              plate: -1, frame: 0, trophy: 7)
+                              plate: -1, frame: 0)
         XCTAssertTrue(partial.details.isEmpty)
         XCTAssertEqual(partial.equipped.map(\.id), ["frame"])
         XCTAssertEqual(partial.equipped.map(\.number), [0])
@@ -111,10 +124,9 @@ final class ArchiveDisplayTests: XCTestCase {
     }
 
     private func profile(highest: Int? = nil, first: String? = nil, last: String? = nil, version: String? = nil,
-                         icon: Int? = nil, plate: Int? = nil, frame: Int? = nil, partner: Int? = nil,
-                         trophy: Int? = nil) -> ArchiveGameProfile {
-        ArchiveGameProfile(source: "cn.profile", observedAtMs: 0, playCount: nil, highestRating: highest,
+                         icon: Int? = nil, plate: Int? = nil, frame: Int? = nil, partner: Int? = nil) -> ArchiveGameProfile {
+        ArchiveGameProfile(observedAtMs: 0, playCount: nil, highestRating: highest,
                            firstPlayDate: first, lastPlayDate: last, lastDataVersion: version,
-                           iconId: icon, nameplateId: plate, frameId: frame, partnerId: partner, trophyId: trophy)
+                           iconId: icon, nameplateId: plate, frameId: frame, partnerId: partner)
     }
 }

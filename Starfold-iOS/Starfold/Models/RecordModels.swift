@@ -267,12 +267,6 @@ struct ProberRecord: Identifiable, Hashable {
 
 }
 
-func bestRatingStatistics(_ records: [ProberRecord]) -> (minimum: Int, average: Double)? {
-    let ratings = records.map(\.computedRating)
-    guard let minimum = ratings.min() else { return nil }
-    return (minimum, Double(ratings.reduce(0, +)) / Double(ratings.count))
-}
-
 extension ProberRecord: Codable {
     typealias CodingKeys = DivingFishScore.CodingKeys
 
@@ -353,15 +347,6 @@ struct ScoreProfile: Codable, Identifiable, Equatable, Hashable {
         if !trimmedUser.isEmpty { return trimmedUser }
         return "\(provider.shortName)档案"
     }
-
-    var subtitleText: String {
-        var parts: [String] = [provider.shortName, authMethod.shortTitle]
-        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedUser.isEmpty && trimmedUser != displayTitle {
-            parts.append(trimmedUser)
-        }
-        return parts.joined(separator: " · ")
-    }
 }
 
 struct ScoreProfileSecret: Codable, Equatable {
@@ -382,21 +367,24 @@ struct SavedAccount: Codable, Identifiable, Equatable {
 }
 
 struct ChecklistStats: Equatable {
-    let sssCount: Int
-    let fcCount: Int
-    let apCount: Int
-    let fsdCount: Int
-    let clearCount: Int
+    private let counts: [Int]
     let totalCount: Int
 
-    init(records: [ProberRecord], totalCount: Int) {
-        self.sssCount = records.filter { $0.achievements >= 100 }.count
-        self.fcCount = records.filter { !$0.fc.isEmpty }.count
-        self.apCount = records.filter { $0.fc == "ap" || $0.fc == "app" }.count
-        self.fsdCount = records.filter { $0.fs == "fsd" || $0.fs == "fsdp" }.count
-        self.clearCount = records.filter { $0.achievements >= 80 }.count
+    init(records: some Sequence<ProberRecord>, totalCount: Int) {
+        let modes = CheckDisplayMode.allCases
+        var counts = Array(repeating: 0, count: modes.count)
+        for record in records {
+            for mode in modes where mode.isCompleted(record) {
+                counts[mode.rawValue] += 1
+            }
+        }
+        self.counts = counts
         self.totalCount = totalCount
     }
+
+    func count(for mode: CheckDisplayMode) -> Int { counts[mode.rawValue] }
+
+    var clearCount: Int { count(for: .clear) }
 }
 
 enum SongSortOption: String, CaseIterable, Identifiable {

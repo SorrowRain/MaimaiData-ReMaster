@@ -4,6 +4,17 @@
       "filename": "sky.png",
       "idiom": "universal",
       "scale": "3x"
+    },
+    {
+      "filename": "sky-dark.png",
+      "idiom": "universal",
+      "scale": "3x",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
     }
   ],
   "info": {

@@ -286,10 +286,10 @@ final class CircleB50SyncCacheTests: XCTestCase {
     func testB50WebPSpritesAreBundledLooseFiles() {
         for name in ["b50_b50", "b50_logo", "b50_name", "b50_b50_score_master",
                      "b50_ui_plate_550101", "b50_ui_icon_509506", "b50_ui_cmn_shougou_gold"] {
-            let url = Best50Renderer.webPBundleURL(for: name)
+            let url = B50Assets.webPBundleURL(for: name)
             XCTAssertNotNil(url, "\(name).webp must ship under B50Assets/")
             XCTAssertEqual(url?.pathExtension, "webp")
-            let image = Best50Renderer.loadB50Sprite(named: name)
+            let image = B50Assets.loadB50Sprite(named: name)
             XCTAssertNotNil(image, "\(name).webp must decode")
             XCTAssertGreaterThan(image?.size.width ?? 0, 0)
         }

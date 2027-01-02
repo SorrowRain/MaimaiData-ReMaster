@@ -46,7 +46,7 @@ android {
         applicationId = "dev.sorrowrain.maimaidata"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
+        versionCode = 16
         versionName = "1.3.0"
 
         // Keep the launcher label, share credits and exported filenames in sync.

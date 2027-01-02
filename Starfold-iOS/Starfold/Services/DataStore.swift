@@ -1,6 +1,76 @@
 import Foundation
 import Observation
 
+/// A projection can change the visible charts without changing the saved scores.
+/// Keep the pre-sync map in memory only, and revoke in-flight comparisons on scope changes.
+struct RatingSyncState {
+    struct Request {
+        let selectionEpoch: Int
+        fileprivate let generation: Int
+        fileprivate let owner: String?
+        fileprivate let region: MaimaiConstants.ServerRegion
+        fileprivate let records: [String: ProberRecord]?
+    }
+
+    /// Only a re-read of the very same profile can reuse the on-screen data.
+    static func canKeepSnapshot(owner: String?, target: String?, hasRecords: Bool, failed: Bool) -> Bool {
+        guard hasRecords, !failed, let owner, !owner.isEmpty else { return false }
+        return owner == target?.lowercased()
+    }
+
+    private var generation = 0
+    private var awaitingSnapshot = false
+    private(set) var revision = 0
+    private(set) var previousRatingRecords: [String: ProberRecord]?
+    private(set) var mode: SyncMode?
+    var comparisonRevision: Int? { previousRatingRecords == nil ? nil : generation }
+
+    func request(selectionEpoch: Int, owner: String?, region: MaimaiConstants.ServerRegion,
+                 records: [String: ProberRecord]?) -> Request {
+        Request(selectionEpoch: selectionEpoch, generation: generation, owner: owner, region: region,
+                records: !awaitingSnapshot && records?.isEmpty == false ? records : nil)
+    }
+
+    mutating func reproject() {
+        revision &+= 1
+    }
+
+    mutating func invalidateComparison() {
+        generation &+= 1
+        previousRatingRecords = nil
+        reproject()
+    }
+
+    mutating func reset() {
+        invalidateComparison()
+        mode = nil
+        awaitingSnapshot = false
+    }
+
+    /// The visible rows can stay on screen, but cannot serve as the next baseline
+    /// until the durable batch has been read back or superseded by a new sync.
+    mutating func markUnpublished() {
+        invalidateComparison()
+        awaitingSnapshot = true
+    }
+
+    mutating func restore(mode: SyncMode?, recordsChanged: Bool) {
+        guard awaitingSnapshot || recordsChanged || self.mode != mode else { return }
+        invalidateComparison()
+        self.mode = mode
+        awaitingSnapshot = false
+    }
+
+    mutating func commit(_ request: Request?, owner: String, region: MaimaiConstants.ServerRegion, mode: SyncMode) {
+        let matches = request?.generation == generation && request?.owner == owner && request?.region == region
+        previousRatingRecords = matches ? request?.records : nil
+        awaitingSnapshot = false
+        self.mode = mode
+        generation &+= 1
+        reproject()
+    }
+}
+
 enum CatalogSetupPhase: Equatable {
     case preparing, prompt, downloading, ready
 }
@@ -212,6 +282,7 @@ final class CatalogSetup {
 @Observable
 final class DataStore {
     // MARK: - Domain Data
+    private(set) var chartTags = ChartTagIndex()
     private(set) var songs: [SongData] = []
     private(set) var songsById: [Int: SongData] = [:] {
         didSet { rebuildBest50Summary() }
@@ -271,6 +342,10 @@ final class DataStore {
 
     private(set) var isRenderingB50 = false
     private(set) var b50RenderProgress = (completed: 0, total: 0)
+    /// "已完成/总数" while exporting, otherwise nil. Only export buttons should read it, so a tick redraws just them.
+    var b50ExportProgress: String? {
+        isRenderingB50 ? "\(b50RenderProgress.completed)/\(b50RenderProgress.total)" : nil
+    }
     // Keep only the most recent ~34 MiB image. The key uses full value equality, not a randomized hash.
     @ObservationIgnored private var b50RenderCache: (key: B50RenderSignature, result: Best50Renderer.RenderResult)?
     @ObservationIgnored private var b50RenderTask: Task<B50RenderOutcome?, Never>?
@@ -373,8 +448,14 @@ final class DataStore {
     private(set) var globalAnnouncement: AppAnnouncement?
     private(set) var syncAnnouncement: AppAnnouncement?
     private(set) var disabledEdgeFeatures: Set<String> = []
-    var enableAnonymousTelemetry: Bool = PreferenceKeys.isAnonymousTelemetryEnabled(in: .standard) {
-        didSet { UserDefaults.standard.set(enableAnonymousTelemetry, forKey: PreferenceKeys.enableAnonymousTelemetry) }
+    private var telemetryChoice = PreferenceKeys.anonymousTelemetryChoice(in: .standard)
+    var needsTelemetryChoice: Bool { telemetryChoice == nil }
+    var enableAnonymousTelemetry: Bool {
+        get { telemetryChoice == true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: PreferenceKeys.enableAnonymousTelemetry)
+            telemetryChoice = newValue
+        }
     }
     @ObservationIgnored private let bootstrapService: BootstrapService
     @ObservationIgnored private lazy var directSyncConfigService = DirectSyncConfigService(directoryURL: appSupportDir)
@@ -397,7 +478,9 @@ final class DataStore {
     private var inFlightTokenRefreshTasks: [String: Task<String, Error>] = [:]
     private var suppressNextIdentityRestore = false
     @ObservationIgnored private let coordinator = SyncCoordinator()
-    private(set) var credentialStoreLoadFailed = false
+    private(set) var credentialStoreLoadFailed = false {
+        didSet { if credentialStoreLoadFailed { ratingSync.invalidateComparison() } }
+    }
     private(set) var selfHostedConfig = SelfHostedEndpointConfig()
     var isCNDirectAvailable: Bool { edgeDirectConfigured || selfHostedConfig.isConfigured }
 
@@ -430,15 +513,137 @@ final class DataStore {
     var favoriteIds: Set<String> {
         didSet { UserDefaults.standard.set(Array(favoriteIds), forKey: Keys.favorites) }
     }
-    /// Plan-list (规划清单) chart keys, `"\(songId)_\(difficultyIndex)"`.
-    private(set) var recommendPinnedKeys: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(recommendPinnedKeys), forKey: Keys.recommendPinnedCharts) }
+    /// Snapshot of legacy device-wide preferences read once for one-time migration into `RatingModules`.
+    private let legacyDevicePins: Set<String>
+    private let legacyDeviceExclusions: Set<String>
+    var dxFeaturesEnabled: Bool = UserDefaults.standard.bool(forKey: Keys.dxFeaturesEnabled) {
+        didSet { UserDefaults.standard.set(dxFeaturesEnabled, forKey: Keys.dxFeaturesEnabled) }
     }
-    /// Excluded-list (从推荐中排除) chart keys; mutually exclusive with
-    /// `recommendPinnedKeys`.
-    private(set) var recommendExcludedKeys: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(recommendExcludedKeys), forKey: Keys.recommendExcludedCharts) }
+
+    private var ratingModules: RatingModules? = RatingModules.restore(UserDefaults.standard.data(forKey: Keys.ratingModules))
+    private var ratingSync = RatingSyncState()
+    @ObservationIgnored private var activeRatingRequest: RatingSyncState.Request?
+    var ratingRevision: Int { ratingSync.revision }
+    /// Identifies a comparable commit across catalog and plate refreshes.
+
+    var ratingScope: String { RatingModules.scope(activeIdentityId, serverRegion) }
+    var ratingAccess: RatingToolAccess {
+        RatingToolAccess(signedIn: activeIdentity != nil, dxEnabled: dxFeaturesEnabled)
     }
+    var ratingSyncTitle: String? { activeIdentity?.syncPlan.actionTitle }
+    var canSyncRating: Bool {
+        ratingSyncTitle != nil && !isLoadingLocalData && !isRestoringCachedRecords &&
+            !isSyncingRecords && !credentialStoreLoadFailed
+    }
+    private var sessionPractice: [String: PracticeQuery] = [:]
+    var ratingBoard: RatingBoard {
+        var value = ratingModules?.board(for: ratingScope) ?? RatingBoard()
+        value.practice = sessionPractice[ratingScope]
+        return value
+    }
+    var ratingAvailable: Bool { ratingModules != nil && !credentialStoreLoadFailed }
+    var needsRatingRepair: Bool { ratingModules == nil && !credentialStoreLoadFailed }
+    var ratingCatalogReady: Bool {
+        !isLoadingLocalData && catalogRegion == serverRegion && !songs.isEmpty
+    }
+    var ratingCanSetGoals: Bool { ratingAvailable && activeIdentity != nil && ratingCatalogReady }
+    private var hasRatingScores: Bool {
+        ratingCanSetGoals && !isRestoringCachedRecords && !recordsByKey.isEmpty &&
+            activeIdentityId?.lowercased() == recordsOwnerIdentityId
+    }
+    var recommendPinnedKeys: Set<String> {
+        ratingModules?.plan(for: activeIdentityId).pinned ?? []
+    }
+    var recommendExcludedKeys: Set<String> {
+        ratingModules?.plan(for: activeIdentityId).excluded ?? []
+    }
+
+    var ratingInput: RatingInput {
+        guard ratingCatalogReady else { return RatingInput(region: serverRegion, catalogReady: false) }
+        let scored = hasRatingScores
+        return RatingInput(
+            songs: songs, songsById: songsById, recordsByKey: scored ? recordsByKey : [:],
+            previousRecords: scored ? ratingSync.previousRatingRecords : nil, region: serverRegion,
+            levelBuckets: levelCheckBuckets, scopes: activePlateScopes,
+            best50: scored ? best50Summary : Best50Summary(b35: [], b15: []),
+            tags: chartTags, excluded: recommendExcludedKeys,
+            hasScores: scored, isQuickSync: (ratingSync.mode ?? activeIdentity?.lastSyncMode) == .quick,
+            comparisonRevision: scored ? ratingSync.comparisonRevision : nil,
+            queued: Set(ratingBoard.waiting.charts)
+        )
+    }
+
+    func updateRatingBoard(_ change: (inout RatingBoard) -> Void) {
+        guard ratingAvailable else { return }
+        let scope = ratingScope
+        var next = ratingBoard
+        change(&next)
+        // A temporary direction must not pin the next launch to one style.
+        if next.practice != sessionPractice[scope] { sessionPractice[scope] = next.practice }
+        next.practice = nil
+        updateModules { $0.update(scope) { $0 = next } }
+    }
+
+    func isQueued(_ ref: ChartRef) -> Bool {
+        ratingBoard.waiting.charts.contains(ref)
+    }
+
+    @discardableResult
+    func setQueued(_ selected: Bool, chart: ChartRef, scope: String, intent: PlayIntent? = nil) -> Bool {
+        guard ratingAvailable, scope == ratingScope, !isRestoringCachedRecords else { return false }
+        var list = ratingBoard.waiting
+        if selected {
+            let input = ratingInput
+            guard let song = chart.resolve(in: input),
+                  !ScoreRecommender.hasScoreConflict(song: song, index: chart.index,
+                       recordsByKey: input.recordsByKey, best50: input.best50) else { return false }
+        }
+        list.set(selected, chart: chart, intent: intent)
+        updateRatingBoard { $0.setWaiting(list) }
+        return isQueued(chart) == selected
+    }
+
+    func removeUnresolvedPin(_ key: String, scope: String) {
+        guard scope == ratingScope else { return }
+        updateRatingBoard { board in
+            var list = board.waiting
+            list.removeUnresolved(key)
+            board.setWaiting(list)
+        }
+    }
+
+    private func updateModules(_ change: (inout RatingModules) -> Void) {
+        guard var value = ratingModules else { return }
+        change(&value)
+        guard value != ratingModules, let data = try? JSONEncoder().encode(value) else { return }
+        UserDefaults.standard.set(data, forKey: Keys.ratingModules)
+        ratingModules = value
+    }
+
+    /// Repair is explicit. Preserve the unreadable bytes before writing a blank preference book.
+    func resetUnreadableRatingModules() {
+        let defaults = UserDefaults.standard
+        guard needsRatingRepair, let data = defaults.data(forKey: Keys.ratingModules),
+              RatingModules.restore(data) == nil else { return }
+        var empty = RatingModules()
+        empty.resetProfiles()
+        guard let encoded = try? JSONEncoder().encode(empty) else { return }
+        defaults.set(data, forKey: Keys.ratingModules + ".backup")
+        defaults.set(encoded, forKey: Keys.ratingModules)
+        ratingModules = empty
+        sessionPractice = [:]
+    }
+
+    private func inheritPlanIfNeeded() {
+        guard ratingAvailable else { return }
+        updateModules {
+            let ids = identities.map(\.id)
+            $0.finishGuestQueue(profiles: ids)
+            $0.inherit(profiles: ids, pinned: legacyDevicePins, excluded: legacyDeviceExclusions)
+            $0.upgradeQueues(region: serverRegion, songsById: catalogRegion == serverRegion ? songsById : [:])
+        }
+    }
+
     var searchHistory: [String] {
         didSet { UserDefaults.standard.set(searchHistory, forKey: Keys.searchHistory) }
     }
@@ -446,6 +651,7 @@ final class DataStore {
     var activeIdentityId: String? {
         didSet {
             guard oldValue != activeIdentityId else { return }
+            ratingSync.reset()
             identitySelectionEpoch &+= 1
             lastSyncFailure = nil
             UserDefaults.standard.set(activeIdentityId, forKey: Keys.activeIdentityId)
@@ -466,8 +672,19 @@ final class DataStore {
         records = list
     }
 
+    private func setCachedRecords(_ list: [ProberRecord], ownerIdentityId: String?) {
+        ratingSync.reset()
+        setRecordsSnapshot(list, ownerIdentityId: ownerIdentityId)
+    }
+
+    private func canActivateAfterBinding(_ id: String) -> Bool {
+        activeIdentityId != id && activeRatingRequest?.selectionEpoch == identitySelectionEpoch
+    }
+
     var serverRegion: MaimaiConstants.ServerRegion {
         didSet {
+            guard oldValue != serverRegion else { return }
+            ratingSync.invalidateComparison()
             UserDefaults.standard.set(serverRegion.rawValue, forKey: Keys.serverRegion)
             rebuildBest50Summary()
         }
@@ -553,7 +770,9 @@ final class DataStore {
     /// Cached official CN plate rule groups + unified plate scopes for the active server region.
     /// Rebuilt whenever songs, CN baseline, plate catalog, or server region changes.
     private(set) var cnPlateCheckGroups: [CNPlateRuleGroup] = []
-    private(set) var activePlateScopes: [PlateCheckScope] = []
+    private(set) var activePlateScopes: [PlateCheckScope] = [] {
+        didSet { if oldValue != activePlateScopes { ratingSync.reproject() } }
+    }
 
     nonisolated static func migrateLegacyPlateScopeId(legacyIndex: Int, scopes: [PlateCheckScope]) -> String? {
         let legacyOrder = scopes.filter { $0.id != "覇者" }
@@ -674,8 +893,8 @@ final class DataStore {
         self.favoriteIds = Set(ud.stringArray(forKey: Keys.favorites) ?? [])
         // Pinned wins any corrupt overlap so the two lists stay exclusive.
         let loadedPinned = Set(ud.stringArray(forKey: Keys.recommendPinnedCharts) ?? [])
-        self.recommendPinnedKeys = loadedPinned
-        self.recommendExcludedKeys = Set(ud.stringArray(forKey: Keys.recommendExcludedCharts) ?? []).subtracting(loadedPinned)
+        self.legacyDevicePins = loadedPinned
+        self.legacyDeviceExclusions = Set(ud.stringArray(forKey: Keys.recommendExcludedCharts) ?? []).subtracting(loadedPinned)
         self.searchHistory = ud.stringArray(forKey: Keys.searchHistory) ?? []
 
         let loaded = AccountCredentialStore.loadOrMigrateIdentities(
@@ -827,6 +1046,7 @@ final class DataStore {
         // Seeds are immediately usable but never count as successful remote refreshes.
         if let seed = caches.songSeed { await Self.cacheSeed(seed, to: songsURL) }
         if let seed = caches.plateSeed { await Self.cacheSeed(seed, to: platesURL) }
+        inheritPlanIfNeeded()
         isLoadingLocalData = false
     }
 
@@ -841,7 +1061,10 @@ final class DataStore {
     func bootstrap() async {
         guard bootstrapPhase == .idle else { return }
         bootstrapPhase = .starting
+        async let bundledTags = ChartTagIndex.loadBundled()
         await loadLocalCaches()
+        chartTags = await bundledTags
+        ratingSync.reproject()
 
         let saved = UserDefaults.standard.object(forKey: Keys.catalogDownloadsEnabled) as? Bool
         let hasPacks = saved == nil ? await CatalogAssets.shared.hasCoverPacks() : false
@@ -1047,7 +1270,9 @@ final class DataStore {
         songsById = snapshot.songsById
         levelCheckBuckets = snapshot.levelCheckBuckets
         catalogRegion = serverRegion
+        updateModules { $0.upgradeQueues(region: serverRegion, songsById: snapshot.songsById) }
         catalogRevision &+= 1
+        ratingSync.reproject()
         rebuildPlateScopeCache()
     }
 
@@ -1513,10 +1738,17 @@ final class DataStore {
         let selectionEpoch = identitySelectionEpoch
         try ensureCredentialStoreWritable()
         if let targetId, !identities.contains(where: { $0.id == targetId }) { throw CancellationError() }
+        let comparable = targetId == recordsOwnerIdentityId && hasRatingScores
+        let request = ratingSync.request(selectionEpoch: selectionEpoch, owner: targetId,
+                                         region: serverRegion, records: comparable ? recordsByKey : nil)
         return try await coordinator.run(id: targetId, binding: operation == .bind) { [self] in
             lastSyncFailure = nil
+            activeRatingRequest = request
             activeSyncTask = ActiveSyncTask(identityId: targetId, operation: operation)
-            defer { activeSyncTask = nil }
+            defer {
+                activeRatingRequest = nil
+                activeSyncTask = nil
+            }
             do {
                 let result = try await work()
                 try Task.checkCancellation()
@@ -1595,9 +1827,13 @@ final class DataStore {
         var list = list
         guard let index = list.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
         try list[index].recordBindingChange(T.channel, from: identities.first(where: { $0.id == id }))
+        let firstBinding = identities.isEmpty && list.count == 1
+        if firstBinding { updateModules { $0.prepareGuestQueue(for: id, region: serverRegion) } }
         try protectCredentials {
             try current.commit(for: id) { try AccountCredentialStore.commitBinding(secret, for: id, identities: list) }
         }
+        if activeIdentityId == id { ratingSync.invalidateComparison() }
+        if firstBinding { updateModules { $0.finishGuestQueue(profiles: list.map(\.id)) } }
         identities = list
     }
 
@@ -1622,7 +1858,7 @@ final class DataStore {
         do { return try await work() }
         catch {
             _ = try ticket(for: id)
-            if makeActive && activeIdentityId != id { activeIdentityId = id }
+            if makeActive && canActivateAfterBinding(id) { activeIdentityId = id }
             throw initialRecordSyncFailure(error, for: id)
         }
     }
@@ -1762,6 +1998,11 @@ final class DataStore {
                 throw error
             }
             if lastSyncFailure?.identityId == id { lastSyncFailure = nil }
+            if activeIdentityId == id { ratingSync.invalidateComparison() }
+            if channel == nil {
+                updateModules { $0.forget(id) }
+                sessionPractice = sessionPractice.filter { !$0.key.hasPrefix(id.lowercased() + "/") }
+            }
             if channel == nil, activeIdentityId == id { activeIdentityId = updated.first?.id }
             let deleted: Bool
             if let channel {
@@ -1788,13 +2029,19 @@ final class DataStore {
         guard credentialStoreLoadFailed, !coordinator.busy else { return }
         let loaded = AccountCredentialStore.loadOrMigrateIdentities(appSupportDir: appSupportDir)
         guard !loaded.loadFailed, AccountCredentialStore.boundSecretsReadable(loaded.identities) else { return }
+        // Recovery can suspend before it starts the cache read. A later sync owns its scores.
+        recordsEpoch += 1
+        let recoveryEpoch = recordsEpoch
+        isRestoringCachedRecords = activeIdentityId != nil
         credentialStoreLoadFailed = false
         identities = loaded.identities
+        inheritPlanIfNeeded()
         let selectionEpoch = identitySelectionEpoch
         Task {
             await recoverArchives()
             prepareArchives(songs: cnSongsById)
-            guard selectionEpoch == identitySelectionEpoch, !credentialStoreLoadFailed else { return }
+            guard selectionEpoch == identitySelectionEpoch, recoveryEpoch == recordsEpoch,
+                  !credentialStoreLoadFailed else { return }
             if activeIdentityId == loaded.activeIdentityId { restoreCachedRecords() }
             else { activeIdentityId = loaded.activeIdentityId }
         }
@@ -1812,13 +2059,15 @@ final class DataStore {
         } catch { return false }
         credentialStoreLoadFailed = false
         identities = []
+        updateModules { $0.resetProfiles() }
+        sessionPractice = sessionPractice.filter { $0.key.hasPrefix("guest/") }
         suppressNextIdentityRestore = true
         activeIdentityId = nil
         suppressNextIdentityRestore = false
         lastSyncFailure = nil
         recordsEpoch += 1
         isRestoringCachedRecords = false
-        setRecordsSnapshot([], ownerIdentityId: nil)
+        setCachedRecords([], ownerIdentityId: nil)
         return true
     }
 
@@ -2156,7 +2405,7 @@ final class DataStore {
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
-                if makeActive && activeIdentityId != targetId {
+                if makeActive && canActivateAfterBinding(targetId) {
                     activeIdentityId = targetId
                 }
                 SyncDiagnostics.shared.record(operation: "bind", channel: "divingFish", message: "绑定水鱼账号（保留国服直连成绩）")
@@ -2209,7 +2458,7 @@ final class DataStore {
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
-                if makeActive && activeIdentityId != targetId {
+                if makeActive && canActivateAfterBinding(targetId) {
                     activeIdentityId = targetId
                 }
                 SyncDiagnostics.shared.record(operation: "bind", channel: "divingFish", message: "绑定水鱼导入密钥（保留国服直连成绩）")
@@ -2321,7 +2570,7 @@ final class DataStore {
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
-                if makeActive && activeIdentityId != targetId {
+                if makeActive && canActivateAfterBinding(targetId) {
                     activeIdentityId = targetId
                 }
                 SyncDiagnostics.shared.record(operation: "bind", channel: "lxns", message: "绑定落雪账号（保留国服直连成绩）")
@@ -2390,7 +2639,7 @@ final class DataStore {
             let makeActive = (activeIdentityId == nil) || (targetIdentityId == nil) || (activeIdentityId == targetId)
             let resolvedIdentity = identities.first { $0.id == targetId }
             if resolvedIdentity?.selfHosted != nil {
-                if makeActive && activeIdentityId != targetId {
+                if makeActive && canActivateAfterBinding(targetId) {
                     activeIdentityId = targetId
                 }
                 SyncDiagnostics.shared.record(operation: "bind", channel: "lxns", message: "绑定落雪个人密钥（保留国服直连成绩）")
@@ -3273,8 +3522,8 @@ final class DataStore {
         try await readArchive(id) { try $0.loadPlayerArchive($1) }
     }
 
-    func archiveReview(for id: String, seq: Int64, earlier: [Int64]) async throws -> ArchiveReview {
-        try await readArchive(id) { try $0.loadArchiveReview($1, seq: seq, earlier: earlier) }
+    func archiveReview(for id: String, seq: Int64) async throws -> ArchiveReview {
+        try await readArchive(id) { try $0.loadArchiveReview($1, seq: seq) }
     }
 
     func archivePlays(for id: String, through seq: Int64) async throws -> ArchivePlayTable? {
@@ -3323,8 +3572,16 @@ final class DataStore {
             try repository.save(fetched, for: player, ticket: current, mode: syncMode, time: syncedAt,
                                 observations: observations, songs: catalog, hasMemoryRecords: hasMemoryRecords)
         }.value
-        didUpdateArchive(lower)
-        if catalog.isEmpty && !cnSongsById.isEmpty { prepareArchives(songs: cnSongsById) }
+        var published = false
+        defer {
+            // A durable batch may outlive its ticket. Re-read it as cache, without a confirmation.
+            if !published && activeIdentityId == lower {
+                ratingSync.markUnpublished()
+                restoreCachedRecords()
+            }
+            didUpdateArchive(lower)
+            if published && catalog.isEmpty && !cnSongsById.isEmpty { prepareArchives(songs: cnSongsById) }
+        }
         try updateSyncedIdentity(lower) { identity in
             update(&identity)
             identity.lastSyncMode = syncMode
@@ -3335,7 +3592,7 @@ final class DataStore {
             }
         }
         _ = try ticket(for: lower)
-        if makeActive && activeIdentityId != lower {
+        if makeActive && canActivateAfterBinding(lower) {
             isRestoringCachedRecords = false
             suppressNextIdentityRestore = true
             activeIdentityId = lower
@@ -3343,8 +3600,10 @@ final class DataStore {
         if activeIdentityId == lower {
             recordsEpoch += 1
             isRestoringCachedRecords = false
+            ratingSync.commit(activeRatingRequest, owner: lower, region: serverRegion, mode: syncMode)
             setRecordsSnapshot(committed, ownerIdentityId: lower)
         }
+        published = true
     }
 
     private var unknownSongScope: CatalogSync.PendingSongs.Scope? {
@@ -3397,33 +3656,48 @@ final class DataStore {
                 }
                 return rec
             }
+            ratingSync.reproject()
             setRecordsSnapshot(reprojected, ownerIdentityId: scope.identityId)
         }
     }
 
-    private func restoreCachedRecords() {
+    @discardableResult
+    private func restoreCachedRecords() -> Task<Void, Never>? {
         let targetId = activeIdentityId
         recordsEpoch += 1
         let epoch = recordsEpoch
-        isRestoringCachedRecords = true
-        setRecordsSnapshot([], ownerIdentityId: nil)
-        guard let targetId else {
-            isRestoringCachedRecords = false
-            return
-        }
-        Task(priority: .userInitiated) { await restoreArchive(targetId, epoch: epoch) }
+        let keep = RatingSyncState.canKeepSnapshot(owner: recordsOwnerIdentityId, target: targetId,
+                                                   hasRecords: !records.isEmpty, failed: credentialStoreLoadFailed)
+        isRestoringCachedRecords = targetId != nil && !keep
+        if !keep { setCachedRecords([], ownerIdentityId: nil) }
+        guard let targetId else { return nil }
+        return Task(priority: .userInitiated) { await restoreArchive(targetId, epoch: epoch) }
     }
 
     private func restoreArchive(_ id: String, epoch: Int) async {
-        guard !credentialStoreLoadFailed else { isRestoringCachedRecords = false; return }
+        guard activeIdentityId == id, recordsEpoch == epoch else { return }
+        guard !credentialStoreLoadFailed, let player = identities.first(where: { $0.id == id }) else {
+            isRestoringCachedRecords = false
+            return
+        }
         let repository = recordRepository
-        guard let player = identities.first(where: { $0.id == id }) else { return }
-        let result = await Task.detached(priority: .userInitiated) { try repository.load(player) }.result
+        let result = await Task.detached(priority: .userInitiated) { try repository.loadSnapshot(player) }.result
         guard activeIdentityId == id, recordsEpoch == epoch else { return }
         isRestoringCachedRecords = false
+        guard !credentialStoreLoadFailed, let current = activeIdentity else { return }
+        guard current.archiveLinks == player.archiveLinks else {
+            await restoreCachedRecords()?.value
+            return
+        }
         switch result {
         case .success(let restored):
-            setRecordsSnapshot(restored, ownerIdentityId: id)
+            if restored.records.isEmpty, recordsOwnerIdentityId == id.lowercased(), !records.isEmpty {
+                lastSyncFailure = (id, RecordRepository.Failure.unreadable.localizedDescription)
+                return
+            }
+            let changed = recordsOwnerIdentityId != id.lowercased() || records != restored.records
+            ratingSync.restore(mode: restored.mode, recordsChanged: changed)
+            if changed { setRecordsSnapshot(restored.records, ownerIdentityId: id) }
         case .failure(let error):
             lastSyncFailure = (id, error.localizedDescription)
         }
@@ -3456,31 +3730,13 @@ final class DataStore {
     /// any exclusion and vice versa; `.none` removes it from both lists.
     func setRecommendPlanStatus(_ status: RecommendPlanStatus, songId: Int, difficultyIndex: Int) {
         let key = ScoreRecommender.chartPlanKey(songId: songId, difficultyIndex: difficultyIndex)
-        switch status {
-        case .pinned:
-            if recommendExcludedKeys.contains(key) { recommendExcludedKeys.remove(key) }
-            recommendPinnedKeys.insert(key)
-        case .excluded:
-            if recommendPinnedKeys.contains(key) { recommendPinnedKeys.remove(key) }
-            recommendExcludedKeys.insert(key)
-        case .none:
-            if recommendPinnedKeys.contains(key) { recommendPinnedKeys.remove(key) }
-            if recommendExcludedKeys.contains(key) { recommendExcludedKeys.remove(key) }
-        }
-    }
-
-    func toggleRecommendPinned(songId: Int, difficultyIndex: Int) {
-        let next: RecommendPlanStatus = recommendPlanStatus(songId: songId, difficultyIndex: difficultyIndex) == .pinned ? .none : .pinned
-        setRecommendPlanStatus(next, songId: songId, difficultyIndex: difficultyIndex)
-    }
-
-    func toggleRecommendExcluded(songId: Int, difficultyIndex: Int) {
-        let next: RecommendPlanStatus = recommendPlanStatus(songId: songId, difficultyIndex: difficultyIndex) == .excluded ? .none : .excluded
-        setRecommendPlanStatus(next, songId: songId, difficultyIndex: difficultyIndex)
+        guard ratingCanSetGoals, let id = activeIdentityId else { return }
+        updateModules { $0.updatePlan(id) { $0.set(status, key: key) } }
     }
 
     func clearRecommendExcluded() {
-        recommendExcludedKeys = []
+        guard ratingCanSetGoals, let id = activeIdentityId else { return }
+        updateModules { $0.updatePlan(id) { $0.excluded = [] } }
     }
 
     func addSearchHistory(_ term: String) {

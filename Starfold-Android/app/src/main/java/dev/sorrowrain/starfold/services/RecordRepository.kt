@@ -33,6 +33,7 @@ internal class RecordRepository private constructor(private val storage: Archive
     companion object {
         private val lock = Any()
         val json = Json { ignoreUnknownKeys = true }
+        private val modes = SyncMode.entries.associateBy { json.encodeToString(it).trim('"') }
 
         fun insertScore(record: ProberRecord, seq: Long, db: ArchiveDatabase) {
             db.run(ArchiveSQL.insertScore, record.id, seq, record.songId, record.levelIndex, record.type,
@@ -108,6 +109,23 @@ internal class RecordRepository private constructor(private val storage: Archive
         }.orEmpty()
     }
 
+    data class Snapshot(val records: List<ProberRecord>, val mode: SyncMode?)
+
+    /** Read the score batch under the same lock as its rows. Pending ratings count,
+     * but imported history summaries never owned the display scores. */
+    fun loadSnapshot(identity: PlayerIdentity): Snapshot = serialized {
+        storage.open(identity.id)?.use { db ->
+            validate(db, identity)
+            val records = readScores(db)
+            val row = db.rows(
+                "SELECT mode,record_count FROM batches WHERE catalog IS NOT 'legacy' ORDER BY seq DESC LIMIT 1"
+            ).firstOrNull() ?: return@use Snapshot(records, null)
+            val mode = modes[row[0]] ?: throw Failure.Unreadable()
+            if (row[1]?.toIntOrNull() != records.size) throw Failure.Unreadable()
+            Snapshot(records, mode)
+        } ?: Snapshot(emptyList(), null)
+    }
+
     fun loadHistory(identity: PlayerIdentity): List<SyncHistoryEntry> = serialized {
         storage.open(identity.id)?.use { db ->
             validate(db, identity)
@@ -127,9 +145,9 @@ internal class RecordRepository private constructor(private val storage: Archive
     fun loadPlayerArchive(identity: PlayerIdentity): PlayerArchiveSnapshot =
         readArchive(identity, PlayerArchiveSnapshot.empty) { PlayerArchiveReader.read(it, identity) }
 
-    fun loadArchiveReview(identity: PlayerIdentity, seq: Long, earlier: List<Long> = emptyList()): ArchiveReview =
-        readArchive(identity, ArchiveReview(seq, null, null, emptyList(), null)) {
-            PlayerArchiveReader.review(it, identity, seq, earlier)
+    fun loadArchiveReview(identity: PlayerIdentity, seq: Long): ArchiveReview =
+        readArchive(identity, ArchiveReview(seq, null, null, emptyList())) {
+            PlayerArchiveReader.review(it, identity, seq)
         }
 
     fun loadArchivePlays(identity: PlayerIdentity, seq: Long? = null): ArchivePlayTable? =

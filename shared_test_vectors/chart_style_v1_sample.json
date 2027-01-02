@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "terms": {
+    "star": "星星", "key": "键盘", "base": "底力", "stamina": "体力", "burst": "爆发",
+    "trill": "交互", "axis": "轴交互", "long": "长交互", "move": "大位移", "jack": "纵连",
+    "round": "转圈", "cs": "双押接扫", "trace": "一笔画", "off": "错位", "tp": "触屏散点",
+    "candidate": "双押接三角", "uncertain": "疑似错位"
+  },
+  "charts": [
+    { "id": 1, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,30], "tags": ["axis","jack"], "style": "keyboard", "configurations": ["轴交互","纵连"] },
+    { "id": 2, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,30], "tags": ["key","long","move"], "style": "stamina", "configurations": ["长交互","大位移"] },
+    { "id": 3, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,30], "tags": ["trill","burst"], "style": "stamina", "configurations": ["交互","爆发"] },
+    { "id": 4, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [699,80,40,30], "tags": ["trill","burst"], "style": "keyboard", "configurations": ["交互","爆发"] },
+    { "id": 5, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,30], "tags": ["stamina","candidate","uncertain"], "style": null, "configurations": [] },
+    { "id": 6, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,30], "tags": ["star","key"], "style": null, "configurations": [] },
+    { "id": 7, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,200,20], "tags": ["round","cs"], "style": null, "configurations": ["转圈","双押接扫"] },
+    { "id": 8, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,200,20], "tags": ["trace"], "style": "stars", "configurations": ["一笔画"] },
+    { "id": 9, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,200,20], "tags": ["off","jack"], "style": "mixed", "configurations": ["错位","纵连"] },
+    { "id": 10, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,200,20], "tags": ["key","jack"], "style": null, "configurations": ["纵连"] },
+    { "id": 11, "type": "DX", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,40,150,30], "tags": ["tp","axis"], "style": "mixed", "configurations": ["触屏散点","轴交互"] },
+    { "id": 12, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [600,80,40,30], "tags": ["base","axis"], "style": "stamina", "configurations": ["轴交互"] },
+    { "id": 13, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,0,30], "tags": ["star"], "style": null, "configurations": [] },
+    { "id": 14, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [700,80,-1,30], "tags": ["key"], "invalid": true, "style": null, "configurations": [] },
+    { "id": 15, "type": "SD", "title": "Fixture", "index": 3, "level": "13+", "notes": [0,0,0,0], "tags": ["key"], "invalid": true, "style": null, "configurations": [] }
+  ]
+}

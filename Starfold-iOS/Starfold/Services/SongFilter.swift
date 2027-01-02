@@ -15,9 +15,20 @@ enum SongFilter {
     struct Snapshot {
         let query: Query
         let songs: [SongData]
+        private let chartFilter: ChartFilter
+
+        init(query: Query, songs: [SongData]) {
+            self.query = query
+            self.songs = songs
+            chartFilter = ChartFilter(query.criteria)
+        }
 
         func currentCount(for current: Query?) -> Int? {
             query == current ? songs.count : nil
+        }
+
+        func preferredChartIndex(for song: SongData) -> Int? {
+            chartFilter.preferredIndex(for: song)
         }
     }
 
@@ -103,6 +114,46 @@ enum SongFilter {
         matches(criteria, in: songs, favoriteIds: favoriteIds, region: region).count
     }
 
+    private struct ChartFilter {
+        let targetDS: Double?
+        let level: String?
+        let levelIndex: Int?
+        let changeIndices: Set<Int>
+
+        init(_ criteria: SongFilterCriteria) {
+            targetDS = criteria.useExactDS ? (criteria.exactDS * 10).rounded() / 10 : nil
+            level = criteria.useExactDS || criteria.selectedLevel == "ALL" ? nil : criteria.selectedLevel
+            levelIndex = criteria.sortOption.filterDifficulty?.rawValue
+            changeIndices = criteria.constantChangeFilters.reduce(into: Set<Int>()) {
+                $0.formUnion($1.difficultyIndices)
+            }
+        }
+
+        private func matchesLevel(_ song: SongData, at index: Int) -> Bool {
+            if let targetDS {
+                guard let ds = song.ds[safe: index] else { return false }
+                return abs(ds - targetDS) < 0.001
+            }
+            guard let level else { return true }
+            return (levelIndex == nil || levelIndex == index) && song.level[safe: index] == level
+        }
+
+        func matchesLevel(_ song: SongData) -> Bool {
+            guard targetDS != nil || level != nil else { return true }
+            let indices = targetDS == nil ? song.level.indices : song.ds.indices
+            return indices.contains { matchesLevel(song, at: $0) }
+        }
+
+        // Level and constant changes may match different charts on a song.
+        // Only navigate to a specific difficulty if it matches both.
+        func preferredIndex(for song: SongData) -> Int? {
+            song.charts.indices.last { index in
+                guard matchesLevel(song, at: index) else { return false }
+                return changeIndices.isEmpty || (changeIndices.contains(index) && song.hasConstantChange(in: [index]))
+            }
+        }
+    }
+
     private static func matches(
         _ criteria: SongFilterCriteria,
         in songs: [SongData],
@@ -116,13 +167,7 @@ enum SongFilter {
             Array(criteria.selectedVersions),
             region: region
         )
-        let targetDS = criteria.useExactDS ? (criteria.exactDS * 10).rounded() / 10 : nil
-        let levelFilter = criteria.useExactDS ? nil : criteria.selectedLevel
-        let seqDiff = criteria.sortOption.filterDifficulty
-
-        let constantChangeIndices = criteria.constantChangeFilters.reduce(into: Set<Int>()) {
-            $0.formUnion($1.difficultyIndices)
-        }
+        let chartFilter = ChartFilter(criteria)
 
         return songs.compactMap { song in
             if song.isDisabled == true {
@@ -145,12 +190,8 @@ enum SongFilter {
             if criteria.onlyFavorites && !favoriteIds.contains(song.id) {
                 return nil
             }
-            if !criteria.constantChangeFilters.isEmpty {
-                // OR semantics: a song matches when any selected difficulty
-                // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
-                if !song.hasConstantChange(in: constantChangeIndices) {
-                    return nil
-                }
+            if !chartFilter.changeIndices.isEmpty && !song.hasConstantChange(in: chartFilter.changeIndices) {
+                return nil
             }
 
             // 4. Keyword (title, alias, artist/charter, or exact ID / numericId)
@@ -166,20 +207,7 @@ enum SongFilter {
             }
 
             // 5. Level or DS
-            if let targetDS {
-                if !song.ds.contains(where: { abs($0 - targetDS) < 0.001 }) {
-                    return nil
-                }
-            } else if let levelFilter, levelFilter != "ALL" {
-                if let seqDiff {
-                    let idx = seqDiff.rawValue
-                    guard song.level.indices.contains(idx), song.level[idx] == levelFilter else {
-                        return nil
-                    }
-                } else if !song.level.contains(levelFilter) {
-                    return nil
-                }
-            }
+            guard chartFilter.matchesLevel(song) else { return nil }
 
             return (song, rank)
         }

@@ -49,6 +49,7 @@ import dev.sorrowrain.starfold.components.CapsuleStyle
 import dev.sorrowrain.starfold.components.RatingTierTable
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.RatingCalculator
+import dev.sorrowrain.starfold.models.RatingShortcut
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.theme.AppDenseFontScale
 import dev.sorrowrain.starfold.theme.AppPageBackground
@@ -116,7 +117,7 @@ fun RatingCalculatorScreen(
         Scaffold(
             topBar = {
                 AppTopBar(
-                    title = "Rating 计算器",
+                    title = RatingShortcut.CALCULATOR.title,
                     onBack = onBack
                 )
             },

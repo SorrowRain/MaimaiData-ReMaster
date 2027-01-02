@@ -11,9 +11,21 @@ struct ArchiveBatch: Sendable, Equatable {
 }
 
 struct ArchiveComparison: Sendable, Equatable {
-    let previousSeq: Int64
     let previousAtMs: Int64
     let changes: [ArchiveChange]
+    let defaultChanges: [ArchiveChange]
+    var hasDXChanges: Bool { defaultChanges.count != changes.count }
+
+    func visibleChanges(includeDX: Bool) -> [ArchiveChange] {
+        includeDX ? changes : defaultChanges
+    }
+
+    init(previousAtMs: Int64, changes: [ArchiveChange]) {
+        self.previousAtMs = previousAtMs
+        self.changes = changes
+        // Keep raw classifications and ordering intact for both display preferences.
+        defaultChanges = changes.contains { $0.kind == .dx } ? changes.filter { $0.kind != .dx } : changes
+    }
 }
 
 struct ArchiveChange: Sendable, Equatable {
@@ -84,7 +96,7 @@ enum ArchiveTimelineReader {
             WHERE seq<=? AND catalog IS NOT 'legacy' ORDER BY seq DESC LIMIT 2
             """, [seq])
         guard pair.count == 2, pair[0][0] == String(seq) else { return nil }
-        guard let previous = pair[1][0].flatMap(Int64.init), let time = pair[1][1].flatMap(Int64.init)
+        guard let time = pair[1][1].flatMap(Int64.init)
         else { throw Failure.unreadable }
 
         // Only charts with a version boundary at this save can have changed. Include
@@ -104,8 +116,11 @@ enum ArchiveTimelineReader {
             """, arguments: [seq, seq, seq]) { point, change in
             if point.seq == seq { changes.append(change) }
         }
-        changes.sort { order($0) < order($1) }
-        return ArchiveComparison(previousSeq: previous, previousAtMs: time, changes: changes)
+        changes.sort {
+            let lhs = order($0), rhs = order($1)
+            return lhs == rhs ? $0.type < $1.type : lhs < rhs
+        }
+        return ArchiveComparison(previousAtMs: time, changes: changes)
     }
 
     static func history(_ db: ArchiveDatabase, songId: Int, levelIndex: Int,
@@ -247,7 +262,8 @@ enum ArchiveTimelineReader {
             ScoreSyncEngine.fcRank(after.fc) < ScoreSyncEngine.fcRank(before.fc) ||
             ScoreSyncEngine.fsRank(after.fs) < ScoreSyncEngine.fsRank(before.fs) { return .correction }
         if after.achievements > before.achievements { return .achievement }
-        if after.dxScore > before.dxScore { return .dx }
+        // Only a score-only DX gain can be hidden by the default filter.
+        if after.dxScore > before.dxScore, after.fc == before.fc, after.fs == before.fs { return .dx }
         return .badge
     }
 

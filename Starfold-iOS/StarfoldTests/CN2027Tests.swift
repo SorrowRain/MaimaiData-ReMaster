@@ -361,10 +361,10 @@ final class CN2027Tests: XCTestCase {
         XCTAssertEqual(Best50Renderer.b50LogoSpriteName(for: .intl), "b50_logo")
         XCTAssertEqual(Best50Renderer.b50LogoSpriteName(for: .jp), "b50_logo")
 
-        let cnLogo = try XCTUnwrap(Best50Renderer.loadB50Sprite(named: "b50_logo_cn"))
+        let cnLogo = try XCTUnwrap(B50Assets.loadB50Sprite(named: "b50_logo_cn"))
         XCTAssertEqual(cnLogo.size.width, 520, accuracy: 0.5)
         XCTAssertEqual(cnLogo.size.height, 390, accuracy: 0.5)
-        let overseasLogo = try XCTUnwrap(Best50Renderer.loadB50Sprite(named: "b50_logo"))
+        let overseasLogo = try XCTUnwrap(B50Assets.loadB50Sprite(named: "b50_logo"))
         XCTAssertEqual(overseasLogo.size.width, 332, accuracy: 0.5)
         XCTAssertEqual(overseasLogo.size.height, 160, accuracy: 0.5)
 

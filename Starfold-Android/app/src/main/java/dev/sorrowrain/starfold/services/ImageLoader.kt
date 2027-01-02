@@ -2,6 +2,7 @@ package dev.sorrowrain.starfold.services
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -49,15 +50,80 @@ import okio.Path.Companion.toOkioPath
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+
+/** Original bundled assets shared by in-app rows and the image exporter. */
+internal object B50Assets {
+    /**
+     * Loads a `b50_*` sprite from `assets/b50/<name>.webp`; non-CiRCLE names
+     * (retained drawable digits/placeholders) return `null` here and are
+     * served by the drawable lookup at the call site.
+     */
+    fun loadB50Sprite(context: Context, spriteName: String): Bitmap? {
+        if (!spriteName.startsWith("b50_")) return null
+        return try {
+            context.applicationContext.assets.open("b50/$spriteName.webp").use { input ->
+                val opts = BitmapFactory.Options().apply { inScaled = false }
+                BitmapFactory.decodeStream(input, null, opts)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun dxStarSprite(stars: Int): String = "b50_ui_gam_gauge_dxscoreicon_0$stars"
+}
 
 internal data class CatalogImageRequest<T>(val identity: T, val revision: Long)
 
 internal data class CoverDisplayIdentity(
     val artwork: OriginalCoverRequest?, val region: MaimaiConstants.ServerRegion, val original: Boolean
 )
+
+/** What a visible cover asks for: the artwork it may come from, under one cover revision. */
+internal data class VerifiedCoverKey(
+    val revision: Long, val region: MaimaiConstants.ServerRegion, val sources: List<CatalogImageSource>,
+    val original: Boolean
+)
+
+/** [sources] are the ones chosen after the regional artwork preference. */
+internal class VerifiedCover<T : Any>(val image: T, val sources: List<CatalogImageSource>)
+
+/**
+ * Remembers which decoded image already passed catalog verification for a request, so a remounted
+ * cover can draw on its first frame. References are weak; Coil's memory cache still owns eviction.
+ * A newer cover revision drops every older entry.
+ */
+internal class VerifiedCoverIndex<T : Any> {
+    private class Entry<T : Any>(val image: WeakReference<T>, val sources: List<CatalogImageSource>)
+
+    private var revision = 0L
+    private val entries = HashMap<VerifiedCoverKey, Entry<T>>()
+
+    @Synchronized
+    fun record(key: VerifiedCoverKey, image: T, sources: List<CatalogImageSource>) {
+        if (key.revision < revision) return
+        if (key.revision > revision) {
+            revision = key.revision
+            entries.clear()
+        }
+        entries[key] = Entry(WeakReference(image), sources)
+    }
+
+    @Synchronized
+    fun find(key: VerifiedCoverKey): VerifiedCover<T>? {
+        val entry = entries[key] ?: return null
+        val image = entry.image.get()
+        if (image == null) entries.remove(key)
+        return image?.let { VerifiedCover(it, entry.sources) }
+    }
+
+    @Synchronized
+    fun clear() = entries.clear()
+}
 
 /** Revisions trigger a fetch, but only a change of artwork can clear a visible cover. */
 internal class CoverDisplayState<T : Any> {
@@ -77,6 +143,12 @@ internal class CoverDisplayState<T : Any> {
         }
         if (!identity.original) return CatalogImageSource.Quality.THUMBNAIL
         return if (showingOriginal) CatalogImageSource.Quality.REFRESH_ORIGINAL else CatalogImageSource.Quality.PREFER_ORIGINAL
+    }
+
+    /** Adopt an already verified image before the first frame. The effect reports it to the background. */
+    fun seed(identity: CoverDisplayIdentity, sources: List<CatalogImageSource>, value: T) {
+        select(identity, sources) {}
+        show(value, identity.original) {}
     }
 
     fun show(value: T?, original: Boolean, updateBackground: (T) -> Unit) {
@@ -111,6 +183,8 @@ internal data class OriginalCoverRequest(
     val songId: String, private val sources: List<CatalogImageSource>
 ) {
     constructor(song: SongData) : this(song.id, CatalogImageSource.covers(song))
+
+    val coverSources: List<CatalogImageSource> get() = sources
 
     suspend fun read(
         userInitiated: Boolean,
@@ -273,6 +347,10 @@ object CoverImageManager {
     private const val DEADLINE_HEADER = "X-Internal-Image-Deadline"
 
     private val loaders = LegacyImageLoaders<ImageLoader>()
+    private val verified = VerifiedCoverIndex<Bitmap>()
+
+    /** A cover this request already verified and still holds in memory. No disk read and no hashing. */
+    internal fun verifiedCover(key: VerifiedCoverKey): VerifiedCover<Bitmap>? = verified.find(key)
 
     private val coverHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -336,6 +414,7 @@ object CoverImageManager {
     fun clearCache(context: Context) {
         val appContext = context.applicationContext
         loaders.clear { old ->
+            verified.clear()
             // Close the disk cache explicitly. A call already consuming a response body
             // must not acquire an editor after the cache directory has been deleted.
             old?.diskCache?.shutdown()
@@ -449,6 +528,7 @@ object CoverImageManager {
         retry: CatalogAssetRetry? = null,
         cdnBudget: CatalogImageBudget? = null,
         allowLegacyNetwork: Boolean = true,
+        memo: VerifiedCoverKey? = null,
         selectQuality: ((List<CatalogImageSource>) -> CatalogImageSource.Quality)? = null,
         preview: (suspend (Bitmap) -> Unit)? = null
     ): Bitmap? {
@@ -465,7 +545,7 @@ object CoverImageManager {
             else CatalogImageSource.Quality.PREFER_ORIGINAL
         return loadImage(
             context, sources, targetPx, deadlineNanos, quality = quality, retry = retry, cdnBudget = cdnBudget,
-            allowLegacyNetwork = allowLegacyNetwork, preview = preview
+            allowLegacyNetwork = allowLegacyNetwork, preview = preview, memo = memo
         ) { selected.coverCandidateUrls }
     }
 
@@ -479,6 +559,7 @@ object CoverImageManager {
         cdnBudget: CatalogImageBudget? = null,
         allowLegacyNetwork: Boolean = true,
         preview: (suspend (Bitmap) -> Unit)? = null,
+        memo: VerifiedCoverKey? = null,
         legacyUrls: () -> List<String>
     ): Bitmap? {
         if (sources.isEmpty()) return null
@@ -490,7 +571,12 @@ object CoverImageManager {
             val mappedFrom = if (source.kind == "jacket") sources.firstOrNull { it.kind == "overseas" }?.id else null
             val bytes = CatalogAssets.image(source.kind, source.id, full, mappedFrom, retry = retry, localOnly = localOnly)
                 ?: return@withContext null
-            loader.decodeCatalogImage(appContext, source, bytes, full, revision)
+            loader.decodeCatalogImage(appContext, source, bytes, full, revision)?.also { image ->
+                // Only the preferred source at the requested quality may answer later mounts without a load.
+                if (memo != null && memo.original == full && source == sources.first()) synchronized(loaders) {
+                    if (loader === loaders.current) verified.record(memo, image, sources)
+                }
+            }
         }
         suspend fun fallback() = withContext(Dispatchers.IO) {
             val plan = LegacyImagePlan(sources.first(), legacyUrls())
@@ -606,19 +692,31 @@ fun CoverImageView(
     val ambient by rememberUpdatedState(onAmbientCover)
     val identity = CoverDisplayIdentity(song?.let(::OriginalCoverRequest), LocalCatalogRegion.current, upgradeToOriginal)
     val request = CatalogImageRequest(identity, revision)
-    val display = remember(context, identity) { CoverDisplayState<Bitmap>() }
+    val memo = identity.artwork?.let { VerifiedCoverKey(revision, identity.region, it.coverSources, identity.original) }
+    val display = remember(context, identity) {
+        CoverDisplayState<Bitmap>().also { state ->
+            // A verified cover still in memory draws on the first frame, before the effect runs.
+            memo?.let(CoverImageManager::verifiedCover)?.let { state.seed(identity, it.sources, it.image) }
+        }
+    }
     LaunchedEffect(context, request) {
         if (song == null) return@LaunchedEffect
         val select: (List<CatalogImageSource>) -> CatalogImageSource.Quality = { sources ->
             display.select(identity, sources) { ambient?.invoke(null) }
         }
         val updateBackground: (Bitmap) -> Unit = { ambient?.invoke(CoverImageManager.ambientCover(it)) }
+        val hit = memo?.let(CoverImageManager::verifiedCover)
+        if (hit != null) {
+            select(hit.sources)
+            display.show(hit.image, upgradeToOriginal, updateBackground)
+            return@LaunchedEffect
+        }
         val fetched = if (upgradeToOriginal) {
-            CoverImageManager.loadCoverBitmap(context, song, targetPx = 0, selectQuality = select) { preview ->
+            CoverImageManager.loadCoverBitmap(context, song, targetPx = 0, memo = memo, selectQuality = select) { preview ->
                 display.show(preview, false, updateBackground)
             }
         } else {
-            CoverImageManager.loadCoverBitmap(context, song, selectQuality = select)
+            CoverImageManager.loadCoverBitmap(context, song, memo = memo, selectQuality = select)
         }
         currentCoroutineContext().ensureActive()
         if (fetched !== display.image) display.show(fetched, upgradeToOriginal, updateBackground)

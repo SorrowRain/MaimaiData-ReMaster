@@ -433,3 +433,22 @@ struct CatalogSync: Sendable {
         return (songs, ids, expectsPair || ids == nil || FileManager.default.fileExists(atPath: pair.path))
     }
 }
+
+extension CatalogSetupPhase {
+    var launchTitle: String? {
+        switch self {
+        case .preparing: "正在读取本地曲库"
+        case .prompt: "下载曲库和曲绘？"
+        case .downloading: "正在下载曲库和曲绘"
+        case .ready: nil
+        }
+    }
+
+    var launchDetail: String? {
+        switch self {
+        case .prompt: "约 35 MB，下载后会自动更新。\n暂不下载也能使用内置曲库。"
+        case .downloading: "可以先用本地曲库。\n下载中断后可在曲库页重试。"
+        case .preparing, .ready: nil
+        }
+    }
+}

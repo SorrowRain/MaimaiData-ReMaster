@@ -46,6 +46,34 @@ enum SyncPlan: Equatable {
     case cnDirectQuick
     case singleProber(SyncChannelKind)
     case mergedProbers
+
+    var actionTitle: String? {
+        switch self {
+        case .none: nil
+        case .cnDirectQuick: "快速同步"
+        case .singleProber, .mergedProbers: "同步成绩"
+        }
+    }
+}
+
+/// Shared pull phases, independent of finger speed and layout scale.
+enum SyncPullPhase: Equatable {
+    case idle, pulling, armed, refreshing
+
+    static func resolve(fraction: Double, enabled: Bool, refreshing: Bool) -> Self {
+        if refreshing { return .refreshing }
+        guard enabled, fraction.isFinite, fraction > 0 else { return .idle }
+        return fraction >= 1 ? .armed : .pulling
+    }
+
+    func message(action: String) -> String {
+        switch self {
+        case .idle: ""
+        case .pulling: "继续下拉" + action
+        case .armed: "松开" + action
+        case .refreshing: "正在" + action
+        }
+    }
 }
 
 struct SyncOutcome: Equatable {
@@ -73,14 +101,6 @@ enum SyncMode: String, Codable, CaseIterable, Hashable {
         case .full: return "完整同步"
         case .lxns, .divingFish: return "同步成绩"
         }
-    }
-
-    var isSelfHosted: Bool {
-        self == .quick || self == .full
-    }
-
-    var isAuthoritativeBadge: Bool {
-        self == .full || self == .lxns || self == .divingFish
     }
 }
 
@@ -528,13 +548,6 @@ struct PlayerIdentity: Codable, Identifiable, Equatable, Hashable {
         if lxns != nil { count += 1 }
         if divingFish != nil { count += 1 }
         return count
-    }
-
-    var defaultSyncMode: SyncMode? {
-        if selfHosted != nil { return .quick }
-        if lxns != nil { return .lxns }
-        if divingFish != nil { return .divingFish }
-        return nil
     }
 
     var primaryDisplayName: String {

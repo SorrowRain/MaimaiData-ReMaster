@@ -37,6 +37,192 @@ final class SyncSafetyTests: XCTestCase {
         try ArchiveDatabase(directory.appendingPathComponent("ScoreArchives/\(id).sqlite"), create: false)
     }
 
+    func testPullSyncRearmsOnlyAtThresholdAndRespectsTheActualChannel() {
+        XCTAssertNil(SyncPlan.none.actionTitle)
+        XCTAssertEqual(SyncPlan.cnDirectQuick.actionTitle, "快速同步")
+        XCTAssertEqual(SyncPlan.singleProber(.lxns).actionTitle, "同步成绩")
+        XCTAssertEqual(SyncPlan.mergedProbers.actionTitle, "同步成绩")
+        let path: [Double] = [0, 0.5, 1, 1.2, 0.8, 0, .nan]
+        XCTAssertEqual(path.map { SyncPullPhase.resolve(fraction: $0, enabled: true, refreshing: false) },
+                       [.idle, .pulling, .armed, .armed, .pulling, .idle, .idle])
+        XCTAssertEqual(SyncPullPhase.resolve(fraction: 2, enabled: false, refreshing: false), .idle)
+        XCTAssertEqual(SyncPullPhase.resolve(fraction: 2, enabled: false, refreshing: true), .refreshing)
+        XCTAssertEqual(SyncPullPhase.pulling.message(action: "快速同步"), "继续下拉快速同步")
+        XCTAssertEqual(SyncPullPhase.armed.message(action: "快速同步"), "松开快速同步")
+        XCTAssertEqual(SyncPullPhase.refreshing.message(action: "快速同步"), "正在快速同步")
+    }
+
+    func testReloadPreservesOnlyReadableScoresForTheSameProfile() {
+        XCTAssertTrue(RatingSyncState.canKeepSnapshot(owner: "a", target: "A", hasRecords: true, failed: false))
+        for target: String? in [nil, "b", ""] {
+            XCTAssertFalse(RatingSyncState.canKeepSnapshot(owner: "a", target: target, hasRecords: true, failed: false))
+        }
+        XCTAssertFalse(RatingSyncState.canKeepSnapshot(owner: nil, target: nil, hasRecords: true, failed: false))
+        XCTAssertFalse(RatingSyncState.canKeepSnapshot(owner: "a", target: "a", hasRecords: false, failed: false))
+        XCTAssertFalse(RatingSyncState.canKeepSnapshot(owner: "a", target: "a", hasRecords: true, failed: true))
+    }
+
+    func testGoalCelebratesOnlyWhenNewSyncFinishesIt() {
+        typealias Completion = RatingCheckTile.Completion
+        let previous = Completion(complete: false, comparison: 4, hasNewResults: true)
+        let finished = Completion(complete: true, comparison: 5, hasNewResults: true)
+        XCTAssertTrue(finished.justCompleted(after: previous))
+        XCTAssertFalse(finished.justCompleted(after: finished))
+        XCTAssertFalse(Completion(complete: true, comparison: 4, hasNewResults: true).justCompleted(after: previous))
+        XCTAssertFalse(Completion(complete: true, comparison: nil, hasNewResults: true).justCompleted(after: previous))
+        XCTAssertFalse(Completion(complete: true, comparison: 5, hasNewResults: false).justCompleted(after: previous))
+    }
+
+    func testRatingSyncKeepsPreSyncScoresAndQuickModeAcrossCatalogProjections() {
+        let song = SongData(
+            basicInfo: .init(artist: "", bpm: 120, from: "A", genre: "Test", isNew: false, title: "Track", version: ""),
+            charts: Array(repeating: .init(charter: "", notes: [70, 10, 10, 10]), count: 4),
+            ds: [5, 8, 10, 12], oldDs: nil, id: "1", level: ["5", "8", "10", "12"], title: "Track", type: "SD"
+        )
+        let scope = PlateCheckScope(id: "A", title: "A", versionAsset: "A", rule: .explicitIds(basicToMaster: [1], remaster: []))
+        let prior = ProberRecord(achievements: 99, ds: 0, levelIndex: 3, songId: 1, title: "", type: "SD", dxScore: 284)
+        let incoming = ProberRecord(achievements: 100, ds: 0, fc: "app", fs: "fsdp", levelIndex: 3,
+                                    songId: 1, title: "", type: "SD", dxScore: 285)
+        let current = ["1_3": incoming.projected(onto: song, region: .cn)]
+        var state = RatingSyncState()
+        let request = state.request(selectionEpoch: 1, owner: id, region: .cn, records: ["1_3": prior])
+        state.reproject() // Catalog work can finish while the sync is in flight.
+        XCTAssertNil(state.previousRatingRecords)
+        state.commit(request, owner: id, region: .cn, mode: .quick)
+        let committed = state.revision
+        let comparison = state.comparisonRevision
+        XCTAssertNotNil(comparison)
+        // Catalog replacement, plate rules and post-download record projection.
+        for _ in 0..<3 { state.reproject() }
+        XCTAssertGreaterThan(state.revision, committed)
+        XCTAssertEqual(state.comparisonRevision, comparison)
+        XCTAssertEqual(state.previousRatingRecords, ["1_3": prior])
+        XCTAssertEqual(state.mode, .quick)
+
+        func input() -> RatingInput {
+            RatingInput(songs: [song], recordsByKey: current, previousRecords: state.previousRatingRecords,
+                        scopes: [scope], hasScores: true, isQuickSync: state.mode == .quick)
+        }
+        let sss = ChecklistGoal(isPlate: true, key: "A", mode: .sss)
+        XCTAssertEqual(ChecklistProgress.project(goal: sss, input: input()).newlyCompleted, 1)
+        for mode in [CheckDisplayMode.fc, .ap, .fsd] {
+            let progress = ChecklistProgress.project(goal: .init(isPlate: true, key: "A", mode: mode), input: input())
+            XCTAssertEqual(progress.completed, 1)
+            XCTAssertEqual(progress.newlyCompleted, 0)
+            XCTAssertTrue(progress.needsBadgeSync)
+        }
+
+        // The next import changes only title and chart metadata, without a score gain.
+        let unchanged = ["1_3": incoming]
+        XCTAssertNotEqual(unchanged, current)
+        let next = state.request(selectionEpoch: 1, owner: id, region: .cn, records: unchanged)
+        XCTAssertEqual(state.previousRatingRecords, ["1_3": prior])
+        state.commit(next, owner: id, region: .cn, mode: .full)
+        state.reproject()
+        XCTAssertNotEqual(state.comparisonRevision, comparison)
+        XCTAssertEqual(state.previousRatingRecords, unchanged)
+        XCTAssertEqual(ChecklistProgress.project(goal: sss, input: input()).newlyCompleted, 0)
+    }
+
+    func testRatingSyncRejectsMissingForeignAndRevokedSnapshots() {
+        var state = RatingSyncState()
+        let scores = ["1_3": score()]
+        let missing: [[String: ProberRecord]?] = [nil, [:]]
+        for records in missing {
+            let request = state.request(selectionEpoch: 0, owner: id, region: .cn, records: records)
+            state.commit(request, owner: id, region: .cn, mode: .full)
+            XCTAssertNil(state.previousRatingRecords)
+            XCTAssertNil(state.comparisonRevision)
+        }
+        let valid = state.request(selectionEpoch: 0, owner: id, region: .cn, records: scores)
+        state.commit(valid, owner: id, region: .cn, mode: .full)
+        XCTAssertEqual(state.previousRatingRecords, scores)
+        let pending = state.request(selectionEpoch: 0, owner: id, region: .cn, records: scores)
+        state.reset() // An unbind, credential rollback, cache restore or round trip through another scope.
+        XCTAssertNil(state.previousRatingRecords)
+        XCTAssertNil(state.comparisonRevision)
+        XCTAssertNil(state.mode)
+        state.commit(pending, owner: id, region: .cn, mode: .full)
+        XCTAssertNil(state.previousRatingRecords)
+        let other = state.request(selectionEpoch: 1, owner: "other", region: .cn, records: scores)
+        state.commit(other, owner: id, region: .cn, mode: .full)
+        XCTAssertNil(state.previousRatingRecords)
+        let moved = state.request(selectionEpoch: 1, owner: id, region: .jp, records: scores)
+        state.commit(moved, owner: id, region: .cn, mode: .full)
+        XCTAssertNil(state.previousRatingRecords)
+    }
+
+    func testUnpublishedBatchRestoresModeEvenWhenScoresMatch() throws {
+        try withDirectory { directory in
+            let store = RecordRepository(directoryURL: directory)
+            let player = PlayerIdentity(id: id)
+            var state = RatingSyncState()
+            let scores = ["1_3": score()]
+            try save(store, [score()], full: true)
+            let request = state.request(selectionEpoch: 1, owner: id, region: .cn, records: scores)
+            state.commit(request, owner: id, region: .cn, mode: .full)
+            let comparison = try XCTUnwrap(state.comparisonRevision)
+            let first = try store.loadSnapshot(player)
+            state.restore(mode: first.mode, recordsChanged: first.records != [score()])
+            XCTAssertEqual(state.comparisonRevision, comparison)
+
+            // Same timestamp, no rating yet, same rows. The newest batch is quick.
+            try save(store, [score()])
+            state.markUnpublished()
+            XCTAssertNil(state.previousRatingRecords)
+            XCTAssertNil(state.comparisonRevision)
+            let quick = try store.loadSnapshot(player)
+            XCTAssertEqual(quick.records, first.records)
+            state.restore(mode: quick.mode, recordsChanged: quick.records != first.records)
+            XCTAssertEqual(state.mode, .quick)
+            XCTAssertNil(state.comparisonRevision)
+            state.invalidateComparison() // Region changes do not change the saved mode.
+            XCTAssertEqual(state.mode, .quick)
+
+            let next = state.request(selectionEpoch: 1, owner: id, region: .cn, records: scores)
+            state.commit(next, owner: id, region: .cn, mode: .quick)
+            XCTAssertEqual(state.previousRatingRecords, scores)
+            try save(store, [score(2)], full: true)
+            state.markUnpublished()
+            let changed = try store.loadSnapshot(player)
+            XCTAssertEqual(changed.records, [score(2)])
+            state.restore(mode: changed.mode, recordsChanged: changed.records != quick.records)
+            XCTAssertEqual(state.mode, .full)
+            XCTAssertNil(state.previousRatingRecords)
+            XCTAssertNil(state.comparisonRevision)
+        }
+    }
+
+    func testSnapshotRejectsMismatchedLatestBatchInsteadOfUsingOlderMode() throws {
+        try withDirectory { directory in
+            let store = RecordRepository(directoryURL: directory)
+            try save(store, [score()], full: true)
+            try save(store, [score()])
+            try database(directory).run("UPDATE batches SET record_count=2 WHERE seq=(SELECT MAX(seq) FROM batches)")
+            XCTAssertThrowsError(try store.loadSnapshot(PlayerIdentity(id: id))) {
+                XCTAssertEqual($0 as? RecordRepository.Failure, .unreadable)
+            }
+        }
+    }
+
+    func testRetryCannotCompareAgainstUnpublishedOrSupersededScores() {
+        var state = RatingSyncState()
+        let scores = ["1_3": score()]
+        let old = state.request(selectionEpoch: 1, owner: id, region: .cn, records: scores)
+        state.markUnpublished()
+        state.invalidateComparison()
+        // A failed read leaves the older visible rows ineligible for the next request.
+        let retry = state.request(selectionEpoch: 1, owner: id, region: .cn, records: scores)
+        var failed = state
+        failed.commit(retry, owner: id, region: .cn, mode: .quick)
+        XCTAssertNil(failed.comparisonRevision)
+        state.restore(mode: .quick, recordsChanged: false)
+        state.commit(old, owner: id, region: .cn, mode: .full)
+        XCTAssertNil(state.comparisonRevision)
+        state.reset()
+        XCTAssertNil(state.mode)
+    }
+
     func testLegacyHistoryKeepsEqualTimesAndBaselineBeyondRecentWindow() throws {
         try withDirectory { directory in
             let store = RecordRepository(directoryURL: directory)
@@ -56,6 +242,7 @@ final class SyncSafetyTests: XCTestCase {
             }
             try legacy.write(to: file)
             XCTAssertEqual(try store.loadHistory(for: PlayerIdentity(id: id)).map(\.cnRating), Array(38...137))
+            XCTAssertNil(try store.loadSnapshot(PlayerIdentity(id: id)).mode)
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
             try save(store, [score()], full: true)
             let db = try database(directory)
@@ -457,6 +644,9 @@ final class SyncSafetyTests: XCTestCase {
             try store.save([projected], for: owner, ticket: SyncGenerations().capture(id), mode: .quick,
                            time: 11, observations: [quick, failed], songs: [:])
             XCTAssertThrowsError(try store.load(player(1, binding: link)))
+            XCTAssertThrowsError(try store.loadSnapshot(player(1, binding: link))) {
+                XCTAssertEqual($0 as? RecordRepository.Failure, .bindingMismatch)
+            }
             XCTAssertThrowsError(try store.loadHistory(for: player(2, binding: UUID().uuidString)))
             let newer = player(3, binding: link)
             XCTAssertEqual(try store.load(newer), [score()])

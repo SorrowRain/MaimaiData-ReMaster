@@ -50,6 +50,10 @@ enum ArchiveDisplay {
         }
     }
 
+    static func source(_ batch: ArchiveBatch) -> String {
+        mode(batch.mode) + (batch.isLegacy ? " · 旧版摘要" : "")
+    }
+
     static func badges(_ score: ArchiveScoreValue) -> String {
         [score.fc, score.fs].filter { !$0.isEmpty }.map { code in
             switch code {
@@ -59,8 +63,9 @@ enum ArchiveDisplay {
         }.joined(separator: " · ")
     }
 
-    static func scoreLine(_ score: ArchiveScoreValue) -> String {
-        ["DX \(score.dxScore)", badges(score)].filter { !$0.isEmpty }.joined(separator: " · ")
+    static func scoreLine(_ score: ArchiveScoreValue, previous: ArchiveScoreValue? = nil) -> String {
+        let dx = score.dxScore > 0 && score.dxScore != previous?.dxScore ? "DX \(score.dxScore)" : ""
+        return [dx, badges(score)].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -115,12 +120,6 @@ extension PlayerArchiveSnapshot {
         let decoration = player.resolvedDecoration
         return ArchiveEquippedItem.items(icon: decoration.iconId, plate: decoration.nameplateId,
                                          frame: decoration.frameId, partner: decoration.partnerId)
-    }
-
-    // Only offer jumps to batches the user can also pick on the graph.
-    func earlierBatches(than seq: Int64) -> [Int64] {
-        batches.reversed().lazy.filter { $0.rating != nil }.prefix(12)
-            .filter { $0.seq < seq && !$0.isLegacy }.map(\.seq)
     }
 }
 

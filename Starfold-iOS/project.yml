@@ -33,7 +33,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.10"
     MARKETING_VERSION: "1.3.0"
-    CURRENT_PROJECT_VERSION: "15"
+    CURRENT_PROJECT_VERSION: "16"
     # Neither target defines App Intents or shortcuts.
     LM_SKIP_METADATA_EXTRACTION: true
 
@@ -47,6 +47,9 @@ targets:
     sources:
       - path: ../shared_archive/player_fields_v1.json
         buildPhase: resources
+      - path: ../shared_archive/chart_tags_v1.json
+        buildPhase: resources
+      # Rating edit state and canvas live in Views. Shared score rows and tiles live in Components.
       - path: Starfold # Includes CN direct sync, SyncCoordinator, RecordRepository, ArchiveDatabase, ArchiveMigration, ArchiveTimeline, ArchivePlays and CatalogPolicy.
         excludes:
           - "Resources/AppIcon.icon"
@@ -70,7 +73,8 @@ targets:
         LSRequiresIPhoneOS: true
         NSCameraUsageDescription: 需要使用相机扫描玩家二维码
         NSPhotoLibraryAddUsageDescription: 需要访问您的相册以保存曲绘封面与 Best50 成绩图
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UIRequiredDeviceCapabilities: [arm64]
         UISupportedInterfaceOrientations~iphone: [UIInterfaceOrientationPortrait]
         UIAppFonts:
@@ -93,7 +97,7 @@ targets:
         APP_DISPLAY_NAME: Starfold
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Only the primary icon uses Icon Composer. Alternates have light/dark appiconsets.
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "Kaleido PinkNote Sky Double Gold Blueprint Rainbow"
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "Kaleido Porcelain PinkNote Sky Double Gold Blueprint Rainbow"
         # XcodeGen owns the app plist. Xcode's second generation pass resets CFBundleName to PRODUCT_NAME.
         GENERATE_INFOPLIST_FILE: false
       configs:

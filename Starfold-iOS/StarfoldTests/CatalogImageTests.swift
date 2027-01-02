@@ -450,6 +450,30 @@ final class CatalogImageTests: XCTestCase {
         XCTAssertFalse(result.needsOrigin)
     }
 
+    func testVerifiedCoverIndexSeparatesRequestsAndDropsOlderRevisions() {
+        func key(_ revision: Int64, region: MaimaiConstants.ServerRegion = .cn, original: Bool = false,
+                 source: CatalogImageSource? = nil) -> VerifiedCoverKey {
+            VerifiedCoverKey(revision: revision, region: region, sources: [source ?? jacket], original: original)
+        }
+        let index = VerifiedCoverIndex()
+        let old = VerifiedCoverIndex.Entry(memoryKey: "thumb", sources: [jacket])
+        index.record(old, for: key(1))
+        XCTAssertEqual(index.entry(for: key(1)), old)
+        XCTAssertNil(index.entry(for: key(1, region: .jp)))
+        XCTAssertNil(index.entry(for: key(1, original: true)))
+        XCTAssertNil(index.entry(for: key(1, source: overseas)))
+        XCTAssertNil(index.entry(for: key(2)))
+
+        let new = VerifiedCoverIndex.Entry(memoryKey: "new", sources: [overseas])
+        index.record(new, for: key(2, source: overseas))
+        XCTAssertNil(index.entry(for: key(1)))
+        index.record(old, for: key(1))
+        XCTAssertNil(index.entry(for: key(1)))
+        XCTAssertEqual(index.entry(for: key(2, source: overseas)), new)
+        index.clear()
+        XCTAssertNil(index.entry(for: key(2, source: overseas)))
+    }
+
     func testCancellationDiscardsLateImageAndStopsFallback() async {
         let source = jacket
         let result = await Task {

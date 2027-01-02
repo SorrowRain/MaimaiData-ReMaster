@@ -33,7 +33,7 @@ struct AccountManagementView: View {
         }
         .appPageBackground()
         .sensoryFeedback(.selection, trigger: store.activeIdentityId)
-        .navigationTitle("成绩档案")
+        .navigationTitle(RatingShortcut.profile.title)
         .navigationBarTitleDisplayMode(.inline)
         .statusToast(toast)
         .sheet(isPresented: $showAddSheet) {
@@ -105,7 +105,7 @@ struct AccountManagementView: View {
         let isCurrent = isMultiProfile && (identity.id == store.activeIdentityId)
         let showSwitchButton = isMultiProfile && (identity.id != store.activeIdentityId)
 
-        return NavigationLink(value: PlayerArchiveRoute(identityId: identity.id)) {
+        return NavigationLink(value: IdentityDetailRoute(identityId: identity.id)) {
             AppInsetRow(
                 title: identity.primaryDisplayName,
                 showsChevron: true

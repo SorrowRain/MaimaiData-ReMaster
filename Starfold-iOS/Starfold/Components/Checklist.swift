@@ -16,97 +16,116 @@ struct ChecklistEmptyCatalog: View {
     }
 }
 
-enum CheckDisplayMode: Int, CaseIterable {
-    case sss = 0
-    case fc = 1
-    case ap = 2
-    case fsd = 3
-    case clear = 4
+private let checklistCoverSize: CGFloat = 72
+private let checklistGridColumns = [
+    GridItem(.adaptive(minimum: checklistCoverSize), spacing: AppTheme.itemSpacing, alignment: .top)
+]
 
-    static let standardModes: [CheckDisplayMode] = [.sss, .fc, .ap, .fsd]
+struct ChecklistGoalButton: View {
+    let title: String
+    let isSaved: Bool
+    var isDisabled = false
+    let action: () -> Void
 
-    var title: String {
-        switch self {
-        case .sss: return "SSS"
-        case .fc: return "FC"
-        case .ap: return "AP"
-        case .fsd: return "FSD"
-        case .clear: return "CLEAR"
-        }
-    }
-
-    func isCompleted(_ record: ProberRecord?) -> Bool {
-        guard let record else { return false }
-        switch self {
-        case .sss:
-            return record.achievements >= 100.0
-        case .fc:
-            return !record.fc.isEmpty
-        case .ap:
-            return record.fc == "ap" || record.fc == "app"
-        case .fsd:
-            return record.fs == "fsd" || record.fs == "fsdp"
-        case .clear:
-            return record.achievements >= 80.0
-        }
+    var body: some View {
+        AppInlineButton(
+            title: isSaved ? "已设目标" : "设为目标",
+            isSolidActive: isSaved,
+            isDisabled: isDisabled,
+            action: action
+        )
+        .accessibilityLabel(isSaved ? "\(title)，已设目标" : "将「\(title)」设为目标")
+        .accessibilityHint(isSaved ? "移除目标" : "")
+        .accessibilityAddTraits(isSaved ? .isSelected : [])
+        .appDenseDynamicType()
     }
 }
 
-private let checklistGridColumns = [GridItem(.adaptive(minimum: 72), spacing: AppTheme.itemSpacing)]
+struct ChecklistCompletionHero: View {
+    let label: String
+    let count: Int
+    let total: Int
+    var showsLabel = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+            if showsLabel {
+                Text(label)
+                    .font(AppTheme.Typography.caption2Semibold)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+            Text("\(count)/\(total)")
+                .font(AppTheme.Typography.metricHero)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .contentTransition(.numericText())
+                .accessibilityHidden(true)
+            ProgressView(value: Double(count), total: Double(max(1, total)))
+                .tint(AppTheme.accent)
+                .accessibilityLabel("\(label) 进度")
+                .accessibilityValue("\(count) / \(total)")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
 
 struct ChecklistStatsHeader<ExtraTrailing: View>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let stats: ChecklistStats
     @Binding var displayMode: CheckDisplayMode
-    @Binding var onlyUnfinished: Bool
+    @Binding var filter: ChecklistProgress.Filter
+    let recentCount: Int
+    let canFilter: Bool
     var isClearGoal: Bool = false
-    var showsHeroProgress: Bool = false
+    var showsProgressBar: Bool = false
     var footnote: String? = nil
+    let goalButton: ChecklistGoalButton?
     @ViewBuilder let extraTrailing: () -> ExtraTrailing
 
     init(
         stats: ChecklistStats,
         displayMode: Binding<CheckDisplayMode>,
-        onlyUnfinished: Binding<Bool>,
+        filter: Binding<ChecklistProgress.Filter>,
+        recentCount: Int,
+        canFilter: Bool,
         isClearGoal: Bool = false,
-        showsHeroProgress: Bool = false,
+        showsProgressBar: Bool = false,
         footnote: String? = nil,
+        goalButton: ChecklistGoalButton? = nil,
         @ViewBuilder extraTrailing: @escaping () -> ExtraTrailing = { EmptyView() }
     ) {
         self.stats = stats
         self._displayMode = displayMode
-        self._onlyUnfinished = onlyUnfinished
+        self._filter = filter
+        self.recentCount = recentCount
+        self.canFilter = canFilter
         self.isClearGoal = isClearGoal
-        self.showsHeroProgress = showsHeroProgress
+        self.showsProgressBar = showsProgressBar
         self.footnote = footnote
+        self.goalButton = goalButton
         self.extraTrailing = extraTrailing
     }
 
     var body: some View {
-        AppSectionCard(title: "完成度统计") {
-            HStack(spacing: AppTheme.Space.s) {
-                extraTrailing()
-
-                AppInlineButton(
-                    title: "仅看未达成",
-                    icon: onlyUnfinished ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle",
-                    tint: AppTheme.accent,
-                    isNeutral: !onlyUnfinished,
-                    isSolidActive: onlyUnfinished
-                ) {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        onlyUnfinished.toggle()
+        AppCard {
+            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: AppTheme.Space.s) {
+                        filters
+                        Spacer(minLength: 0)
+                        goalButton
+                    }
+                    VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                        filters
+                        goalButton.frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
-            }
-        } content: {
-            VStack(alignment: .leading, spacing: AppTheme.Space.m) {
-                if showsHeroProgress || isClearGoal {
-                    let mode: CheckDisplayMode = isClearGoal ? .clear : displayMode
-                    completionHero(for: mode)
-                }
-                if !isClearGoal {
+                if isClearGoal {
+                    ChecklistCompletionHero(label: "CLEAR (≥80%)", count: stats.clearCount, total: stats.totalCount)
+                } else {
                     AppSegmentedTrack(
                         segmentCount: CheckDisplayMode.standardModes.count,
                         selectedIndex: CheckDisplayMode.standardModes.firstIndex(of: displayMode) ?? 0
@@ -118,6 +137,10 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
                         modeSegment(for: CheckDisplayMode.standardModes[index])
                     }
                     .appDenseDynamicType()
+                    if showsProgressBar && stats.totalCount > 0 {
+                        ChecklistCompletionHero(label: displayMode.title, count: stats.count(for: displayMode),
+                                                total: stats.totalCount, showsLabel: false)
+                    }
                 }
 
                 if let footnote, !footnote.isEmpty {
@@ -129,48 +152,61 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
             }
         }
         .sensoryFeedback(.selection, trigger: displayMode)
-        .sensoryFeedback(.selection, trigger: onlyUnfinished)
+        .sensoryFeedback(.selection, trigger: filter)
     }
 
-    private func completionHero(for mode: CheckDisplayMode) -> some View {
-        let count = appearance(for: mode).count
-        let label = mode == .clear ? "CLEAR (≥80%)" : mode.title
-        let total = stats.totalCount
-        return VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-            Text(label)
-                .font(AppTheme.Typography.caption2Semibold)
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            Text("\(count)/\(total)")
-                .font(AppTheme.Typography.metricHero)
-                .foregroundStyle(.primary)
-                .contentTransition(.numericText())
-                .accessibilityHidden(true)
-            ProgressView(value: Double(count), total: Double(max(1, total)))
-                .tint(AppTheme.accent)
-                .accessibilityLabel("\(label) 进度")
-                .accessibilityValue("\(count) / \(total)")
+    private func filterTitle(_ value: ChecklistProgress.Filter) -> String {
+        switch value {
+        case .remaining: "仅看未达成"
+        case .all: "全部"
+        case .recent: "新达成 \(recentCount)"
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func appearance(for mode: CheckDisplayMode) -> (count: Int, tint: Color) {
+    private var filters: some View {
+        HStack(spacing: AppTheme.Space.s) {
+            extraTrailing()
+            if recentCount > 0 || filter == .recent {
+                Menu {
+                    Picker("筛选谱面", selection: $filter) {
+                        ForEach(ChecklistProgress.Filter.allCases, id: \.self) { option in
+                            Text(filterTitle(option)).tag(option)
+                        }
+                    }
+                } label: {
+                    AppMenuCapsule(title: filterTitle(filter))
+                }
+                .disabled(!canFilter)
+            } else {
+                let remaining = filter == .remaining
+                AppInlineButton(
+                    title: "仅看未达成",
+                    icon: remaining ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle",
+                    isNeutral: !remaining,
+                    isSolidActive: remaining,
+                    isDisabled: !canFilter
+                ) {
+                    withAnimation(.snappy(duration: 0.22)) { filter = remaining ? .all : .remaining }
+                }
+                .accessibilityAddTraits(remaining ? .isSelected : [])
+            }
+        }
+        .appDenseDynamicType()
+    }
+
+    private func tint(for mode: CheckDisplayMode) -> Color {
         switch mode {
-        case .sss:
-            return (stats.sssCount, AppTheme.Palette.statSSS)
-        case .fc:
-            return (stats.fcCount, AppTheme.Palette.statFC)
-        case .ap:
-            return (stats.apCount, AppTheme.Palette.statAP)
-        case .fsd:
-            return (stats.fsdCount, AppTheme.Palette.statFSD)
-        case .clear:
-            return (stats.clearCount, AppTheme.accent)
+        case .sss: AppTheme.Palette.statSSS
+        case .fc: AppTheme.Palette.statFC
+        case .ap: AppTheme.Palette.statAP
+        case .fsd: AppTheme.Palette.statFSD
+        case .clear: AppTheme.accent
         }
     }
 
     private func modeSegment(for mode: CheckDisplayMode) -> some View {
-        let (count, tint) = appearance(for: mode)
+        let count = stats.count(for: mode)
+        let tint = tint(for: mode)
         let selected = displayMode == mode
         let isDark = colorScheme == .dark
         return VStack(spacing: 2) {
@@ -185,6 +221,7 @@ struct ChecklistStatsHeader<ExtraTrailing: View>: View {
         .lineLimit(1)
         .minimumScaleFactor(0.75)
         .frame(maxWidth: .infinity, minHeight: 44)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(mode.title) 进度 \(count) / \(stats.totalCount)")
     }
 }
@@ -208,17 +245,18 @@ struct ChecklistSongTile: View {
     let displayMode: CheckDisplayMode
     var showTypeBadge: Bool = false
     var region: MaimaiConstants.ServerRegion = .cn
+    var isUnknown = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.tile, style: .continuous)
         let isRemaster = difficulty == .remaster
         let isDark = colorScheme == .dark
-        let isCompleted = record.map { displayMode.isCompleted($0) } ?? false
-        let scrimOpacity: Double = record == nil ? 0 : (isCompleted ? 0.60 : 0.34)
+        let isCompleted = !isUnknown && displayMode.isCompleted(record)
+        let scrimOpacity: Double = (isUnknown || record == nil) ? 0 : (isCompleted ? 0.60 : 0.34)
 
         ZStack(alignment: .topTrailing) {
             CoverImageView(song: song)
-                .frame(width: 72, height: 72)
+                .frame(width: checklistCoverSize, height: checklistCoverSize)
                 .clipped()
                 .overlay {
                     if scrimOpacity > 0 {
@@ -226,7 +264,16 @@ struct ChecklistSongTile: View {
                     }
                 }
                 .overlay {
-                    if let record {
+                    if isUnknown {
+                        Text("待确认")
+                            .font(AppTheme.Typography.captionBold)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .padding(AppTheme.Space.xs)
+                            .background(.black.opacity(0.72), in: Capsule())
+                            .appDenseDynamicType()
+                    } else if let record {
                         overlayMark(for: record, isCompleted: isCompleted)
                     }
                 }
@@ -270,6 +317,7 @@ struct ChecklistSongTile: View {
     }
 
     private func tileAccessibilityLabel(isCompleted: Bool) -> String {
+        if isUnknown { return "\(song.title)，待确认" }
         guard let record else { return "\(song.title)，未游玩" }
         let completionText = isCompleted ? "已达成 \(displayMode.title)" : "未达成 \(displayMode.title)"
         switch displayMode {

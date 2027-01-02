@@ -119,6 +119,10 @@ class LayoutAdaptationTests {
         // Profile and tools stay at indices 0 and 1 with or without an announcement.
         assertEquals(21, 2 + lazySectionItemCount(35, 2))
         assertEquals(9, lazySectionItemCount(15, 2))
+        // Headerless sections count only the visible rows.
+        assertEquals(0, lazySectionItemCount(0, 2, hasHeader = false))
+        assertEquals(1, lazySectionItemCount(4, 4, hasHeader = false))
+        assertEquals(2, lazySectionItemCount(5, 4, hasHeader = false))
     }
 
     // MARK: - resolveChecklistGridLayout

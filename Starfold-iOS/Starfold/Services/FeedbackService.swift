@@ -14,6 +14,44 @@ enum FeedbackCategory: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+private let feedbackMessageLimit = 4_000
+
+/// The chart form accepts a comment separately so its prefilled context alone cannot be submitted.
+struct FeedbackDraft {
+    let category: FeedbackCategory
+    let message: String?
+    let remaining: Int?
+    let contact: String?
+    let diagnostics: String?
+    let crashSummary: String?
+
+    init(chart: ChartTagIndex.Detail?, category: FeedbackCategory, message: String, contact: String?,
+         diagnostics: String?, crashSummary: String?) {
+        let comment = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let chart {
+            let prefix = "【谱面标签反馈】\n\(chart.summary)\n\n"
+            let body = prefix + comment
+            // The transport limits both the original comment and its redacted form.
+            let length = body.utf16.count
+            let sentLength = length > feedbackMessageLimit ? length : SyncDiagnostics.redactSensitiveTokens(in: body).utf16.count
+            let left = feedbackMessageLimit - max(length, sentLength)
+            self.category = .suggestion
+            self.message = comment.isEmpty || left < 0 ? nil : body
+            remaining = left
+            self.contact = nil
+            self.diagnostics = nil
+            self.crashSummary = nil
+        } else {
+            self.category = category
+            self.message = comment.isEmpty ? nil : message
+            remaining = nil
+            self.contact = contact
+            self.diagnostics = diagnostics
+            self.crashSummary = crashSummary
+        }
+    }
+}
+
 struct FeedbackRequest: Encodable {
     let category: FeedbackCategory
     let message: String
@@ -96,7 +134,7 @@ final class FeedbackService {
                                              diagnostics: String?, crashSummary: String?) throws -> Data {
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedContact = contact?.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedMessage.isEmpty, trimmedMessage.utf16.count <= 4000 else {
+        guard !trimmedMessage.isEmpty, trimmedMessage.utf16.count <= feedbackMessageLimit else {
             throw FeedbackServiceError.invalid("反馈内容不能为空且不能超过 4000 字")
         }
         guard (trimmedContact?.utf16.count ?? 0) <= 200 else {
@@ -105,7 +143,7 @@ final class FeedbackService {
         // Re-scrub legacy logs, crash details and errors pasted into the
         // message at the send boundary. The explicit contact field is opt-in.
         let safeMessage = SyncDiagnostics.redactSensitiveTokens(in: trimmedMessage)
-        guard safeMessage.utf16.count <= 4000 else { throw FeedbackServiceError.http(413) }
+        guard safeMessage.utf16.count <= feedbackMessageLimit else { throw FeedbackServiceError.http(413) }
         let cleanedDiagnostics = diagnostics.map(sanitizeDiagnosticsForUpload)
         let cleanedCrash = crashSummary.map(sanitizeDiagnosticsForUpload)
         guard (cleanedCrash?.utf16.count ?? 0) <= 32768 else { throw FeedbackServiceError.http(413) }

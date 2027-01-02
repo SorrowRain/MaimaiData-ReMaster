@@ -22,7 +22,7 @@ struct ArchiveRatingSeries {
         }
     }
 
-    struct Selection {
+    struct Selection: Equatable {
         let index: Int
         let batch: ArchiveBatch
         let delta: Delta?
@@ -52,6 +52,8 @@ struct ArchiveRatingSeries {
 
     let batches: [ArchiveBatch]
     let samples: [Sample]
+    /// Every history row looks itself up, including while the plot is scrubbed.
+    private let positions: [Int64: Int]
 
     init(batches: [ArchiveBatch]) {
         let settled = batches.filter {
@@ -63,6 +65,8 @@ struct ArchiveRatingSeries {
         } else {
             self.batches = settled
         }
+        positions = Dictionary(self.batches.enumerated().map { ($0.element.seq, $0.offset) },
+                               uniquingKeysWith: { first, _ in first })
         let visible = settled.suffix(12)
         let ratings = visible.compactMap { $0.rating?.cnRating }
         let high = ratings.max() ?? 0
@@ -85,7 +89,7 @@ struct ArchiveRatingSeries {
 
     func selection(for seq: Int64) -> Selection? {
         guard !batches.isEmpty else { return nil }
-        let index = batches.firstIndex { $0.seq == seq } ?? batches.count - 1
+        let index = positions[seq] ?? batches.count - 1
         let batch = batches[index]
         let previous = index > 0 ? batches[index - 1] : nil
         func result(delta: Delta? = nil, note: String? = nil) -> Selection {

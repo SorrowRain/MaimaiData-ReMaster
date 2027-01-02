@@ -3,6 +3,7 @@ package dev.sorrowrain.starfold.services
 import android.content.Context
 import android.os.Build
 import dev.sorrowrain.starfold.BuildConfig
+import dev.sorrowrain.starfold.models.ChartTagIndex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -22,6 +23,38 @@ enum class FeedbackCategory(val wireValue: String, val title: String) {
     BUG("bug", "Bug 反馈"),
     SUGGESTION("suggestion", "功能建议"),
     OTHER("other", "其他")
+}
+
+private const val FEEDBACK_MESSAGE_LIMIT = 4_000
+
+/** The chart form accepts a comment separately so its prefilled context alone cannot be submitted. */
+internal class FeedbackDraft(
+    chart: ChartTagIndex.Detail?, category: FeedbackCategory, message: String, contact: String?,
+    diagnostics: String?, crashSummary: String?
+) {
+    val category = if (chart == null) category else FeedbackCategory.SUGGESTION
+    val contact = if (chart == null) contact else null
+    val diagnostics = if (chart == null) diagnostics else null
+    val crashSummary = if (chart == null) crashSummary else null
+    val message: String?
+    val remaining: Int?
+
+    init {
+        val comment = message.trim()
+        if (chart != null) {
+            val prefix = "【谱面标签反馈】\n${chart.summary}\n\n"
+            val body = prefix + comment
+            // The transport limits both the original comment and its redacted form.
+            val sentLength = if (body.length > FEEDBACK_MESSAGE_LIMIT) body.length
+                else SyncDiagnostics.redactSensitiveTokens(body).length
+            val left = FEEDBACK_MESSAGE_LIMIT - maxOf(body.length, sentLength)
+            this.message = if (comment.isEmpty() || left < 0) null else body
+            remaining = left
+        } else {
+            this.message = message.takeIf { comment.isNotEmpty() }
+            remaining = null
+        }
+    }
 }
 
 @Serializable
@@ -85,7 +118,7 @@ object FeedbackService {
     ): ByteArray {
         val trimmedMessage = message.trim()
         val trimmedContact = contact?.trim()?.takeIf { it.isNotEmpty() }
-        if (trimmedMessage.isEmpty() || trimmedMessage.length > 4000) {
+        if (trimmedMessage.isEmpty() || trimmedMessage.length > FEEDBACK_MESSAGE_LIMIT) {
             throw FeedbackServiceException.Invalid("反馈内容不能为空且不能超过 4000 字")
         }
         if ((trimmedContact?.length ?: 0) > 200) {
@@ -94,7 +127,7 @@ object FeedbackService {
         // Re-scrub legacy logs, crash details and errors pasted into the
         // message at the send boundary. The explicit contact field is opt-in.
         val safeMessage = SyncDiagnostics.redactSensitiveTokens(trimmedMessage)
-        if (safeMessage.length > 4000) throw FeedbackServiceException.Http(413)
+        if (safeMessage.length > FEEDBACK_MESSAGE_LIMIT) throw FeedbackServiceException.Http(413)
         val cleanedDiagnostics = diagnostics?.let(::sanitizeDiagnosticsForUpload)?.takeIf { it.isNotBlank() }
         val cleanedCrash = crashSummary?.let(::sanitizeDiagnosticsForUpload)?.takeIf { it.isNotBlank() }
         if ((cleanedCrash?.length ?: 0) > 32768) throw FeedbackServiceException.Http(413)

@@ -91,13 +91,14 @@ import dev.sorrowrain.starfold.components.StatusToastHost
 import dev.sorrowrain.starfold.components.SyncHealthLine
 import dev.sorrowrain.starfold.components.ToastState
 import dev.sorrowrain.starfold.components.rememberToastState
-import dev.sorrowrain.starfold.components.rememberAppIconState
-import dev.sorrowrain.starfold.services.AppIconChoice
+import dev.sorrowrain.starfold.models.ChartTagIndex
 import dev.sorrowrain.starfold.services.CrashReportStore
 import dev.sorrowrain.starfold.services.EdgeServiceConfig
 import dev.sorrowrain.starfold.services.FeedbackCategory
+import dev.sorrowrain.starfold.services.FeedbackDraft
 import dev.sorrowrain.starfold.services.FeedbackService
 import dev.sorrowrain.starfold.services.FeedbackServiceException
+import dev.sorrowrain.starfold.services.LocalAppIconState
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.services.SyncDiagnostics
 import dev.sorrowrain.starfold.theme.AppPageBackground
@@ -115,6 +116,7 @@ fun SettingsScreen(
     onNavigateAbout: () -> Unit
 ) {
     val store = LocalDataStore.current
+    val appIcon = LocalAppIconState.current
     val toastState = rememberToastState()
     var showAppIcons by rememberSaveable { mutableStateOf(false) }
 
@@ -136,8 +138,12 @@ fun SettingsScreen(
                     }
                     AppCard {
                         AppInsetGroup {
-                            AppInsetRow(title = "应用图标", drawableRes = R.drawable.settings_icon_app, showsChevron = true,
-                                onClick = { showAppIcons = true })
+                            AppInsetRow(
+                                title = "应用图标",
+                                drawableRes = R.drawable.settings_icon_app,
+                                showsChevron = true,
+                                onClick = { showAppIcons = true }
+                            )
                             AppInsetDivider()
                             AppInsetRow(title = "曲库与数据", drawableRes = R.drawable.settings_icon_catalog, showsChevron = true,
                                 onClick = onNavigateCatalogData)
@@ -163,7 +169,14 @@ fun SettingsScreen(
     }
     SettingsNotices(toastState)
     if (showAppIcons) {
-        AppIconPicker(onDismiss = { showAppIcons = false })
+        AppIconPicker(
+            selection = appIcon.selection,
+            changing = appIcon.changing,
+            changeFailed = appIcon.changeFailed,
+            onSelect = appIcon::select,
+            onClearError = appIcon::clearError,
+            onDismiss = { showAppIcons = false }
+        )
     }
 }
 
@@ -217,6 +230,15 @@ fun CatalogDataSettingsScreen(onBack: () -> Unit, actionScope: CoroutineScope) {
                                     actionScope.launch { store.refreshChartStatsIfStale(force = true, notifySettings = true) }
                                 })
                             })
+                        }
+                    }
+                    AppCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)) {
+                            AppInsetGroup {
+                                AppInsetToggleRow("启用 DX分相关功能", store.dxFeaturesEnabled, { store.dxFeaturesEnabled = it })
+                            }
+                            Text("在工具和小组件中查看距 DX 四星、五星还差多少分。成绩变化也会计入仅 DX分提升的谱面。",
+                                style = AppTheme.AppTypography.caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                     CatalogResourcesView(actionScope, toastState)
@@ -398,7 +420,7 @@ fun AboutScreen(
     val context = LocalContext.current
     val toastState = rememberToastState()
     val versionText = "v${BuildConfig.VERSION_NAME}"
-    val appIcon = rememberAppIconState()
+    val appIcon = LocalAppIconState.current
 
     fun openExternalUrl(url: String) {
         ExternalLinkLauncher.open(context, url)
@@ -426,7 +448,7 @@ fun AboutScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
                         ) {
-                            AppIconPreview(appIcon.selection ?: AppIconChoice.Levels, size = 72.dp)
+                            AppIconPreview(appIcon.selection, size = AppTheme.brandIconSize)
 
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -654,16 +676,18 @@ private fun ReferenceSectionCard(
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun FeedbackSheet(onDismiss: () -> Unit) {
+fun FeedbackSheet(chart: ChartTagIndex.Detail? = null, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val store = LocalDataStore.current
     val scope = rememberCoroutineScope()
     val toastState = rememberToastState()
-    val diagnostics = remember {
-        FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.exportText()).takeIf { it.isNotBlank() }
+    val diagnostics = remember(chart) {
+        if (chart != null) null else FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.exportText())
+            .takeIf { it.isNotBlank() }
     }
-    val crashSummary = remember {
-        FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context)).takeIf { it.isNotBlank() }
+    val crashSummary = remember(chart) {
+        if (chart != null) null else FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.loadSummary(context))
+            .takeIf { it.isNotBlank() }
     }
     val hasAttachments = diagnostics != null || crashSummary != null
     var category by rememberSaveable { mutableStateOf(FeedbackCategory.BUG) }
@@ -674,6 +698,9 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
     var attachCrashSummary by remember { mutableStateOf(false) }
     val selectedDiagnostics = if (attachDiagnostics) diagnostics else null
     val selectedCrashSummary = if (attachCrashSummary) crashSummary else null
+    val draft = remember(chart, category, message, contact, selectedDiagnostics, selectedCrashSummary) {
+        FeedbackDraft(chart, category, message, contact, selectedDiagnostics, selectedCrashSummary)
+    }
     val canPreview = selectedDiagnostics != null || selectedCrashSummary != null
     var attachmentPreview by remember(attachDiagnostics, attachCrashSummary) { mutableStateOf<String?>(null) }
     var isSubmitting by remember { mutableStateOf(false) }
@@ -700,6 +727,30 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
         skipPartiallyExpanded = true,
         confirmValueChange = { !(isSubmitting && it == SheetValue.Hidden) }
     )
+    val submitButton: @Composable () -> Unit = {
+        AppPrimaryButton(
+            title = "提交反馈",
+            isLoading = isSubmitting,
+            enabled = !isSubmitting && draft.message != null,
+            onClick = {
+                val body = draft.message ?: return@AppPrimaryButton
+                if (isSubmitting || receiptId != null) return@AppPrimaryButton
+                isSubmitting = true
+                scope.launch {
+                    try {
+                        receiptId = FeedbackService.submit(
+                            context, draft.category, body, draft.contact,
+                            diagnostics = draft.diagnostics, crashSummary = draft.crashSummary
+                        )
+                    } catch (error: FeedbackServiceException) {
+                        errorMessage = error.message
+                    } finally {
+                        isSubmitting = false
+                    }
+                }
+            }
+        )
+    }
     val requestClose = { if (!isSubmitting) onDismiss() }
     DisposableEffect(store) {
         store.beginAppUpdatePresentationBlock()
@@ -716,7 +767,7 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
         CompositionLocalProvider(LocalSurfaceLevel provides AppSurfaceLevel.Sheet) {
             Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
                 AppSheetHeader(
-                    title = "提交问题反馈",
+                    title = if (chart == null) "提交问题反馈" else "反馈谱面标签",
                     onClose = requestClose,
                     enabled = !isSubmitting,
                     modifier = Modifier.padding(horizontal = AppTheme.pagePadding)
@@ -753,7 +804,12 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                 })
                             }
                         } else {
-                            AppSectionCard(title = "反馈类型") {
+                            if (chart != null) {
+                                AppSectionCard(title = "当前谱面", subtitle = "请核对以下谱面和标签，提交时会一并发送。") {
+                                    Text(chart.summary, style = AppTheme.AppTypography.bodySecondary,
+                                        modifier = Modifier.fillMaxWidth())
+                                }
+                            } else AppSectionCard(title = "反馈类型") {
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
@@ -763,18 +819,29 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                         FilterCapsuleChip(
                                             title = item.title,
                                             isSelected = category == item,
+                                            enabled = !isSubmitting,
                                             onClick = { category = item }
                                         )
                                     }
                                 }
                             }
-                            AppSectionCard(title = "问题描述") {
-                                AppTextArea(message, { message = it }, "请描述遇到的问题或建议")
+                            AppSectionCard(title = if (chart == null) "问题描述" else "问题或建议") {
+                                AppTextArea(message, { message = it },
+                                    if (chart == null) "请描述遇到的问题或建议" else "请说明哪些标签需要补充或调整",
+                                    enabled = !isSubmitting)
+                                draft.remaining?.takeIf { it <= 200 }?.let { remaining ->
+                                    Text(
+                                        text = if (remaining < 0) "超出 ${-remaining} 字，请精简" else "还可输入 $remaining 字",
+                                        style = AppTheme.AppTypography.caption,
+                                        color = if (remaining < 0) AppTheme.warningText else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.align(Alignment.End)
+                                    )
+                                }
                             }
-                            AppSectionCard(title = "联系方式") {
-                                AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）")
+                            if (chart == null) AppSectionCard(title = "联系方式") {
+                                AppTextField(contact, { contact = it }, "QQ / 邮箱（可选，便于跟进）", enabled = !isSubmitting)
                             }
-                            AppSectionCard(
+                            if (chart == null) AppSectionCard(
                                 title = "诊断附件",
                                 subtitle = if (hasAttachments) "默认不附带。提交前可预览已选的脱敏内容。" else null
                             ) {
@@ -852,29 +919,15 @@ fun FeedbackSheet(onDismiss: () -> Unit) {
                                     )
                                 }
                             }
-                            AppPrimaryButton(
-                                title = "提交反馈",
-                                isLoading = isSubmitting,
-                                enabled = !isSubmitting && message.isNotBlank(),
-                                onClick = {
-                                    scope.launch {
-                                        isSubmitting = true
-                                        try {
-                                            receiptId = FeedbackService.submit(
-                                                context, category, message, contact,
-                                                diagnostics = selectedDiagnostics, crashSummary = selectedCrashSummary
-                                            )
-                                        } catch (error: FeedbackServiceException) {
-                                            errorMessage = error.message
-                                        } finally {
-                                            isSubmitting = false
-                                        }
-                                    }
-                                }
-                            )
+                            if (chart == null) submitButton()
                         }
                     }
                     StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
+                }
+                if (chart != null && receiptId == null) {
+                    Box(Modifier.padding(horizontal = AppTheme.pagePadding).padding(bottom = AppTheme.Space.m)) {
+                        submitButton()
+                    }
                 }
             }
         }

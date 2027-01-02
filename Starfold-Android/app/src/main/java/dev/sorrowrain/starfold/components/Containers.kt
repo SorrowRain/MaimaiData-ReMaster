@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold.components
 
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -28,15 +29,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
@@ -52,6 +57,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -61,15 +67,74 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.sorrowrain.starfold.theme.AppDenseFontScale
 import dev.sorrowrain.starfold.theme.AppPageBackground
 import dev.sorrowrain.starfold.models.brightened
 import dev.sorrowrain.starfold.theme.AppSurfaceLevel
 import dev.sorrowrain.starfold.theme.AppTheme
 import dev.sorrowrain.starfold.theme.LocalIsDarkTheme
 import dev.sorrowrain.starfold.theme.LocalSurfaceLevel
+
+/**
+ * The modal surface every bottom sheet shares. While [dismissEnabled] is false neither a scrim tap,
+ * a drag nor the back gesture can close the sheet, so a running change is never abandoned.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AppSheetContainer(
+    onDismissRequest: () -> Unit,
+    dismissEnabled: Boolean = true,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val dismissible by rememberUpdatedState(dismissEnabled)
+    ModalBottomSheet(
+        onDismissRequest = { if (dismissible) onDismissRequest() },
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { dismissible }),
+        shape = RoundedCornerShape(topStart = AppTheme.Radius.card, topEnd = AppTheme.Radius.card),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp
+    ) {
+        CompositionLocalProvider(LocalSurfaceLevel provides AppSurfaceLevel.Sheet) {
+            content()
+        }
+    }
+}
+
+/** A fixed header and one scrollable column for sheets without text input. */
+@Composable
+internal fun AppBottomSheet(
+    title: String,
+    onClose: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+    toastState: ToastState? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    AppSheetContainer(onDismissRequest = onClose) {
+        if (trailing == null) {
+            AppSheetHeader(title, onClose, modifier = Modifier.padding(horizontal = AppTheme.Space.s))
+        } else {
+            AppDenseFontScale {
+                Box(Modifier.fillMaxWidth().padding(horizontal = AppTheme.Space.s)) {
+                    AppSheetHeader(title, onClose)
+                    Box(Modifier.align(Alignment.CenterEnd)) { trailing() }
+                }
+            }
+        }
+        if (toastState == null) {
+            AppSheetScrollColumn(modifier = Modifier.weight(1f, fill = false), adjustForKeyboard = false, content = content)
+        } else {
+            Box(Modifier.weight(1f, fill = false)) {
+                AppSheetScrollColumn(adjustForKeyboard = false, content = content)
+                StatusToastHost(toastState, modifier = Modifier.align(Alignment.BottomCenter))
+            }
+        }
+    }
+}
 
 /** Paint the sheet surface behind the entire scroll viewport, including during navigation. */
 @Composable
@@ -187,10 +252,12 @@ fun AppCard(
     }
 }
 
-/** One header plus one lazy item per visible grid row. Also used by B35/B15 jump targets. */
-internal fun lazySectionItemCount(itemCount: Int, columns: Int): Int {
+/** One optional header plus one lazy item per visible grid row. Also used by B35/B15 jump targets. */
+internal fun lazySectionItemCount(itemCount: Int, columns: Int, hasHeader: Boolean = true): Int {
     require(columns > 0)
-    return if (itemCount == 0) 0 else 2 + (itemCount - 1) / columns
+    if (itemCount == 0) return 0
+    val rows = 1 + (itemCount - 1) / columns
+    return if (hasHeader) rows + 1 else rows
 }
 
 /**
@@ -199,7 +266,7 @@ internal fun lazySectionItemCount(itemCount: Int, columns: Int): Int {
  */
 internal fun <T> LazyListScope.lazySectionCard(
     sectionKey: String,
-    title: String,
+    title: String?,
     items: List<T>,
     columns: Int,
     subtitle: String? = null,
@@ -207,12 +274,15 @@ internal fun <T> LazyListScope.lazySectionCard(
     rowSpacing: Dp = AppTheme.itemSpacing,
     spaceAfter: Dp = 0.dp,
     trailing: (@Composable () -> Unit)? = null,
+    // Full-bleed rows pass no padding and keep the header inset with these two.
+    headerPadding: Dp = padding,
+    headerGap: Dp = 14.dp,
     row: @Composable (List<T>) -> Unit
 ) {
     if (items.isEmpty()) return
-    val rowCount = lazySectionItemCount(items.size, columns) - 1
-    item(key = "$sectionKey:header", contentType = "section-header") {
-        SectionCardSlice(isHeader = true, isLast = false, padding = padding, gap = 14.dp) {
+    val rowCount = lazySectionItemCount(items.size, columns, hasHeader = false)
+    if (title != null) item(key = "$sectionKey:header", contentType = "section-header") {
+        SectionCardSlice(isHeader = true, isLast = false, padding = headerPadding, gap = headerGap) {
             AppSectionHeader(title = title, subtitle = subtitle, trailing = trailing)
         }
     }
@@ -224,7 +294,7 @@ internal fun <T> LazyListScope.lazySectionCard(
         val last = index == rowCount - 1
         val first = index * columns
         SectionCardSlice(
-            isHeader = false, isLast = last, padding = padding,
+            isHeader = title == null && index == 0, isLast = last, padding = padding,
             gap = if (last) spaceAfter else rowSpacing
         ) {
             row(items.subList(first, minOf(first + columns, items.size)))
@@ -242,6 +312,7 @@ private fun SectionCardSlice(
 ) {
     val radius = AppTheme.Radius.card
     val shape = when {
+        isHeader && isLast -> RoundedCornerShape(radius)
         isHeader -> RoundedCornerShape(topStart = radius, topEnd = radius)
         isLast -> RoundedCornerShape(bottomStart = radius, bottomEnd = radius)
         else -> RectangleShape
@@ -274,7 +345,10 @@ private fun SectionCardSlice(
                 top = if (isHeader) padding else 0.dp,
                 bottom = if (isLast) padding else gap
             )
-    ) { content() }
+    ) {
+        // Match AppCard's Surface even when this slice lives under a transparent Scaffold.
+        CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface, content = content)
+    }
 }
 
 /** Keep section, course and plate headers on the same large-text breakpoint. */
@@ -289,7 +363,10 @@ enum class AppSectionHeaderStyle {
      * Subordinate card header inside a sheet that already displays a primary [AppSheetHeader]
      * (`songTitle` 15sp semibold + `bodySecondary` 14sp/21sp readable guidance).
      */
-    SheetSubordinate
+    SheetSubordinate,
+
+    /** Compact card titles share the same type as the widget summary rows. */
+    Widget
 }
 
 /**
@@ -301,16 +378,38 @@ fun AppSectionHeader(
     modifier: Modifier = Modifier,
     subtitle: String? = null,
     style: AppSectionHeaderStyle = AppSectionHeaderStyle.Standard,
+    titleActionLabel: String? = null,
+    titleAction: (() -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null
 ) {
     val stackTrailing = trailing != null && shouldStackHeader(LocalDensity.current.fontScale)
+    val defaultActionLabel = if (!subtitle.isNullOrEmpty()) "$title，$subtitle" else title
+    val headerTitle: @Composable (Modifier) -> Unit = { titleModifier ->
+        if (titleAction != null) {
+            Row(
+                modifier = titleModifier
+                    .defaultMinSize(minHeight = 44.dp)
+                    .clip(RoundedCornerShape(AppTheme.Radius.chip))
+                    .clickable(role = Role.Button, onClick = titleAction)
+                    .clearAndSetSemantics { contentDescription = titleActionLabel ?: defaultActionLabel },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.xs)
+            ) {
+                SectionHeaderTitles(title, subtitle, style, Modifier.weight(1f, fill = false))
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(AppTheme.Space.l))
+            }
+        } else {
+            SectionHeaderTitles(title, subtitle, style, titleModifier)
+        }
+    }
 
     if (stackTrailing) {
         Column(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SectionHeaderTitles(title = title, subtitle = subtitle, style = style, modifier = Modifier.fillMaxWidth())
+            headerTitle(Modifier.fillMaxWidth())
             Box(
                 modifier = Modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterEnd
@@ -324,7 +423,7 @@ fun AppSectionHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
         ) {
-            SectionHeaderTitles(title = title, subtitle = subtitle, style = style, modifier = Modifier.weight(1f))
+            headerTitle(Modifier.weight(1f))
             if (trailing != null) {
                 Box(contentAlignment = Alignment.CenterEnd) {
                     trailing()
@@ -348,7 +447,7 @@ private fun SectionHeaderTitles(
     ) {
         Text(
             text = title,
-            style = if (isSheetSubordinate) AppTheme.AppTypography.songTitle else AppTheme.AppTypography.cardTitle,
+            style = if (style == AppSectionHeaderStyle.Standard) AppTheme.AppTypography.cardTitle else AppTheme.AppTypography.songTitle,
             color = MaterialTheme.colorScheme.onSurface
         )
         if (!subtitle.isNullOrEmpty()) {
@@ -481,6 +580,8 @@ fun AppInsetGroup(
     modifier: Modifier = Modifier,
     style: AppInsetStyle = AppInsetStyle.Plain,
     padding: Dp = 0.dp,
+    // Filled only. A lazy list rounds just the outer corners of its first and last slice.
+    shape: Shape = RoundedCornerShape(AppTheme.Radius.inset),
     content: @Composable ColumnScope.() -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -498,7 +599,6 @@ fun AppInsetGroup(
             Modifier
         }
         AppInsetStyle.Filled -> {
-            val shape = RoundedCornerShape(AppTheme.Radius.inset)
             val bgColor = when {
                 isDark && surfaceLevel == AppSurfaceLevel.Sheet -> AppTheme.Palette.sheetInsetDark
                 isDark -> AppTheme.Palette.insetDark
@@ -640,7 +740,7 @@ fun AppIconTile(
     icon: ImageVector,
     role: AppIconTileRole = AppIconTileRole.Brand,
     tint: Color? = null,
-    size: Dp = 32.dp
+    size: Dp = AppTheme.IconTileSize.row
 ) {
     AppIconTileContainer(role = role, tint = tint, size = size) { foreground ->
         Icon(
@@ -658,7 +758,7 @@ fun AppIconTile(
     @DrawableRes drawableRes: Int,
     role: AppIconTileRole = AppIconTileRole.Brand,
     tint: Color? = null,
-    size: Dp = 32.dp
+    size: Dp = AppTheme.IconTileSize.row
 ) {
     AppIconTileContainer(role = role, tint = tint, size = size) { foreground ->
         Icon(
@@ -723,8 +823,8 @@ fun AppInsetRow(
         modifier = modifier,
         onClick = onClick,
         leading = when {
-            drawableRes != null -> ({ AppIconTile(drawableRes = drawableRes, role = iconRole, size = 32.dp) })
-            icon != null -> ({ AppIconTile(icon = icon, role = iconRole, size = 32.dp) })
+            drawableRes != null -> ({ AppIconTile(drawableRes = drawableRes, role = iconRole) })
+            icon != null -> ({ AppIconTile(icon = icon, role = iconRole) })
             else -> null
         },
         trailing = trailing

@@ -61,7 +61,7 @@ final class ArchiveTimelineTests: XCTestCase {
         XCTAssertNil(try ArchiveTimelineReader.compare(db, through: 105))
         XCTAssertNil(try ArchiveTimelineReader.compare(db, through: 108))
         XCTAssertEqual(try ArchiveTimelineReader.compare(db, through: 107),
-                       ArchiveComparison(previousSeq: 105, previousAtMs: 895, changes: []))
+                       ArchiveComparison(previousAtMs: 895, changes: []))
     }
 
     func testSettledSelectionUsesPendingPredecessorAndAliasEndingWithoutReplacement() throws {
@@ -77,7 +77,7 @@ final class ArchiveTimelineTests: XCTestCase {
         XCTAssertEqual(batches.first?.rules, "r1")
         XCTAssertEqual(batches.first?.rating?.b15Rating, 3)
         let comparison = try XCTUnwrap(ArchiveTimelineReader.compare(db, through: 3))
-        XCTAssertEqual(comparison.previousSeq, 2)
+        XCTAssertEqual(comparison.previousAtMs, 998)
         XCTAssertEqual(comparison.changes.first?.kind, .correction)
         XCTAssertEqual(comparison.changes.first?.before?.achievements, 100)
         XCTAssertEqual(try history(1).map(\.value.achievements), [99, 100, 99])
@@ -148,6 +148,39 @@ final class ArchiveTimelineTests: XCTestCase {
         XCTAssertEqual(dx.map(\.value.achievements), [101])
         XCTAssertEqual(try history(100_001, level: 10).map(\.seq), [1])
         XCTAssertEqual(try history(100_001, level: 11).map(\.seq), [2, 1])
+    }
+
+    func testHidingDXOnlyChangesKeepsSimultaneousBadgeGains() throws {
+        try batch(1)
+        try batch(2)
+        for id in 1...4 { try score(id, 1, to: 2, fc: "fc", fs: "fs") }
+        try score(1, 2, dx: 2, fc: "fcp", fs: "fs")
+        try score(2, 2, dx: 2, fc: "fc", fs: "fsp")
+        try score(3, 2, dx: 2, fc: "fc", fs: "fs")
+        try score(4, 2, achievement: 100, dx: 2, fc: "ap", fs: "fsp")
+        let comparison = try XCTUnwrap(ArchiveTimelineReader.compare(db, through: 2))
+        XCTAssertEqual(comparison.defaultChanges.map(\.songId), [4, 1, 2])
+        XCTAssertEqual(comparison.defaultChanges.map(\.kind), [.achievement, .badge, .badge])
+        XCTAssertEqual(comparison.changes.filter { $0.kind == .dx }.map(\.songId), [3])
+    }
+
+    func testEqualGainsUseTypeAsTheFinalOrderingKeyAndKeepRawDXChanges() throws {
+        try batch(1)
+        try batch(2)
+        for type in ["SD", "DX"] {
+            try score(1, 1, to: 2, type: type)
+            try score(1, 2, type: type, achievement: 100, dx: 2)
+        }
+        try score(2, 1, to: 2)
+        try score(2, 2, dx: 3)
+        try score(3, 1, to: 2, dx: 4)
+        try score(3, 2, dx: 3)
+        let comparison = try XCTUnwrap(ArchiveTimelineReader.compare(db, through: 2))
+        XCTAssertEqual(comparison.changes.map(\.kind), [.achievement, .achievement, .dx, .correction])
+        XCTAssertEqual(comparison.defaultChanges.map(\.type), ["DX", "SD", "SD"])
+        XCTAssertEqual(comparison.defaultChanges.map(\.kind), [.achievement, .achievement, .correction])
+        XCTAssertTrue(comparison.hasDXChanges)
+        XCTAssertEqual(try history(2).map(\.value.dxScore), [3, 1])
     }
 
     func testCompleteObservationDatesUnchangedMigrationWithoutInventingGains() throws {

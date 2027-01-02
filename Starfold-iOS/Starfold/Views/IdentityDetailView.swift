@@ -2,25 +2,46 @@ import SwiftUI
 
 struct IdentityDetailRoute: Hashable {
     let identityId: String
+    var opensSync = false
 }
 
 struct IdentityDetailView: View {
+    let identityId: String
+    var opensSync = false
+
+    var body: some View {
+        let id = identityId.lowercased()
+        IdentityDetailContent(normalizedId: id, opensSync: opensSync)
+            .id(id)
+    }
+}
+
+private struct IdentityDetailContent: View {
+    private enum Tab: String, CaseIterable {
+        case profile = "资料"
+        case sync = "同步"
+    }
+
     @Environment(DataStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
-    let identityId: String
+    let normalizedId: String
+    @State private var tab: Tab
+
+    init(normalizedId: String, opensSync: Bool) {
+        self.normalizedId = normalizedId
+        _tab = State(initialValue: opensSync ? .sync : .profile)
+    }
 
     @State private var rebindChannel: SyncChannelKind?
     @State private var showFullSyncSheet = false
     @State private var pendingUnbindChannel: SyncChannelKind?
     @State private var showDeleteConfirm = false
-    @State private var b50NameDraft = ""
+    @State private var b50NameDraft: String?
 
     @State private var toast = ToastState()
     @State private var alertTitle = "操作提示"
     @State private var errorMessage: String?
-
-    private var normalizedId: String { identityId.lowercased() }
 
     private var identity: PlayerIdentity? {
         store.identities.first(where: { $0.id == normalizedId })
@@ -35,45 +56,60 @@ struct IdentityDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
+        Group {
             if let identity {
-                VStack(spacing: AppTheme.cardSpacing) {
-                    summaryCard(identity)
-                    syncSection(identity)
-                    channelsSection(identity)
-                    b50NameSection(identity)
+                PlayerArchiveSource(player: identity) { archive, placeholder in
+                    VStack(spacing: AppTheme.cardSpacing) {
+                        ArchivePlayerHeader(player: identity, archive: archive) {
+                            if isMultiProfile {
+                                ProfileSelectionPill(isCurrent: isCurrent, isDisabled: store.isSyncingRecords) {
+                                    store.switchIdentity(to: identity.id)
+                                    toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
+                                }
+                                .accessibilityLabel(isCurrent ? "当前" : "将 \(identity.primaryDisplayName) 设为当前档案")
+                            }
+                        }
+                        .padding(.horizontal, AppTheme.pagePadding)
 
-                    AppSecondaryButton(
-                        title: "移除此档案",
-                        tint: AppTheme.destructive,
-                        isDisabled: store.isSyncingRecords || store.credentialStoreLoadFailed
-                    ) {
-                        showDeleteConfirm = true
+                        AppSegmentedPager(
+                            pages: Tab.allCases, selection: $tab, accessibilityTitle: RatingShortcut.archive.title,
+                            horizontalPadding: AppTheme.pagePadding, fillsHeight: true, title: \.rawValue
+                        ) { page in
+                            ScrollView {
+                                switch page {
+                                case .profile:
+                                    if let archive {
+                                        ArchiveProfileDetails(player: identity, archive: archive)
+                                            .padding(.bottom, AppTheme.Space.m)
+                                    } else {
+                                        placeholder
+                                    }
+                                case .sync:
+                                    syncContent(identity)
+                                }
+                            }
+                            .scrollDismissesKeyboard(.interactively)
+                        }
                     }
+                    .padding(.top, AppTheme.Space.m)
                 }
-                .padding(.horizontal, AppTheme.pagePadding)
-                .padding(.vertical, AppTheme.Space.m)
-                .dismissKeyboardOnTap()
+            } else {
+                Color.clear.onAppear { dismiss() }
             }
         }
-        .scrollDismissesKeyboard(.interactively)
+        .environment(\.catalogRegion, .cn)
         .appPageBackground()
         .sensoryFeedback(.selection, trigger: store.activeIdentityId)
-        .navigationTitle("档案管理")
+        .navigationTitle(RatingShortcut.archive.title)
         .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: tab) { _, page in
+            if page == .profile { KeyboardDismiss.hide() }
+        }
         .statusToast(toast)
-        .onAppear {
-            if let identity {
-                b50NameDraft = identity.customNickname
-            } else {
-                dismiss()
-            }
-        }
         .onDisappear {
-            store.updateCustomNickname(b50NameDraft, for: normalizedId)
-        }
-        .onChange(of: identity == nil) { _, missing in
-            if missing { dismiss() }
+            if let b50NameDraft, identity != nil {
+                store.updateCustomNickname(b50NameDraft, for: normalizedId)
+            }
         }
         .sheet(item: $rebindChannel) { channel in
             ChannelBindSheet(channel: channel, targetIdentityId: normalizedId) { summaryText in
@@ -131,34 +167,21 @@ struct IdentityDetailView: View {
 
     // MARK: - Sections
 
-    private func summaryCard(_ identity: PlayerIdentity) -> some View {
-        AppCard(padding: AppTheme.cardPadding) {
-            HStack(alignment: .center, spacing: AppTheme.Space.m) {
-                PlayerAvatarView(identity: identity)
-
-                VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
-                    Text(identity.primaryDisplayName)
-                        .font(AppTheme.Typography.cardTitle)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .transaction { $0.animation = nil }
-
-                    Text(identity.lastSyncText() ?? "尚未同步")
-                        .font(AppTheme.Typography.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 0)
-
-                if isMultiProfile {
-                    ProfileSelectionPill(isCurrent: isCurrent, isDisabled: store.isSyncingRecords) {
-                        store.switchIdentity(to: identity.id)
-                        toast.show("已切换至 \(identity.primaryDisplayName)", duration: 1.6)
-                    }
-                    .accessibilityLabel(isCurrent ? "当前" : "将 \(identity.primaryDisplayName) 设为当前档案")
-                }
+    private func syncContent(_ identity: PlayerIdentity) -> some View {
+        VStack(spacing: AppTheme.cardSpacing) {
+            syncSection(identity)
+            channelsSection(identity)
+            b50NameSection(identity)
+            AppSecondaryButton(
+                title: "移除此档案",
+                tint: AppTheme.destructive,
+                isDisabled: store.isSyncingRecords || store.credentialStoreLoadFailed
+            ) {
+                showDeleteConfirm = true
             }
         }
+        .padding(.bottom, AppTheme.Space.m)
+        .dismissKeyboardOnTap()
     }
 
     private func syncSection(_ identity: PlayerIdentity) -> some View {
@@ -368,13 +391,13 @@ struct IdentityDetailView: View {
         AppGroupedSection(title: "B50 图片玩家名称") {
             AppTextField(
                 placeholder: identity.primaryDisplayName,
-                text: $b50NameDraft
+                text: Binding(get: { b50NameDraft ?? identity.customNickname }, set: { b50NameDraft = $0 })
             )
             .submitLabel(.done)
             .disabled(store.credentialStoreLoadFailed)
             .opacity(store.credentialStoreLoadFailed ? 0.55 : 1)
             .onSubmit {
-                store.updateCustomNickname(b50NameDraft, for: identity.id)
+                if let b50NameDraft { store.updateCustomNickname(b50NameDraft, for: identity.id) }
                 KeyboardDismiss.hide()
             }
         }
@@ -447,6 +470,46 @@ struct IdentityDetailView: View {
         await runAction(failureTitle: "解除绑定失败") {
             try await store.unbindChannel(channel, from: identity.id)
             toast.show("已解绑 \(channel.displayName)", duration: 1.6)
+        }
+    }
+}
+
+/// One fixed identity card serves both tabs. A missing reading is distinct from an observed zero.
+struct ArchivePlayerHeader<Accessory: View>: View {
+    let player: PlayerIdentity
+    let archive: PlayerArchiveSnapshot?
+    @ViewBuilder let accessory: () -> Accessory
+
+    var body: some View {
+        let songs = archive.map { String($0.currentSongs) }
+        let charts = archive.map { String($0.currentCharts) }
+        let plays = archive?.profile?.playCount.map { String($0) }
+        return AppCard {
+            VStack(spacing: AppTheme.Space.m) {
+                HStack(spacing: AppTheme.Space.m) {
+                    PlayerAvatarView(identity: player)
+                    VStack(alignment: .leading, spacing: AppTheme.Space.xs) {
+                        Text(player.primaryDisplayName)
+                            .font(AppTheme.Typography.cardTitle)
+                            .lineLimit(1)
+                            .transaction { $0.animation = nil }
+                        Text(player.lastSyncText() ?? "尚未同步")
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    accessory()
+                }
+                AppMetricStrip(metrics: [
+                    AppMetric(title: "收录曲目", value: songs ?? "—"),
+                    AppMetric(title: "收录谱面", value: charts ?? "—"),
+                    AppMetric(title: "游玩次数", value: plays ?? "—")
+                ])
+                .appDenseDynamicType()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("收录曲目 \(songs ?? "暂无数据")，收录谱面 \(charts ?? "暂无数据")，游玩次数 \(plays ?? "暂无数据")")
+            }
         }
     }
 }

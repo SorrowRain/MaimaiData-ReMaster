@@ -1,6 +1,9 @@
 package dev.sorrowrain.starfold.services
 
 import dev.sorrowrain.starfold.models.ChartDiffStat
+import dev.sorrowrain.starfold.models.ChartRef
+import dev.sorrowrain.starfold.models.CheckDisplayMode
+import dev.sorrowrain.starfold.models.PlayIntent
 import dev.sorrowrain.starfold.models.ChartStatEntry
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.MaimaiConstants
@@ -64,6 +67,12 @@ enum class RecommendPlanStatus {
     PINNED,
     EXCLUDED;
 
+    // An existing mark is always removable. Exclusions also apply to practice and near-miss lists.
+    fun canTogglePin(conflict: Boolean, hasScores: Boolean, pushable: Boolean): Boolean =
+        this == PINNED || (!conflict && (!hasScores || pushable))
+
+    fun canToggleExclusion(conflict: Boolean): Boolean = this == EXCLUDED || !conflict
+
     // Discovery only adds exclusions. A repeated tap has no write or toast.
     val exclusionChange: RecommendPlanStatus? get() = EXCLUDED.takeUnless { this == it }
 }
@@ -124,7 +133,8 @@ data class PinnedChartEntry(
     val baselineRa: Int,
     val deltaRa: Int,
     val isReachedTarget: Boolean,
-    val isInBucket: Boolean
+    val isInBucket: Boolean,
+    val hasScoreConflict: Boolean
 ) {
     val id: String get() = "${song.id}_$difficultyIndex"
     val currentAchievement: Double? get() = record?.achievements
@@ -144,7 +154,8 @@ data class ChartRatingGain(
     val chart: ResolvedChart,
     val record: ProberRecord?,
     val baselineRating: Int,
-    val tiers: List<RatingGainTier>
+    val tiers: List<RatingGainTier>,
+    val hasScoreConflict: Boolean
 ) {
     val isPushable: Boolean get() = tiers.isNotEmpty()
     val maxGain: Int get() = tiers.maxOfOrNull { it.gain } ?: 0
@@ -165,6 +176,29 @@ data class PushPotential(
     val recommendedChartIndex: Int? get() = pushable.firstOrNull()?.chart?.index
 }
 
+/** Rows follow the difficulty selector, independent of the order used to recommend a chart. */
+internal data class SongRatingComparison(
+    val rows: List<Row>,
+    val recommendedChartIndex: Int?,
+    val tierRows: List<RatingCalculator.TierRow>,
+    val showB50: Boolean
+) {
+    data class Row(
+        val chart: ResolvedChart,
+        val record: ProberRecord?,
+        val eligible: Boolean,
+        val conflict: Boolean,
+        val tiers: List<RatingGainTier>,
+        val apOnlyGain: Int?
+    ) {
+        val queueIntent: PlayIntent get() = when {
+            tiers.isNotEmpty() -> PlayIntent.pushGrade(tiers.first().label)
+            apOnlyGain != null -> PlayIntent.pushGrade(CheckDisplayMode.AP.title)
+            else -> PlayIntent.practice
+        }
+    }
+}
+
 /**
  * Pure-function score-pushing recommender based solely on objective
  * Diving-Fish data. A full bucket is hard-locked to a steady
@@ -178,6 +212,25 @@ object ScoreRecommender {
     /// also used as the record lookup key shape throughout the app.
     fun chartPlanKey(songId: Int, difficultyIndex: Int): String =
         "${songId}_$difficultyIndex"
+
+    // The index key omits SD/DX. A conflicting record cannot be treated as unplayed.
+    private fun mismatches(record: ProberRecord, song: SongData, index: Int): Boolean =
+        record.isUtage || record.songId != song.numericId || record.levelIndex != index || record.type != song.type
+
+    fun hasScoreConflict(song: SongData, index: Int, recordsByKey: Map<String, ProberRecord>, best50: Best50Summary): Boolean {
+        if (song.isUtage || song.numericId <= 0) return false
+        val key = chartPlanKey(song.numericId, index)
+        if (recordsByKey[key]?.let { mismatches(it, song, index) } == true) return true
+        val bucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
+        return bucket.records(best50).any {
+            it.songId == song.numericId && it.levelIndex == index && mismatches(it, song, index)
+        }
+    }
+
+    /** Individual gains may replace the same floor entry. Report progress instead of summing them. */
+    fun planSummary(entries: List<PinnedChartEntry>, hasScores: Boolean): String =
+        if (hasScores) "共 ${entries.size} 张 · 已达标 ${entries.count { it.isReachedTarget }} 张"
+        else "同步成绩后显示加分空间"
 
     /**
      * Pyramid tier for a ranked recommendation list: the top 20%
@@ -268,13 +321,12 @@ object ScoreRecommender {
         val bucketCtx = makeBucketContext(bucket, best50)
         val bucketRecords = bucketCtx.records
         val isBucketFull = bucketCtx.isFull
-        val floorRa = bucketCtx.floorRa
-        val bucketKeys = bucketCtx.keys
 
         fun resolvedDs(record: ProberRecord): Double? {
             if (record.isUtage) return null
             val song = songsById[record.songId]
             if (song != null) {
+                if (mismatches(record, song, record.levelIndex)) return null
                 val idx = song.chartArrayIndex(record.levelIndex)
                 if (idx != null && idx in song.ds.indices && song.ds[idx] > 0.0) {
                     return song.ds[idx]
@@ -290,7 +342,9 @@ object ScoreRecommender {
             medianDsList = (best50.b35 + best50.b15).mapNotNull(::resolvedDs)
         }
         if (medianDsList.isEmpty()) {
-            medianDsList = recordsByKey.values.mapNotNull(::resolvedDs)
+            medianDsList = recordsByKey.mapNotNull { (key, record) ->
+                if (key == chartPlanKey(record.songId, record.levelIndex)) resolvedDs(record) else null
+            }
         }
         val medianDs = medianOf(medianDsList) ?: 10.5
 
@@ -324,6 +378,7 @@ object ScoreRecommender {
                 // next candidates and the list never shrinks.
                 if (chartPlanKey(song.numericId, difficultyIndex) in excludedKeys) continue
                 val record = recordsByKey[recordKey]
+                if (bucketCtx.conflicts(recordKey, song, difficultyIndex, record)) continue
 
                 when (playFilter) {
                     RecommendPlayFilter.ALL -> Unit
@@ -339,11 +394,7 @@ object ScoreRecommender {
                     isAP = false,
                     apBonusEnabled = region.usesAPBonus
                 )
-                val baselineRa: Int = if (record != null && recordKey in bucketKeys) {
-                    record.computedRating
-                } else {
-                    floorRa
-                }
+                val baselineRa = bucketCtx.baseline(recordKey)
                 val deltaRa = projectedRa - baselineRa
 
                 if (isBucketFull) {
@@ -458,6 +509,31 @@ object ScoreRecommender {
         return top
     }
 
+    /** Missing catalog data must never make every pin removable. Include both buckets and novice ADVANCED pins. */
+    fun unavailableKeys(pinnedKeys: Set<String>, songsById: Map<Int, SongData>): Set<String> =
+        if (songsById.isEmpty()) emptySet() else pinnedKeys.filterTo(mutableSetOf()) { pinnedSlot(it, songsById) == null }
+
+    /** Upgrade a validated legacy pin without guessing the edition or substituting another difficulty. */
+    internal fun legacyChart(key: String, songsById: Map<Int, SongData>): ChartRef? {
+        val slot = pinnedSlot(key, songsById) ?: return null
+        if (!slot.song.isStandardChart(slot.index, requiresConstant = false)) return null
+        return ChartRef(slot.song, slot.index)
+    }
+
+    private data class PinnedSlot(val song: SongData, val index: Int, val ds: Double)
+
+    private fun pinnedSlot(key: String, songsById: Map<Int, SongData>): PinnedSlot? {
+        val parts = key.split("_")
+        if (parts.size != 2) return null
+        val songId = parts[0].toIntOrNull() ?: return null
+        val index = parts[1].toIntOrNull() ?: return null
+        if (songId <= 0 || index !in 0..4 || key != chartPlanKey(songId, index)) return null
+        val song = songsById[songId] ?: return null
+        if (song.numericId != songId || song.isUtage || song.isDisabled == true || index !in song.charts.indices) return null
+        val ds = song.ds.getOrNull(index) ?: return null
+        return if (ds.isFinite() && ds > 0.0) PinnedSlot(song, index, ds) else null
+    }
+
     /**
      * Resolves wishlist (pinned) keys against the catalog for one bucket:
      * only charts whose `isNew` matches the bucket are returned, charts
@@ -491,45 +567,34 @@ object ScoreRecommender {
 
         val entries = mutableListOf<PinnedChartEntry>()
         for (key in pinnedKeys) {
-            val parts = key.split("_")
-            if (parts.size != 2) continue
-            val songId = parts[0].toIntOrNull() ?: continue
-            val difficultyIndex = parts[1].toIntOrNull() ?: continue
-            val song = songsById[songId] ?: continue
-            if (song.isUtage || song.isDisabled == true ||
-                song.basicInfo.isNew != (bucket == RecommendBucket.B15)
-            ) {
-                continue
-            }
-            val chart = song.resolvedCharts.firstOrNull { it.index == difficultyIndex } ?: continue
-            if (chart.ds <= 0.0) continue
+            val (song, difficultyIndex, ds) = pinnedSlot(key, songsById) ?: continue
+            if (song.basicInfo.isNew != (bucket == RecommendBucket.B15)) continue
 
-            val record = recordsByKey[key]
+            val raw = recordsByKey[key]
+            val conflict = bucketCtx.conflicts(key, song, difficultyIndex, raw)
+            val record = if (conflict) null else raw
             val isReachedTarget = (record?.achievements ?: -1.0) >= targetAchievement.achievement
-            val projectedRa = RatingCalculator.singleSongRating(
-                ds = chart.ds,
+            val projectedRa = if (conflict) 0 else RatingCalculator.singleSongRating(
+                ds = ds,
                 achievement = targetAchievement.achievement,
                 isAP = false,
                 apBonusEnabled = region.usesAPBonus
             )
-            val isInBucket = key in bucketCtx.keys
-            val baselineRa: Int = if (record != null && isInBucket) {
-                record.computedRating
-            } else {
-                bucketCtx.floorRa
-            }
+            val isInBucket = !conflict && key in bucketCtx.projectedByKey
+            val baselineRa = if (conflict) 0 else bucketCtx.baseline(key)
 
             entries += PinnedChartEntry(
                 song = song,
-                difficulty = chart.difficulty,
+                difficulty = DifficultyType.from(song.basicInfo.genre, difficultyIndex),
                 difficultyIndex = difficultyIndex,
-                ds = chart.ds,
+                ds = ds,
                 record = record,
                 projectedRa = projectedRa,
                 baselineRa = baselineRa,
                 deltaRa = projectedRa - baselineRa,
                 isReachedTarget = isReachedTarget,
-                isInBucket = isInBucket
+                isInBucket = isInBucket,
+                hasScoreConflict = conflict
             )
         }
 
@@ -571,7 +636,7 @@ object ScoreRecommender {
         val eligibleDifficulties: Set<DifficultyType> =
             setOf(DifficultyType.EXPERT, DifficultyType.MASTER, DifficultyType.REMASTER)
         return song.resolvedCharts.filter {
-            it.ds > 0.0 && it.difficulty in eligibleDifficulties
+            it.ds.isFinite() && it.ds > 0.0 && it.difficulty in eligibleDifficulties
         }
     }
 
@@ -584,17 +649,45 @@ object ScoreRecommender {
         song: SongData,
         difficultyIndex: Int,
         best50: Best50Summary
-    ): Int {
+    ): Int = baselineRecord(song, difficultyIndex, best50)?.computedRating ?: 0
+
+    private fun baselineRecord(song: SongData, index: Int, best50: Best50Summary): ProberRecord? {
         val bucket = if (song.basicInfo.isNew) RecommendBucket.B15 else RecommendBucket.B35
-        val bucketRecords = bucket.records(best50)
-        if (song.numericId > 0) {
-            val existing = bucketRecords.firstOrNull {
-                it.songId == song.numericId && it.levelIndex == difficultyIndex
-            }
-            if (existing != null) return existing.computedRating
+        val rows = bucket.records(best50)
+        if (song.numericId > 0) rows.firstOrNull { !mismatches(it, song, index) }?.let { return it }
+        return if (rows.size >= bucket.expectedCount) rows.lastOrNull() else null
+    }
+
+    /** Practice and the queue can also target lower difficulties. They use the same
+     * cached replacement cost and positive milestones as the song comparison. */
+    fun chartGains(
+        song: SongData, index: Int, achievement: Double?, best50: Best50Summary, limit: Int = Int.MAX_VALUE
+    ): List<RatingGainTier> {
+        if (!song.isStandardChart(index)) return emptyList()
+        val entry = baselineRecord(song, index, best50)
+        if (entry != null && !(entry.ds > 0.0 && entry.ds <= 15.9 && entry.achievements > 0.0 && entry.achievements <= 101.0)) {
+            return emptyList()
         }
-        if (bucketRecords.size < bucket.expectedCount) return 0
-        return bucketRecords.lastOrNull()?.computedRating ?: 0
+        return milestoneGains(song.ds[index], achievement, entry?.computedRating ?: 0, limit)
+    }
+
+    /** The baseline already reflects AP. A future grade alone does not promise AP. */
+    private fun milestoneGains(
+        ds: Double, achievement: Double?, baseline: Int, limit: Int = Int.MAX_VALUE
+    ): List<RatingGainTier> {
+        if (!(ds > 0.0 && ds <= 15.9) || limit <= 0) return emptyList()
+        if (achievement != null && !(achievement >= 0.0 && achievement <= 101.0)) return emptyList()
+        val current = ((achievement ?: 0.0) * 10_000).roundToInt()
+        val tenths = (ds * 10).roundToInt()
+        return buildList {
+            for (tier in gainTiers) {
+                if (tier.achiTenThousandths <= current) continue
+                val projected = RatingCalculator.achievementToRating(tenths, tier.achiTenThousandths)
+                if (projected <= baseline) continue
+                add(RatingGainTier(tier.rate, tier.label, tier.achiTenThousandths, projected, projected - baseline))
+                if (size == limit) break
+            }
+        }
     }
 
     /**
@@ -626,28 +719,14 @@ object ScoreRecommender {
 
         val charts = candidates.map { chart ->
             val key = chartPlanKey(song.numericId, chart.index)
-            val record = recordsByKey[key]?.takeUnless { it.isUtage } ?: bucketCtx.records.firstOrNull {
-                it.songId == song.numericId && it.levelIndex == chart.index && !it.isUtage
+            val raw = recordsByKey[key]
+            if (bucketCtx.conflicts(key, song, chart.index, raw)) {
+                return@map ChartRatingGain(chart, null, 0, emptyList(), hasScoreConflict = true)
             }
-            val baseline = bucketBaselineRating(song, chart.index, best50)
-            val currentAchi = record?.let { (it.achievements * 10_000.0).roundToInt() }
-            val levelTenths = (chart.ds * 10.0).roundToInt()
-            val tiers = gainTiers.mapNotNull { tier ->
-                if (currentAchi != null && currentAchi >= tier.achiTenThousandths) return@mapNotNull null
-                val projected = RatingCalculator.achievementToRating(
-                    levelTenths = levelTenths,
-                    achievementTenThousandths = tier.achiTenThousandths
-                )
-                if (projected <= baseline) return@mapNotNull null
-                RatingGainTier(
-                    rate = tier.rate,
-                    label = tier.label,
-                    achiTenThousandths = tier.achiTenThousandths,
-                    projectedRating = projected,
-                    gain = projected - baseline
-                )
-            }
-            ChartRatingGain(chart = chart, record = record, baselineRating = baseline, tiers = tiers)
+            val record = raw ?: bucketCtx.projectedByKey[key]?.firstOrNull()
+            val baseline = bucketCtx.baseline(key)
+            val tiers = milestoneGains(chart.ds, record?.achievements, baseline)
+            ChartRatingGain(chart = chart, record = record, baselineRating = baseline, tiers = tiers, hasScoreConflict = false)
         }.sortedWith { lhs, rhs ->
             when {
                 lhs.chart.ds != rhs.chart.ds -> lhs.chart.ds.compareTo(rhs.chart.ds)
@@ -665,27 +744,53 @@ object ScoreRecommender {
     }
 
     /**
-     * Charts on a song that can still raise the player's Best 50 total,
-     * gentlest first. Thin view over [pushPotential] so every surface agrees.
+     * Evaluate the whole song even when the selected chart is ineligible or has a conflicting score.
+     * A manual bookmark and a recommendation exclusion never hide a chart's actual gains.
      */
-    fun pushableCharts(
-        song: SongData,
-        records: List<ProberRecord>,
-        best50: Best50Summary
-    ): List<ResolvedChart> =
-        pushPotential(song, records, best50)?.pushable?.map { it.chart }.orEmpty()
-
-    /**
-     * Primary chart recommended for a song: the gentlest (lowest-constant)
-     * chart in [pushableCharts]. Returns `null` when no
-     * Expert/Master/Re:MASTER chart can raise the player's Rating anymore.
-     */
-    fun preferredChart(
-        song: SongData,
-        records: List<ProberRecord>,
-        best50: Best50Summary
-    ): ResolvedChart? =
-        pushableCharts(song, records, best50).firstOrNull()
+    internal fun detailComparison(
+        song: SongData, selectedIndex: Int, recordsByKey: Map<String, ProberRecord>,
+        best50: Best50Summary, hasScores: Boolean, includeAPBonus: Boolean,
+        excludedKeys: Set<String> = emptySet(), markedIndices: Set<Int> = emptySet()
+    ): SongRatingComparison {
+        val potential = if (hasScores) pushPotential(song, recordsByKey, best50) else null
+        val pushable = potential?.pushable.orEmpty()
+        val preferred = pushable.firstOrNull { chartPlanKey(song.numericId, it.chart.index) !in excludedKeys }
+        val unscoredCharts = if (hasScores) emptyList() else planEligibleCharts(song)
+        var tierRows = emptyList<RatingCalculator.TierRow>()
+        var showB50 = false
+        val rows = mutableListOf<SongRatingComparison.Row>()
+        for (chart in song.resolvedCharts.asReversed()) {
+            val index = chart.index
+            val key = chartPlanKey(song.numericId, index)
+            val selected = index == selectedIndex
+            val gain = potential?.charts?.firstOrNull { it.chart.index == index }
+            val eligible = gain != null || unscoredCharts.any { it.index == index }
+            val keep = selected || index in markedIndices || key in excludedKeys
+            if (!eligible && !keep) continue
+            val conflict = hasScores && (gain?.hasScoreConflict ?: hasScoreConflict(song, index, recordsByKey, best50))
+            val scored = hasScores && !conflict && song.numericId > 0
+            val record = if (scored) gain?.record ?: recordsByKey[key] else null
+            val tiers = gain?.tiers.orEmpty().take(3)
+            // Read the optional AP exception from the same table, without adding it to the grade ladder.
+            val checkAP = includeAPBonus && scored && eligible && tiers.isEmpty()
+            var apOnlyGain: Int? = null
+            if ((selected || checkAP) && chart.ds.isFinite() && chart.ds > 0.0) {
+                val baseline = if (scored) gain?.baselineRating ?: bucketBaselineRating(song, index, best50) else null
+                val table = RatingCalculator.buildTierRows(
+                    ds = chart.ds, currentAchievement = record?.achievements, currentIsAP = record?.isAllPerfect == true,
+                    b50BaselineRating = baseline, includeAPBonusRow = includeAPBonus
+                )
+                if (selected) {
+                    tierRows = table
+                    showB50 = scored
+                }
+                if (checkAP) apOnlyGain = table.firstOrNull { it.isAPRow }?.b50Gain?.takeIf { it > 0 }
+            }
+            if (!keep && tiers.isEmpty() && apOnlyGain == null && hasScores) continue
+            rows += SongRatingComparison.Row(chart, record, eligible, conflict, tiers, apOnlyGain)
+        }
+        return SongRatingComparison(rows, if (pushable.size > 1) preferred?.chart?.index else null, tierRows, showB50)
+    }
 
     private fun difficultyTieBreakOrder(difficulty: DifficultyType): Int = when (difficulty) {
         DifficultyType.MASTER -> 0
@@ -735,8 +840,16 @@ object ScoreRecommender {
         val records: List<ProberRecord>,
         val isFull: Boolean,
         val floorRa: Int,
-        val keys: Set<String>
-    )
+        // Only the cached bucket has the active catalog constants and AP rule.
+        val projectedByKey: Map<String, List<ProberRecord>>
+    ) {
+        fun conflicts(key: String, song: SongData, index: Int, raw: ProberRecord?): Boolean {
+            if (raw != null && ScoreRecommender.mismatches(raw, song, index)) return true
+            return projectedByKey[key]?.any { ScoreRecommender.mismatches(it, song, index) } == true
+        }
+
+        fun baseline(key: String): Int = projectedByKey[key]?.firstOrNull()?.computedRating ?: floorRa
+    }
 
     private fun makeBucketContext(
         bucket: RecommendBucket,
@@ -745,8 +858,8 @@ object ScoreRecommender {
         val bucketRecords = bucket.records(best50)
         val isFull = bucketRecords.size >= bucket.expectedCount
         val floorRa = if (isFull) (bucketRecords.lastOrNull()?.computedRating ?: 0) else 0
-        val keys = bucketRecords.mapTo(HashSet()) { "${it.songId}_${it.levelIndex}" }
-        return BucketContext(records = bucketRecords, isFull = isFull, floorRa = floorRa, keys = keys)
+        val projected = bucketRecords.groupBy { chartPlanKey(it.songId, it.levelIndex) }
+        return BucketContext(bucketRecords, isFull, floorRa, projected)
     }
 
     private fun indexSongsById(songs: List<SongData>): Map<Int, SongData> {
@@ -759,10 +872,9 @@ object ScoreRecommender {
 
     private fun indexRecordsByKey(records: List<ProberRecord>): Map<String, ProberRecord> {
         val result = LinkedHashMap<String, ProberRecord>()
+        // A mislabeled record at an ordinary slot is conflicting evidence, not an unplayed chart.
         for (record in records) {
-            if (!record.isUtage) {
-                result.putIfAbsent("${record.songId}_${record.levelIndex}", record)
-            }
+            result.putIfAbsent(chartPlanKey(record.songId, record.levelIndex), record)
         }
         return result
     }

@@ -26,7 +26,11 @@ object SongFilter {
     // Keep previous rows mounted during filtering, but do not expose a count or
     // allow navigation until the entire query matches. Zero is a valid count.
     class Snapshot(val query: Query, val songs: List<SongData>) {
+        private val chartFilter = ChartFilter(query.criteria)
+
         fun currentCount(current: Query?): Int? = if (query == current) songs.size else null
+
+        fun preferredChartIndex(song: SongData): Int? = chartFilter.preferredIndex(song)
     }
 
     // Compare the revision instead of traversing the catalog on every keystroke.
@@ -115,6 +119,35 @@ object SongFilter {
         favoriteIds: Set<String> = emptySet()
     ): Int = matches(songs, criteria, region, favoriteIds).size
 
+    private class ChartFilter(criteria: SongFilterCriteria) {
+        private val targetDS = if (criteria.useExactDS) (criteria.exactDS * 10.0).roundToInt() / 10.0 else null
+        private val level = criteria.selectedLevel.takeUnless { criteria.useExactDS || it == "ALL" }
+        private val levelIndex = criteria.sortOption.filterDifficulty?.rawValue
+        val changeIndices = criteria.constantChangeFilters.flatMap { it.difficultyIndices }.toSet()
+
+        private fun matchesLevel(song: SongData, index: Int): Boolean {
+            if (targetDS != null) {
+                val ds = song.ds.getOrNull(index) ?: return false
+                return abs(ds - targetDS) < 0.001
+            }
+            if (level == null) return true
+            return (levelIndex == null || levelIndex == index) && song.level.getOrNull(index) == level
+        }
+
+        fun matchesLevel(song: SongData): Boolean {
+            if (targetDS == null && level == null) return true
+            val indices = if (targetDS == null) song.level.indices else song.ds.indices
+            return indices.any { matchesLevel(song, it) }
+        }
+
+        // Level and constant changes may match different charts on a song.
+        // Only navigate to a specific difficulty if it matches both.
+        fun preferredIndex(song: SongData): Int? = song.charts.indices.lastOrNull { index ->
+            matchesLevel(song, index) &&
+                (changeIndices.isEmpty() || (index in changeIndices && song.hasConstantChange(setOf(index))))
+        }
+    }
+
     private fun matches(
         songs: List<SongData>,
         criteria: SongFilterCriteria,
@@ -125,15 +158,7 @@ object SongFilter {
         val query = normalizeSearchText(criteria.keyword)
         val queryNumericId = query.toIntOrNull()?.takeIf { it > 0 }
         val expandedVersions = MaimaiConstants.expandVersionFilter(criteria.selectedVersions, region)
-        val targetDS = if (criteria.useExactDS) {
-            (criteria.exactDS * 10.0).roundToInt() / 10.0
-        } else {
-            null
-        }
-        val levelFilter = if (criteria.useExactDS) null else criteria.selectedLevel
-        val seqDiff = criteria.sortOption.filterDifficulty
-
-        val constantChangeIndices = criteria.constantChangeFilters.flatMap { it.difficultyIndices }.toSet()
+        val chartFilter = ChartFilter(criteria)
 
         return songs.mapNotNull { song ->
             if (song.isDisabled == true) {
@@ -156,12 +181,8 @@ object SongFilter {
             if (criteria.onlyFavorites && song.id !in favoriteIds) {
                 return@mapNotNull null
             }
-            if (criteria.constantChangeFilters.isNotEmpty()) {
-                // OR semantics: a song matches when any selected difficulty
-                // (Expert / Master / Re:MASTER) changed constant vs `oldDs`.
-                if (!song.hasConstantChange(constantChangeIndices)) {
-                    return@mapNotNull null
-                }
+            if (chartFilter.changeIndices.isNotEmpty() && !song.hasConstantChange(chartFilter.changeIndices)) {
+                return@mapNotNull null
             }
 
             // 4. Keyword (title, alias, artist/charter, or exact ID / numericId)
@@ -172,20 +193,7 @@ object SongFilter {
             }
 
             // 5. Level or Exact DS
-            if (targetDS != null) {
-                if (song.ds.none { abs(it - targetDS) < 0.001 }) {
-                    return@mapNotNull null
-                }
-            } else if (levelFilter != null && levelFilter != "ALL") {
-                if (seqDiff != null) {
-                    val idx = seqDiff.rawValue
-                    if (idx !in song.level.indices || song.level[idx] != levelFilter) {
-                        return@mapNotNull null
-                    }
-                } else if (!song.level.contains(levelFilter)) {
-                    return@mapNotNull null
-                }
-            }
+            if (!chartFilter.matchesLevel(song)) return@mapNotNull null
 
             song to rank
         }

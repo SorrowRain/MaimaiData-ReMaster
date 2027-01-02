@@ -3,6 +3,9 @@
     <color name="launch_window_background">#EEF0F5</color>
     <style name="Theme.Starfold" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/launch_window_background</item>
+        <!-- AppActivity also opens directly. Let Compose show the selected alias, never a fixed default. -->
+        <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/launch_window_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="s">@android:color/transparent</item>
     </style>
     <style name="Theme.Starfold.FullScreenDialog" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowIsFloating">false</item>

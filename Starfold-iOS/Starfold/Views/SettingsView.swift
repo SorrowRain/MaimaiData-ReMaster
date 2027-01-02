@@ -12,10 +12,10 @@ private enum SettingsRoute: Hashable {
 
 struct SettingsView: View {
     @Environment(DataStore.self) private var store
-    @Environment(\.scenePhase) private var scenePhase
+    @Binding var appIcon: AppIconChoice
+    @Binding var selectedTab: Int
     @State private var path = NavigationPath()
     @State private var toast = ToastState()
-    @State private var appIcon = AppIconChoice.current
     @State private var showAppIcons = false
 
     private var shortVersionText: String {
@@ -33,16 +33,14 @@ struct SettingsView: View {
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
             }
+            .appTabBar(.settings, hidden: !path.isEmpty)
             .appTabRootBackground()
             .navigationTitle("设置与数据")
             .navigationBarTitleDisplayMode(.inline)
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { appIcon = .current }
-            }
             .sheet(isPresented: $showAppIcons) {
                 AppIconPicker(selection: $appIcon)
             }
-            .modifier(SettingsNoticesModifier(toast: toast, isActive: path.isEmpty))
+            .modifier(SettingsNoticesModifier(toast: toast, isActive: path.isEmpty, aboveTabBar: true))
             .navigationDestination(for: SettingsRoute.self) { route in
                 switch route {
                 case .scoreProfiles: AccountManagementView()
@@ -53,11 +51,8 @@ struct SettingsView: View {
                 case .privacyPolicy: PrivacyPolicyView()
                 }
             }
-            .navigationDestination(for: PlayerArchiveRoute.self) { route in
-                PlayerArchiveView(identityId: route.identityId)
-            }
             .navigationDestination(for: IdentityDetailRoute.self) { route in
-                IdentityDetailView(identityId: route.identityId)
+                IdentityDetailView(identityId: route.identityId, opensSync: route.opensSync)
             }
         }
     }
@@ -100,11 +95,9 @@ struct SettingsView: View {
         AppCard {
             AppInsetGroup {
                 VStack(spacing: 0) {
-                    if UIApplication.shared.supportsAlternateIcons {
+                    if AppIconChoice.supportsAlternates {
                         Button { showAppIcons = true } label: {
-                            iconRow(assetIcon: "settings_icon_app", title: "应用图标") {
-                                EmptyView()
-                            }
+                            iconRow(assetIcon: "settings_icon_app", title: "应用图标") { EmptyView() }
                         }
                         .buttonStyle(.plain)
                         AppInsetDivider()
@@ -140,7 +133,7 @@ struct SettingsView: View {
 
     private func iconRow<Value: View>(assetIcon: String, title: String, @ViewBuilder value: @escaping () -> Value) -> some View {
         AppInsetRow(title: title, showsChevron: true, leading: {
-            AppIconTile(assetIcon: assetIcon, size: 32)
+            AppIconTile(assetIcon: assetIcon)
         }, trailing: value)
     }
 }
@@ -160,10 +153,11 @@ private struct SettingsNoticesModifier: ViewModifier {
     @Environment(DataStore.self) private var store
     let toast: ToastState
     let isActive: Bool
+    var aboveTabBar = false
 
     func body(content: Content) -> some View {
         content
-            .statusToast(toast)
+            .statusToast(toast, aboveTabBar: aboveTabBar)
             .onChange(of: store.catalogSyncToast, initial: true) { _, _ in deliver() }
             .onChange(of: store.appUpdateToast, initial: true) { _, _ in deliver() }
             .onChange(of: isActive) { _, _ in deliver() }
@@ -204,6 +198,7 @@ private struct CatalogDataSettingsView: View {
     @State private var toast = ToastState()
 
     var body: some View {
+        @Bindable var settings = store
         ScrollView {
             VStack(spacing: AppTheme.cardSpacing) {
                 AppCard {
@@ -227,6 +222,17 @@ private struct CatalogDataSettingsView: View {
                                 }
                             }
                         }
+                    }
+                }
+                AppCard {
+                    VStack(alignment: .leading, spacing: AppTheme.Space.s) {
+                        AppInsetGroup {
+                            AppInsetToggleRow(title: "启用 DX分相关功能", isOn: $settings.dxFeaturesEnabled)
+                        }
+                        Text("在工具和小组件中查看距 DX 四星、五星还差多少分。成绩变化也会计入仅 DX分提升的谱面。")
+                            .font(AppTheme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 CatalogResourcesView(toast: toast)
@@ -315,7 +321,7 @@ private struct AboutView: View {
             VStack(spacing: AppTheme.cardSpacing) {
                 AppCard(padding: AppTheme.cardPadding) {
                     VStack(spacing: AppTheme.Space.s) {
-                        AppIconPreview(icon: appIcon, size: 72)
+                        AppIconPreview(icon: appIcon, size: AppTheme.brandIconSize)
 
                         VStack(spacing: AppTheme.Space.xs) {
                             Text(Bundle.appDisplayName)
@@ -560,6 +566,7 @@ private struct AcknowledgmentsView: View {
 }
 
 struct FeedbackSheet: View {
+    private let chart: ChartTagIndex.Detail?
     @Environment(\.dismiss) private var dismiss
     @Environment(DataStore.self) private var store
     @State private var category: FeedbackCategory = .bug
@@ -577,9 +584,10 @@ struct FeedbackSheet: View {
     @State private var diagnostics: String?
     @State private var crashSummary: String?
 
-    init() {
-        let diagnostics = FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.shared.exportText())
-        let crashSummary = FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.shared.loadSummary())
+    init(chart: ChartTagIndex.Detail? = nil) {
+        self.chart = chart
+        let diagnostics = chart == nil ? FeedbackService.sanitizeDiagnosticsForUpload(SyncDiagnostics.shared.exportText()) : ""
+        let crashSummary = chart == nil ? FeedbackService.sanitizeDiagnosticsForUpload(CrashReportStore.shared.loadSummary()) : ""
         _diagnostics = State(initialValue: diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : diagnostics)
         _crashSummary = State(initialValue: crashSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : crashSummary)
     }
@@ -588,8 +596,14 @@ struct FeedbackSheet: View {
     private var selectedCrashSummary: String? { attachCrashSummary ? crashSummary : nil }
 
     var body: some View {
+        let draft = FeedbackDraft(chart: chart, category: category, message: message, contact: contact,
+                                  diagnostics: selectedDiagnostics, crashSummary: selectedCrashSummary)
+        let submitButton = AppPrimaryButton(title: "提交反馈", isLoading: isSubmitting,
+                                            isDisabled: isSubmitting || draft.message == nil) {
+            Task { await submit(draft) }
+        }
         NavigationStack {
-            ScrollView {
+            AppSheetScrollView {
                 VStack(alignment: .leading, spacing: AppTheme.cardSpacing) {
                     if let receiptId {
                         AppSectionCard(title: "提交成功") {
@@ -610,31 +624,56 @@ struct FeedbackSheet: View {
                             }
                         }
                     } else {
-                        AppSectionCard(title: "反馈类型") {
-                            FlowLayout(spacing: AppTheme.Space.s) {
-                                ForEach(FeedbackCategory.allCases) { item in
-                                    FilterCapsuleChip(title: item.title, isSelected: category == item) { category = item }
-                                }
+                        if let chart {
+                            AppSectionCard(title: "当前谱面", subtitle: "请核对以下谱面和标签，提交时会一并发送。") {
+                                Text(chart.summary)
+                                    .font(AppTheme.Typography.bodySecondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            AppSectionCard(title: "反馈类型") {
+                                FlowLayout(spacing: AppTheme.Space.s) {
+                                    ForEach(FeedbackCategory.allCases) { item in
+                                        FilterCapsuleChip(title: item.title, isSelected: category == item) { category = item }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         }
-                        AppSectionCard(title: "问题描述") {
-                            AppTextArea(placeholder: "请描述遇到的问题或建议", text: $message)
+                        AppSectionCard(title: chart == nil ? "问题描述" : "问题或建议") {
+                            AppTextArea(placeholder: chart == nil ? "请描述遇到的问题或建议" : "请说明哪些标签需要补充或调整",
+                                        text: $message)
+                            if let remaining = draft.remaining, remaining <= 200 {
+                                Text(remaining < 0 ? "超出 \(-remaining) 字，请精简" : "还可输入 \(remaining) 字")
+                                    .font(AppTheme.Typography.caption)
+                                    .foregroundStyle(remaining < 0 ? AppTheme.warningText : Color.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                            }
                         }
-                        AppSectionCard(title: "联系方式") {
-                            AppTextField(placeholder: "QQ / 邮箱（可选，便于跟进）", text: $contact)
+                        if chart == nil {
+                            AppSectionCard(title: "联系方式") {
+                                AppTextField(placeholder: "QQ / 邮箱（可选，便于跟进）", text: $contact)
+                            }
+                            attachmentCard
                         }
-                        attachmentCard
-                        AppPrimaryButton(title: "提交反馈", isLoading: isSubmitting, isDisabled: isSubmitting || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                            Task { await submit() }
-                        }
+                        if chart == nil { submitButton }
                     }
                 }
+                .disabled(isSubmitting)
                 .padding(.horizontal, AppTheme.pagePadding)
                 .padding(.vertical, AppTheme.Space.m)
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if chart != nil, receiptId == nil {
+                    submitButton
+                        .padding(.horizontal, AppTheme.pagePadding)
+                        .padding(.bottom, AppTheme.Space.m)
+                        .background(AppTheme.Palette.sheetBackground)
+                }
+            }
             .statusToast(toast)
-            .navigationTitle("提交问题反馈")
+            .navigationTitle(chart == nil ? "提交问题反馈" : "反馈谱面标签")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -722,12 +761,13 @@ struct FeedbackSheet: View {
         toast.show("已复制诊断内容")
     }
 
-    private func submit() async {
+    private func submit(_ draft: FeedbackDraft) async {
+        guard !isSubmitting, receiptId == nil, let body = draft.message else { return }
         isSubmitting = true
         defer { isSubmitting = false }
         do {
-            receiptId = try await FeedbackService.shared.submit(category: category, message: message, contact: contact,
-                diagnostics: selectedDiagnostics, crashSummary: selectedCrashSummary)
+            receiptId = try await FeedbackService.shared.submit(category: draft.category, message: body, contact: draft.contact,
+                diagnostics: draft.diagnostics, crashSummary: draft.crashSummary)
         } catch { errorMessage = error.localizedDescription }
     }
 }

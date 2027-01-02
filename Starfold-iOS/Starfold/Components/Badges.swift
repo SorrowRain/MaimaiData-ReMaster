@@ -179,7 +179,9 @@ struct DifficultyLevelBadge: View {
     var body: some View {
         let style = DifficultyBadgeAppearance(difficulty: difficulty, isDark: colorScheme == .dark)
         let shape = RoundedRectangle(cornerRadius: AppTheme.Radius.badge, style: .continuous)
+        let standard = difficulty.isStandard
         Text(text)
+            .accessibilityLabel(standard && !text.hasPrefix(difficulty.shortName) ? "\(difficulty.shortName) \(text)" : text)
             .font(AppTheme.Typography.badge)
             .foregroundStyle(style.foreground)
             .padding(.horizontal, 6)

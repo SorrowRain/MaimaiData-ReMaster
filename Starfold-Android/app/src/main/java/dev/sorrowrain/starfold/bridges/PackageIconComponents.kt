@@ -8,6 +8,19 @@ import dev.sorrowrain.starfold.services.AppIconChoice
 import dev.sorrowrain.starfold.services.IconComponents
 
 internal class PackageIconComponents(context: Context) : IconComponents {
+    companion object {
+        // Recents and deep links can start AppActivity without going through an icon alias.
+        // Resolve only the launch intent here. Full validation and repairs stay on the IO dispatcher.
+        fun launchIcon(context: Context): AppIconChoice {
+            val component = try {
+                context.packageManager.getLaunchIntentForPackage(context.packageName)?.component
+            } catch (_: RuntimeException) {
+                null
+            }
+            return AppIconChoice.fromLauncher(component?.className) ?: AppIconChoice.Levels
+        }
+    }
+
     private val manager = context.packageManager
 
     private val aliases = AppIconChoice.entries.associateWith { choice ->

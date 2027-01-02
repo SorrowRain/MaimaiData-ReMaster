@@ -1,7 +1,6 @@
 package dev.sorrowrain.starfold.components
 
 import android.graphics.Bitmap
-
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -9,11 +8,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +33,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
@@ -47,6 +45,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -59,13 +58,14 @@ import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.PlayerIdentity
 import dev.sorrowrain.starfold.models.ProberRecord
 import dev.sorrowrain.starfold.models.SongData
+import dev.sorrowrain.starfold.models.isStandard
 import dev.sorrowrain.starfold.services.CatalogAssetChanges
 import dev.sorrowrain.starfold.services.CoverImageManager
 import dev.sorrowrain.starfold.services.CoverImageView
-import dev.sorrowrain.starfold.theme.AppDenseFontScale
 import dev.sorrowrain.starfold.theme.AppTheme
 import dev.sorrowrain.starfold.theme.LocalIsDarkTheme
 import kotlin.math.max
+
 
 /**
  * Semantic presets for [AppCapsuleLabel].
@@ -337,6 +337,8 @@ fun DifficultyLevelBadge(
     modifier: Modifier = Modifier
 ) {
     val style = difficultyBadgeAppearance(difficulty)
+    val standard = difficulty.isStandard
+    val label = if (standard && !text.startsWith(difficulty.shortName)) "${difficulty.shortName} $text" else text
     val shape = RoundedCornerShape(AppTheme.Radius.badge)
 
     Box(
@@ -349,6 +351,7 @@ fun DifficultyLevelBadge(
     ) {
         Text(
             text = text,
+            modifier = if (standard && label != text) Modifier.clearAndSetSemantics { contentDescription = label } else Modifier,
             style = AppTheme.AppTypography.badge,
             color = style.foreground,
             maxLines = 1,
@@ -589,6 +592,7 @@ fun FilterCapsuleChip(
     isSelected: Boolean,
     tint: Color = AppTheme.accent,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val isDark = LocalIsDarkTheme.current
@@ -604,11 +608,13 @@ fun FilterCapsuleChip(
 
     Box(
         modifier = modifier
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(CircleShape)
             .background(color = fillColor, shape = CircleShape)
             .border(1.dp, borderColor, CircleShape)
             .toggleable(
                 value = isSelected,
+                enabled = enabled,
                 role = Role.Checkbox,
                 onValueChange = { onClick() }
             )

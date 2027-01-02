@@ -103,6 +103,27 @@ final class RecordRepository: @unchecked Sendable {
         }
     }
 
+    struct Snapshot: Sendable {
+        let records: [ProberRecord]
+        let mode: SyncMode?
+    }
+
+    /// Read the score batch under the same lock as its rows. Pending ratings count,
+    /// but imported history summaries never owned the display scores.
+    func loadSnapshot(_ identity: PlayerIdentity) throws -> Snapshot {
+        try serialized {
+            guard let db = try storage.open(identity.id) else { return Snapshot(records: [], mode: nil) }
+            try validate(db, identity: identity)
+            let records = try Self.readScores(db)
+            guard let row = try db.rows("""
+                SELECT mode,record_count FROM batches WHERE catalog IS NOT 'legacy' ORDER BY seq DESC LIMIT 1
+                """).first else { return Snapshot(records: records, mode: nil) }
+            guard let mode = row[0].flatMap(SyncMode.init(rawValue:)), row[1].flatMap(Int.init) == records.count
+            else { throw Failure.unreadable }
+            return Snapshot(records: records, mode: mode)
+        }
+    }
+
     func loadHistory(for identity: PlayerIdentity) throws -> [SyncHistoryEntry] {
         try serialized {
             guard let db = try storage.open(identity.id) else { return [] }
@@ -126,10 +147,10 @@ final class RecordRepository: @unchecked Sendable {
         try readArchive(identity, empty: .empty) { try PlayerArchiveReader.read($0, identity: identity) }
     }
 
-    func loadArchiveReview(_ identity: PlayerIdentity, seq: Int64, earlier: [Int64] = []) throws -> ArchiveReview {
-        let empty = ArchiveReview(seq: seq, comparison: nil, playsAtMs: nil, preview: [], earlierChange: nil)
+    func loadArchiveReview(_ identity: PlayerIdentity, seq: Int64) throws -> ArchiveReview {
+        let empty = ArchiveReview(seq: seq, comparison: nil, playsAtMs: nil, preview: [])
         return try readArchive(identity, empty: empty) {
-            try PlayerArchiveReader.review($0, identity: identity, seq: seq, earlier: earlier)
+            try PlayerArchiveReader.review($0, identity: identity, seq: seq)
         }
     }
 

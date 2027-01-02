@@ -1,9 +1,9 @@
 import SwiftUI
-import UIKit
 
 enum AppIconChoice: String, CaseIterable {
     case levels = "Levels"
     case kaleido = "Kaleido"
+    case porcelain = "Porcelain"
     case pinkNote = "PinkNote"
     case sky = "Sky"
     case double = "Double"
@@ -15,6 +15,7 @@ enum AppIconChoice: String, CaseIterable {
         switch self {
         case .levels: "默认"
         case .kaleido: "万花筒"
+        case .porcelain: "白瓷"
         case .pinkNote: "粉星"
         case .sky: "晴空"
         case .double: "双押"
@@ -27,9 +28,8 @@ enum AppIconChoice: String, CaseIterable {
     var previewName: String { "app_icon_" + rawValue.lowercased() }
     var alternateName: String? { self == .levels ? nil : rawValue }
 
-    // UIKit owns this device preference, independently of any score profile.
-    @MainActor static var current: Self {
-        UIApplication.shared.alternateIconName.flatMap(Self.init(rawValue:)) ?? .levels
+    init(alternateName: String?) {
+        self = alternateName.flatMap(Self.init(rawValue:)) ?? .levels
     }
 }
 
@@ -40,6 +40,7 @@ struct AppIconPreview: View {
 
     var body: some View {
         Image(icon.previewName)
+            .renderingMode(.original)
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
@@ -52,7 +53,7 @@ struct AppIconPreview: View {
                         .padding(-4)
                 }
             }
-            .accessibilityHidden(true)
+            .accessibilityLabel("应用图标，\(icon.title)")
     }
 }
 
@@ -63,7 +64,7 @@ struct AppIconPicker: View {
     @State private var changing = false
     @State private var failure: String?
 
-    private var columns: Int { typeSize >= .xxLarge ? 2 : 4 }
+    private var columns: Int { typeSize >= .xxLarge ? 2 : 3 }
 
     var body: some View {
         NavigationStack {
@@ -79,6 +80,7 @@ struct AppIconPicker: View {
                         } label: {
                             VStack(spacing: AppTheme.itemSpacing) {
                                 AppIconPreview(icon: icon, size: 60, selected: selected)
+                                    .accessibilityHidden(true)
                                 Text(icon.title)
                                     .font(selected ? AppTheme.Typography.inlineAction : AppTheme.Typography.tag)
                                     .foregroundStyle(selected ? AppTheme.accentText(for: .sheet) : Color.primary)
@@ -90,6 +92,7 @@ struct AppIconPicker: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .disabled(changing)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
@@ -106,7 +109,7 @@ struct AppIconPicker: View {
             }
             .errorAlert("应用图标", message: $failure)
         }
-        .presentationDetents([.height(columns == 4 ? 304 : 536)])
+        .presentationDetents(columns == 3 ? [.height(424), .large] : [.large])
         .presentationDragIndicator(.visible)
         .appSheetContainer()
         .interactiveDismissDisabled(changing)
@@ -121,7 +124,7 @@ struct AppIconPicker: View {
                 changing = false
             }
             do {
-                try await UIApplication.shared.setAlternateIconName(icon.alternateName)
+                try await icon.activate()
             } catch {
                 failure = "未能切换图标，请稍后重试。"
             }

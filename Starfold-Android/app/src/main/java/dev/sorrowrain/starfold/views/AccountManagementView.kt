@@ -18,6 +18,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import dev.sorrowrain.starfold.models.RatingShortcut
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -55,7 +56,7 @@ fun AccountManagementScreen(
     AppPageBackground {
         Scaffold(
             topBar = {
-                AppTopBar(title = "成绩档案", onBack = onBack)
+                AppTopBar(title = RatingShortcut.PROFILE.title, onBack = onBack)
             },
             containerColor = androidx.compose.ui.graphics.Color.Transparent
         ) { innerPadding ->

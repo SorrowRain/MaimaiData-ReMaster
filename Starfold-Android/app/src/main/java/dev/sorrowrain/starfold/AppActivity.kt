@@ -16,6 +16,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.sorrowrain.starfold.components.LocalCatalogRegion
 import dev.sorrowrain.starfold.services.DataStore
+import dev.sorrowrain.starfold.services.LocalAppIconState
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.theme.StarfoldTheme
 import dev.sorrowrain.starfold.views.MainTabView
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class AppActivity : ComponentActivity() {
+    private val appIconState
+        get() = (application as StarfoldApplication).appIconState
     private val dataStore: DataStore
         get() = (application as StarfoldApplication).dataStore
 
@@ -48,6 +51,7 @@ class AppActivity : ComponentActivity() {
         setContent {
             StarfoldTheme {
                 CompositionLocalProvider(
+                    LocalAppIconState provides appIconState,
                     LocalDataStore provides dataStore,
                     LocalCatalogRegion provides dataStore.serverRegion
                 ) {
@@ -74,6 +78,7 @@ class AppActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        appIconState.refresh()
         dataStore.checkAppUpdateOnForeground()
     }
 

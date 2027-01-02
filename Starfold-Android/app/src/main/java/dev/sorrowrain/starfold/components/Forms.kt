@@ -152,7 +152,8 @@ fun AppTextArea(
     onValueChange: (String) -> Unit,
     placeholder: String,
     modifier: Modifier = Modifier,
-    label: String? = null
+    label: String? = null,
+    enabled: Boolean = true
 ) {
     Column(
         modifier = modifier,
@@ -170,6 +171,7 @@ fun AppTextArea(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
+            enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
             textStyle = AppTheme.AppTypography.input,
             placeholder = {

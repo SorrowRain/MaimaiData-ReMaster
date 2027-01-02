@@ -68,7 +68,7 @@ import dev.sorrowrain.starfold.models.CourseSpec
 import dev.sorrowrain.starfold.models.CourseTrack
 import dev.sorrowrain.starfold.models.DifficultyType
 import dev.sorrowrain.starfold.models.SongData
-import dev.sorrowrain.starfold.services.Best50Renderer
+import dev.sorrowrain.starfold.services.B50Assets
 import dev.sorrowrain.starfold.services.CoverImageView
 import dev.sorrowrain.starfold.services.LocalDataStore
 import dev.sorrowrain.starfold.theme.AppPageBackground
@@ -172,7 +172,7 @@ fun CourseCheckScreen(
         if (missing.isNotEmpty()) {
             val loaded = withContext(Dispatchers.IO) {
                 missing.mapNotNull { asset ->
-                    Best50Renderer.loadB50Sprite(context, asset)?.asImageBitmap()?.let { asset to it }
+                    B50Assets.loadB50Sprite(context, asset)?.asImageBitmap()?.let { asset to it }
                 }.toMap()
             }
             if (loaded.isNotEmpty()) {

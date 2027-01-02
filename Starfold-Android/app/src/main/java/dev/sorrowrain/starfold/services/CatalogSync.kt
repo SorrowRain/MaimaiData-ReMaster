@@ -414,3 +414,18 @@ internal class CatalogSync(
         }
     }
 }
+
+internal val CatalogSetupPhase.launchTitle: String?
+    get() = when (this) {
+        CatalogSetupPhase.PREPARING -> "正在读取本地曲库"
+        CatalogSetupPhase.PROMPT -> "下载曲库和曲绘？"
+        CatalogSetupPhase.DOWNLOADING -> "正在下载曲库和曲绘"
+        CatalogSetupPhase.READY -> null
+    }
+
+internal val CatalogSetupPhase.launchDetail: String?
+    get() = when (this) {
+        CatalogSetupPhase.PROMPT -> "约 35 MB，下载后会自动更新。\n暂不下载也能使用内置曲库。"
+        CatalogSetupPhase.DOWNLOADING -> "可以先用本地曲库。\n下载中断后可在曲库页重试。"
+        CatalogSetupPhase.PREPARING, CatalogSetupPhase.READY -> null
+    }

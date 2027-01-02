@@ -512,7 +512,7 @@ private fun SongListResults(
                     SongRowCard(
                         song = song,
                         isFavorite = store.isFavorite(song),
-                        onClick = if (currentCount != null) ({ onOpenSong(song.id, null) }) else null
+                        onClick = if (currentCount != null) ({ onOpenSong(song.id, snapshot.preferredChartIndex(song)) }) else null
                     )
                 }
             }

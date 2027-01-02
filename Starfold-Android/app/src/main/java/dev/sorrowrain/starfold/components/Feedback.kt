@@ -1,5 +1,14 @@
 package dev.sorrowrain.starfold.components
 
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material3.pulltorefresh.pullToRefresh
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.runtime.derivedStateOf
+import dev.sorrowrain.starfold.models.SyncPullPhase
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -9,6 +18,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,6 +86,12 @@ import dev.sorrowrain.starfold.models.PlayerIdentity
 import dev.sorrowrain.starfold.services.AppAnnouncement
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -81,10 +99,12 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.offset
@@ -372,14 +392,144 @@ fun AppConfirmDialog(
     )
 }
 
-/**
- * Standard centered loading placeholder (counterpart to iOS `ProgressView` state).
- */
+// Accessibility and programmatic ScrollBy can reach the top without a matching
+// release. Keep that unconsumed distance out of Material's drag accumulator.
+private class PullInput : NestedScrollConnection {
+    var touching by mutableStateOf(false)
+        private set
+    private var released = false
+    var canPull: Boolean = false
+    var action: String? = null
+
+    fun begin() {
+        touching = true
+        released = false
+    }
+
+    fun end(normalRelease: Boolean) {
+        released = touching && normalRelease
+        touching = false
+    }
+
+    fun invalidateActiveDrag() {
+        touching = false
+        released = false
+    }
+
+    fun takeRelease(): Boolean = released.also { released = false }
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        if (!touching && available.y > 0 && source == NestedScrollSource.UserInput) Offset(0f, available.y)
+        else Offset.Zero
+}
+
+/** The hint occupies the gap created by the native pull gesture, clear of the first card. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AppPullSync(
+    action: String?, gestureKey: Any, enabled: Boolean, onRefresh: suspend () -> Unit, content: @Composable () -> Unit
+) {
+    val state = key(gestureKey) { rememberPullToRefreshState() }
+    val scope = rememberCoroutineScope()
+    var refreshing by remember(gestureKey) { mutableStateOf(false) }
+    val canPull = enabled && action != null && !refreshing
+    val latestOnRefresh by rememberUpdatedState(onRefresh)
+    // Keep PullInput stable per gestureKey so pointerInput never restarts mid-gesture;
+    // changing action or disabling pull invalidates any active drag without cancelling the listener.
+    val input = remember(gestureKey) { PullInput() }
+    SideEffect {
+        if (input.action != action || !canPull) {
+            input.invalidateActiveDrag()
+        }
+        input.action = action
+        input.canPull = canPull
+    }
+    val threshold = AppTheme.rowMinHeight + AppTheme.Space.l
+    val phase by remember(state, input, refreshing, canPull) {
+        derivedStateOf {
+            val fraction = state.distanceFraction
+            SyncPullPhase.resolve(fraction, canPull && fraction > 0f && input.touching, refreshing)
+        }
+    }
+    Box(Modifier.fillMaxSize().clipToBounds().pullToRefresh(
+        isRefreshing = refreshing, state = state, enabled = canPull || refreshing, threshold = threshold,
+        onRefresh = {
+            if (input.canPull && !refreshing && input.takeRelease()) {
+                refreshing = true
+                scope.launch {
+                    try { latestOnRefresh() } finally { refreshing = false }
+                }
+            }
+        }
+    ).nestedScroll(input).pointerInput(input) {
+        awaitEachGesture {
+            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (!input.canPull) return@awaitEachGesture
+            val startAction = input.action
+            input.begin()
+            var up = false
+            try {
+                // Look before the scrollable handles up. Android also sends a release
+                // to Material on cancellation, but those changes are already consumed.
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (event.changes.none { it.pressed }) {
+                        up = event.changes.any { it.changedToUp() }
+                        break
+                    }
+                }
+            } finally {
+                input.end(up && input.canPull && input.action == startAction)
+            }
+        }
+    }) {
+        // A drag only moves the drawn layer, so the list is never measured again per pixel.
+        // While the sync holds the gap open, shorten it once to keep the last items reachable.
+        Box(Modifier.fillMaxSize().padding(bottom = if (refreshing) threshold else 0.dp).graphicsLayer {
+            translationY = (threshold.toPx() * state.distanceFraction).coerceAtLeast(0f)
+        }) { content() }
+        if (action != null && phase != SyncPullPhase.IDLE) {
+            Row(
+                Modifier.align(Alignment.TopCenter).height(AppTheme.rowMinHeight).graphicsLayer {
+                    translationY = (threshold.toPx() * state.distanceFraction - size.height) / 2f
+                    alpha = (state.distanceFraction * 2f).coerceIn(0f, 1f)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s)
+            ) {
+                val tint = MaterialTheme.colorScheme.onSurfaceVariant
+                if (refreshing) {
+                    CircularProgressIndicator(Modifier.size(AppTheme.Space.l), color = tint, strokeWidth = 2.dp)
+                } else {
+                    val angle by animateFloatAsState(if (phase == SyncPullPhase.ARMED) 180f else 0f, label = "Pull arrow")
+                    Icon(Icons.Rounded.ArrowDownward, null,
+                        modifier = Modifier.size(AppTheme.Space.l).graphicsLayer { rotationZ = angle }, tint = tint)
+                }
+                Text(phase.message(action), style = AppTheme.AppTypography.bodySecondary, color = tint)
+            }
+        }
+    }
+}
+
+/** Standard centered loading placeholder (counterpart to iOS `AppLoadingState`). */
 @Composable
 fun AppLoadingState(
     message: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
+    if (compact) {
+        val muted = MaterialTheme.colorScheme.onSurfaceVariant
+        Row(modifier, horizontalArrangement = Arrangement.spacedBy(AppTheme.Space.s),
+            verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(AppTheme.Space.l).clearAndSetSemantics {},
+                color = muted, strokeWidth = 2.dp
+            )
+            Text(message, style = AppTheme.AppTypography.caption, color = muted, textAlign = TextAlign.Center)
+        }
+        return
+    }
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -399,6 +549,18 @@ fun AppLoadingState(
             textAlign = TextAlign.Center
         )
     }
+}
+
+enum class AppNoticeStyle { Body, Secondary }
+
+/** Empty, unavailable and explanatory copy shown in place of content. */
+@Composable
+fun AppNoticeText(text: String, modifier: Modifier = Modifier, style: AppNoticeStyle = AppNoticeStyle.Body) {
+    Text(
+        text, modifier = modifier.fillMaxWidth(),
+        style = if (style == AppNoticeStyle.Body) AppTheme.AppTypography.body else AppTheme.AppTypography.bodySecondary,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 /**
@@ -572,6 +734,7 @@ fun AppTopBar(
     onBack: (() -> Unit)? = null,
     titleMenu: (@Composable (() -> Unit) -> Unit)? = null,
     showsTabRootBackground: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     val containerColor = if (showsTabRootBackground) Color.Transparent else MaterialTheme.colorScheme.surface
@@ -617,7 +780,9 @@ fun AppTopBar(
             }
         },
         navigationIcon = {
-            if (onBack != null) {
+            if (leading != null) {
+                leading()
+            } else if (onBack != null) {
                 IconButton(onClick = onBack) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
@@ -675,10 +840,11 @@ fun AppSheetHeader(
         val start = action.width + AppTheme.Space.xs.roundToPx()
         val label = children[1].measure(loose.offset(horizontal = -start))
         val width = constraints.constrainWidth(start + label.width)
-        val height = maxOf(action.height, label.height, constraints.minHeight)
+        val height = constraints.constrainHeight(maxOf(action.height, label.height))
         layout(width, height) {
             action.placeRelative(0, (height - action.height) / 2)
-            label.placeRelative(maxOf(start, (width - label.width) / 2), (height - label.height) / 2)
+            val center = (width - label.width) / 2
+            label.placeRelative(maxOf(start, center), (height - label.height) / 2)
         }
     }
 }

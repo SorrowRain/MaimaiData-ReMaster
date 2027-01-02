@@ -171,7 +171,7 @@ final class ScoreRecommenderTests: XCTestCase {
 
     func testIndexedPlanningMatchesSnapshotsAcrossBucketsAndFilters() {
         let songs = [makeSong(id: 123), makeSong(id: 456, isNew: true)]
-        let records = songs.map { makeRecord(songId: $0.numericId, levelIndex: 3, ds: 12, achievements: 98) }
+        let records = songs.map { makeRecord(songId: $0.numericId, levelIndex: 3, ds: 12, achievements: 98, type: $0.type) }
         let catalog = Dictionary(uniqueKeysWithValues: songs.map { ($0.numericId, $0) })
         let index = Dictionary(uniqueKeysWithValues: records.map { ("\($0.songId)_3", $0) })
         let best = Best50Summary(b35: [records[0]], b15: [records[1]])
@@ -438,6 +438,78 @@ final class ScoreRecommenderTests: XCTestCase {
 
     // MARK: - Play-state filter
 
+    func testScoreConflictsSuppressEstimatesButKeepThePlan() throws {
+        let song = makeSong(id: 123, ds: [4, 6, 9.5, 10])
+        let catalog = [123: song]
+        let key = "123_3"
+        let valid = makeRecord(songId: 123, levelIndex: 3, ds: 10, achievements: 99, type: "SD")
+        let wrongType = makeRecord(songId: 123, levelIndex: 3, ds: 10, achievements: 100.5, type: "DX")
+        let wrongIndex = makeRecord(songId: 123, levelIndex: 2, ds: 9.5, achievements: 99, type: "SD")
+        let wrongSong = makeRecord(songId: 456, levelIndex: 3, ds: 10, achievements: 99, type: "SD")
+        let cases: [(ProberRecord?, [ProberRecord])] = [
+            (wrongType, []), (wrongIndex, []), (wrongSong, []), (wrongType, [valid]),
+            (nil, [wrongType]), (valid, [wrongType]), (valid, [valid, wrongType])
+        ]
+        for (raw, projected) in cases {
+            let records = raw.map { [key: $0] } ?? [:]
+            let best = Best50Summary(b35: projected, b15: [])
+            XCTAssertTrue(ScoreRecommender.hasScoreConflict(song: song, index: 3, recordsByKey: records, best50: best))
+            let entry = try XCTUnwrap(ScoreRecommender.resolvePinnedEntries(
+                pinnedKeys: [key], songsById: catalog, recordsByKey: records, best50: best,
+                region: .cn, bucket: .b35, targetAchievement: .sss
+            ).first)
+            XCTAssertTrue(entry.hasScoreConflict)
+            XCTAssertNil(entry.record)
+            XCTAssertFalse(entry.isReachedTarget)
+            XCTAssertFalse(entry.isInBucket)
+            XCTAssertEqual(entry.projectedRa, 0)
+            XCTAssertEqual(entry.deltaRa, 0)
+            XCTAssertTrue(ScoreRecommender.unavailableKeys(pinnedKeys: [key], songsById: catalog).isEmpty)
+            for filter in RecommendPlayFilter.allCases {
+                let rows = ScoreRecommender.recommend(songs: [song], recordsByKey: records, best50: best,
+                    chartStats: [:], region: .cn, bucket: .b35, targetAchievement: .sss, playFilter: filter)
+                XCTAssertNil(masterResult(rows, songId: 123))
+            }
+            let potential = try XCTUnwrap(ScoreRecommender.pushPotential(for: song, recordsByKey: records, best50: best))
+            let master = try XCTUnwrap(potential.charts.first { $0.chart.index == 3 })
+            XCTAssertTrue(master.hasScoreConflict)
+            XCTAssertNil(master.record)
+            XCTAssertTrue(master.tiers.isEmpty)
+            XCTAssertEqual(potential.pushable.map(\.chart.index), [2])
+        }
+    }
+
+    func testARecordMislabeledAsUtageIsNotAnUnplayedRegularChart() {
+        let song = makeSong(id: 123, ds: [4, 6, 9.5, 10])
+        let raw = makeRecord(songId: 123, levelIndex: 3, ds: 10, achievements: 99, type: "utage")
+        let empty = Best50Summary(b35: [], b15: [])
+        let entries = ScoreRecommender.resolvePinnedEntries(pinnedKeys: ["123_3"], songs: [song],
+            records: [raw], best50: empty, region: .cn, bucket: .b35, targetAchievement: .sss)
+        XCTAssertEqual(entries.first?.hasScoreConflict, true)
+        XCTAssertNil(masterResult(recommend(songs: [song], records: [raw], best50: empty), songId: 123))
+        XCTAssertTrue(gains(ScoreRecommender.pushPotential(for: song, records: [raw], best50: empty), .master).isEmpty)
+    }
+
+    func testUnplayedAndMatchingScoresAreNotConflicts() {
+        let song = makeSong(id: 123, ds: [4, 6, 9.5, 10])
+        let valid = makeRecord(songId: 123, levelIndex: 3, ds: 10, achievements: 100, type: "SD")
+        let records = ["123_3": valid]
+        let best = Best50Summary(b35: [valid], b15: [])
+        let entries = ScoreRecommender.resolvePinnedEntries(
+            pinnedKeys: ["123_2", "123_3"], songsById: [123: song], recordsByKey: records,
+            best50: best, region: .cn, bucket: .b35, targetAchievement: .sss
+        )
+        XCTAssertEqual(entries.map(\.hasScoreConflict), [false, false])
+        XCTAssertEqual(entries.map(\.isReachedTarget), [false, true])
+        XCTAssertNil(entries.first?.record)
+        XCTAssertGreaterThan(entries.first?.deltaRa ?? 0, 0)
+        XCTAssertEqual(entries.last?.record, valid)
+        let rows = ScoreRecommender.recommend(songs: [song], recordsByKey: records, best50: best,
+            chartStats: [:], region: .cn, bucket: .b35, targetAchievement: .sss, playFilter: .unplayed)
+        XCTAssertEqual(rows.map(\.difficultyIndex), [2])
+        XCTAssertFalse(ScoreRecommender.hasScoreConflict(song: song, index: 3, recordsByKey: records, best50: best))
+    }
+
     func testPlayFilterSeparatesPlayedAndUnplayedCharts() {
         let bucket = bucketRecords(count: 2, ds: 13.0, achievements: 99.9, idBase: 65_000)
         let summary = Best50Summary(b35: bucket, b15: [])
@@ -701,7 +773,56 @@ final class ScoreRecommenderTests: XCTestCase {
         XCTAssertEqual(b15Entries.map { $0.song.numericId }, [68_013])
     }
 
+    func testPlanSummaryDoesNotAddCompetingGains() {
+        let bucket = bucketRecords(count: 35, ds: 13, achievements: 100, idBase: 68_500)
+        let songs = (68_010...68_012).map { makeSong(id: $0, ds: [4, 6, 11, 13.2]) }
+        let entries = ScoreRecommender.resolvePinnedEntries(
+            pinnedKeys: Set(songs.map { "\($0.id)_3" }), songs: songs,
+            records: [makeRecord(songId: 68_012, levelIndex: 3, ds: 13.2, achievements: 100)],
+            best50: Best50Summary(b35: bucket, b15: []), region: .cn, bucket: .b35, targetAchievement: .sss
+        )
+        XCTAssertEqual(ScoreRecommender.planSummary(entries, hasScores: true), "共 3 张 · 已达标 1 张")
+        XCTAssertEqual(ScoreRecommender.planSummary(entries, hasScores: false), "同步成绩后显示加分空间")
+    }
+
+    func testUnavailablePlansAreExactlyThePinsOutsideBothBuckets() {
+        var disabled = makeSong(id: 103)
+        disabled.isDisabled = true
+        let songs = [makeSong(id: 101), makeSong(id: 102, isNew: true), disabled,
+                     makeSong(id: 104, ds: [4, 6, 10, 0]),
+                     makeSong(id: 105, genre: MaimaiConstants.genreUtage)]
+        let catalog = Dictionary(uniqueKeysWithValues: songs.map { ($0.numericId, $0) })
+        let valid: Set<String> = ["101_1", "101_3", "102_4"]
+        let missing: Set<String> = ["103_3", "104_3", "104_4", "105_2", "106_3", "101_-1", "bad", "101_3_", "0101_3"]
+        let pins = valid.union(missing)
+        XCTAssertTrue(ScoreRecommender.unavailableKeys(pinnedKeys: pins, songsById: [:]).isEmpty)
+        XCTAssertEqual(ScoreRecommender.unavailableKeys(pinnedKeys: pins, songsById: catalog), missing)
+        let visible = RecommendBucket.allCases.flatMap { bucket in
+            ScoreRecommender.resolvePinnedEntries(
+                pinnedKeys: pins, songsById: catalog, recordsByKey: [:], best50: .init(b35: [], b15: []),
+                region: .cn, bucket: bucket, targetAchievement: .sss
+            ).map(\.id)
+        }
+        XCTAssertEqual(Set(visible), valid)
+        XCTAssertEqual(visible.count, valid.count)
+        var refreshed = catalog
+        refreshed[106] = makeSong(id: 106)
+        XCTAssertEqual(ScoreRecommender.unavailableKeys(pinnedKeys: pins, songsById: refreshed), missing.subtracting(["106_3"]))
+    }
+
     // MARK: - Plan status keys
+
+    func testDetailExclusionDoesNotRequireRatingGainAndConflictsOnlyAllowRemoval() {
+        let neutral = RecommendPlanStatus.none
+        XCTAssertFalse(neutral.canTogglePin(conflict: false, hasScores: true, pushable: false))
+        XCTAssertTrue(neutral.canToggleExclusion(conflict: false))
+        XCTAssertTrue(neutral.canTogglePin(conflict: false, hasScores: false, pushable: false))
+        XCTAssertTrue(neutral.canTogglePin(conflict: false, hasScores: true, pushable: true))
+        for status in [neutral, .excluded, .pinned] {
+            XCTAssertEqual(status.canTogglePin(conflict: true, hasScores: true, pushable: true), status == .pinned)
+            XCTAssertEqual(status.canToggleExclusion(conflict: true), status == .excluded)
+        }
+    }
 
     func testDiscoveryExclusionIsIdempotentWhileRowIsStillVisible() {
         for initial in [RecommendPlanStatus.none, .pinned, .excluded] {
@@ -788,70 +909,80 @@ final class ScoreRecommenderTests: XCTestCase {
                        "\"14\" chart must keep the plain 14 baseline")
     }
 
-    // MARK: - pushableCharts & preferredChart (regression)
+    // MARK: - pushPotential
 
-    func testPushableChartsEliminatesZeroGainRedAndPicksGentlestGainChart() {
-        // Player with full B35 floor at ds 14.0 / SSS (Ra 302).
-        let records = bucketRecords(count: 35, ds: 14.0, achievements: 100.0, idBase: 71_000)
-        let summary = Best50Summary(b35: records, b15: [])
-
-        // 1. Cryptarithm-like song: EXP 13.0 (max SSS+ Ra 292 <= floor 302 -> 0 gain)
-        //    vs MAS 14.6 (already 100.0% SSS, still has SSS+ gain).
-        //    EXP 13.0 must be eliminated; MAS 14.6 is the sole pushable chart.
-        let crypt = makeSong(id: 71_010, ds: [5.0, 8.5, 13.0, 14.6])
-        let cryptPlayed = makeRecord(songId: 71_010, levelIndex: 3, ds: 14.6, achievements: 100.0)
-        let cryptPushable = ScoreRecommender.pushableCharts(
-            for: crypt,
-            records: records + [cryptPlayed],
-            best50: summary
+    func testDetailComparisonShowsNextPositiveGradesAndIgnoresTheHighestCeiling() throws {
+        let song = makeSong(id: 72_020, ds: [4, 7, 11, 13, 14])
+        let red = makeRecord(songId: 72_020, levelIndex: 2, ds: 11, achievements: 98.25)
+        let best = Best50Summary(b35: [red], b15: [])
+        let result = ScoreRecommender.detailComparison(
+            for: song, selectedIndex: 4, recordsByKey: ["72020_2": red], best50: best,
+            hasScores: true, includeAPBonus: true
         )
-        XCTAssertEqual(cryptPushable.map(\.difficulty), [.master])
-        XCTAssertEqual(cryptPushable.first?.ds ?? 0, 14.6, accuracy: 0.001)
-
-        // 2. Both MAS 14.5 and Re:MAS 14.6 can gain Rating -> pick gentlest (MAS 14.5) first.
-        let dualHigh = makeSong(id: 71_011, ds: [5.0, 8.0, 12.5, 14.5, 14.6])
-        let dualPushable = ScoreRecommender.pushableCharts(
-            for: dualHigh,
-            records: records,
-            best50: summary
+        XCTAssertEqual(result.rows.map(\.id), [4, 3, 2])
+        XCTAssertEqual(result.recommendedChartIndex, 2)
+        let purple = try XCTUnwrap(result.rows.first { $0.id == 3 })
+        XCTAssertEqual(purple.tiers.map(\.label), ["S", "S+", "SS"])
+        XCTAssertEqual(purple.tiers.map(\.gain), [252, 258, 267])
+        let played = try XCTUnwrap(result.rows.first { $0.id == 2 })
+        XCTAssertEqual(played.record, red)
+        XCTAssertEqual(played.tiers.map(\.label), ["SS", "SS+", "SSS"])
+        XCTAssertTrue(played.tiers.allSatisfy { $0.gain == $0.projectedRating - red.computedRating && $0.gain > 0 })
+        let excluded = ScoreRecommender.detailComparison(
+            for: song, selectedIndex: 4, recordsByKey: ["72020_2": red], best50: best,
+            hasScores: true, includeAPBonus: true, excludedKeys: ["72020_2", "72020_3", "72020_4"]
         )
-        XCTAssertEqual(dualPushable.map(\.difficulty), [.master, .remaster])
-        XCTAssertEqual(
-            ScoreRecommender.preferredChart(for: dualHigh, records: records, best50: summary)?.difficulty,
-            .master
-        )
-
-        // 3. Re:MASTER 14.5 lower than MASTER 14.8 -> pick Re:MASTER 14.5 first.
-        let lowerWhite = makeSong(id: 71_012, ds: [5.0, 8.0, 12.0, 14.8, 14.5])
-        XCTAssertEqual(
-            ScoreRecommender.preferredChart(for: lowerWhite, records: records, best50: summary)?.difficulty,
-            .remaster
-        )
-
-        // 4. Low-level song where even MAS 12.8 at SSS+ cannot beat floor 302 -> empty / nil.
-        let noGainSong = makeSong(id: 71_013, ds: [4.0, 7.0, 10.5, 12.8])
-        XCTAssertTrue(
-            ScoreRecommender.pushableCharts(for: noGainSong, records: records, best50: summary).isEmpty
-        )
-        XCTAssertNil(
-            ScoreRecommender.preferredChart(for: noGainSong, records: records, best50: summary)
-        )
-
-        // 5. Basic & Advanced are never returned even on an unfilled bucket.
-        let emptySummary = Best50Summary(b35: [], b15: [])
-        let basAdvOnly = makeSong(id: 71_014, ds: [4.0, 8.0])
-        XCTAssertTrue(
-            ScoreRecommender.pushableCharts(for: basAdvOnly, records: [], best50: emptySummary).isEmpty
-        )
-
-        // 6. Utage & zero-constant songs return empty / nil.
-        let utage = makeSong(id: 71_015, ds: [14.5], type: "UTAGE", genre: MaimaiConstants.genreUtage)
-        XCTAssertNil(ScoreRecommender.preferredChart(for: utage, records: records, best50: summary))
-        let empty = makeSong(id: 71_016, ds: [0, 0, 0, 0, 0])
-        XCTAssertNil(ScoreRecommender.preferredChart(for: empty, records: records, best50: summary))
+        XCTAssertNil(excluded.recommendedChartIndex)
+        XCTAssertEqual(excluded.rows.map(\.tiers), result.rows.map(\.tiers))
     }
 
-    // MARK: - pushPotential
+    func testDetailComparisonKeepsMarkedAndSelectedChartsWithoutClaimingGains() {
+        let song = makeSong(id: 72_021, ds: [4, 7, 10, 13, 14.8])
+        let best = fullB35(idBase: 73_000)
+        let result = ScoreRecommender.detailComparison(
+            for: song, selectedIndex: 1, recordsByKey: [:], best50: best,
+            hasScores: true, includeAPBonus: false, excludedKeys: ["72021_3"], markedIndices: [0, 2]
+        )
+        XCTAssertEqual(result.rows.map(\.id), [4, 3, 2, 1, 0])
+        XCTAssertEqual(result.rows.first?.tiers.map(\.label), ["SS", "SS+", "SSS"])
+        XCTAssertTrue(result.rows.dropFirst().allSatisfy { $0.tiers.isEmpty })
+        XCTAssertNil(result.recommendedChartIndex)
+        XCTAssertTrue(result.showB50)
+        let unscored = ScoreRecommender.detailComparison(
+            for: song, selectedIndex: 0, recordsByKey: [:], best50: best,
+            hasScores: false, includeAPBonus: true
+        )
+        XCTAssertEqual(unscored.rows.map(\.id), [4, 3, 2, 0])
+        XCTAssertTrue(unscored.rows.allSatisfy { $0.tiers.isEmpty && $0.apOnlyGain == nil })
+        XCTAssertNil(unscored.recommendedChartIndex)
+        XCTAssertFalse(unscored.showB50)
+    }
+
+    func testDetailAPOnlyGainMatchesTheOptionalTableRow() throws {
+        let song = makeSong(id: 72_022)
+        let white = makeRecord(songId: 72_022, levelIndex: 4, ds: 13, achievements: 100.5)
+        for includeAP in [true, false] {
+            let result = ScoreRecommender.detailComparison(
+                for: song, selectedIndex: 4, recordsByKey: ["72022_4": white],
+                best50: Best50Summary(b35: [white], b15: []), hasScores: true, includeAPBonus: includeAP
+            )
+            let row = try XCTUnwrap(result.rows.first { $0.id == 4 })
+            XCTAssertTrue(row.tiers.isEmpty)
+            XCTAssertEqual(row.apOnlyGain, includeAP ? 1 : nil)
+            XCTAssertEqual(row.apOnlyGain, result.tierRows.first(where: \.isAPRow)?.b50Gain)
+            XCTAssertEqual(result.recommendedChartIndex, 2)
+        }
+    }
+
+    func testLegacyChartPreservesTheExactEditionAndYellowDifficulty() {
+        let song = makeSong(id: 72_023, ds: [4, 8, 0, 13])
+        let catalog = [song.numericId: song]
+        XCTAssertEqual(ScoreRecommender.legacyChart("72023_1", songsById: catalog), ChartRef(song: song, index: 1))
+        for key in ["072023_1", "72023_01", "72023_2", "72023_4", "72023_1_", "72024_1"] {
+            XCTAssertNil(ScoreRecommender.legacyChart(key, songsById: catalog))
+        }
+        XCTAssertNil(ScoreRecommender.legacyChart("72023_1", songsById: [72023: makeSong(id: 72023, type: "other")]))
+    }
 
     /// Full B35 whose floor is ds 14.0 at SSS (Ra 302).
     private func fullB35(idBase: Int) -> Best50Summary {
@@ -947,6 +1078,34 @@ final class ScoreRecommenderTests: XCTestCase {
         XCTAssertEqual(gains(potential, .master), ["SSS+": 13])
     }
 
+    func testPlanAndDiscoveryUseTheProjectedBucketRatingInBothGroups() throws {
+        // The saved 12.0 would yield +46 and be discarded by the full-bucket filter.
+        // At the active 14.0 the same score is worth 299, three points short of SSS.
+        for bucket in RecommendBucket.allCases {
+            let song = makeSong(id: 72_012, isNew: bucket == .b15, ds: [4, 6, 11, 14])
+            let raw = makeRecord(songId: song.numericId, levelIndex: 3, ds: 12, achievements: 99.9999)
+            let fillers = bucketRecords(count: bucket.expectedCount - 1, ds: 14.5, achievements: 100, idBase: 73_000)
+            let catalog = [song] + fillers.map { makeSong(id: $0.songId, isNew: bucket == .b15, ds: [4, 6, 11, 14.5]) }
+            let records = fillers + [raw]
+            let best = ScoreSyncEngine.best50(records: records,
+                songsById: Dictionary(uniqueKeysWithValues: catalog.map { ($0.numericId, $0) }), region: .jp)
+            let plan = try XCTUnwrap(ScoreRecommender.resolvePinnedEntries(
+                pinnedKeys: ["72012_3"], songs: catalog, records: records, best50: best,
+                region: .jp, bucket: bucket, targetAchievement: .sss
+            ).first)
+            let results = ScoreRecommender.recommend(songs: [song], records: records, best50: best,
+                chartStats: [:], region: .jp, bucket: bucket, targetAchievement: .sss)
+            let recommendation = try XCTUnwrap(masterResult(results, songId: song.numericId))
+            let detail = ScoreRecommender.pushPotential(for: song, records: records, best50: best)
+            XCTAssertEqual(raw.computedRating, 256)
+            XCTAssertTrue(plan.isInBucket)
+            XCTAssertEqual(plan.baselineRa, 299)
+            XCTAssertEqual(plan.deltaRa, 3)
+            XCTAssertEqual(recommendation.deltaRa, plan.deltaRa)
+            XCTAssertEqual(gains(detail, .master)["SSS"], plan.deltaRa)
+        }
+    }
+
     func testPushPotentialExcludesDisabledSpecialAndUnidentifiedSongs() {
         let empty = Best50Summary(b35: [], b15: [])
         let source = makeSong(id: 72_008, ds: [5.0, 8.0, 12.0, 14.5])
@@ -957,7 +1116,6 @@ final class ScoreRecommenderTests: XCTestCase {
         )
         XCTAssertNotNil(ScoreRecommender.pushPotential(for: source, records: [], best50: empty))
         XCTAssertNil(ScoreRecommender.pushPotential(for: disabled, records: [], best50: empty))
-        XCTAssertTrue(ScoreRecommender.pushableCharts(for: disabled, records: [], best50: empty).isEmpty)
         let special = makeSong(id: 172_009, ds: [14.5], type: "UTAGE", genre: MaimaiConstants.genreUtage)
         XCTAssertNil(ScoreRecommender.pushPotential(for: special, records: [], best50: empty))
         XCTAssertNil(ScoreRecommender.pushPotential(for: makeSong(id: 0), records: [], best50: empty))

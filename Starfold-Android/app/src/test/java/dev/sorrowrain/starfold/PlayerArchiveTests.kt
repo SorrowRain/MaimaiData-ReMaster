@@ -119,9 +119,8 @@ class PlayerArchiveTests {
         assertEquals(250L, selected.observedAtMs)
         assertNull(selected.rating)
         assertEquals(listOf(selected), result.batches.filterNot { it.isLegacy })
-        assertTrue(result.earlierBatches(selected.seq).isEmpty())
-        assertEquals(initial.seq, comparison(second.seq).previousSeq)
-        assertEquals(ArchiveComparison(second.seq, 300, listOf(
+        assertEquals(200L, comparison(second.seq).previousAtMs)
+        assertEquals(ArchiveComparison(300, listOf(
             change(1, 2, 97.0, 99.0, ArchiveChangeKind.ACHIEVEMENT),
             change(1, 3, 99.0, 100.1234, ArchiveChangeKind.ACHIEVEMENT),
             change(5, 3, null, 99.0, ArchiveChangeKind.NEW_CHART),
@@ -137,9 +136,18 @@ class PlayerArchiveTests {
         save(400, current, sample("cn.quick", 401))
         val unchanged = store.loadPlayerArchive(player).batches.last()
         assertEquals(400L, unchanged.observedAtMs)
-        val review = store.loadArchiveReview(player, unchanged.seq, listOf(selected.seq, second.seq))
-        assertEquals(ArchiveComparison(selected.seq, 250, emptyList()), review.comparison)
-        assertEquals(selected.seq, review.earlierChange)
+        val review = store.loadArchiveReview(player, unchanged.seq)
+        assertEquals(ArchiveComparison(250, emptyList()), review.comparison)
+    }
+
+    @Test fun dxOnlyComparisonRemainsSeparateFromDefaultChanges() {
+        val dx = score(1, 100.0).copy(dxScore = 100)
+        save(1, listOf(score(1)), sample("cn.quick", 1))
+        save(2, listOf(score(1, 100.0)), sample("cn.quick", 2))
+        save(3, listOf(dx), sample("cn.quick", 3))
+        val onlyDX = store.loadArchiveReview(player, 3)
+        assertEquals(listOf(ArchiveChangeKind.DX), onlyDX.comparison?.changes?.map { it.kind })
+        assertTrue(requireNotNull(onlyDX.comparison).defaultChanges.isEmpty())
     }
 
     @Test fun profileIsOneObservationIncludingMissingAndUnchangedFields() {
@@ -152,19 +160,19 @@ class PlayerArchiveTests {
         save(30, listOf(score(1)), sample("cn.profile", 31, coverage = "failed"),
             sample("cn.preview", 32, fields = mapOf("iconId" to "999")),
             sample("lxns", 33, fields = mapOf("frameId" to "999")))
-        assertEquals(ArchiveGameProfile("cn.profile", 21, 3_000_000_000, 14500,
-            "2020/1/2", "2026-12-31 10:00", "1.23", 1, 2, 3, 4, 5), store.loadPlayerArchive(player).profile)
+        assertEquals(ArchiveGameProfile(21, 3_000_000_000, 14500,
+            "2020/1/2", "2026-12-31 10:00", "1.23", 1, 2, 3, 4), store.loadPlayerArchive(player).profile)
         save(40, listOf(score(1)), sample("backend.full", 41, fields = mapOf(
             "playCount" to "0", "lastPlayDate" to "null", "lastDataVersion" to "\" \"")))
         val full = requireNotNull(store.loadPlayerArchive(player).profile)
-        assertEquals("backend.full", full.source)
+        assertEquals(41L, full.observedAtMs)
         assertEquals(0L, full.playCount)
         assertNull(full.highestRating)
         assertNull(full.lastPlayDate)
         assertNull(full.lastDataVersion)
         save(50, listOf(score(1)), sample("backend.quick", 51, fields = mapOf("iconId" to "6")))
         val quick = requireNotNull(store.loadPlayerArchive(player).profile)
-        assertEquals("backend.quick", quick.source)
+        assertEquals(51L, quick.observedAtMs)
         assertEquals(6, quick.iconId)
         assertNull(quick.playCount)
         assertNull(quick.frameId)
@@ -182,9 +190,7 @@ class PlayerArchiveTests {
             Triple("backend.full", both, 11), Triple("backend.quick", aliases, 11))) {
             save(10, listOf(score(1)), sample(source, 11, fields = fields))
             val profile = requireNotNull(store.loadPlayerArchive(player).profile)
-            assertEquals(source, profile.source)
             assertEquals(expected, profile.nameplateId)
-            assertEquals(expected + 1, profile.trophyId)
         }
     }
 
@@ -297,7 +303,7 @@ class PlayerArchiveTests {
         val review = store.loadArchiveReview(player, 2)
         assertEquals(first - 500, review.playsAtMs)
         assertTrue(review.preview.isEmpty())
-        assertEquals(ArchiveComparison(1, first, listOf(
+        assertEquals(ArchiveComparison(first, listOf(
             ArchiveChange(2, 3, "Track 2", initial, dx, ArchiveChangeKind.DX, "SD"),
             ArchiveChange(1, 3, "Track 1", initial, badges, ArchiveChangeKind.BADGE, "SD")
         )), review.comparison)

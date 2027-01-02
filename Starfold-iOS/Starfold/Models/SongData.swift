@@ -90,6 +90,31 @@ struct SongData: Codable, Identifiable, Hashable {
     var isUtage: Bool { basicInfo.genre == MaimaiConstants.genreUtage }
     var isDX: Bool { type == MaimaiConstants.chartTypeDX }
 
+    var isStandardSong: Bool {
+        numericId > 0 && !isUtage && isDisabled != true &&
+            (type == MaimaiConstants.chartTypeSD || type == MaimaiConstants.chartTypeDX)
+    }
+
+    func isStandardChart(_ index: Int, requiresConstant: Bool = true) -> Bool {
+        guard isStandardSong, (0...4).contains(index), charts.indices.contains(index) else { return false }
+        guard requiresConstant else { return true }
+        guard let ds = ds[safe: index], ds.isFinite, ds > 0, let level = level[safe: index] else { return false }
+        return level != "ALL" && MaimaiConstants.allLevels.contains(level)
+    }
+
+    // DX scores use note counts, including charts that have no Rating constant.
+    func maximumDXScore(_ index: Int) -> Int? {
+        guard isStandardChart(index, requiresConstant: false) else { return nil }
+        let notes = charts[index].notes
+        guard notes.count == (isDX ? 5 : 4) else { return nil }
+        var count = 0
+        for value in notes {
+            guard value >= 0, value <= Int(Int32.max) / 3 - count else { return nil }
+            count += value
+        }
+        return count > 0 ? count * 3 : nil
+    }
+
     func chartArrayIndex(forRecordLevelIndex recordLevelIndex: Int) -> Int? {
         let count = max(ds.count, max(level.count, charts.count))
         if isUtage {
@@ -351,6 +376,53 @@ struct ResolvedChart: Identifiable, Hashable {
         let den = Double(tap * 500 + hold * 1000 + slide * 1500 + breakCount * 2500)
         guard den > 0 else { return nil }
         return floor(num / den * 10000) / 100
+    }
+}
+
+/// The picker displays charts in reverse order. Store the source index once, including
+/// for a default selection, so publishing a new Re:MASTER cannot retarget an open detail.
+struct SongChartSelection: Equatable, Sendable {
+    let songID: String
+    private let type: String
+    private let title: String
+    private let isUtage: Bool
+    let index: Int
+
+    init(song: SongData, requestedIndex: Int? = nil) {
+        songID = song.id
+        type = song.type
+        title = song.title
+        isUtage = song.isUtage
+        if let requestedIndex, song.isUtage, (10...11).contains(requestedIndex) {
+            index = requestedIndex - 10
+        } else {
+            index = requestedIndex ?? song.charts.indices.last ?? -1
+        }
+    }
+
+    func matches(_ song: SongData) -> Bool {
+        song.id == songID && song.type == type && song.title == title &&
+            song.isUtage == isUtage && song.isDisabled != true
+    }
+
+    func chart(in song: SongData) -> ResolvedChart? {
+        guard matches(song), song.charts.indices.contains(index) else { return nil }
+        return song.resolvedCharts[index]
+    }
+
+    func selecting(_ index: Int, in song: SongData) -> Self? {
+        guard matches(song), song.charts.indices.contains(index) else { return nil }
+        return Self(song: song, requestedIndex: index)
+    }
+
+    /// Only an explicit counterpart tap may change the selected edition. A missing
+    /// difficulty remains unselected until the user chooses another or switches back.
+    func switching(to target: SongData) -> Self? {
+        guard !isUtage, !target.isUtage, target.isDisabled != true, target.id != songID,
+              target.title == title,
+              (type == MaimaiConstants.chartTypeSD && target.type == MaimaiConstants.chartTypeDX) ||
+              (type == MaimaiConstants.chartTypeDX && target.type == MaimaiConstants.chartTypeSD) else { return nil }
+        return Self(song: target, requestedIndex: index)
     }
 }
 

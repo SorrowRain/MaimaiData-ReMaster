@@ -67,7 +67,7 @@ class ArchiveTimelineTests {
         assertNull(ArchiveTimelineReader.compare(db, 101))
         assertNull(ArchiveTimelineReader.compare(db, 105))
         assertNull(ArchiveTimelineReader.compare(db, 108))
-        assertEquals(ArchiveComparison(105, 895, emptyList()), ArchiveTimelineReader.compare(db, 107))
+        assertEquals(ArchiveComparison(895, emptyList()), ArchiveTimelineReader.compare(db, 107))
     }
 
     @Test fun settledSelectionUsesPendingPredecessorAndAliasEndingWithoutReplacement() {
@@ -83,7 +83,7 @@ class ArchiveTimelineTests {
         assertEquals("r1", batches.single().rules)
         assertEquals(3, batches.single().rating?.b15Rating)
         val comparison = requireNotNull(ArchiveTimelineReader.compare(db, 3))
-        assertEquals(2L, comparison.previousSeq)
+        assertEquals(998L, comparison.previousAtMs)
         assertEquals(ArchiveChangeKind.CORRECTION, comparison.changes.single().kind)
         assertEquals(100.0, requireNotNull(comparison.changes.single().before).achievements, 0.0)
         assertEquals(listOf(99.0, 100.0, 99.0), history(1).map { it.value.achievements })
@@ -154,6 +154,42 @@ class ArchiveTimelineTests {
         assertEquals(listOf(101.0), dx.map { it.value.achievements })
         assertEquals(listOf(1L), history(100_001, level = 10).map { it.seq })
         assertEquals(listOf(2L, 1L), history(100_001, level = 11).map { it.seq })
+    }
+
+    @Test fun hidingDXOnlyChangesKeepsSimultaneousBadgeGains() {
+        batch(1)
+        batch(2)
+        for (id in 1..4) score(id, 1, to = 2, fc = "fc", fs = "fs")
+        score(1, 2, dx = 2, fc = "fcp", fs = "fs")
+        score(2, 2, dx = 2, fc = "fc", fs = "fsp")
+        score(3, 2, dx = 2, fc = "fc", fs = "fs")
+        score(4, 2, achievement = 100.0, dx = 2, fc = "ap", fs = "fsp")
+        val comparison = requireNotNull(ArchiveTimelineReader.compare(db, 2))
+        assertEquals(listOf(4, 1, 2), comparison.defaultChanges.map { it.songId })
+        assertEquals(listOf(ArchiveChangeKind.ACHIEVEMENT, ArchiveChangeKind.BADGE, ArchiveChangeKind.BADGE),
+            comparison.defaultChanges.map { it.kind })
+        assertEquals(listOf(3), comparison.changes.filter { it.kind == ArchiveChangeKind.DX }.map { it.songId })
+    }
+
+    @Test fun equalGainsUseTypeAsTheFinalOrderingKeyAndKeepRawDXChanges() {
+        batch(1)
+        batch(2)
+        for (type in listOf("SD", "DX")) {
+            score(1, 1, to = 2, type = type)
+            score(1, 2, type = type, achievement = 100.0, dx = 2)
+        }
+        score(2, 1, to = 2)
+        score(2, 2, dx = 3)
+        score(3, 1, to = 2, dx = 4)
+        score(3, 2, dx = 3)
+        val comparison = requireNotNull(ArchiveTimelineReader.compare(db, 2))
+        assertEquals(listOf(ArchiveChangeKind.ACHIEVEMENT, ArchiveChangeKind.ACHIEVEMENT,
+            ArchiveChangeKind.DX, ArchiveChangeKind.CORRECTION), comparison.changes.map { it.kind })
+        assertEquals(listOf("DX", "SD", "SD"), comparison.defaultChanges.map { it.type })
+        assertEquals(listOf(ArchiveChangeKind.ACHIEVEMENT, ArchiveChangeKind.ACHIEVEMENT, ArchiveChangeKind.CORRECTION),
+            comparison.defaultChanges.map { it.kind })
+        assertTrue(comparison.hasDXChanges)
+        assertEquals(listOf(3, 1), history(2).map { it.value.dxScore })
     }
 
     @Test fun completeObservationDatesUnchangedMigrationWithoutInventingGains() {

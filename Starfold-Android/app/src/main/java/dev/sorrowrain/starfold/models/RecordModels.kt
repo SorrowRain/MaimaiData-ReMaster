@@ -261,16 +261,6 @@ data class ScoreProfile(
             if (trimmedUser.isNotEmpty()) return trimmedUser
             return "${provider.shortName}档案"
         }
-
-    val subtitleText: String
-        get() {
-            val parts = mutableListOf(provider.shortName, authMethod.shortTitle)
-            val trimmedUser = username.trim()
-            if (trimmedUser.isNotEmpty() && trimmedUser != displayTitle) {
-                parts += trimmedUser
-            }
-            return parts.joinToString(" · ")
-        }
 }
 
 @Serializable
@@ -291,21 +281,22 @@ data class SavedAccount(
 )
 
 data class ChecklistStats(
-    val sssCount: Int,
-    val fcCount: Int,
-    val apCount: Int,
-    val fsdCount: Int,
-    val clearCount: Int,
-    val totalCount: Int
+    val totalCount: Int,
+    private val counts: List<Int>
 ) {
-    constructor(records: List<ProberRecord>, totalCount: Int) : this(
-        sssCount = records.count { it.achievements >= 100.0 },
-        fcCount = records.count { it.fc.isNotEmpty() },
-        apCount = records.count { it.fc == "ap" || it.fc == "app" },
-        fsdCount = records.count { it.fs == "fsd" || it.fs == "fsdp" },
-        clearCount = records.count { it.achievements >= 80.0 },
+    constructor(records: Iterable<ProberRecord>, totalCount: Int) : this(
+        counts = records.fold(IntArray(CheckDisplayMode.entries.size)) { counts, record ->
+            for (mode in CheckDisplayMode.entries) {
+                if (mode.isCompleted(record)) counts[mode.ordinal]++
+            }
+            counts
+        }.toList(),
         totalCount = totalCount
     )
+
+    fun count(mode: CheckDisplayMode): Int = counts[mode.ordinal]
+
+    val clearCount: Int get() = count(CheckDisplayMode.CLEAR)
 }
 
 enum class SongSortOption(val label: String) {

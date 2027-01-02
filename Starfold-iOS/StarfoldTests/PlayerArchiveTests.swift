@@ -131,9 +131,8 @@ final class PlayerArchiveTests: XCTestCase {
         XCTAssertEqual(selected.observedAtMs, 250)
         XCTAssertNil(selected.rating)
         XCTAssertEqual(result.batches.filter { !$0.isLegacy }, [selected])
-        XCTAssertTrue(result.earlierBatches(than: selected.seq).isEmpty)
-        XCTAssertEqual(try comparison(second.seq).previousSeq, initial.seq)
-        XCTAssertEqual(try comparison(selected.seq), ArchiveComparison(previousSeq: second.seq, previousAtMs: 300, changes: [
+        XCTAssertEqual(try comparison(second.seq).previousAtMs, 200)
+        XCTAssertEqual(try comparison(selected.seq), ArchiveComparison(previousAtMs: 300, changes: [
             change(1, 2, 97, 99, .achievement),
             change(1, 3, 99, 100.1234, .achievement),
             change(5, 3, nil, 99, .newChart),
@@ -149,9 +148,18 @@ final class PlayerArchiveTests: XCTestCase {
         try save(400, current, [sample("cn.quick", 401)])
         let unchanged = try XCTUnwrap(store.loadPlayerArchive(player).batches.last)
         XCTAssertEqual(unchanged.observedAtMs, 400)
-        let review = try store.loadArchiveReview(player, seq: unchanged.seq, earlier: [selected.seq, second.seq])
-        XCTAssertEqual(review.comparison, ArchiveComparison(previousSeq: selected.seq, previousAtMs: 250, changes: []))
-        XCTAssertEqual(review.earlierChange, selected.seq)
+        let review = try store.loadArchiveReview(player, seq: unchanged.seq)
+        XCTAssertEqual(review.comparison, ArchiveComparison(previousAtMs: 250, changes: []))
+    }
+
+    func testDXOnlyComparisonRemainsSeparateFromDefaultChanges() throws {
+        let dx = ProberRecord(achievements: 100, ds: 12, levelIndex: 3, songId: 1, title: "Track 1", type: "SD", dxScore: 100)
+        try save(1, [score(1)], [sample("cn.quick", 1)])
+        try save(2, [score(1, 100)], [sample("cn.quick", 2)])
+        try save(3, [dx], [sample("cn.quick", 3)])
+        let onlyDX = try store.loadArchiveReview(player, seq: 3)
+        XCTAssertEqual(onlyDX.comparison?.changes.map(\.kind), [.dx])
+        XCTAssertEqual(onlyDX.comparison?.defaultChanges, [])
     }
 
     func testProfileIsOneObservationIncludingMissingAndUnchangedFields() throws {
@@ -165,20 +173,20 @@ final class PlayerArchiveTests: XCTestCase {
                                  sample("cn.preview", 32, fields: ["iconId": "999"]),
                                  sample("lxns", 33, fields: ["frameId": "999"])])
         XCTAssertEqual(try store.loadPlayerArchive(player).profile, ArchiveGameProfile(
-            source: "cn.profile", observedAtMs: 21, playCount: 3_000_000_000, highestRating: 14500,
+            observedAtMs: 21, playCount: 3_000_000_000, highestRating: 14500,
             firstPlayDate: "2020/1/2", lastPlayDate: "2026-12-31 10:00", lastDataVersion: "1.23",
-            iconId: 1, nameplateId: 2, frameId: 3, partnerId: 4, trophyId: 5))
+            iconId: 1, nameplateId: 2, frameId: 3, partnerId: 4))
         try save(40, [score(1)], [sample("backend.full", 41, fields: ["playCount": "0", "lastPlayDate": "null",
                                                                      "lastDataVersion": #"" ""#])])
         let full = try XCTUnwrap(store.loadPlayerArchive(player).profile)
-        XCTAssertEqual(full.source, "backend.full")
+        XCTAssertEqual(full.observedAtMs, 41)
         XCTAssertEqual(full.playCount, 0)
         XCTAssertNil(full.highestRating)
         XCTAssertNil(full.lastPlayDate)
         XCTAssertNil(full.lastDataVersion)
         try save(50, [score(1)], [sample("backend.quick", 51, fields: ["iconId": "6"])])
         let quick = try XCTUnwrap(store.loadPlayerArchive(player).profile)
-        XCTAssertEqual(quick.source, "backend.quick")
+        XCTAssertEqual(quick.observedAtMs, 51)
         XCTAssertEqual(quick.iconId, 6)
         XCTAssertNil(quick.playCount)
         XCTAssertNil(quick.frameId)
@@ -196,9 +204,7 @@ final class PlayerArchiveTests: XCTestCase {
                                            ("backend.full", both, 11), ("backend.quick", aliases, 11)] {
             try save(10, [score(1)], [sample(source, 11, fields: fields)])
             let profile = try XCTUnwrap(store.loadPlayerArchive(player).profile)
-            XCTAssertEqual(profile.source, source)
             XCTAssertEqual(profile.nameplateId, expected)
-            XCTAssertEqual(profile.trophyId, expected + 1)
         }
     }
 
@@ -298,7 +304,7 @@ final class PlayerArchiveTests: XCTestCase {
         let review = try store.loadArchiveReview(player, seq: 2)
         XCTAssertEqual(review.playsAtMs, first - 500)
         XCTAssertTrue(review.preview.isEmpty)
-        XCTAssertEqual(review.comparison, ArchiveComparison(previousSeq: 1, previousAtMs: first, changes: [
+        XCTAssertEqual(review.comparison, ArchiveComparison(previousAtMs: first, changes: [
             ArchiveChange(songId: 2, levelIndex: 3, title: "Track 2", before: initial, after: dx, kind: .dx, type: "SD"),
             ArchiveChange(songId: 1, levelIndex: 3, title: "Track 1", before: initial, after: badges, kind: .badge, type: "SD")
         ]))

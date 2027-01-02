@@ -58,9 +58,9 @@ final class SongFilterTests: XCTestCase {
     private func makeSong(
         id: String, title: String, genre: String = "舞萌", from: String = "舞萌DX",
         ds: [Double], level: [String], alias: [String]? = nil, charter: String = "-",
-        artist: String = "A"
+        artist: String = "A", oldDs: [Double]? = nil
     ) throws -> SongData {
-        let dict: [String: Any] = [
+        var dict: [String: Any] = [
             "basic_info": [
                 "artist": artist, "bpm": 150, "from": from, "genre": genre,
                 "is_new": false, "title": title, "version": "1"
@@ -68,6 +68,7 @@ final class SongFilterTests: XCTestCase {
             "charts": ds.map { _ in ["charter": charter, "notes": [10, 10, 10, 10]] },
             "ds": ds, "id": id, "level": level, "title": title, "type": "DX"
         ].merging(alias.map { ["alias": $0] } ?? [:]) { a, _ in a }
+        if let oldDs { dict["old_ds"] = oldDs }
         let data = try JSONSerialization.data(withJSONObject: dict)
         return try JSONDecoder().decode(SongData.self, from: data)
     }
@@ -141,6 +142,36 @@ final class SongFilterTests: XCTestCase {
         c.useExactDS = true
         c.exactDS = 12.2
         XCTAssertEqual(try run(c), ["1"])
+    }
+
+    private func preferredIndex(_ song: SongData, _ criteria: SongFilterCriteria) -> Int? {
+        let query = SongFilter.Query(revision: 1, criteria: criteria, region: .cn, favoriteIds: [])
+        let matches = SongFilter.apply(criteria, to: [song], favoriteIds: [])
+        XCTAssertEqual(matches, [song])
+        return SongFilter.Snapshot(query: query, songs: matches).preferredChartIndex(for: song)
+    }
+
+    func testPreferredChartUsesHighestMatchingLevelOrExactConstant() throws {
+        let song = try makeSong(id: "1", title: "Levels", ds: [3, 5, 13.7, 13.9, 14.4],
+                                level: ["3", "5", "13+", "13+", "14"])
+        XCTAssertEqual(preferredIndex(song, .init()), 4)
+        XCTAssertEqual(preferredIndex(song, .init(sortOption: .expertDesc)), 4)
+        XCTAssertEqual(preferredIndex(song, .init(selectedLevel: "13+")), 3)
+        XCTAssertEqual(preferredIndex(song, .init(selectedLevel: "13+", sortOption: .expertAsc)), 2)
+        XCTAssertEqual(preferredIndex(song, .init(selectedLevel: "13", useExactDS: true,
+                                                   exactDS: 13.69, sortOption: .masterDesc)), 2)
+    }
+
+    func testPreferredChartNeverSubstitutesAnUnrelatedDifficulty() throws {
+        let song = try makeSong(id: "1", title: "Changes", ds: [3, 5, 12, 13, 14],
+                                level: ["3", "5", "12", "13", "14"], oldDs: [3, 5, 12.1, 13, 0])
+        let changes: Set<ConstantChangeFilter> = [.expert, .master, .remaster]
+        XCTAssertEqual(preferredIndex(song, .init(constantChangeFilters: changes)), 2)
+        XCTAssertNil(preferredIndex(song, .init(selectedLevel: "13", constantChangeFilters: changes)))
+        let missing = try makeSong(id: "2", title: "Missing", ds: [3], level: ["3", "5"])
+        XCTAssertNil(preferredIndex(missing, .init(selectedLevel: "5")))
+        let utage = try fixtures()[2]
+        XCTAssertEqual(preferredIndex(utage, .init(selectedGenres: ["宴会場"])), 1)
     }
 
     func testMasterSorting() throws {

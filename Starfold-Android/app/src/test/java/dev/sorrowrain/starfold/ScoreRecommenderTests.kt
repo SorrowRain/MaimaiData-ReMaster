@@ -1,6 +1,7 @@
 package dev.sorrowrain.starfold
 
 import dev.sorrowrain.starfold.models.ChartDiffStat
+import dev.sorrowrain.starfold.models.ChartRef
 import dev.sorrowrain.starfold.models.ChartStatEntry
 import dev.sorrowrain.starfold.models.ChartStatsResponse
 import dev.sorrowrain.starfold.models.DifficultyType
@@ -18,6 +19,7 @@ import dev.sorrowrain.starfold.services.RecommendTarget
 import dev.sorrowrain.starfold.services.RecommendTier
 import dev.sorrowrain.starfold.services.ScoreRecommendation
 import dev.sorrowrain.starfold.services.ScoreRecommender
+import dev.sorrowrain.starfold.services.ScoreSyncEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -175,7 +177,7 @@ class ScoreRecommenderTests {
     @Test
     fun testIndexedPlanningMatchesSnapshotsAcrossBucketsAndFilters() {
         val songs = listOf(makeSong(123), makeSong(456, isNew = true))
-        val records = songs.map { makeRecord(it.numericId, 3, 12.0, 98.0) }
+        val records = songs.map { makeRecord(it.numericId, 3, 12.0, 98.0, type = it.type) }
         val catalog = songs.associateBy { it.numericId }
         val index = records.associateBy { "${it.songId}_3" }
         val best = Best50Summary(listOf(records[0]), listOf(records[1]))
@@ -459,6 +461,82 @@ class ScoreRecommenderTests {
     // MARK: - Play-state filter
 
     @Test
+    fun testScoreConflictsSuppressEstimatesButKeepThePlan() {
+        val song = makeSong(123, ds = listOf(4.0, 6.0, 9.5, 10.0))
+        val catalog = mapOf(123 to song)
+        val key = "123_3"
+        val valid = makeRecord(123, 3, 10.0, 99.0, "SD")
+        val wrongType = makeRecord(123, 3, 10.0, 100.5, "DX")
+        val wrongIndex = makeRecord(123, 2, 9.5, 99.0, "SD")
+        val wrongSong = makeRecord(456, 3, 10.0, 99.0, "SD")
+        val cases = listOf<Pair<ProberRecord?, List<ProberRecord>>>(
+            wrongType to emptyList(), wrongIndex to emptyList(), wrongSong to emptyList(), wrongType to listOf(valid),
+            null to listOf(wrongType), valid to listOf(wrongType), valid to listOf(valid, wrongType)
+        )
+        for ((raw, projected) in cases) {
+            val records = raw?.let { mapOf(key to it) }.orEmpty()
+            val best = Best50Summary(projected, emptyList())
+            assertTrue(ScoreRecommender.hasScoreConflict(song, 3, records, best))
+            val entry = ScoreRecommender.resolvePinnedEntries(
+                setOf(key), catalog, records, best, MaimaiConstants.ServerRegion.CN, RecommendBucket.B35, RecommendTarget.SSS
+            ).single()
+            assertTrue(entry.hasScoreConflict)
+            assertNull(entry.record)
+            assertFalse(entry.isReachedTarget)
+            assertFalse(entry.isInBucket)
+            assertEquals(0, entry.projectedRa)
+            assertEquals(0, entry.deltaRa)
+            assertTrue(ScoreRecommender.unavailableKeys(setOf(key), catalog).isEmpty())
+            for (filter in RecommendPlayFilter.entries) {
+                val rows = ScoreRecommender.recommend(songs = listOf(song), recordsByKey = records, best50 = best,
+                    chartStats = emptyMap(), region = MaimaiConstants.ServerRegion.CN, bucket = RecommendBucket.B35,
+                    targetAchievement = RecommendTarget.SSS, playFilter = filter)
+                assertNull(masterResult(rows, 123))
+            }
+            val potential = requireNotNull(ScoreRecommender.pushPotential(song, records, best))
+            val master = potential.charts.single { it.chart.index == 3 }
+            assertTrue(master.hasScoreConflict)
+            assertNull(master.record)
+            assertTrue(master.tiers.isEmpty())
+            assertEquals(listOf(2), potential.pushable.map { it.chart.index })
+        }
+    }
+
+    @Test
+    fun testARecordMislabeledAsUtageIsNotAnUnplayedRegularChart() {
+        val song = makeSong(123, ds = listOf(4.0, 6.0, 9.5, 10.0))
+        val raw = makeRecord(123, 3, 10.0, 99.0, "utage")
+        val empty = Best50Summary(emptyList(), emptyList())
+        val entries = ScoreRecommender.resolvePinnedEntries(setOf("123_3"), listOf(song), listOf(raw),
+            empty, MaimaiConstants.ServerRegion.CN, RecommendBucket.B35, RecommendTarget.SSS)
+        assertTrue(entries.single().hasScoreConflict)
+        assertNull(masterResult(recommend(listOf(song), listOf(raw), empty), 123))
+        assertTrue(gains(ScoreRecommender.pushPotential(song, listOf(raw), empty), DifficultyType.MASTER).isEmpty())
+    }
+
+    @Test
+    fun testUnplayedAndMatchingScoresAreNotConflicts() {
+        val song = makeSong(123, ds = listOf(4.0, 6.0, 9.5, 10.0))
+        val valid = makeRecord(123, 3, 10.0, 100.0, "SD")
+        val records = mapOf("123_3" to valid)
+        val best = Best50Summary(listOf(valid), emptyList())
+        val entries = ScoreRecommender.resolvePinnedEntries(
+            setOf("123_2", "123_3"), mapOf(123 to song), records, best,
+            MaimaiConstants.ServerRegion.CN, RecommendBucket.B35, RecommendTarget.SSS
+        )
+        assertEquals(listOf(false, false), entries.map { it.hasScoreConflict })
+        assertEquals(listOf(false, true), entries.map { it.isReachedTarget })
+        assertNull(entries.first().record)
+        assertTrue(entries.first().deltaRa > 0)
+        assertEquals(valid, entries.last().record)
+        val rows = ScoreRecommender.recommend(songs = listOf(song), recordsByKey = records, best50 = best,
+            chartStats = emptyMap(), region = MaimaiConstants.ServerRegion.CN, bucket = RecommendBucket.B35,
+            targetAchievement = RecommendTarget.SSS, playFilter = RecommendPlayFilter.UNPLAYED)
+        assertEquals(listOf(2), rows.map { it.difficultyIndex })
+        assertFalse(ScoreRecommender.hasScoreConflict(song, 3, records, best))
+    }
+
+    @Test
     fun testPlayFilterSeparatesPlayedAndUnplayedCharts() {
         val bucket = bucketRecords(count = 2, ds = 13.0, achievements = 99.9, idBase = 65_000)
         val summary = Best50Summary(b35 = bucket, b15 = emptyList())
@@ -705,7 +783,57 @@ class ScoreRecommenderTests {
         assertEquals(listOf(68_013), b15Entries.map { it.song.numericId })
     }
 
+    @Test
+    fun testPlanSummaryDoesNotAddCompetingGains() {
+        val bucket = bucketRecords(35, 13.0, 100.0, 68_500)
+        val songs = (68_010..68_012).map { makeSong(it, ds = listOf(4.0, 6.0, 11.0, 13.2)) }
+        val entries = ScoreRecommender.resolvePinnedEntries(
+            pinnedKeys = songs.map { "${it.id}_3" }.toSet(), songs = songs,
+            records = listOf(makeRecord(68_012, 3, 13.2, 100.0)),
+            best50 = Best50Summary(bucket, emptyList()), region = MaimaiConstants.ServerRegion.CN,
+            bucket = RecommendBucket.B35, targetAchievement = RecommendTarget.SSS
+        )
+        assertEquals("共 3 张 · 已达标 1 张", ScoreRecommender.planSummary(entries, hasScores = true))
+        assertEquals("同步成绩后显示加分空间", ScoreRecommender.planSummary(entries, hasScores = false))
+    }
+
+    @Test
+    fun testUnavailablePlansAreExactlyThePinsOutsideBothBuckets() {
+        val catalog = listOf(
+            makeSong(101), makeSong(102, isNew = true), makeSong(103).copy(isDisabled = true),
+            makeSong(104, ds = listOf(4.0, 6.0, 10.0, 0.0)), makeSong(105, genre = MaimaiConstants.GENRE_UTAGE)
+        ).associateBy { it.numericId }
+        val valid = setOf("101_1", "101_3", "102_4")
+        val missing = setOf("103_3", "104_3", "104_4", "105_2", "106_3", "101_-1", "bad", "101_3_", "0101_3")
+        val pins = valid + missing
+        assertTrue(ScoreRecommender.unavailableKeys(pins, emptyMap()).isEmpty())
+        assertEquals(missing, ScoreRecommender.unavailableKeys(pins, catalog))
+        val visible = RecommendBucket.entries.flatMap { bucket ->
+            ScoreRecommender.resolvePinnedEntries(
+                pins, catalog, emptyMap(), Best50Summary(emptyList(), emptyList()),
+                MaimaiConstants.ServerRegion.CN, bucket, RecommendTarget.SSS
+            ).map { it.id }
+        }
+        assertEquals(valid, visible.toSet())
+        assertEquals(valid.size, visible.size)
+        val refreshed = catalog + (106 to makeSong(106))
+        assertEquals(missing - "106_3", ScoreRecommender.unavailableKeys(pins, refreshed))
+    }
+
     // MARK: - Plan status keys
+
+    @Test
+    fun testDetailExclusionDoesNotRequireRatingGainAndConflictsOnlyAllowRemoval() {
+        val neutral = RecommendPlanStatus.NONE
+        assertFalse(neutral.canTogglePin(conflict = false, hasScores = true, pushable = false))
+        assertTrue(neutral.canToggleExclusion(conflict = false))
+        assertTrue(neutral.canTogglePin(conflict = false, hasScores = false, pushable = false))
+        assertTrue(neutral.canTogglePin(conflict = false, hasScores = true, pushable = true))
+        for (status in RecommendPlanStatus.entries) {
+            assertEquals(status == RecommendPlanStatus.PINNED, status.canTogglePin(conflict = true, hasScores = true, pushable = true))
+            assertEquals(status == RecommendPlanStatus.EXCLUDED, status.canToggleExclusion(conflict = true))
+        }
+    }
 
     @Test
     fun testDiscoveryExclusionIsIdempotentWhileRowIsStillVisible() {
@@ -802,74 +930,82 @@ class ScoreRecommenderTests {
         )
     }
 
-    // MARK: - pushableCharts & preferredChart (regression)
+    // MARK: - pushPotential
 
     @Test
-    fun testPushableChartsEliminatesZeroGainRedAndPicksGentlestGainChart() {
-        // Player with full B35 floor at ds 14.0 / SSS (Ra 302).
-        val records = bucketRecords(count = 35, ds = 14.0, achievements = 100.0, idBase = 71_000)
-        val summary = Best50Summary(b35 = records, b15 = emptyList())
-
-        // 1. Cryptarithm-like song: EXP 13.0 (max SSS+ Ra 292 <= floor 302 -> 0 gain)
-        //    vs MAS 14.6 (already 100.0% SSS, still has SSS+ gain).
-        //    EXP 13.0 must be eliminated; MAS 14.6 is the sole pushable chart.
-        val crypt = makeSong(id = 71_010, ds = listOf(5.0, 8.5, 13.0, 14.6))
-        val cryptPlayed = makeRecord(songId = 71_010, levelIndex = 3, ds = 14.6, achievements = 100.0)
-        val cryptPushable = ScoreRecommender.pushableCharts(
-            song = crypt,
-            records = records + cryptPlayed,
-            best50 = summary
+    fun detailComparisonShowsNextPositiveGradesAndIgnoresTheHighestCeiling() {
+        val song = makeSong(id = 72_020, ds = listOf(4.0, 7.0, 11.0, 13.0, 14.0))
+        val red = makeRecord(songId = 72_020, levelIndex = 2, ds = 11.0, achievements = 98.25)
+        val best = Best50Summary(listOf(red), emptyList())
+        val result = ScoreRecommender.detailComparison(
+            song, 4, mapOf("72020_2" to red), best, hasScores = true, includeAPBonus = true
         )
-        assertEquals(listOf(DifficultyType.MASTER), cryptPushable.map { it.difficulty })
-        assertEquals(14.6, cryptPushable.first().ds, 0.001)
-
-        // 2. Both MAS 14.5 and Re:MAS 14.6 can gain Rating -> pick gentlest (MAS 14.5) first.
-        val dualHigh = makeSong(id = 71_011, ds = listOf(5.0, 8.0, 12.5, 14.5, 14.6))
-        val dualPushable = ScoreRecommender.pushableCharts(
-            song = dualHigh,
-            records = records,
-            best50 = summary
+        assertEquals(listOf(4, 3, 2), result.rows.map { it.chart.index })
+        assertEquals(2, result.recommendedChartIndex)
+        val purple = result.rows.first { it.chart.index == 3 }
+        assertEquals(listOf("S", "S+", "SS"), purple.tiers.map { it.label })
+        assertEquals(listOf(252, 258, 267), purple.tiers.map { it.gain })
+        val played = result.rows.first { it.chart.index == 2 }
+        assertEquals(red, played.record)
+        assertEquals(listOf("SS", "SS+", "SSS"), played.tiers.map { it.label })
+        assertTrue(played.tiers.all { it.gain == it.projectedRating - red.computedRating && it.gain > 0 })
+        val excluded = ScoreRecommender.detailComparison(
+            song, 4, mapOf("72020_2" to red), best, hasScores = true, includeAPBonus = true,
+            excludedKeys = setOf("72020_2", "72020_3", "72020_4")
         )
-        assertEquals(
-            listOf(DifficultyType.MASTER, DifficultyType.REMASTER),
-            dualPushable.map { it.difficulty }
-        )
-        assertEquals(
-            DifficultyType.MASTER,
-            ScoreRecommender.preferredChart(dualHigh, records, summary)?.difficulty
-        )
-
-        // 3. Re:MASTER 14.5 lower than MASTER 14.8 -> pick Re:MASTER 14.5 first.
-        val lowerWhite = makeSong(id = 71_012, ds = listOf(5.0, 8.0, 12.0, 14.8, 14.5))
-        assertEquals(
-            DifficultyType.REMASTER,
-            ScoreRecommender.preferredChart(lowerWhite, records, summary)?.difficulty
-        )
-
-        // 4. Low-level song where even MAS 12.8 at SSS+ cannot beat floor 302 -> empty / nil.
-        val noGainSong = makeSong(id = 71_013, ds = listOf(4.0, 7.0, 10.5, 12.8))
-        assertTrue(
-            ScoreRecommender.pushableCharts(noGainSong, records, summary).isEmpty()
-        )
-        assertNull(
-            ScoreRecommender.preferredChart(noGainSong, records, summary)
-        )
-
-        // 5. Basic & Advanced are never returned even on an unfilled bucket.
-        val emptySummary = Best50Summary(b35 = emptyList(), b15 = emptyList())
-        val basAdvOnly = makeSong(id = 71_014, ds = listOf(4.0, 8.0))
-        assertTrue(
-            ScoreRecommender.pushableCharts(basAdvOnly, emptyList(), emptySummary).isEmpty()
-        )
-
-        // 6. Utage & zero-constant songs return empty / nil.
-        val utage = makeSong(id = 71_015, ds = listOf(14.5), type = "UTAGE", genre = MaimaiConstants.GENRE_UTAGE)
-        assertNull(ScoreRecommender.preferredChart(utage, records, summary))
-        val empty = makeSong(id = 71_016, ds = listOf(0.0, 0.0, 0.0, 0.0, 0.0))
-        assertNull(ScoreRecommender.preferredChart(empty, records, summary))
+        assertNull(excluded.recommendedChartIndex)
+        assertEquals(result.rows.map { it.tiers }, excluded.rows.map { it.tiers })
     }
 
-    // MARK: - pushPotential
+    @Test
+    fun detailComparisonKeepsMarkedAndSelectedChartsWithoutClaimingGains() {
+        val song = makeSong(id = 72_021, ds = listOf(4.0, 7.0, 10.0, 13.0, 14.8))
+        val best = fullB35(idBase = 73_000)
+        val result = ScoreRecommender.detailComparison(
+            song, 1, emptyMap(), best, hasScores = true, includeAPBonus = false,
+            excludedKeys = setOf("72021_3"), markedIndices = setOf(0, 2)
+        )
+        assertEquals(listOf(4, 3, 2, 1, 0), result.rows.map { it.chart.index })
+        assertEquals(listOf("SS", "SS+", "SSS"), result.rows.first().tiers.map { it.label })
+        assertTrue(result.rows.drop(1).all { it.tiers.isEmpty() })
+        assertNull(result.recommendedChartIndex)
+        assertTrue(result.showB50)
+        val unscored = ScoreRecommender.detailComparison(
+            song, 0, emptyMap(), best, hasScores = false, includeAPBonus = true
+        )
+        assertEquals(listOf(4, 3, 2, 0), unscored.rows.map { it.chart.index })
+        assertTrue(unscored.rows.all { it.tiers.isEmpty() && it.apOnlyGain == null })
+        assertNull(unscored.recommendedChartIndex)
+        assertFalse(unscored.showB50)
+    }
+
+    @Test
+    fun detailAPOnlyGainMatchesTheOptionalTableRow() {
+        val song = makeSong(id = 72_022)
+        val white = makeRecord(songId = 72_022, levelIndex = 4, ds = 13.0, achievements = 100.5)
+        for (includeAP in listOf(true, false)) {
+            val result = ScoreRecommender.detailComparison(
+                song, 4, mapOf("72022_4" to white), Best50Summary(listOf(white), emptyList()),
+                hasScores = true, includeAPBonus = includeAP
+            )
+            val row = result.rows.first { it.chart.index == 4 }
+            assertTrue(row.tiers.isEmpty())
+            assertEquals(if (includeAP) 1 else null, row.apOnlyGain)
+            assertEquals(result.tierRows.firstOrNull { it.isAPRow }?.b50Gain, row.apOnlyGain)
+            assertEquals(2, result.recommendedChartIndex)
+        }
+    }
+
+    @Test
+    fun legacyChartPreservesTheExactEditionAndYellowDifficulty() {
+        val song = makeSong(id = 72_023, ds = listOf(4.0, 8.0, 0.0, 13.0))
+        val catalog = mapOf(song.numericId to song)
+        assertEquals(ChartRef(song, 1), ScoreRecommender.legacyChart("72023_1", catalog))
+        for (key in listOf("072023_1", "72023_01", "72023_2", "72023_4", "72023_1_", "72024_1")) {
+            assertNull(ScoreRecommender.legacyChart(key, catalog))
+        }
+        assertNull(ScoreRecommender.legacyChart("72023_1", mapOf(72023 to makeSong(id = 72023, type = "other"))))
+    }
 
     /** Full B35 whose floor is ds 14.0 at SSS (Ra 302). */
     private fun fullB35(idBase: Int): Best50Summary =
@@ -972,13 +1108,42 @@ class ScoreRecommenderTests {
     }
 
     @Test
+    fun testPlanAndDiscoveryUseTheProjectedBucketRatingInBothGroups() {
+        // A stale 12.0 would yield +46 and be discarded. At 14.0 the actual gain is +3.
+        val region = MaimaiConstants.ServerRegion.JP
+        for (bucket in RecommendBucket.entries) {
+            val isNew = bucket == RecommendBucket.B15
+            val song = makeSong(72_012, isNew = isNew, ds = listOf(4.0, 6.0, 11.0, 14.0))
+            val raw = makeRecord(song.numericId, 3, 12.0, 99.9999)
+            val fillers = bucketRecords(bucket.expectedCount - 1, 14.5, 100.0, 73_000)
+            val catalog = listOf(song) + fillers.map {
+                makeSong(it.songId, isNew = isNew, ds = listOf(4.0, 6.0, 11.0, 14.5))
+            }
+            val records = fillers + raw
+            val best = ScoreSyncEngine.best50(records, catalog.associateBy { it.numericId }, region)
+            val plan = ScoreRecommender.resolvePinnedEntries(
+                setOf("72012_3"), catalog, records, best, region, bucket, RecommendTarget.SSS
+            ).single()
+            val results = ScoreRecommender.recommend(songs = listOf(song), records = records, best50 = best,
+                chartStats = emptyMap(), region = region, bucket = bucket, targetAchievement = RecommendTarget.SSS)
+            val recommendation = requireNotNull(masterResult(results, song.numericId))
+            val detail = ScoreRecommender.pushPotential(song, records, best)
+            assertEquals(256, raw.computedRating)
+            assertTrue(plan.isInBucket)
+            assertEquals(299, plan.baselineRa)
+            assertEquals(3, plan.deltaRa)
+            assertEquals(plan.deltaRa, recommendation.deltaRa)
+            assertEquals(plan.deltaRa, gains(detail, DifficultyType.MASTER)["SSS"])
+        }
+    }
+
+    @Test
     fun testPushPotentialExcludesDisabledSpecialAndUnidentifiedSongs() {
         val empty = Best50Summary(b35 = emptyList(), b15 = emptyList())
         val source = makeSong(id = 72_008, ds = listOf(5.0, 8.0, 12.0, 14.5))
         val disabled = source.copy(isDisabled = true)
         assertNotNull(ScoreRecommender.pushPotential(source, emptyList(), empty))
         assertNull(ScoreRecommender.pushPotential(disabled, emptyList(), empty))
-        assertTrue(ScoreRecommender.pushableCharts(disabled, emptyList(), empty).isEmpty())
         val special = makeSong(id = 172_009, ds = listOf(14.5), type = "UTAGE", genre = MaimaiConstants.GENRE_UTAGE)
         assertNull(ScoreRecommender.pushPotential(special, emptyList(), empty))
         assertNull(ScoreRecommender.pushPotential(makeSong(id = 0), emptyList(), empty))

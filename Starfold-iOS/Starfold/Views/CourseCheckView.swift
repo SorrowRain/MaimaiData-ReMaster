@@ -179,7 +179,7 @@ struct CourseCheckView: View {
     private func loadPlate(for course: CourseSpec) {
         let asset = course.plateAsset
         guard plateImages[asset] == nil else { return }
-        if let image = Best50Renderer.loadB50Sprite(named: asset) {
+        if let image = B50Assets.loadB50Sprite(named: asset) {
             plateImages[asset] = image
         }
     }

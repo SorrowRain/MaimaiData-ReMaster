@@ -17,10 +17,17 @@ internal data class ArchiveBatch(
 )
 
 internal data class ArchiveComparison(
-    val previousSeq: Long,
     val previousAtMs: Long,
     val changes: List<ArchiveChange>
-)
+) {
+    // Keep raw classifications and ordering intact for both display preferences.
+    val defaultChanges = if (changes.any { it.kind == ArchiveChangeKind.DX }) {
+        changes.filterNot { it.kind == ArchiveChangeKind.DX }
+    } else changes
+    val hasDXChanges get() = defaultChanges.size != changes.size
+
+    fun visibleChanges(includeDX: Boolean) = if (includeDX) changes else defaultChanges
+}
 
 internal data class ArchiveChange(
     val songId: Int,
@@ -98,7 +105,7 @@ internal object ArchiveTimelineReader {
             if (point.seq == seq) changes.add(change)
         }
         changes.sortWith(order)
-        return ArchiveComparison(pair[1][0]!!.toLong(), pair[1][1]!!.toLong(), changes)
+        return ArchiveComparison(pair[1][1]!!.toLong(), changes)
     }
 
     fun history(
@@ -236,7 +243,8 @@ internal object ArchiveTimelineReader {
             ScoreSyncEngine.fcRank(after.fc) < ScoreSyncEngine.fcRank(before.fc) ||
             ScoreSyncEngine.fsRank(after.fs) < ScoreSyncEngine.fsRank(before.fs) -> ArchiveChangeKind.CORRECTION
         after.achievements > before.achievements -> ArchiveChangeKind.ACHIEVEMENT
-        after.dxScore > before.dxScore -> ArchiveChangeKind.DX
+        // Keep simultaneous FC/FS gains visible when the DX filter is off.
+        after.dxScore > before.dxScore && after.fc == before.fc && after.fs == before.fs -> ArchiveChangeKind.DX
         else -> ArchiveChangeKind.BADGE
     }
 

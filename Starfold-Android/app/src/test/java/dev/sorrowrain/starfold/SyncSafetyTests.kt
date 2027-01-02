@@ -14,6 +14,36 @@ import javax.crypto.spec.SecretKeySpec
 import javax.net.ssl.SSLHandshakeException
 
 class SyncSafetyTests {
+    @Test
+    fun pullSyncRearmsOnlyAtThresholdAndRespectsTheActualChannel() {
+        assertNull(SyncPlan.None.actionTitle)
+        assertEquals("快速同步", SyncPlan.CNDirectQuick.actionTitle)
+        assertEquals("同步成绩", SyncPlan.SingleProber(SyncChannelKind.LXNS).actionTitle)
+        assertEquals("同步成绩", SyncPlan.MergedProbers.actionTitle)
+        val path = listOf(0f, 0.5f, 1f, 1.2f, 0.8f, 0f, Float.NaN)
+        assertEquals(
+            listOf(SyncPullPhase.IDLE, SyncPullPhase.PULLING, SyncPullPhase.ARMED, SyncPullPhase.ARMED,
+                SyncPullPhase.PULLING, SyncPullPhase.IDLE, SyncPullPhase.IDLE),
+            path.map { SyncPullPhase.resolve(it, enabled = true, refreshing = false) }
+        )
+        assertEquals(SyncPullPhase.IDLE, SyncPullPhase.resolve(2f, enabled = false, refreshing = false))
+        assertEquals(SyncPullPhase.REFRESHING, SyncPullPhase.resolve(2f, enabled = false, refreshing = true))
+        assertEquals("继续下拉快速同步", SyncPullPhase.PULLING.message("快速同步"))
+        assertEquals("松开快速同步", SyncPullPhase.ARMED.message("快速同步"))
+        assertEquals("正在快速同步", SyncPullPhase.REFRESHING.message("快速同步"))
+    }
+
+    @Test
+    fun reloadPreservesOnlyReadableScoresForTheSameProfile() {
+        assertTrue(RatingSyncState.canKeepSnapshot("a", "A", hasRecords = true, failed = false))
+        for (target in listOf(null, "b", "")) {
+            assertFalse(RatingSyncState.canKeepSnapshot("a", target, hasRecords = true, failed = false))
+        }
+        assertFalse(RatingSyncState.canKeepSnapshot(null, null, hasRecords = true, failed = false))
+        assertFalse(RatingSyncState.canKeepSnapshot("a", "a", hasRecords = false, failed = false))
+        assertFalse(RatingSyncState.canKeepSnapshot("a", "a", hasRecords = true, failed = true))
+    }
+
     private val id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
     private fun withDirectory(body: (File) -> Unit) {
@@ -41,6 +71,213 @@ class SyncSafetyTests {
     private fun database(directory: File) = TestArchiveDatabase(File(directory, "ScoreArchives/$id.sqlite"), false)
 
     @Test
+    fun testGoalCelebratesOnlyWhenNewSyncFinishesIt() {
+        val previous = RatingCheckTile.Completion(complete = false, comparison = 4, hasNewResults = true)
+        val finished = previous.copy(complete = true, comparison = 5)
+        assertTrue(finished.justCompletedAfter(previous))
+        assertFalse(finished.justCompletedAfter(finished))
+        assertFalse(finished.copy(comparison = 4).justCompletedAfter(previous))
+        assertFalse(finished.copy(comparison = null).justCompletedAfter(previous))
+        assertFalse(finished.copy(hasNewResults = false).justCompletedAfter(previous))
+    }
+
+    @Test
+    fun testRatingSyncKeepsPreSyncScoresAndQuickModeAcrossCatalogProjections() {
+        val song = SongData(
+            basicInfo = SongData.BasicInfo("", 120, "A", "Test", false, "Track", ""),
+            charts = List(4) { SongData.RawChart("", listOf(70, 10, 10, 10)) },
+            ds = listOf(5.0, 8.0, 10.0, 12.0), id = "1", level = listOf("5", "8", "10", "12"), title = "Track", type = "SD"
+        )
+        val scope = PlateCheckScope("A", "A", "A", PlateCheckScope.Rule.ExplicitIds(setOf(1), emptySet()))
+        val prior = ProberRecord(achievements = 99.0, levelIndex = 3, songId = 1, title = "", type = "SD", dxScore = 284)
+        val incoming = prior.copy(achievements = 100.0, fc = "app", fs = "fsdp", dxScore = 285)
+        val cn = MaimaiConstants.ServerRegion.CN
+        val current = mapOf("1_3" to incoming.projected(song, cn))
+        val state = RatingSyncState()
+        val request = state.request(1, id, cn, mapOf("1_3" to prior))
+        state.reproject() // Catalog work can finish while the sync is in flight.
+        assertNull(state.previousRatingRecords)
+        state.commit(request, id, cn, SyncMode.QUICK)
+        val committed = state.revision
+        val comparison = state.comparisonRevision
+        assertNotNull(comparison)
+        // Catalog replacement, plate rules and post-download record projection.
+        repeat(3) { state.reproject() }
+        assertTrue(state.revision > committed)
+        assertEquals(comparison, state.comparisonRevision)
+        assertEquals(mapOf("1_3" to prior), state.previousRatingRecords)
+        assertEquals(SyncMode.QUICK, state.mode)
+
+        fun input() = RatingInput(songs = listOf(song), recordsByKey = current,
+            previousRecords = state.previousRatingRecords, scopes = listOf(scope),
+            hasScores = true, isQuickSync = state.mode == SyncMode.QUICK)
+        val sss = ChecklistGoal(true, "A", CheckDisplayMode.SSS)
+        assertEquals(1, ChecklistProgress.project(sss, input()).newlyCompleted)
+        for (mode in listOf(CheckDisplayMode.FC, CheckDisplayMode.AP, CheckDisplayMode.FSD)) {
+            val progress = ChecklistProgress.project(ChecklistGoal(true, "A", mode), input())
+            assertEquals(1, progress.completed)
+            assertEquals(0, progress.newlyCompleted)
+            assertTrue(progress.needsBadgeSync)
+        }
+
+        // The next import changes only title and chart metadata, without a score gain.
+        val unchanged = mapOf("1_3" to incoming)
+        assertNotEquals(unchanged, current)
+        val next = state.request(1, id, cn, unchanged)
+        assertEquals(mapOf("1_3" to prior), state.previousRatingRecords)
+        state.commit(next, id, cn, SyncMode.FULL)
+        state.reproject()
+        assertNotEquals(comparison, state.comparisonRevision)
+        assertEquals(unchanged, state.previousRatingRecords)
+        assertEquals(0, ChecklistProgress.project(sss, input()).newlyCompleted)
+    }
+
+    @Test
+    fun testRatingSyncRejectsMissingForeignAndRevokedSnapshots() {
+        val state = RatingSyncState()
+        val cn = MaimaiConstants.ServerRegion.CN
+        val scores = mapOf("1_3" to score())
+        for (records in listOf<Map<String, ProberRecord>?>(null, emptyMap())) {
+            val request = state.request(0, id, cn, records)
+            state.commit(request, id, cn, SyncMode.FULL)
+            assertNull(state.previousRatingRecords)
+            assertNull(state.comparisonRevision)
+        }
+        val valid = state.request(0, id, cn, scores)
+        state.commit(valid, id, cn, SyncMode.FULL)
+        assertEquals(scores, state.previousRatingRecords)
+        val pending = state.request(0, id, cn, scores)
+        state.reset() // An unbind, credential rollback, cache restore or round trip through another scope.
+        assertNull(state.previousRatingRecords)
+        assertNull(state.comparisonRevision)
+        assertNull(state.mode)
+        state.commit(pending, id, cn, SyncMode.FULL)
+        assertNull(state.previousRatingRecords)
+        val other = state.request(1, "other", cn, scores)
+        state.commit(other, id, cn, SyncMode.FULL)
+        assertNull(state.previousRatingRecords)
+        val moved = state.request(1, id, MaimaiConstants.ServerRegion.JP, scores)
+        state.commit(moved, id, cn, SyncMode.FULL)
+        assertNull(state.previousRatingRecords)
+    }
+
+    @Test
+    fun testArchiveNotificationFollowsPublicationAndSurvivesCancellationAfterSave() = runBlocking {
+        val caller = Thread.currentThread()
+        val events = mutableListOf<String>()
+        fun notified(published: Boolean) {
+            assertSame(caller, Thread.currentThread())
+            events += "notified=$published"
+        }
+        saveRecordSnapshot(
+            save = { listOf(score()) },
+            publish = {
+                assertSame(caller, Thread.currentThread())
+                assertEquals(listOf(score()), it)
+                events += "published"
+            },
+            didCommit = ::notified
+        )
+        assertEquals(listOf("published", "notified=true"), events)
+        events.clear()
+        for (saved in listOf(false, true)) {
+            try {
+                saveRecordSnapshot(
+                    save = { if (!saved) throw IOException("save") else listOf(score()) },
+                    publish = { throw IOException("metadata") },
+                    didCommit = ::notified
+                )
+                fail("Expected a failed write")
+            } catch (error: IOException) {
+                assertEquals(if (saved) "metadata" else "save", error.message)
+            }
+            assertEquals(if (saved) listOf("notified=false") else emptyList(), events)
+            events.clear()
+        }
+        val sync = launch {
+            val job = currentCoroutineContext().job
+            saveRecordSnapshot(
+                save = { job.cancel(); listOf(score()) },
+                publish = { fail("A cancelled save must not publish scores") },
+                didCommit = ::notified
+            )
+        }
+        sync.join()
+        assertTrue(sync.isCancelled)
+        assertEquals(listOf("notified=false"), events)
+    }
+
+    @Test
+    fun testUnpublishedBatchRestoresModeEvenWhenScoresMatch() = withDirectory { directory ->
+        val store = RecordRepository(directory, ::TestArchiveDatabase)
+        val player = PlayerIdentity(id = id)
+        val state = RatingSyncState()
+        val scores = mapOf("1_3" to score())
+        val cn = MaimaiConstants.ServerRegion.CN
+        save(store, listOf(score()), full = true)
+        state.commit(state.request(1, id, cn, scores), id, cn, SyncMode.FULL)
+        val comparison = state.comparisonRevision
+        assertNotNull(comparison)
+        val first = store.loadSnapshot(player)
+        state.restore(first.mode, recordsChanged = first.records != listOf(score()))
+        assertEquals(comparison, state.comparisonRevision)
+
+        // Same timestamp, no rating yet, same rows. The newest batch is quick.
+        save(store, listOf(score()))
+        state.markUnpublished()
+        assertNull(state.previousRatingRecords)
+        assertNull(state.comparisonRevision)
+        val quick = store.loadSnapshot(player)
+        assertEquals(first.records, quick.records)
+        state.restore(quick.mode, recordsChanged = quick.records != first.records)
+        assertEquals(SyncMode.QUICK, state.mode)
+        assertNull(state.comparisonRevision)
+        state.invalidateComparison() // Region changes do not change the saved mode.
+        assertEquals(SyncMode.QUICK, state.mode)
+
+        state.commit(state.request(1, id, cn, scores), id, cn, SyncMode.QUICK)
+        assertEquals(scores, state.previousRatingRecords)
+        save(store, listOf(score(2)), full = true)
+        state.markUnpublished()
+        val changed = store.loadSnapshot(player)
+        assertEquals(listOf(score(2)), changed.records)
+        state.restore(changed.mode, recordsChanged = changed.records != quick.records)
+        assertEquals(SyncMode.FULL, state.mode)
+        assertNull(state.previousRatingRecords)
+        assertNull(state.comparisonRevision)
+    }
+
+    @Test
+    fun testSnapshotRejectsMismatchedLatestBatchInsteadOfUsingOlderMode() = withDirectory { directory ->
+        val store = RecordRepository(directory, ::TestArchiveDatabase)
+        save(store, listOf(score()), full = true)
+        save(store, listOf(score()))
+        database(directory).use {
+            it.run("UPDATE batches SET record_count=2 WHERE seq=(SELECT MAX(seq) FROM batches)")
+        }
+        assertThrows(RecordRepository.Failure.Unreadable::class.java) { store.loadSnapshot(PlayerIdentity(id = id)) }
+    }
+
+    @Test
+    fun testRetryCannotCompareAgainstUnpublishedOrSupersededScores() {
+        val scores = mapOf("1_3" to score())
+        val cn = MaimaiConstants.ServerRegion.CN
+        for (readSucceeded in listOf(false, true)) {
+            val state = RatingSyncState()
+            val old = state.request(1, id, cn, scores)
+            state.markUnpublished()
+            state.invalidateComparison()
+            // A failed read leaves the older visible rows ineligible for the next request.
+            val retry = state.request(1, id, cn, scores)
+            if (readSucceeded) state.restore(SyncMode.QUICK, recordsChanged = false)
+            state.commit(if (readSucceeded) old else retry, id, cn, SyncMode.FULL)
+            assertNull(state.comparisonRevision)
+            state.reset()
+            assertNull(state.mode)
+        }
+    }
+
+    @Test
     fun testLegacyHistoryKeepsEqualTimesAndBaselineBeyondRecentWindow() = withDirectory { directory ->
         val store = RecordRepository(directory, ::TestArchiveDatabase)
         val file = File(directory, "history_identity_$id.jsonl")
@@ -59,6 +296,7 @@ class SyncSafetyTests {
         }.toByteArray()
         file.writeBytes(legacy)
         assertEquals((38..137).toList(), store.loadHistory(PlayerIdentity(id = id)).map { it.cnRating })
+        assertNull(store.loadSnapshot(PlayerIdentity(id = id)).mode)
         assertFalse(file.exists())
         save(store, listOf(score()), full = true)
         database(directory).use { db ->
@@ -448,6 +686,7 @@ class SyncSafetyTests {
         store.save(listOf(score().copy(apBonusEnabled = true)), owner, SyncGenerations().capture(id),
             SyncMode.QUICK, 11, listOf(quick, failed), emptyMap())
         assertThrows(RecordRepository.Failure.BindingMismatch::class.java) { store.load(player(1, link)) }
+        assertThrows(RecordRepository.Failure.BindingMismatch::class.java) { store.loadSnapshot(player(1, link)) }
         assertThrows(RecordRepository.Failure.BindingMismatch::class.java) {
             store.loadHistory(player(2, java.util.UUID.randomUUID().toString()))
         }

@@ -3,6 +3,29 @@ import ImageIO
 import SwiftUI
 import UIKit
 
+/// Original bundled assets shared by in-app rows and the image exporter.
+enum B50Assets {
+    /// URL of a bundled CiRCLE sprite, shipped as a standalone WebP file
+    /// under `B50Assets/` (a folder reference, so `actool` never compiles
+    /// it into `Assets.car`). Falls back to a bundle-root lookup in case
+    /// the folder reference is ever flattened.
+    static func webPBundleURL(for spriteName: String) -> URL? {
+        Bundle.main.url(forResource: spriteName, withExtension: "webp", subdirectory: "B50Assets")
+            ?? Bundle.main.url(forResource: spriteName, withExtension: "webp")
+    }
+
+    /// Loads a `b50_*` sprite from its bundled WebP file; non-CiRCLE names
+    /// (retained asset-catalog digits/placeholders) return `nil` here and
+    /// are served by `UIImage(named:)` at the call site.
+    static func loadB50Sprite(named spriteName: String) -> UIImage? {
+        guard spriteName.hasPrefix("b50_"),
+              let url = webPBundleURL(for: spriteName) else { return nil }
+        return UIImage(contentsOfFile: url.path)
+    }
+
+    static func dxStarSprite(_ stars: Int) -> String { "b50_ui_gam_gauge_dxscoreicon_0\(stars)" }
+}
+
 /// Changes on a same-manifest repair, even when model identity and signed version are unchanged.
 struct CatalogImageRequest<Identity: Equatable>: Equatable {
     let identity: Identity
@@ -76,7 +99,7 @@ struct CatalogImageBudget: Sendable {
 /// A zoom presentation follows this song's mapping, independent of other covers being published.
 struct OriginalCoverRequest: Hashable, Sendable {
     let songID: String
-    private let sources: [CatalogImageSource]
+    let sources: [CatalogImageSource]
 
     init(song: SongData) {
         songID = song.id
@@ -266,12 +289,51 @@ struct LegacyImagePlan: Sendable {
     }
 }
 
+/// What a visible cover asks for: the artwork it may come from, under one cover revision.
+struct VerifiedCoverKey: Hashable, Sendable {
+    let revision: Int64
+    let region: MaimaiConstants.ServerRegion
+    let sources: [CatalogImageSource]
+    let original: Bool
+}
+
+/// Remembers which decoded image already passed catalog verification for a request, so a remounted
+/// cover can draw on its first frame. It holds memory keys only; the image cache still owns eviction.
+/// A newer cover revision drops every older entry.
+final class VerifiedCoverIndex: @unchecked Sendable {
+    struct Entry: Equatable {
+        let memoryKey: String
+        /// The sources chosen after the regional artwork preference.
+        let sources: [CatalogImageSource]
+    }
+
+    private let lock = NSLock()
+    private var revision: Int64 = 0
+    private var entries: [VerifiedCoverKey: Entry] = [:]
+
+    func record(_ entry: Entry, for key: VerifiedCoverKey) {
+        lock.withLock {
+            guard key.revision >= revision else { return }
+            if key.revision > revision {
+                revision = key.revision
+                entries = [:]
+            }
+            entries[key] = entry
+        }
+    }
+
+    func entry(for key: VerifiedCoverKey) -> Entry? { lock.withLock { entries[key] } }
+
+    func clear() { lock.withLock { entries = [:] } }
+}
+
 final class CoverImageCache: @unchecked Sendable {
     static let shared = CoverImageCache()
 
     private static let maxMemoryCostBytes = 80 * 1024 * 1024
 
     private let memory = NSCache<NSString, UIImage>()
+    private let verified = VerifiedCoverIndex()
     private let legacy: LegacyImageStorage
     private let session: URLSession
     private let coordinator = InFlightCoordinator()
@@ -291,7 +353,17 @@ final class CoverImageCache: @unchecked Sendable {
     }
 
     func clearCache() {
-        legacy.clear { memory.removeAllObjects() }
+        legacy.clear {
+            memory.removeAllObjects()
+            verified.clear()
+        }
+    }
+
+    /// A cover this request already verified and still holds in memory. No disk read and no hashing.
+    func verifiedCover(_ key: VerifiedCoverKey) -> (image: UIImage, sources: [CatalogImageSource])? {
+        guard let entry = verified.entry(for: key),
+              let image = memory.object(forKey: entry.memoryKey as NSString) else { return nil }
+        return (image, entry.sources)
     }
 
     func cacheSizeBytes() -> Int64 { legacy.size() }
@@ -327,19 +399,20 @@ final class CoverImageCache: @unchecked Sendable {
 
     func loadCover(
         song: SongData, coalescing: Bool = true, maxPixelSize: Int? = nil,
-        retry: CatalogAssetRetry? = nil, cdnBudget: CatalogImageBudget? = nil,
+        retry: CatalogAssetRetry? = nil, cdnBudget: CatalogImageBudget? = nil, memo: VerifiedCoverKey? = nil,
         selectQuality: (@MainActor @Sendable ([CatalogImageSource]) -> CatalogImageSource.Quality)? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
     ) async -> UIImage? {
         try? await loadCoverChecked(song: song, coalescing: coalescing, maxPixelSize: maxPixelSize,
                                     retry: retry, cdnBudget: cdnBudget, allowLegacyNetwork: true,
-                                    selectQuality: selectQuality, preview: preview)
+                                    memo: memo, selectQuality: selectQuality, preview: preview)
     }
 
     /// The first B50 pass must distinguish a missing image from a cancelled request.
     func loadCoverChecked(
         song: SongData, coalescing: Bool, maxPixelSize: Int?,
         retry: CatalogAssetRetry?, cdnBudget: CatalogImageBudget?, allowLegacyNetwork: Bool,
+        memo: VerifiedCoverKey? = nil,
         selectQuality: (@MainActor @Sendable ([CatalogImageSource]) -> CatalogImageSource.Quality)? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil
     ) async throws -> UIImage? {
@@ -359,7 +432,7 @@ final class CoverImageCache: @unchecked Sendable {
         return try await loadImage(
             sources: sources, quality: quality,
             coalescing: coalescing, maxPixelSize: maxPixelSize, retry: retry, cdnBudget: cdnBudget,
-            allowLegacyNetwork: allowLegacyNetwork, preview: preview,
+            allowLegacyNetwork: allowLegacyNetwork, memo: memo, preview: preview,
             legacyURLs: { selected.coverCandidateURLs }
         )
     }
@@ -399,7 +472,7 @@ final class CoverImageCache: @unchecked Sendable {
     private func loadImage(
         sources: [CatalogImageSource], quality: CatalogImageSource.Quality, coalescing: Bool,
         maxPixelSize: Int? = nil, retry: CatalogAssetRetry? = nil, cdnBudget: CatalogImageBudget? = nil,
-        allowLegacyNetwork: Bool = true,
+        allowLegacyNetwork: Bool = true, memo: VerifiedCoverKey? = nil,
         preview: (@MainActor @Sendable (UIImage) -> Void)? = nil,
         legacyURLs: () -> [URL]
     ) async throws -> UIImage? {
@@ -412,8 +485,10 @@ final class CoverImageCache: @unchecked Sendable {
                   let data = try await source.data(original: full, deadlineBound: !coalescing,
                                                    mappedFrom: mappedFrom, retry: retry, localOnly: localOnly)
             else { return nil }
-            return await decodeCatalogImage(data, source: source, original: full,
-                                            revision: revision, generation: generation)
+            // Only the preferred source at the requested quality may answer later mounts without a load.
+            let verifiedAs = memo.flatMap { $0.original == full && source == sources.first ? $0 : nil }
+            return await decodeCatalogImage(data, source: source, original: full, revision: revision,
+                                            generation: generation, memo: verifiedAs.map { ($0, sources) })
         }
         func fallback() async -> UIImage? {
             guard legacy.generation == generation else { return nil }
@@ -438,15 +513,25 @@ final class CoverImageCache: @unchecked Sendable {
                                                     fetch: { try await fetch($0, $1, false) }, legacy: fallback)
     }
 
-    private func decodeCatalogImage(_ data: Data, source: CatalogImageSource, original: Bool,
-                                    revision: Int64, generation: UInt64) async -> UIImage? {
+    private func decodeCatalogImage(
+        _ data: Data, source: CatalogImageSource, original: Bool, revision: Int64, generation: UInt64,
+        memo: (key: VerifiedCoverKey, sources: [CatalogImageSource])? = nil
+    ) async -> UIImage? {
         guard !Task.isCancelled, legacy.generation == generation else { return nil }
         let key = source.memoryKey(revision: revision, original: original, data: data) as NSString
-        if let cached = memory.object(forKey: key) { return cached }
+        func remember() {
+            guard let memo else { return }
+            verified.record(.init(memoryKey: key as String, sources: memo.sources), for: memo.key)
+        }
+        if let cached = memory.object(forKey: key) {
+            _ = legacy.ifCurrent(generation, perform: remember)
+            return cached
+        }
         guard let raw = Self.decodeImage(data, maxPixelSize: nil) else { return nil }
         let image = await raw.byPreparingForDisplay() ?? raw
         guard !Task.isCancelled, legacy.ifCurrent(generation, perform: {
             memory.setObject(image, forKey: key, cost: Self.imageMemoryCost(image))
+            remember()
         }) else { return nil }
         return image
     }
@@ -644,9 +729,15 @@ struct CoverImageView: View {
     var body: some View {
         let identity = CoverDisplayIdentity(artwork: song.map { OriginalCoverRequest(song: $0) },
                                             region: region, original: upgradeToOriginal)
-        let key = CatalogImageRequest(identity: identity, revision: assetChanges.coverRevision)
+        let revision = assetChanges.coverRevision
+        let key = CatalogImageRequest(identity: identity, revision: revision)
+        let memo = identity.artwork.map {
+            VerifiedCoverKey(revision: revision, region: region, sources: $0.sources, original: upgradeToOriginal)
+        }
+        let loaded = display.identity == identity ? display.image : nil
         Group {
-            if display.identity == identity, let image = display.image {
+            // A verified cover still in memory draws on the first frame, before the task runs.
+            if let image = loaded ?? memo.flatMap({ CoverImageCache.shared.verifiedCover($0)?.image }) {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -671,14 +762,20 @@ struct CoverImageView: View {
             let updateBackground: @MainActor @Sendable (UIImage) -> Void = { image in
                 onAmbientCover?(cache.ambientCover(from: image))
             }
+            if let memo, let hit = cache.verifiedCover(memo) {
+                _ = select(hit.sources)
+                guard display.image !== hit.image else { return }
+                display.show(hit.image, original: upgradeToOriginal, updateBackground: updateBackground)
+                return
+            }
             let fetched: UIImage?
             if upgradeToOriginal {
-                fetched = await cache.loadCover(song: song, selectQuality: select) { preview in
+                fetched = await cache.loadCover(song: song, memo: memo, selectQuality: select) { preview in
                     guard !Task.isCancelled else { return }
                     display.show(preview, original: false, updateBackground: updateBackground)
                 }
             } else {
-                fetched = await cache.loadCover(song: song, maxPixelSize: 200, selectQuality: select)
+                fetched = await cache.loadCover(song: song, maxPixelSize: 200, memo: memo, selectQuality: select)
             }
             guard !Task.isCancelled, let fetched, display.image !== fetched else { return }
             withAnimation(.easeOut(duration: 0.18)) {

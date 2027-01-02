@@ -1,5 +1,11 @@
 import SwiftUI
 
+enum TelemetryNotice {
+    static let title = "隐私与统计"
+    static let scope = "获取公告和更新时，仅附带应用版本、系统类型与主版本，以及日、周、月活跃标记。不含设备标识、账号、成绩或日志。"
+    static let prompt = "愿意参与匿名统计，帮助我们了解各版本的使用人数吗？\n\n\(scope)\n\n可随时在「关于与隐私」中更改。"
+}
+
 struct PrivacyPolicyView: View {
     @Environment(DataStore.self) private var store
 
@@ -11,7 +17,7 @@ struct PrivacyPolicyView: View {
                     AppInsetGroup {
                         AppInsetToggleRow(title: "参与匿名版本与活跃统计", isOn: $storeBindable.enableAnonymousTelemetry)
                     }
-                    Text("统计默认关闭，可随时在此调整。开启后，仅在拉取公告与更新时附带系统、App 版本及本机计算的日/周/月活跃标记，用于了解各版本大致使用人数。不含任何设备标识、账号、成绩或日志。")
+                    Text("可随时在这里开启或关闭统计。开启后，\(TelemetryNotice.scope)")
                         .font(AppTheme.Typography.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -31,7 +37,7 @@ struct PrivacyPolicyView: View {
             .padding(.horizontal, AppTheme.pagePadding).padding(.vertical, AppTheme.Space.m)
         }
         .appPageBackground()
-        .navigationTitle("隐私与统计")
+        .navigationTitle(TelemetryNotice.title)
         .navigationBarTitleDisplayMode(.inline)
     }
 

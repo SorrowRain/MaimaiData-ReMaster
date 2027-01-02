@@ -10,6 +10,13 @@ import UIKit
 import Vision
 import VisionKit
 
+@MainActor
+enum KeyboardDismiss {
+    static func hide() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
 /// Owns a shareable lossless export. ShareSheet's completion captures it while the system is using it.
 final class TemporaryPNG: Identifiable, @unchecked Sendable {
     let url: URL
@@ -56,6 +63,96 @@ struct ShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// Observe the scroll view's own pan. No second recognizer competes with horizontal pagers or editing.
+struct ScrollPullObserver: UIViewRepresentable {
+    let threshold: CGFloat
+    let enabled: Bool
+    let change: (SyncPullPhase) -> Void
+    let trigger: () -> Void
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {
+        view.observer = self
+        view.install()
+    }
+
+    static func dismantleUIView(_ view: Probe, coordinator: ()) { view.detach() }
+
+    final class Probe: UIView {
+        var observer: ScrollPullObserver? {
+            didSet {
+                if observer?.enabled != true { reset(notifyAsync: true) }
+            }
+        }
+        private weak var scroll: UIScrollView?
+        private var eligible = false
+        private var phase: SyncPullPhase = .idle
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { detach() } else { install() }
+        }
+
+        func install() {
+            guard window != nil, scroll == nil else { return }
+            var next = superview
+            while let view = next {
+                if let parent = view as? UIScrollView,
+                   !parent.isPagingEnabled,
+                   parent.alwaysBounceVertical || (!parent.alwaysBounceHorizontal && parent.contentSize.height >= parent.bounds.height) {
+                    scroll = parent
+                    parent.panGestureRecognizer.addTarget(self, action: #selector(pan))
+                    return
+                }
+                next = view.superview
+            }
+        }
+
+        func detach() {
+            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(pan))
+            scroll = nil
+            reset(notifyAsync: true)
+        }
+
+        private func reset(notifyAsync: Bool = false) {
+            eligible = false
+            guard phase != .idle else { return }
+            phase = .idle
+            guard let change = observer?.change else { return }
+            if notifyAsync {
+                Task { @MainActor in change(.idle) }
+            } else {
+                change(.idle)
+            }
+        }
+
+        @objc private func pan(_ recognizer: UIPanGestureRecognizer) {
+            guard let scroll, let observer else { return }
+            // If the previous sync finishes under a resting finger, wait for a new drag.
+            if recognizer.state == .began { eligible = observer.enabled }
+            guard eligible else { return }
+            let distance = max(0, -scroll.contentOffset.y - scroll.adjustedContentInset.top)
+            let current = SyncPullPhase.resolve(fraction: Double(distance / max(observer.threshold, 1)),
+                                                enabled: observer.enabled, refreshing: false)
+            if recognizer.state == .changed {
+                guard phase != current else { return }
+                phase = current
+                observer.change(phase)
+            } else if recognizer.state == .ended || recognizer.state == .cancelled || recognizer.state == .failed {
+                let released = recognizer.state == .ended && phase == .armed && current == .armed
+                reset()
+                if released { observer.trigger() }
+            }
+        }
+    }
 }
 
 struct ZoomableImageScrollView: UIViewRepresentable {
@@ -164,7 +261,8 @@ struct TabCrossfadeBridge: UIViewControllerRepresentable {
         guard context.coordinator.lastTab != selectedTab else { return }
         context.coordinator.lastTab = selectedTab
 
-        guard !UIAccessibility.isReduceMotionEnabled,
+        guard !AppRootTab.usesPhoneBar,
+              !UIAccessibility.isReduceMotionEnabled,
               let tbc = context.coordinator.tabBarController ?? uiViewController.tabBarController else {
             return
         }
@@ -454,5 +552,19 @@ struct QRScannerView: UIViewControllerRepresentable {
                 }
             }
         }
+    }
+}
+
+// The enabled icon belongs to the device and is independent of score profiles.
+@MainActor
+extension AppIconChoice {
+    static var supportsAlternates: Bool { UIApplication.shared.supportsAlternateIcons }
+
+    static var current: Self {
+        Self(alternateName: UIApplication.shared.alternateIconName)
+    }
+
+    func activate() async throws {
+        try await UIApplication.shared.setAlternateIconName(alternateName)
     }
 }

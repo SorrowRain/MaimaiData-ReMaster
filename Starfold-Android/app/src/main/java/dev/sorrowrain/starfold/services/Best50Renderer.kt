@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -260,26 +259,6 @@ object Best50Renderer {
         return ResolvedTrophy(name = null, colorKey = "rainbow")
     }
 
-    // MARK: - Bundled CiRCLE Sprites (WebP)
-
-    /**
-     * Loads a `b50_*` sprite from `assets/b50/<name>.webp`; non-CiRCLE names
-     * (retained drawable digits/placeholders) return `null` here and are
-     * served by the drawable lookup at the call site.
-     * Public for Phase 2 (`CourseCheckView.kt`) dani-plate WebP loading.
-     */
-    fun loadB50Sprite(context: Context, spriteName: String): Bitmap? {
-        if (!spriteName.startsWith("b50_")) return null
-        return try {
-            context.applicationContext.assets.open("b50/$spriteName.webp").use { input ->
-                val opts = BitmapFactory.Options().apply { inScaled = false }
-                BitmapFactory.decodeStream(input, null, opts)
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
     // MARK: - Fonts
 
     private class CanvasFonts(context: Context) {
@@ -338,7 +317,7 @@ object Best50Renderer {
             fun sprite(name: String): Bitmap? {
                 if (spriteCache.containsKey(name)) return spriteCache[name]
                 checkCancellation()
-                val decoded = loadB50Sprite(context, name) ?: drawableSprite(context, name)
+                val decoded = B50Assets.loadB50Sprite(context, name) ?: drawableSprite(context, name)
                 spriteCache[name] = decoded
                 return decoded
             }
@@ -618,9 +597,8 @@ object Best50Renderer {
             // recorded DX score are trustworthy; never fabricate either.
             val maxDx = maxDXScore(record, songsById)
             if (maxDx != null && record.dxScore > 0 && record.dxScore <= maxDx) {
-                val percent = record.dxScore.toDouble() / maxDx.toDouble() * 100.0
-                dxStar(percent)?.let { star ->
-                    sprite("b50_ui_gam_gauge_dxscoreicon_0$star")?.let {
+                DXProgress.earnedStars(record.dxScore, maxDx)?.let { star ->
+                    sprite(B50Assets.dxStarSprite(star))?.let {
                         canvas.drawBitmap(it, null, RectF(x + 217f, y + 80f, x + 264f, y + 106f), bitmapPaint)
                     }
                 }
@@ -662,24 +640,10 @@ object Best50Renderer {
         }
     }
 
-    /// Theoretical DX maximum (`resolved chart.totalNotes * 3`).
     fun maxDXScore(record: ProberRecord, songsById: Map<Int, SongData>): Int? {
         val song = songsById[record.songId] ?: return null
-        val chartIndex = song.chartArrayIndex(record.levelIndex) ?: return null
-        val resolvedCharts = song.resolvedCharts
-        if (chartIndex !in resolvedCharts.indices) return null
-        val totalNotes = resolvedCharts[chartIndex].totalNotes
-        return if (totalNotes > 0) totalNotes * 3 else null
-    }
-
-    /// DX Score star thresholds (85/90/93/95/97%), upstream `dx_score` mapping.
-    fun dxStar(percent: Double): Int? = when {
-        percent >= 97.0 -> 5
-        percent >= 95.0 -> 4
-        percent >= 93.0 -> 3
-        percent >= 90.0 -> 2
-        percent >= 85.0 -> 1
-        else -> null
+        if (song.numericId != record.songId || song.type != record.type) return null
+        return song.maximumDXScore(record.levelIndex)
     }
 
     // MARK: - Header logo

@@ -10,6 +10,9 @@ object PreferenceKeys {
     const val PREFS_NAME = "maimaidata_prefs"
 
     const val favorites = "favorite_ids"
+    const val ratingModules = "rating_modules_v1"
+    // Keep the existing opt-in when upgrading from the archive-only switch.
+    const val dxFeaturesEnabled = "include_dx_score_changes"
     const val recommendPinnedCharts = "recommend_pinned_charts"
     const val recommendExcludedCharts = "recommend_excluded_charts"
     const val searchHistory = "search_history"
@@ -21,7 +24,6 @@ object PreferenceKeys {
     const val aliasSync = "alias_sync_ts"
     const val plateSync = "plate_sync_ts"
     const val catalogDownloadsEnabled = "catalog_downloads_enabled"
-    const val catalogInitialized = "catalog_seed_initialized"
     const val zetarakuSync = "zetaraku_sync_ts"
     const val chartStatsSync = "chart_stats_sync_ts"
     const val unknownSongCatalogRefresh = "unknown_song_catalog_refresh_ts"
@@ -47,6 +49,7 @@ object PreferenceKeys {
     const val bootstrapHighestConfigVersion = "bootstrapHighestConfigVersion"
     const val bootstrapDismissedKeys = "bootstrapDismissedKeys"
     // Earlier Android builds wrote true to enableAnonymousTelemetry even without user action.
+    private const val legacyTelemetry = "enableAnonymousTelemetry"
     const val anonymousTelemetryOptIn = "anonymousTelemetryOptIn"
     const val activeMetricUtcDay = "activeMetricUtcDay"
     const val activeMetricUtcWeek = "activeMetricUtcWeek"
@@ -66,8 +69,19 @@ object PreferenceKeys {
         }
     }
 
+    /** An old explicit opt-out is valid. The legacy default of true cannot grant consent. */
+    fun anonymousTelemetryChoice(prefs: SharedPreferences): Boolean? = try {
+        when {
+            prefs.contains(anonymousTelemetryOptIn) -> prefs.getBoolean(anonymousTelemetryOptIn, false)
+            !prefs.getBoolean(legacyTelemetry, true) -> false
+            else -> null
+        }
+    } catch (_: ClassCastException) {
+        null
+    }
+
     fun isAnonymousTelemetryEnabled(prefs: SharedPreferences): Boolean =
-        prefs.getBoolean(anonymousTelemetryOptIn, false)
+        anonymousTelemetryChoice(prefs) == true
 
     /**
      * Search and alias capabilities are always on; drop the values that older

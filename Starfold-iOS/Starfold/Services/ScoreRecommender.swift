@@ -90,6 +90,15 @@ enum RecommendPlanStatus: String, Equatable, Hashable, Sendable {
     case pinned    // 规划清单
     case excluded  // 排除列表：不再推荐
 
+    /// An existing mark is always removable. Exclusions also apply to practice and near-miss lists.
+    func canTogglePin(conflict: Bool, hasScores: Bool, pushable: Bool) -> Bool {
+        self == .pinned || (!conflict && (!hasScores || pushable))
+    }
+
+    func canToggleExclusion(conflict: Bool) -> Bool {
+        self == .excluded || !conflict
+    }
+
     /// Discovery only adds exclusions. A repeated tap has no write or toast.
     var exclusionChange: Self? { self == .excluded ? nil : .excluded }
 }
@@ -163,6 +172,7 @@ struct PinnedChartEntry: Identifiable, Hashable {
     let deltaRa: Int
     let isReachedTarget: Bool
     let isInBucket: Bool
+    let hasScoreConflict: Bool
 }
 
 /// One S...SSS+ milestone that would raise the player's Best 50 total.
@@ -182,6 +192,7 @@ struct ChartRatingGain: Identifiable, Hashable {
     let record: ProberRecord?
     let baselineRating: Int
     let tiers: [RatingGainTier]
+    let hasScoreConflict: Bool
 
     var id: Int { chart.index }
     var isPushable: Bool { !tiers.isEmpty }
@@ -203,6 +214,30 @@ struct PushPotential: Hashable {
     var recommendedChartIndex: Int? { pushable.first?.chart.index }
 }
 
+/// Rows follow the difficulty selector, independent of the order used to recommend a chart.
+struct SongRatingComparison {
+    struct Row: Identifiable {
+        let chart: ResolvedChart
+        let record: ProberRecord?
+        let eligible: Bool
+        let conflict: Bool
+        let tiers: [RatingGainTier]
+        let apOnlyGain: Int?
+
+        var id: Int { chart.index }
+        var queueIntent: PlayIntent {
+            if let first = tiers.first { return .pushGrade(first.label) }
+            if apOnlyGain != nil { return .pushGrade(CheckDisplayMode.ap.title) }
+            return .practice
+        }
+    }
+
+    let rows: [Row]
+    let recommendedChartIndex: Int?
+    let tierRows: [RatingCalculator.TierRow]
+    let showB50: Bool
+}
+
 /// Pure-function score-pushing recommender based solely on objective
 /// Diving-Fish data. A full bucket is hard-locked to a steady
 /// `+1 ... +5` Ra gain, so an over-level chart can never be recommended
@@ -213,6 +248,29 @@ enum ScoreRecommender {
     /// also used as the record lookup key shape throughout the app.
     static func chartPlanKey(songId: Int, difficultyIndex: Int) -> String {
         "\(songId)_\(difficultyIndex)"
+    }
+
+    // The index key omits SD/DX. A conflicting record cannot be treated as unplayed.
+    private static func mismatches(_ record: ProberRecord, song: SongData, index: Int) -> Bool {
+        record.isUtage || record.songId != song.numericId || record.levelIndex != index || record.type != song.type
+    }
+
+    static func hasScoreConflict(song: SongData, index: Int, recordsByKey: [String: ProberRecord],
+                                 best50: Best50Summary) -> Bool {
+        guard !song.isUtage, song.numericId > 0 else { return false }
+        let key = chartPlanKey(songId: song.numericId, difficultyIndex: index)
+        if let raw = recordsByKey[key], mismatches(raw, song: song, index: index) { return true }
+        let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
+        return bucket.records(in: best50).contains {
+            $0.songId == song.numericId && $0.levelIndex == index && mismatches($0, song: song, index: index)
+        }
+    }
+
+    /// Individual gains may replace the same floor entry. Report progress instead of summing them.
+    static func planSummary(_ entries: [PinnedChartEntry], hasScores: Bool) -> String {
+        guard hasScores else { return "同步成绩后显示加分空间" }
+        let reached = entries.filter(\.isReachedTarget).count
+        return "共 \(entries.count) 张 · 已达标 \(reached) 张"
     }
 
     /// Pyramid tier for a ranked recommendation list: the top 20%
@@ -309,15 +367,15 @@ enum ScoreRecommender {
         let bucketCtx = makeBucketContext(bucket: bucket, best50: best50)
         let bucketRecords = bucketCtx.records
         let isBucketFull = bucketCtx.isFull
-        let floorRa = bucketCtx.floorRa
-        let bucketKeys = bucketCtx.keys
 
         func resolvedDs(for record: ProberRecord) -> Double? {
             guard !record.isUtage else { return nil }
-            if let song = songsById[record.songId],
-               let idx = song.chartArrayIndex(forRecordLevelIndex: record.levelIndex),
-               song.ds.indices.contains(idx), song.ds[idx] > 0 {
-                return song.ds[idx]
+            if let song = songsById[record.songId] {
+                guard !mismatches(record, song: song, index: record.levelIndex) else { return nil }
+                if let idx = song.chartArrayIndex(forRecordLevelIndex: record.levelIndex),
+                   song.ds.indices.contains(idx), song.ds[idx] > 0 {
+                    return song.ds[idx]
+                }
             }
             return record.ds > 0 ? record.ds : nil
         }
@@ -329,7 +387,10 @@ enum ScoreRecommender {
             medianDsList = (best50.b35 + best50.b15).compactMap(resolvedDs)
         }
         if medianDsList.isEmpty {
-            medianDsList = recordsByKey.values.compactMap(resolvedDs)
+            medianDsList = recordsByKey.compactMap { key, record in
+                guard key == chartPlanKey(songId: record.songId, difficultyIndex: record.levelIndex) else { return nil }
+                return resolvedDs(for: record)
+            }
         }
         let medianDs = medianOf(medianDsList) ?? 10.5
 
@@ -367,6 +428,7 @@ enum ScoreRecommender {
                     continue
                 }
                 let record = recordsByKey[recordKey]
+                if bucketCtx.conflicts(key: recordKey, song: song, index: difficultyIndex, raw: record) { continue }
 
                 switch playFilter {
                 case .all:
@@ -387,11 +449,7 @@ enum ScoreRecommender {
                     isAP: false,
                     apBonusEnabled: region.usesAPBonus
                 )
-                let baselineRa: Int = if let record, bucketKeys.contains(recordKey) {
-                    record.computedRating
-                } else {
-                    floorRa
-                }
+                let baselineRa = bucketCtx.baseline(for: recordKey)
                 let deltaRa = projectedRa - baselineRa
 
                 if isBucketFull {
@@ -509,6 +567,32 @@ enum ScoreRecommender {
         return top
     }
 
+    /// A missing catalog is not evidence that every plan is unavailable.
+    /// Check both buckets and include ADVANCED pins from novice recommendations.
+    static func unavailableKeys(pinnedKeys: Set<String>, songsById: [Int: SongData]) -> Set<String> {
+        guard !songsById.isEmpty else { return [] }
+        return pinnedKeys.filter { pinnedSlot($0, songsById: songsById) == nil }
+    }
+
+    /// Upgrade a validated legacy pin without guessing the edition or substituting another difficulty.
+    static func legacyChart(_ key: String, songsById: [Int: SongData]) -> ChartRef? {
+        guard let slot = pinnedSlot(key, songsById: songsById),
+              slot.song.isStandardChart(slot.index, requiresConstant: false) else { return nil }
+        return ChartRef(song: slot.song, index: slot.index)
+    }
+
+    private static func pinnedSlot(_ key: String, songsById: [Int: SongData]) -> (song: SongData, index: Int, ds: Double)? {
+        let parts = key.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let songId = Int(parts[0]), songId > 0,
+              let index = Int(parts[1]), (0...4).contains(index),
+              key == chartPlanKey(songId: songId, difficultyIndex: index),
+              let song = songsById[songId], song.numericId == songId,
+              !song.isUtage, song.isDisabled != true, song.charts.indices.contains(index),
+              let ds = song.ds[safe: index], ds.isFinite, ds > 0 else { return nil }
+        return (song, index, ds)
+    }
+
     /// Resolves wishlist (pinned) keys against the catalog for one bucket:
     /// only charts whose `isNew` matches the bucket are returned, charts
     /// already at the target sink to the end flagged `isReachedTarget`,
@@ -541,44 +625,34 @@ enum ScoreRecommender {
 
         var entries: [PinnedChartEntry] = []
         for key in pinnedKeys {
-            let parts = key.split(separator: "_", omittingEmptySubsequences: false)
-            guard parts.count == 2,
-                  let songId = Int(parts[0]),
-                  let difficultyIndex = Int(parts[1]),
-                  let song = songsById[songId],
-                  !song.isUtage,
-                  song.isDisabled != true,
-                  song.basicInfo.isNew == (bucket == .b15),
-                  let chart = song.resolvedCharts.first(where: { $0.index == difficultyIndex }),
-                  chart.ds > 0
-            else { continue }
+            guard let (song, difficultyIndex, ds) = pinnedSlot(key, songsById: songsById),
+                  song.basicInfo.isNew == (bucket == .b15) else { continue }
 
-            let record = recordsByKey[key]
+            let raw = recordsByKey[key]
+            let conflict = bucketCtx.conflicts(key: key, song: song, index: difficultyIndex, raw: raw)
+            let record = conflict ? nil : raw
             let isReachedTarget = (record?.achievements ?? -1) >= targetAchievement.rawValue
-            let projectedRa = RatingCalculator.singleSongRating(
-                ds: chart.ds,
+            let projectedRa = conflict ? 0 : RatingCalculator.singleSongRating(
+                ds: ds,
                 achievement: targetAchievement.rawValue,
                 isAP: false,
                 apBonusEnabled: region.usesAPBonus
             )
-            let isInBucket = bucketCtx.keys.contains(key)
-            let baselineRa: Int = if let record, isInBucket {
-                record.computedRating
-            } else {
-                bucketCtx.floorRa
-            }
+            let isInBucket = !conflict && bucketCtx.projectedByKey[key] != nil
+            let baselineRa = conflict ? 0 : bucketCtx.baseline(for: key)
 
             entries.append(PinnedChartEntry(
                 song: song,
-                difficulty: chart.difficulty,
+                difficulty: .from(genre: song.basicInfo.genre, index: difficultyIndex),
                 difficultyIndex: difficultyIndex,
-                ds: chart.ds,
+                ds: ds,
                 record: record,
                 projectedRa: projectedRa,
                 baselineRa: baselineRa,
                 deltaRa: projectedRa - baselineRa,
                 isReachedTarget: isReachedTarget,
-                isInBucket: isInBucket
+                isInBucket: isInBucket,
+                hasScoreConflict: conflict
             ))
         }
 
@@ -616,7 +690,7 @@ enum ScoreRecommender {
         guard !song.isUtage, song.isDisabled != true, song.numericId > 0 else { return [] }
         let eligibleDifficulties: Set<DifficultyType> = [.expert, .master, .remaster]
         return song.resolvedCharts.filter {
-            $0.ds > 0 && eligibleDifficulties.contains($0.difficulty)
+            $0.ds.isFinite && $0.ds > 0 && eligibleDifficulties.contains($0.difficulty)
         }
     }
 
@@ -628,16 +702,48 @@ enum ScoreRecommender {
         difficultyIndex: Int,
         best50: Best50Summary
     ) -> Int {
+        baselineRecord(for: song, index: difficultyIndex, best50: best50)?.computedRating ?? 0
+    }
+
+    private static func baselineRecord(for song: SongData, index: Int, best50: Best50Summary) -> ProberRecord? {
         let bucket: RecommendBucket = song.basicInfo.isNew ? .b15 : .b35
-        let bucketRecords = bucket.records(in: best50)
-        if song.numericId > 0,
-           let existing = bucketRecords.first(where: {
-               $0.songId == song.numericId && $0.levelIndex == difficultyIndex
-           }) {
-            return existing.computedRating
+        let rows = bucket.records(in: best50)
+        if song.numericId > 0, let own = rows.first(where: { !mismatches($0, song: song, index: index) }) {
+            return own
         }
-        guard bucketRecords.count >= bucket.expectedCount else { return 0 }
-        return bucketRecords.last?.computedRating ?? 0
+        return rows.count >= bucket.expectedCount ? rows.last : nil
+    }
+
+    /// Practice and the queue can also target lower difficulties. They use the same
+    /// cached replacement cost and positive milestones as the song comparison.
+    static func chartGains(for song: SongData, index: Int, achievement: Double?, best50: Best50Summary,
+                           limit: Int = .max) -> [RatingGainTier] {
+        guard song.isStandardChart(index) else { return [] }
+        let entry = baselineRecord(for: song, index: index, best50: best50)
+        if let entry, !(entry.ds > 0 && entry.ds <= 15.9 && entry.achievements > 0 && entry.achievements <= 101) {
+            return []
+        }
+        return milestoneGains(ds: song.ds[index], achievement: achievement,
+                              baseline: entry?.computedRating ?? 0, limit: limit)
+    }
+
+    /// The baseline already reflects AP. A future grade alone does not promise AP.
+    private static func milestoneGains(ds: Double, achievement: Double?, baseline: Int,
+                                       limit: Int = .max) -> [RatingGainTier] {
+        guard ds > 0, ds <= 15.9, limit > 0 else { return [] }
+        if let achievement, !(achievement >= 0 && achievement <= 101) { return [] }
+        let current = Int(((achievement ?? 0) * 10_000).rounded())
+        let tenths = Int((ds * 10).rounded())
+        var result: [RatingGainTier] = []
+        for tier in gainTiers where tier.achiTenThousandths > current {
+            let projected = RatingCalculator.achievementToRating(levelTenths: tenths,
+                                                                 achievementTenThousandths: tier.achiTenThousandths)
+            guard projected > baseline else { continue }
+            result.append(RatingGainTier(rate: tier.rate, label: tier.label, achiTenThousandths: tier.achiTenThousandths,
+                                         projectedRating: projected, gain: projected - baseline))
+            if result.count == limit { break }
+        }
+        return result
     }
 
     /// Rating push potential of every plan-eligible chart on a song, ordered
@@ -667,28 +773,14 @@ enum ScoreRecommender {
 
         let charts = candidates.map { chart -> ChartRatingGain in
             let key = chartPlanKey(songId: song.numericId, difficultyIndex: chart.index)
-            let record = recordsByKey[key].flatMap { $0.isUtage ? nil : $0 } ?? bucketCtx.records.first {
-                $0.songId == song.numericId && $0.levelIndex == chart.index && !$0.isUtage
+            let raw = recordsByKey[key]
+            if bucketCtx.conflicts(key: key, song: song, index: chart.index, raw: raw) {
+                return ChartRatingGain(chart: chart, record: nil, baselineRating: 0, tiers: [], hasScoreConflict: true)
             }
-            let baseline = bucketBaselineRating(for: song, difficultyIndex: chart.index, best50: best50)
-            let currentAchi = record.map { Int(($0.achievements * 10_000).rounded()) }
-            let levelTenths = Int((chart.ds * 10).rounded())
-            let tiers = gainTiers.compactMap { tier -> RatingGainTier? in
-                if let currentAchi, currentAchi >= tier.achiTenThousandths { return nil }
-                let projected = RatingCalculator.achievementToRating(
-                    levelTenths: levelTenths,
-                    achievementTenThousandths: tier.achiTenThousandths
-                )
-                guard projected > baseline else { return nil }
-                return RatingGainTier(
-                    rate: tier.rate,
-                    label: tier.label,
-                    achiTenThousandths: tier.achiTenThousandths,
-                    projectedRating: projected,
-                    gain: projected - baseline
-                )
-            }
-            return ChartRatingGain(chart: chart, record: record, baselineRating: baseline, tiers: tiers)
+            let record = raw ?? bucketCtx.projectedByKey[key]?.first
+            let baseline = bucketCtx.baseline(for: key)
+            let tiers = milestoneGains(ds: chart.ds, achievement: record?.achievements, baseline: baseline)
+            return ChartRatingGain(chart: chart, record: record, baselineRating: baseline, tiers: tiers, hasScoreConflict: false)
         }
         .sorted { lhs, rhs in
             if lhs.chart.ds != rhs.chart.ds { return lhs.chart.ds < rhs.chart.ds }
@@ -703,25 +795,61 @@ enum ScoreRecommender {
         )
     }
 
-    /// Charts on a song that can still raise the player's Best 50 total,
-    /// gentlest first. Thin view over `pushPotential` so every surface agrees.
-    static func pushableCharts(
-        for song: SongData,
-        records: [ProberRecord],
-        best50: Best50Summary
-    ) -> [ResolvedChart] {
-        pushPotential(for: song, records: records, best50: best50)?.pushable.map(\.chart) ?? []
-    }
-
-    /// Primary chart recommended for a song: the gentlest (lowest-constant)
-    /// chart in `pushableCharts(for:...)`. Returns `nil` when no
-    /// Expert/Master/Re:MASTER chart can raise the player's Rating anymore.
-    static func preferredChart(
-        for song: SongData,
-        records: [ProberRecord],
-        best50: Best50Summary
-    ) -> ResolvedChart? {
-        pushableCharts(for: song, records: records, best50: best50).first
+    /// Evaluate the whole song even when the selected chart is ineligible or has a conflicting score.
+    /// A manual bookmark and a recommendation exclusion never hide a chart's actual gains.
+    static func detailComparison(
+        for song: SongData, selectedIndex: Int, recordsByKey: [String: ProberRecord],
+        best50: Best50Summary, hasScores: Bool, includeAPBonus: Bool,
+        excludedKeys: Set<String> = [], markedIndices: Set<Int> = []
+    ) -> SongRatingComparison {
+        let potential = hasScores ? pushPotential(for: song, recordsByKey: recordsByKey, best50: best50) : nil
+        let pushable = potential?.pushable ?? []
+        let preferred = pushable.first { item in
+            !excludedKeys.contains(chartPlanKey(songId: song.numericId, difficultyIndex: item.chart.index))
+        }
+        let unscoredCharts = hasScores ? [] : planEligibleCharts(for: song)
+        var tierRows: [RatingCalculator.TierRow] = []
+        var showB50 = false
+        var rows: [SongRatingComparison.Row] = []
+        for chart in song.resolvedCharts.reversed() {
+            let index = chart.index
+            let key = chartPlanKey(songId: song.numericId, difficultyIndex: index)
+            let selected = index == selectedIndex
+            let gain = potential?.charts.first { $0.chart.index == index }
+            let eligible = gain != nil || unscoredCharts.contains { $0.index == index }
+            let keep = selected || markedIndices.contains(index) || excludedKeys.contains(key)
+            guard eligible || keep else { continue }
+            let conflict = hasScores && (gain?.hasScoreConflict ?? hasScoreConflict(
+                song: song, index: index, recordsByKey: recordsByKey, best50: best50
+            ))
+            let scored = hasScores && !conflict && song.numericId > 0
+            let record = scored ? gain?.record ?? recordsByKey[key] : nil
+            let tiers = Array((gain?.tiers ?? []).prefix(3))
+            // Read the optional AP exception from the same table, without adding it to the grade ladder.
+            let checkAP = includeAPBonus && scored && eligible && tiers.isEmpty
+            var apOnlyGain: Int?
+            if (selected || checkAP) && chart.ds.isFinite && chart.ds > 0 {
+                let baseline = scored ? gain?.baselineRating ?? bucketBaselineRating(
+                    for: song, difficultyIndex: index, best50: best50
+                ) : nil
+                let table = RatingCalculator.buildTierRows(
+                    ds: chart.ds, currentAchievement: record?.achievements, currentIsAP: record?.isAllPerfect == true,
+                    b50BaselineRating: baseline, includeAPBonusRow: includeAPBonus
+                )
+                if selected {
+                    tierRows = table
+                    showB50 = scored
+                }
+                if checkAP, let bonus = table.first(where: \.isAPRow)?.b50Gain, bonus > 0 {
+                    apOnlyGain = bonus
+                }
+            }
+            guard keep || !tiers.isEmpty || apOnlyGain != nil || !hasScores else { continue }
+            rows.append(.init(chart: chart, record: record, eligible: eligible, conflict: conflict,
+                              tiers: tiers, apOnlyGain: apOnlyGain))
+        }
+        return SongRatingComparison(rows: rows, recommendedChartIndex: pushable.count > 1 ? preferred?.chart.index : nil,
+                                    tierRows: tierRows, showB50: showB50)
     }
 
     private static func difficultyTieBreakOrder(_ difficulty: DifficultyType) -> Int {
@@ -774,7 +902,17 @@ enum ScoreRecommender {
         let records: [ProberRecord]
         let isFull: Bool
         let floorRa: Int
-        let keys: Set<String>
+        // Only the cached bucket has the active catalog constants and AP rule.
+        let projectedByKey: [String: [ProberRecord]]
+
+        func conflicts(key: String, song: SongData, index: Int, raw: ProberRecord?) -> Bool {
+            if let raw, ScoreRecommender.mismatches(raw, song: song, index: index) { return true }
+            return projectedByKey[key]?.contains { ScoreRecommender.mismatches($0, song: song, index: index) } == true
+        }
+
+        func baseline(for key: String) -> Int {
+            projectedByKey[key]?.first?.computedRating ?? floorRa
+        }
     }
 
     private static func makeBucketContext(
@@ -784,8 +922,8 @@ enum ScoreRecommender {
         let bucketRecords = bucket.records(in: best50)
         let isFull = bucketRecords.count >= bucket.expectedCount
         let floorRa = isFull ? (bucketRecords.last?.computedRating ?? 0) : 0
-        let keys = Set(bucketRecords.map { "\($0.songId)_\($0.levelIndex)" })
-        return BucketContext(records: bucketRecords, isFull: isFull, floorRa: floorRa, keys: keys)
+        let projected = Dictionary(grouping: bucketRecords) { chartPlanKey(songId: $0.songId, difficultyIndex: $0.levelIndex) }
+        return BucketContext(records: bucketRecords, isFull: isFull, floorRa: floorRa, projectedByKey: projected)
     }
 
     private static func indexSongsById(_ songs: [SongData]) -> [Int: SongData] {
@@ -796,8 +934,10 @@ enum ScoreRecommender {
     }
 
     private static func indexRecordsByKey(_ records: [ProberRecord]) -> [String: ProberRecord] {
+        // Keep an incorrectly typed record at an ordinary slot so it can be flagged.
+        // Genuine Utage slots are already excluded from every planning surface.
         Dictionary(
-            records.filter { !$0.isUtage }.map { ("\($0.songId)_\($0.levelIndex)", $0) },
+            records.map { (chartPlanKey(songId: $0.songId, difficultyIndex: $0.levelIndex), $0) },
             uniquingKeysWith: { first, _ in first }
         )
     }

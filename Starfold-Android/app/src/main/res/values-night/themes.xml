@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <color name="launch_window_background">#0B0D12</color>
     <style name="Theme.Starfold" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/launch_window_background</item>
+        <item name="android:windowSplashScreenBackground" tools:targetApi="s">@color/launch_window_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon" tools:targetApi="s">@android:color/transparent</item>
     </style>
 </resources>

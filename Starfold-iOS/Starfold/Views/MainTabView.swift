@@ -2,95 +2,183 @@ import SwiftUI
 
 struct MainTabView: View {
     @Environment(DataStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var appIcon = AppIconChoice.current
     @State private var selectedTab: Int = 0
     @State private var updateSheetHeight: CGFloat = 320
+    @State private var askingForTelemetry = false
+    @State private var tabBar = AppTabBarController()
 
     var body: some View {
-        if store.catalogSetupPhase == .ready {
-            tabs
-        } else {
-            CatalogSetupView()
+        Group {
+            if store.catalogSetupPhase == .ready {
+                tabs
+            } else {
+                CatalogSetupView(appIcon: appIcon)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { appIcon = .current }
+        }
+    }
+
+    @ViewBuilder private func page(_ tab: AppRootTab) -> some View {
+        switch tab {
+        case .catalog: SongListView(selectedTab: $selectedTab)
+        case .rating: RatingToolsView(selectedTab: $selectedTab)
+        case .settings: SettingsView(appIcon: $appIcon, selectedTab: $selectedTab)
+        }
+    }
+
+    @ViewBuilder private var sharedTabBar: some View {
+        if #available(iOS 26.1, *), AppRootTab.usesPhoneBar {
+            SharedPhoneTabBarHost(controller: tabBar, selection: $selectedTab)
+        }
+    }
+
+    private var navigation: some View {
+        TabView(selection: $selectedTab) {
+            ForEach(AppRootTab.allCases, id: \.self) { tab in
+                page(tab)
+                    .toolbar(AppRootTab.usesPhoneBar ? .hidden : .automatic, for: .tabBar)
+                    .tabItem { Label(tab.title, systemImage: tab.symbol) }
+                    .tag(tab.rawValue)
+            }
+        }
+        .overlay(alignment: .bottom) { sharedTabBar }
+        .environment(tabBar)
+        .onChange(of: selectedTab, initial: true) { _, value in
+            if let tab = AppRootTab(rawValue: value) { tabBar.select(tab) }
         }
     }
 
     private var tabs: some View {
-        TabView(selection: $selectedTab) {
-            SongListView(selectedTab: selectedTab)
-                .tabItem {
-                    Label("曲库", systemImage: "music.note.list")
-                }
-                .tag(0)
-
-            RatingToolsView(selectedTab: $selectedTab)
-                .tabItem {
-                    Label("Rating 与查分", systemImage: "chart.bar.doc.horizontal")
-                }
-                .tag(1)
-
-            SettingsView()
-                .tabItem {
-                    Label("设置与数据", systemImage: "gearshape")
-                }
-                .tag(2)
-        }
-        .tint(AppTheme.accent)
-        .sensoryFeedback(.selection, trigger: selectedTab)
-        .sheet(
-            item: Binding(
-                get: { store.availableAppUpdate },
-                set: { store.availableAppUpdate = $0 }
-            )
-        ) { release in
-            AppUpdateSheet(
-                release: release,
-                onMeasuredHeight: { height in
-                    if height > 0, abs(updateSheetHeight - height) > 1 {
-                        updateSheetHeight = height
+        navigation
+            .tint(AppTheme.accent)
+            .sensoryFeedback(.selection, trigger: selectedTab)
+            .onAppear { askingForTelemetry = store.needsTelemetryChoice }
+            .alert(TelemetryNotice.title, isPresented: $askingForTelemetry) {
+                Button("不开启", role: .cancel) { store.enableAnonymousTelemetry = false }
+                Button("同意并开启") { store.enableAnonymousTelemetry = true }
+            } message: {
+                Text(TelemetryNotice.prompt)
+            }
+            .sheet(
+                item: Binding(
+                    // The update check may finish while the artwork is still downloading.
+                    get: { store.needsTelemetryChoice || askingForTelemetry ? nil : store.availableAppUpdate },
+                    set: { store.availableAppUpdate = $0 }
+                )
+            ) { release in
+                AppUpdateSheet(
+                    release: release,
+                    onMeasuredHeight: { height in
+                        if height > 0, abs(updateSheetHeight - height) > 1 {
+                            updateSheetHeight = height
+                        }
+                    },
+                    onIgnore: {
+                        store.ignoreAppUpdate(release)
+                    },
+                    onDismiss: {
+                        store.availableAppUpdate = nil
                     }
-                },
-                onIgnore: {
-                    store.ignoreAppUpdate(release)
-                },
-                onDismiss: {
-                    store.availableAppUpdate = nil
-                }
-            )
-            .presentationDetents([.height(max(240, updateSheetHeight))])
-            .presentationDragIndicator(.visible)
-            .appSheetContainer()
+                )
+                .presentationDetents([.height(max(240, updateSheetHeight))])
+                .presentationDragIndicator(.visible)
+                .appSheetContainer()
+            }
+    }
+}
+
+@available(iOS 26.1, *)
+private struct SharedPhoneTabBarHost: View {
+    let controller: AppTabBarController
+    @Binding var selection: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if !controller.isHidden {
+                AppPhoneBar(controller: controller, selection: $selection)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.32), value: controller.isHidden)
     }
 }
 
 private struct CatalogSetupView: View {
+    let appIcon: AppIconChoice
     @Environment(DataStore.self) private var store
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var showPrompt = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(spacing: AppTheme.Space.xl) {
-            AppIconPreview(icon: .levels, size: 72)
-            if store.catalogSetupPhase == .downloading {
-                AppLoadingState(message: "正在下载曲库和曲绘")
-                    .multilineTextAlignment(.center)
-                AppSecondaryButton(title: "后台下载") {
-                    store.continueInBackground()
+        let phase = store.catalogSetupPhase
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: AppTheme.Space.xl) {
+                    VStack(spacing: AppTheme.Space.m) {
+                        AppIconPreview(icon: appIcon, size: AppTheme.brandIconSize)
+                            .accessibilityHidden(true)
+                        Text("Starfold")
+                            .font(AppTheme.Typography.detailHeroTitle)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    if let title = phase.launchTitle {
+                        status(phase, title: title)
+                            .id(phase)
+                            .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    }
+                }
+                .frame(maxWidth: AppTheme.setupColumnWidth)
+                .padding(.horizontal, AppTheme.pagePadding)
+                .padding(.vertical, AppTheme.Space.xl)
+                // Keep new actions below the moving title throughout the transition.
+                .geometryGroup()
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: phase)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .appPageBackground()
+        .tint(AppTheme.accent)
+    }
+
+    private func status(_ phase: CatalogSetupPhase, title: String) -> some View {
+        VStack(spacing: AppTheme.Space.l) {
+            VStack(spacing: AppTheme.Space.s) {
+                if phase == .preparing {
+                    AppLoadingState(message: title, compact: true)
+                } else {
+                    HStack(spacing: AppTheme.Space.s) {
+                        if phase == .downloading {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                        }
+                        Text(title).font(AppTheme.Typography.cardTitle)
+                    }
+                }
+                if let detail = phase.launchDetail {
+                    Text(detail)
+                        .font(AppTheme.Typography.body)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityElement(children: .combine)
+
+            if phase == .prompt {
+                VStack(spacing: AppTheme.Space.s) {
+                    AppPrimaryButton(title: "开始下载", icon: "icloud.and.arrow.down") {
+                        store.chooseInitialDownload(true)
+                    }
+                    AppSecondaryButton(title: "稍后") { store.chooseInitialDownload(false) }
+                }
+            } else if phase == .downloading {
+                AppSecondaryButton(title: "后台下载") { store.continueInBackground() }
+            }
         }
-        .padding(.horizontal, AppTheme.pagePadding)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .appTabRootBackground()
-        .tint(AppTheme.accent)
-        .onChange(of: store.catalogSetupPhase == .prompt && scenePhase == .active, initial: true) { _, canPresent in
-            if canPresent { showPrompt = true }
-        }
-        .alert("下载曲库和曲绘？", isPresented: $showPrompt) {
-            Button("开始下载") { store.chooseInitialDownload(true) }
-            Button("稍后", role: .cancel) { store.chooseInitialDownload(false) }
-        } message: {
-            Text("歌曲资料、谱面数据和曲绘缩略图共约 35 MB，之后会自动更新。")
-        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
     }
 }
 

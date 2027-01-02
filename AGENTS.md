@@ -10,7 +10,7 @@
 
 ## 验证
 
-应用变更须在两个工程目录分别执行以下命令，零警告通过。设备测试只用已连接的真机，缺少设备时停止对应测试并说明。使用合成数据，不提交凭据、个人档案或本地配置。
+应用变更须在两个工程目录分别执行以下命令，零警告通过。使用合成数据，不提交凭据、个人档案或本地配置。不要自动下载或安装模拟器镜像。
 
-- iOS（Xcode 26+）在 `Starfold-iOS/` 运行 `xcodebuild test -project Starfold.xcodeproj -scheme Starfold -destination 'platform=iOS,id=<设备 ID>'`
-- Android（JDK 17 或 21，SDK 35）在 `Starfold-Android/` 运行 `./gradlew testDebugUnitTest assembleDebug`
+- iOS（Xcode 26+）单测和界面交互优先使用已安装的模拟器。先用 `xcrun simctl list devices available` 确认目标，再在 `Starfold-iOS/` 运行 `xcodebuild test -project Starfold.xcodeproj -scheme Starfold -destination 'platform=iOS Simulator,id=<模拟器 ID>'`。仅在用户明确要求时操作 iPhone，安装授权不包含反复启动真机测试。模拟器不可用或测试断连时，不自动切换到手机。
+- Android（JDK 17 或 21，SDK 35）在 `Starfold-Android/` 运行 `./gradlew testDebugUnitTest assembleDebug`。设备测试只用已连接的真机，缺少设备时停止对应测试并说明。

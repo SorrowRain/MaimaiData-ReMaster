@@ -1,5 +1,6 @@
 package dev.sorrowrain.starfold
 
+import dev.sorrowrain.starfold.models.ConstantChangeFilter
 import dev.sorrowrain.starfold.models.MaimaiConstants
 import dev.sorrowrain.starfold.models.SongData
 import dev.sorrowrain.starfold.models.SongFilterCriteria
@@ -158,6 +159,44 @@ class SongFilterTests {
     fun testLevelAndExactDSFilters() {
         assertEquals(listOf("2"), runFilter(SongFilterCriteria(selectedLevel = "13+")))
         assertEquals(listOf("1"), runFilter(SongFilterCriteria(useExactDS = true, exactDS = 12.2)))
+    }
+
+    private fun preferredIndex(song: SongData, criteria: SongFilterCriteria): Int? {
+        val query = SongFilter.Query(1, criteria, MaimaiConstants.ServerRegion.CN, emptySet())
+        val matches = SongFilter.apply(listOf(song), criteria)
+        assertEquals(listOf(song), matches)
+        return SongFilter.Snapshot(query, matches).preferredChartIndex(song)
+    }
+
+    @Test
+    fun testPreferredChartUsesHighestMatchingLevelOrExactConstant() {
+        val song = makeSong(
+            id = "1", title = "Levels", ds = listOf(3.0, 5.0, 13.7, 13.9, 14.4),
+            level = listOf("3", "5", "13+", "13+", "14")
+        )
+        assertEquals(4, preferredIndex(song, SongFilterCriteria()))
+        assertEquals(4, preferredIndex(song, SongFilterCriteria(sortOption = SongSortOption.EXPERT_DESC)))
+        assertEquals(3, preferredIndex(song, SongFilterCriteria(selectedLevel = "13+")))
+        assertEquals(2, preferredIndex(song, SongFilterCriteria(selectedLevel = "13+", sortOption = SongSortOption.EXPERT_ASC)))
+        val exact = SongFilterCriteria(
+            selectedLevel = "13", useExactDS = true, exactDS = 13.69, sortOption = SongSortOption.MASTER_DESC
+        )
+        assertEquals(2, preferredIndex(song, exact))
+    }
+
+    @Test
+    fun testPreferredChartNeverSubstitutesAnUnrelatedDifficulty() {
+        val song = makeSong(
+            id = "1", title = "Changes", ds = listOf(3.0, 5.0, 12.0, 13.0, 14.0),
+            level = listOf("3", "5", "12", "13", "14")
+        ).copy(oldDs = listOf(3.0, 5.0, 12.1, 13.0, 0.0))
+        val changes = ConstantChangeFilter.entries.toSet()
+        assertEquals(2, preferredIndex(song, SongFilterCriteria(constantChangeFilters = changes)))
+        assertNull(preferredIndex(song, SongFilterCriteria(selectedLevel = "13", constantChangeFilters = changes)))
+        val missing = makeSong(id = "2", title = "Missing", ds = listOf(3.0), level = listOf("3", "5"))
+        assertNull(preferredIndex(missing, SongFilterCriteria(selectedLevel = "5")))
+        val utage = fixtures()[2]
+        assertEquals(1, preferredIndex(utage, SongFilterCriteria(selectedGenres = setOf("宴会場"))))
     }
 
     @Test

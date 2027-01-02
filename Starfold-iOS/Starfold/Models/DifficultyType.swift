@@ -90,3 +90,15 @@ enum DifficultyType: Int, Codable, CaseIterable, Hashable {
         }
     }
 }
+
+extension DifficultyType {
+    /// Standard charts have distinct colours; both banquet sides share one.
+    var isStandard: Bool { (0...4).contains(rawValue) }
+
+    /// Keep the chart level or constant verbatim. A missing level must not turn "2P" into a 2.
+    func ratingLevel(_ badge: String) -> String {
+        let value = badge.hasPrefix(shortName) ? badge.dropFirst(shortName.count) : badge[...]
+        let level = value.trimmingCharacters(in: .whitespaces)
+        return level.first?.isNumber == true ? level : "—"
+    }
+}

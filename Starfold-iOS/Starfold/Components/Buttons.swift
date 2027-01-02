@@ -71,6 +71,7 @@ struct AppSegmentedTrack<Content: View>: View {
                 let segmentWidth = geometry.size.width / CGFloat(segmentCount)
                 Capsule()
                     .fill(colorScheme == .dark ? AppTheme.Palette.raisedDark : AppTheme.Palette.surfaceLight)
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 2, y: 1)
                     .frame(width: segmentWidth)
                     .offset(x: segmentWidth * position)
                     .animation(selectionPosition == nil ? .snappy(duration: 0.2) : nil, value: selectedIndex)
@@ -106,16 +107,58 @@ struct AppSegmentedControl: View {
 /// Scroll-driven pager measurements. Held by reference so a scroll frame re-evaluates only
 /// `PagerTabs` and `PagerHeight`, never the page content.
 @Observable
-private final class PagerMetrics<Page: Hashable> {
-    var position: CGFloat = 0
+final class PagerMetrics<Page: Hashable> {
+    private var interpolation: CGFloat?
     var heights: [Page: CGFloat] = [:]
     /// False until the scroll view has really reached a non-zero initial page.
     @ObservationIgnored var isPlaced: Bool
     @ObservationIgnored var didCorrectPlacement = false
+    @ObservationIgnored private var transitionTarget: Int?
+    @ObservationIgnored private var transitionMoved = false
 
     init(position: CGFloat = 0) {
-        self.position = position
         isPlaced = position == 0
+    }
+
+    /// Hold the current visual position across the frame between a tab tap and the
+    /// scroll view's first animated offset report so the thumb never teleports and snaps back.
+    func beginTransition(from position: CGFloat, to target: Int) {
+        interpolation = position
+        transitionTarget = target
+        transitionMoved = false
+    }
+
+    func clearTransition() {
+        transitionTarget = nil
+        transitionMoved = false
+        interpolation = nil
+    }
+
+    // The scroll view can re-report the previous page's origin during navigation.
+    // Only fractional measurements describe a transition. On a settled page the
+    // highlight, accessibility selection and height all follow the same page ID.
+    func measure(_ offset: CGFloat) {
+        guard offset.isFinite else {
+            clearTransition()
+            return
+        }
+        if abs(offset - offset.rounded()) > 0.001 {
+            if transitionTarget != nil { transitionMoved = true }
+            interpolation = offset
+        } else if let target = transitionTarget {
+            if transitionMoved || abs(offset - CGFloat(target)) <= 0.001 {
+                clearTransition()
+            }
+        } else {
+            interpolation = nil
+        }
+    }
+
+    func position(for selectedIndex: Int) -> CGFloat {
+        if let target = transitionTarget, target != selectedIndex {
+            return CGFloat(selectedIndex)
+        }
+        return interpolation ?? CGFloat(selectedIndex)
     }
 }
 
@@ -129,7 +172,7 @@ private struct PagerTabs<Page: Hashable>: View {
         AppSegmentedControl(
             options: options,
             selectedIndex: selectedIndex,
-            selectionPosition: metrics.position,
+            selectionPosition: metrics.position(for: selectedIndex),
             onSelect: onSelect
         )
     }
@@ -137,18 +180,31 @@ private struct PagerTabs<Page: Hashable>: View {
 
 private struct PagerHeight<Page: Hashable>: ViewModifier {
     let pages: [Page]
+    let selectedIndex: Int
     let metrics: PagerMetrics<Page>
+    /// A pager that fills its height has nothing to size and never reads the scroll position.
+    let isEnabled: Bool
 
     func body(content: Content) -> some View {
-        content.frame(height: height, alignment: .top)
+        if isEnabled {
+            content.frame(height: height, alignment: .top)
+        } else {
+            content
+        }
     }
 
     private var height: CGFloat? {
-        let position = min(max(metrics.position, 0), CGFloat(pages.count - 1))
+        // Equal pages need no interpolation, so a swipe between them leaves the height untouched.
+        if let first = pages.first.flatMap({ metrics.heights[$0] }),
+           pages.allSatisfy({ page in metrics.heights[page].map { abs($0 - first) < 0.5 } == true }) {
+            return first
+        }
+        let position = min(max(metrics.position(for: selectedIndex), 0), CGFloat(pages.count - 1))
         let lowerIndex = Int(position)
         let upperIndex = min(lowerIndex + 1, pages.count - 1)
         guard let lowerHeight = metrics.heights[pages[lowerIndex]] else { return nil }
         let upperHeight = metrics.heights[pages[upperIndex]] ?? lowerHeight
+        guard abs(upperHeight - lowerHeight) >= 0.5 else { return lowerHeight }
         return lowerHeight + (upperHeight - lowerHeight) * (position - CGFloat(lowerIndex))
     }
 }
@@ -161,6 +217,9 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     let content: (Page) -> Content
     /// External controlled selection; `nil` in the uncontrolled variant.
     private let controlledSelection: Binding<Page>?
+    private var showsTabs = true
+    /// Full-page lists keep their own vertical scroll position per tab.
+    private let fillsHeight: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.layoutDirection) private var layoutDirection
@@ -173,12 +232,14 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
         pages: [Page],
         accessibilityTitle: String = "",
         horizontalPadding: CGFloat = 0,
+        fillsHeight: Bool = false,
         title: @escaping (Page) -> String,
         @ViewBuilder content: @escaping (Page) -> Content
     ) {
         self.pages = pages
         self.accessibilityTitle = accessibilityTitle
         self.horizontalPadding = horizontalPadding
+        self.fillsHeight = fillsHeight
         self.title = title
         self.content = content
         self.controlledSelection = nil
@@ -195,15 +256,19 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
         selection: Binding<Page>,
         accessibilityTitle: String = "",
         horizontalPadding: CGFloat = 0,
+        showsTabs: Bool = true,
+        fillsHeight: Bool = false,
         title: @escaping (Page) -> String,
         @ViewBuilder content: @escaping (Page) -> Content
     ) {
         self.pages = pages
         self.accessibilityTitle = accessibilityTitle
         self.horizontalPadding = horizontalPadding
+        self.fillsHeight = fillsHeight
         self.title = title
         self.content = content
         self.controlledSelection = selection
+        self.showsTabs = showsTabs
         let initialPage = pages.contains(selection.wrappedValue) ? selection.wrappedValue : pages.first
         _selectedPage = State(initialValue: initialPage)
         let initialIndex = initialPage.flatMap { pages.firstIndex(of: $0) } ?? 0
@@ -214,23 +279,31 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
     var body: some View {
         if let firstPage = pages.first {
             let currentPage = selectedPage ?? firstPage
+            let selectedIndex = pages.firstIndex(of: currentPage) ?? 0
             let count = CGFloat(pages.count)
             let isRTL = layoutDirection == .rightToLeft
 
             VStack(spacing: AppTheme.cardSpacing) {
-                PagerTabs(
-                    options: pages.map(title),
-                    selectedIndex: pages.firstIndex(of: currentPage) ?? 0,
-                    metrics: metrics
-                ) { index in
-                    finishPlacement()
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                        selectedPage = pages[index]
+                if showsTabs {
+                    PagerTabs(
+                        options: pages.map(title),
+                        selectedIndex: selectedIndex,
+                        metrics: metrics
+                    ) { index in
+                        finishPlacement()
+                        if !reduceMotion && index != selectedIndex {
+                            metrics.beginTransition(from: metrics.position(for: selectedIndex), to: index)
+                        } else {
+                            metrics.clearTransition()
+                        }
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                            selectedPage = pages[index]
+                        }
                     }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel(accessibilityTitle)
+                    .padding(.horizontal, horizontalPadding)
                 }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel(accessibilityTitle)
-                .padding(.horizontal, horizontalPadding)
 
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal) {
@@ -239,9 +312,9 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                                 content(page)
                                     .padding(.horizontal, horizontalPadding)
                                     .containerRelativeFrame(.horizontal)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                                        metrics.heights[page] = height
+                                    .fixedSize(horizontal: false, vertical: !fillsHeight)
+                                    .onGeometryChange(for: CGFloat.self) { fillsHeight ? 0 : $0.size.height } action: { height in
+                                        if !fillsHeight { metrics.heights[page] = height }
                                     }
                                     .id(page)
                             }
@@ -261,8 +334,12 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                     .scrollIndicators(.hidden)
                     .scrollTargetBehavior(.paging)
                     .defaultScrollAnchor(placementAnchor(count: count, isRTL: isRTL))
-                    .scrollPosition(id: scrolledPage, anchor: .center)
-                    .modifier(PagerHeight(pages: pages, metrics: metrics))
+                    // A short page's center can leave the viewport as the pager
+                    // resizes. Track the common top edge while staying horizontally centered.
+                    .scrollPosition(id: scrolledPage, anchor: .top)
+                    .modifier(PagerHeight(pages: pages, selectedIndex: selectedIndex, metrics: metrics,
+                                          isEnabled: !fillsHeight))
+                    .frame(maxHeight: fillsHeight ? .infinity : nil, alignment: .top)
                 }
             }
             .sensoryFeedback(.selection, trigger: currentPage)
@@ -277,8 +354,10 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
                 guard let newSelection, newSelection != selectedPage,
                       pages.contains(newSelection) else { return }
                 finishPlacement()
+                metrics.clearTransition()
                 selectedPage = newSelection
             }
+            .onDisappear { metrics.clearTransition() }
         }
     }
 
@@ -309,7 +388,7 @@ struct AppSegmentedPager<Page: Hashable, Content: View>: View {
             }
             finishPlacement()
         }
-        metrics.position = position
+        metrics.measure(position)
     }
 
     private func finishPlacement() {
@@ -370,6 +449,7 @@ struct AppPrimaryButton: View {
 
 /// Compact inline action button for rows and card headers (12pt, smaller than 15pt row titles).
 struct AppInlineButton: View {
+    @ScaledMetric(relativeTo: .caption) private var iconSlot: CGFloat = 14
     let title: String
     var icon: String? = nil
     var tint: Color = AppTheme.accent
@@ -377,21 +457,32 @@ struct AppInlineButton: View {
     var isSolidActive: Bool = false
     var isLoading: Bool = false
     var isDisabled: Bool = false
+    /// Keep related actions the same width as the longest label at the current text size.
+    var widthReference: String? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: AppTheme.Space.xs) {
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(isSolidActive ? .white : nil)
-                } else if let icon {
-                    Image(systemName: icon)
-                        .font(AppTheme.Typography.caption2Bold)
+                if isLoading || icon != nil {
+                    Group {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(isSolidActive ? .white : nil)
+                        } else if let icon {
+                            Image(systemName: icon)
+                                .font(AppTheme.Typography.caption2Bold)
+                        }
+                    }
+                    .frame(width: iconSlot, height: iconSlot)
+                    .accessibilityHidden(true)
                 }
-                Text(title)
-                    .font(AppTheme.Typography.inlineAction)
+                ZStack {
+                    if let widthReference { Text(widthReference).hidden().accessibilityHidden(true) }
+                    Text(title)
+                }
+                .font(AppTheme.Typography.inlineAction)
             }
             .modifier(TintedActionCapsuleChrome(tint: tint, isNeutral: isNeutral, isSolidActive: isSolidActive))
         }
@@ -672,7 +763,7 @@ struct AppCircleIconButton: View {
                 .font(AppTheme.Typography.subheadlineBold)
                 .frame(width: 34, height: 34)
                 .background(Color(.secondarySystemFill), in: Circle())
-                .frame(minWidth: 44, minHeight: 44)
+                .frame(minWidth: AppTheme.controlHitSize, minHeight: AppTheme.controlHitSize)
                 .contentShape(Rectangle())
         }
         .buttonStyle(ScalePressButtonStyle())

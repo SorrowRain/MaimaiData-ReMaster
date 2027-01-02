@@ -79,18 +79,18 @@ final class Best50RendererTests: XCTestCase {
             (90, 2), (92.999, 2),
             (93, 3), (94.999, 3),
             (95, 4), (96.999, 4),
-            (97, 5), (100, 5), (120, 5),
+            (97, 5), (100, 5), (120, nil),
         ]
         for (percent, star) in cases {
             XCTAssertEqual(
-                Best50Renderer.dxStar(forPercent: percent), star,
+                DXProgress.earnedStars(score: Int((percent * 1_000).rounded()), maximum: 100_000), star,
                 "percent \(percent) should be star \(String(describing: star))"
             )
         }
     }
 
     func testMaxDXScoreReliability() {
-        let song = makeSong(id: 7001, title: "Notes", type: "DX")
+        let song = makeSong(id: 7001, title: "Notes", type: "DX", notesByChart: fixtureNotes(index: 0, isDX: true))
         let songs = [7001: song]
         // Fixture chart totals: 400 / 460 / 530 / 610 / 690 notes.
         let expectedTotals = [400, 460, 530, 610, 690]
@@ -126,8 +126,19 @@ final class Best50RendererTests: XCTestCase {
             )
         }
 
+        // Standard charts have no TOUCH column. The same row is invalid for DX.
+        let standardNotes = [[300, 40, 40, 20]]
+        for type in ["SD", "DX"] {
+            let chart = makeSong(id: 7004, title: "Columns", type: type, notesByChart: standardNotes)
+            let record = makeRecord(
+                songId: 7004, levelIndex: 0, type: type,
+                achievements: 98, ds: 12.0, title: "Columns"
+            )
+            XCTAssertEqual(Best50Renderer.maxDXScore(for: record, songsById: [7004: chart]), type == "SD" ? 1200 : nil)
+        }
+
         // Zero / empty note counts are untrustworthy -> nil, never 0.
-        let zeroSong = makeSong(id: 7002, title: "Zero", type: "DX", notesByChart: [[0, 0, 0, 0]])
+        let zeroSong = makeSong(id: 7002, title: "Zero", type: "DX", notesByChart: [[0, 0, 0, 0, 0]])
         let zeroRecord = makeRecord(
             songId: 7002, levelIndex: 0, type: "DX",
             achievements: 98, ds: 12.0, title: "Zero"
@@ -455,7 +466,7 @@ final class Best50RendererTests: XCTestCase {
             // (no longer in the asset catalog); retained digits/badges and
             // the jacket placeholder still resolve through `UIImage(named:)`.
             let loaded = name.hasPrefix("b50_")
-                ? Best50Renderer.loadB50Sprite(named: name)
+                ? B50Assets.loadB50Sprite(named: name)
                 : UIImage(named: name)
             XCTAssertNotNil(loaded, "Missing renderer sprite: \(name)")
         }
@@ -731,7 +742,7 @@ final class Best50RendererTests: XCTestCase {
             let isDX = index % 2 == 0
             let title = titles[index % titles.count]
             let ds = levelDS[levelIndex] + Double(index % 3) * 0.1
-            let notesPerChart = fixtureNotesByChart[index % fixtureNotesByChart.count]
+            let notesPerChart = fixtureNotes(index: index, isDX: isDX)
             let maxDX = notesPerChart[levelIndex].reduce(0, +) * 3
             // Index 7 carries one impossible score above the theoretical
             // maximum: the renderer must skip its DX text/star, never >100%.
@@ -782,18 +793,20 @@ final class Best50RendererTests: XCTestCase {
     }
 
     /// Per-chart note rows rotated across fixture songs so DX maxima differ.
-    private var fixtureNotesByChart: [[[Int]]] {
-        [
+    private func fixtureNotes(index: Int, isDX: Bool) -> [[Int]] {
+        let variants = [
             [[300, 40, 40, 20], [350, 50, 40, 20], [400, 60, 50, 20], [450, 70, 60, 30], [500, 80, 70, 40]],
             [[200, 30, 30, 10], [260, 40, 30, 10], [320, 50, 40, 10], [380, 60, 50, 20], [440, 70, 60, 30]],
         ]
+        let rows = variants[index % variants.count]
+        return isDX ? rows.map { [$0[0], $0[1], $0[2], 0, $0[3]] } : rows
     }
 
     private func makeSong(
         id: Int,
         title: String,
         type: String,
-        notesByChart: [[Int]] = [[300, 40, 40, 20], [350, 50, 40, 20], [400, 60, 50, 20], [450, 70, 60, 30], [500, 80, 70, 40]]
+        notesByChart: [[Int]]
     ) -> SongData {
         SongData(
             basicInfo: .init(

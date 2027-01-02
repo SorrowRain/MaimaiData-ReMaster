@@ -78,6 +78,20 @@
         </activity-alias>
 
         <activity-alias
+            android:name="dev.sorrowrain.maimaidata.Porcelain"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher_porcelain"
+            android:roundIcon="@mipmap/ic_launcher_porcelain"
+            android:label="@string/app_name"
+            android:targetActivity="dev.sorrowrain.starfold.LauncherActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
             android:name="dev.sorrowrain.maimaidata.PinkNote"
             android:enabled="false"
             android:exported="true"

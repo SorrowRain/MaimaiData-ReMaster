@@ -2,44 +2,49 @@ import SwiftUI
 
 struct LevelCheckView: View {
     @Environment(DataStore.self) private var store
+    @State private var toast = ToastState()
+    @State private var adjustingLevel = false
+
+    private let tool: Bool
+    @State private var localIndex: Int
+    @State private var localMode: CheckDisplayMode
+    @State private var localFilter = ChecklistProgress.Filter.remaining
+
+    init(initialGoal: ChecklistGoal? = nil, levelIndex: Int = 0) {
+        tool = initialGoal == nil
+        _localIndex = State(initialValue: levelIndex)
+        _localMode = State(initialValue: initialGoal?.mode ?? .sss)
+    }
 
     var body: some View {
-        @Bindable var storeBindable = store
-        // The slider updates its own label immediately. Only a debounced or released
-        // selection rebuilds the record statistics, unfinished filter and tile grid.
+        @Bindable var preferences = store
         let levels = Array(MaimaiConstants.allLevels.dropFirst())
-        let selectedLevel = levels[safe: min(max(0, store.lastLevelCheckIndex), levels.count - 1)] ?? "1"
-        let dsGroups = store.levelCheckBuckets[selectedLevel] ?? []
-        let totalChartCount = dsGroups.reduce(0) { $0 + $1.items.count }
-        let effectiveDisplayMode: CheckDisplayMode = store.checklistDisplayMode == .clear ? .sss : store.checklistDisplayMode
-
-        let matchedRecords = dsGroups.flatMap(\.items).compactMap {
-            store.record(forSongId: $0.song.numericId, difficultyIndex: $0.chart.index)
-        }
-        let stats = ChecklistStats(records: matchedRecords, totalCount: totalChartCount)
-
-        let visibleGroups: [LevelCheckDSBucket] = store.checklistOnlyUnfinished
-            ? dsGroups.compactMap { group in
-                let remaining = group.items.filter { item in
-                    !effectiveDisplayMode.isCompleted(
-                        store.record(forSongId: item.song.numericId, difficultyIndex: item.chart.index)
-                    )
-                }
-                return remaining.isEmpty ? nil : LevelCheckDSBucket(ds: group.ds, items: remaining)
-            }
-            : dsGroups
+        let index = tool ? $preferences.lastLevelCheckIndex : $localIndex
+        let mode = tool ? $preferences.checklistDisplayMode : $localMode
+        let committedIndex = index.wrappedValue
+        let selectedLevel = levels[safe: min(max(0, committedIndex), levels.count - 1)] ?? "1"
+        let effectiveMode: CheckDisplayMode = mode.wrappedValue == .clear ? .sss : mode.wrappedValue
+        let goal = ChecklistGoal(isPlate: false, key: selectedLevel, mode: effectiveMode)
+        let progress = ChecklistProgress.table(goal: goal, input: store.checklistInput(tool: tool), tool: tool)
+        let filter = store.checklistFilter(tool: tool, local: $localFilter, progress: progress)
 
         ScrollView {
             LazyVStack(spacing: AppTheme.cardSpacing) {
-                LevelSelectorCard(levels: levels)
+                LevelSelectorCard(levels: levels, committedIndex: index, adjustingLevel: $adjustingLevel)
 
                 ChecklistStatsHeader(
-                    stats: stats,
-                    displayMode: Binding(
-                        get: { effectiveDisplayMode },
-                        set: { store.checklistDisplayMode = $0 }
-                    ),
-                    onlyUnfinished: $storeBindable.checklistOnlyUnfinished
+                    stats: progress.stats,
+                    displayMode: Binding(get: { effectiveMode }, set: { mode.wrappedValue = $0 }),
+                    filter: filter, recentCount: progress.newlyCompleted, canFilter: progress.canFilter,
+                    footnote: progress.tableNote,
+                    goalButton: checklistGoalButton(
+                        store: store, goal: goal, hasCharts: progress.total > 0,
+                        toast: toast, enabled: !adjustingLevel,
+                        isCurrent: {
+                            let current = mode.wrappedValue == .clear ? .sss : mode.wrappedValue
+                            return !adjustingLevel && index.wrappedValue == committedIndex && current == effectiveMode
+                        }
+                    )
                 )
 
                 if store.songs.isEmpty && (store.isLoadingLocalData || store.isSyncingSongs) {
@@ -48,58 +53,35 @@ struct LevelCheckView: View {
                     ChecklistEmptyCatalog(region: store.serverRegion.shortName) {
                         Task { await store.refreshCatalog(force: true) }
                     }
-                } else if visibleGroups.isEmpty {
-                    let hasCharts = totalChartCount > 0
-                    AppEmptyState(
-                        icon: hasCharts ? "checkmark.seal.fill" : "magnifyingglass",
-                        title: hasCharts ? "已全部达成 \(effectiveDisplayMode.title)" : "暂无匹配曲目",
-                        description: hasCharts ? "本等级全部谱面均已达成该目标" : "本等级没有匹配谱面，请尝试其他选项"
-                    ) {
-                        if store.checklistOnlyUnfinished {
-                            AppPrimaryButton(title: "显示全部曲目") { store.checklistOnlyUnfinished = false }
-                        }
-                    }
-                    .padding(.top, AppTheme.Space.xl)
                 } else {
-                    ForEach(visibleGroups) { group in
-                        AppSectionCard(title: String(format: "定数 %.1f", group.ds)) {
-                            AppCapsuleLabel(text: "\(group.items.count) 张")
-                        } content: {
-                            ChecklistSongGrid {
-                                ForEach(group.items) { item in
-                                    NavigationLink(
-                                        value: SongDetailRoute(song: item.song, initialDifficulty: item.chart.difficulty)
-                                    ) {
-                                        ChecklistSongTile(
-                                            song: item.song,
-                                            record: store.record(forSongId: item.song.numericId, difficultyIndex: item.chart.index),
-                                            difficulty: item.chart.difficulty,
-                                            displayMode: effectiveDisplayMode,
-                                            showTypeBadge: true,
-                                            region: store.serverRegion
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
+                    ChecklistRows(progress: progress, goal: goal, filter: filter, region: store.serverRegion, toast: toast)
                 }
             }
             .padding(.horizontal, AppTheme.pagePadding)
             .padding(.vertical, AppTheme.Space.m)
         }
         .appPageBackground()
-        .navigationTitle("等级进度表")
+        .navigationTitle(RatingShortcut.level.title)
         .navigationBarTitleDisplayMode(.inline)
+        .statusToast(toast)
+        .onChange(of: store.ratingScope) { _, _ in toast = ToastState() }
     }
 }
 
 private struct LevelSelectorCard: View {
     @Environment(DataStore.self) private var store
     let levels: [String]
-    @State private var sliderLevelIndex: Double = 0
+    @Binding var committedIndex: Int
+    @Binding var adjustingLevel: Bool
+    @State private var sliderLevelIndex: Double
     @State private var sliderCommitTask: Task<Void, Never>?
+
+    init(levels: [String], committedIndex: Binding<Int>, adjustingLevel: Binding<Bool>) {
+        self.levels = levels
+        _committedIndex = committedIndex
+        _adjustingLevel = adjustingLevel
+        _sliderLevelIndex = State(initialValue: Double(min(max(0, committedIndex.wrappedValue), max(0, levels.count - 1))))
+    }
 
     private var displayLevelIndex: Int {
         guard !levels.isEmpty else { return 0 }
@@ -114,8 +96,8 @@ private struct LevelSelectorCard: View {
         sliderCommitTask?.cancel()
         let clamped = min(max(0, idx), max(0, levels.count - 1))
         sliderLevelIndex = Double(clamped)
-        if store.lastLevelCheckIndex != clamped {
-            store.lastLevelCheckIndex = clamped
+        if committedIndex != clamped {
+            committedIndex = clamped
         }
     }
 
@@ -125,8 +107,8 @@ private struct LevelSelectorCard: View {
         sliderCommitTask = Task {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
-            if store.lastLevelCheckIndex != clamped {
-                store.lastLevelCheckIndex = clamped
+            if committedIndex != clamped {
+                committedIndex = clamped
             }
         }
     }
@@ -177,6 +159,7 @@ private struct LevelSelectorCard: View {
                         if !editing {
                             commitLevelIndex(Int(sliderLevelIndex.rounded()))
                         }
+                        adjustingLevel = editing
                     }
                 )
                 .tint(AppTheme.accent)
@@ -184,24 +167,25 @@ private struct LevelSelectorCard: View {
         }
         .sensoryFeedback(.selection, trigger: displayLevelIndex)
         .onAppear {
-            sliderLevelIndex = Double(min(max(0, store.lastLevelCheckIndex), max(0, levels.count - 1)))
+            sliderLevelIndex = Double(min(max(0, committedIndex), max(0, levels.count - 1)))
         }
         .onDisappear {
             sliderCommitTask?.cancel()
+            adjustingLevel = false
             let current = Int(sliderLevelIndex.rounded())
-            if store.lastLevelCheckIndex != current {
-                store.lastLevelCheckIndex = current
+            if committedIndex != current {
+                committedIndex = current
             }
         }
         .onChange(of: sliderLevelIndex) { _, newValue in
             let next = Int(newValue.rounded())
-            if next != store.lastLevelCheckIndex {
+            if next != committedIndex {
                 scheduleDebouncedCommit(next)
             } else {
                 sliderCommitTask?.cancel()
             }
         }
-        .onChange(of: store.lastLevelCheckIndex) { _, newValue in
+        .onChange(of: committedIndex) { _, newValue in
             if Int(sliderLevelIndex.rounded()) != newValue {
                 sliderLevelIndex = Double(newValue)
             }
